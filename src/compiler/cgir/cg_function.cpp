@@ -120,8 +120,14 @@ MCSymbol *CgFunction::getJTISymbol(uint32_t JTI) {
   }
   llvm::MCSymbol *&JTISymbol = JTISymbols[JTI];
   if (!JTISymbol) {
+#if !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
+    defined(ZEN_BUILD_PLATFORM_LINUX)
+    JTISymbol = getMCContext().createTempSymbol();
+#else
     std::string Name = ".LJTI" + getName() + '_' + std::to_string(JTI);
     JTISymbol = getContext().getOrCreateMCSymbol(Name);
+#endif
   }
   return JTISymbol;
 }

@@ -568,6 +568,18 @@ dispatch, fallback, gas, and runtime ABI behavior are unchanged.
 - Entry point is the code pointer corresponding to FuncIdx 0
 - Code section is protected via `mprotect(JITCode, size, PROT_READ | PROT_EXEC)`
 
+On Linux, local basic-block and jump-table labels use LLVM temporary symbols
+when perf and JIT logging are disabled. Function symbol names are retained for
+external calls. Diagnostic builds retain their named local labels.
+
+The same Linux configuration can load the ELF64 little-endian x86-64 object
+for one Lazy Wasm function through LLVM's typed ELF views. This path expects
+one executable section and, when present, a RELA section linked to it. Only
+in-range 32-bit call relocations to undefined internal function symbols are
+collected. The caller binds them to stubs before making the code executable.
+Other object layouts go through the generic loader. Discard partially collected
+relocations when handing off to that loader.
+
 ### JIT Statistics and perf
 
 - Compilation start/end times are recorded in `utils::StatisticPhase::JITCompilation`
