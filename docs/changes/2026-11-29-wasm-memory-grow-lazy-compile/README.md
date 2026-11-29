@@ -17,3 +17,6 @@ register selection, relocation processing and the code publication path.
 
 See the [runtime specification](../../modules/runtime/spec.md) and
 [compiler specification](../../modules/compiler/spec.md).
+
+The [benchmark report](BENCHMARK.md) includes matched process measurements,
+incremental compiler experiments and the mapping correctness checks.
