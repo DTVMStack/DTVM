@@ -177,7 +177,15 @@ void JITCompilerBase::emitObjectBuffer(CompileContext *Ctx) {
   Ctx->finalize();
 
   auto &Buffer = Ctx->getObjBuffer();
-  const auto ClearBuffer = llvm::make_scope_exit([&Buffer] { Buffer.clear(); });
+  const auto ClearBuffer = llvm::make_scope_exit([&Buffer] {
+    constexpr size_t MaxRetainedObjectBytes = 64 * 1024;
+    if (Buffer.capacity() > MaxRetainedObjectBytes) {
+      // Release the backing storage of unusually large objects.
+      llvm::SmallVector<char, 0> Released(std::move(Buffer));
+    } else {
+      Buffer.clear();
+    }
+  });
   // ObjectFile and its section views borrow the bytes until copying finishes.
   // Keep the backing capacity in this compilation context for the next object.
   const llvm::MemoryBufferRef ObjectToLoad(
