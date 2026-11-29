@@ -25,10 +25,11 @@
 #include "compiler/target/x86/x86_mc_lowering.h"
 #include "compiler/target/x86/x86lowering.h"
 #include "compiler/wasm_frontend/wasm_mir_compiler.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Host.h"
-#include "llvm/Support/SmallVectorMemoryBuffer.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include <chrono>
 #include <deque>
 #include <limits>
@@ -175,9 +176,13 @@ void JITCompilerBase::emitObjectBuffer(CompileContext *Ctx) {
 
   Ctx->finalize();
 
-  auto ObjectToLoad = std::make_unique<llvm::SmallVectorMemoryBuffer>(
-      std::move(Ctx->getObjBuffer()), false);
-  auto LoadedObject = llvm::object::ObjectFile::createObjectFile(*ObjectToLoad);
+  auto &Buffer = Ctx->getObjBuffer();
+  const auto ClearBuffer = llvm::make_scope_exit([&Buffer] { Buffer.clear(); });
+  // ObjectFile and its section views borrow the bytes until copying finishes.
+  // Keep the backing capacity in this compilation context for the next object.
+  const llvm::MemoryBufferRef ObjectToLoad(
+      llvm::StringRef(Buffer.data(), Buffer.size()), "");
+  auto LoadedObject = llvm::object::ObjectFile::createObjectFile(ObjectToLoad);
   if (!LoadedObject) {
     throw getError(ErrorCode::ObjectFileCreationFailed);
   }
@@ -357,7 +362,7 @@ void JITCompilerBase::emitObjectBuffer(CompileContext *Ctx) {
   }
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT_LOGGING
-  dumpAsm(ObjectToLoad->getBufferStart(), ObjectToLoad->getBufferSize());
+  dumpAsm(ObjectToLoad.getBufferStart(), ObjectToLoad.getBufferSize());
 #endif
 
   Ctx->CodeSize = TextSection->getSize();
@@ -376,7 +381,7 @@ void JITCompilerBase::emitObjectBuffer(CompileContext *Ctx) {
 
 #if defined(ZEN_ENABLE_EVM) && defined(ZEN_ENABLE_LINUX_PERF) &&               \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
-  dumpAsm(ObjectToLoad->getBufferStart(), ObjectToLoad->getBufferSize(),
+  dumpAsm(ObjectToLoad.getBufferStart(), ObjectToLoad.getBufferSize(),
           Ctx->CodePtr);
 #endif
 }

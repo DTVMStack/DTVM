@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "compiler/context.h"
+#include "compiler/cgir/pass/cg_register_class_info.h"
 #include "compiler/mir/function.h"
 #include "compiler/mir/pointer.h"
 #include "compiler/target/x86/x86_llvm_workaround.h"
@@ -161,6 +162,13 @@ void CompileContext::initialize() {
 void CompileContext::finalize() {
   ZEN_ASSERT(MCL);
   MCL->finalize();
+}
+
+CgRegisterClassInfo &CompileContext::getFastRAClassInfo() {
+  if (!FastRAClassInfo) {
+    FastRAClassInfo = std::make_unique<CgRegisterClassInfo>();
+  }
+  return *FastRAClassInfo;
 }
 
 /// \warning only used for lazy compilation

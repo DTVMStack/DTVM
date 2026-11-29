@@ -63,20 +63,6 @@ void CgRegisterClassInfo::runOnCgFunction(CgFunction &cg_func) {
   }
   CalleeSavedRegs = CSR;
 
-  // Even if CSR list is same, we could have had a different allocation order
-  // if ignoreCSRForAllocationOrder is evaluated differently.
-  BitVector CSRHintsForAllocOrder(TRI->getNumRegs());
-#if 0
-  for (const MCPhysReg *I = CSR; *I; ++I)
-    for (MCRegAliasIterator AI(*I, TRI, true); AI.isValid(); ++AI)
-      CSRHintsForAllocOrder[*AI] = STI.ignoreCSRForAllocationOrder(mf, *AI);
-#endif
-  if (IgnoreCSRForAllocOrder.size() != CSRHintsForAllocOrder.size() ||
-      IgnoreCSRForAllocOrder != CSRHintsForAllocOrder) {
-    Update = true;
-    IgnoreCSRForAllocOrder = CSRHintsForAllocOrder;
-  }
-
   RegCosts = COMPILER::getTargetRegisterCosts(TRI);
 
   // Different reserved registers?
@@ -125,9 +111,7 @@ void CgRegisterClassInfo::compute(const TargetRegisterClass *RC) const {
     uint8_t Cost = RegCosts[PhysReg];
     MinCost = std::min(MinCost, Cost);
 
-    if (CalleeSavedAliases[PhysReg] &&
-        // !STI.ignoreCSRForAllocationOrder(*MF, PhysReg))
-        !IgnoreCSRForAllocOrder.test(PhysReg))
+    if (CalleeSavedAliases[PhysReg])
       // PhysReg aliases a CSR, save it for later.
       CSRAlias.push_back(PhysReg);
     else {
