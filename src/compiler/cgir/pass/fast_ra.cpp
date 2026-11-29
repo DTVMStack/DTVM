@@ -108,7 +108,7 @@ public:
   // Register masks attached to the current instruction.
   SmallVector<const uint32_t *> RegMasks;
 
-  CgRegisterClassInfo RegClassInfo;
+  CgRegisterClassInfo *RegClassInfo = nullptr;
   IndexedMap<int, VirtReg2IndexFunctor> StackSlotForVirtReg;
 
   Impl() : StackSlotForVirtReg(-1) {}
@@ -122,7 +122,8 @@ public:
     MFI = &(cg_func.getFrameInfo());
     _llvm_workaround = &(cg_func.getContext().getLLVMWorkaround());
     MRI->freezeReservedRegs(cg_func);
-    RegClassInfo.runOnCgFunction(cg_func);
+    RegClassInfo = &cg_func.getContext().getFastRAClassInfo();
+    RegClassInfo->runOnCgFunction(cg_func);
 
     unsigned NumRegUnits = TRI->getNumRegUnits();
     UsedInInstr.resize(NumRegUnits);
@@ -588,7 +589,7 @@ void FastRA::Impl::allocVirtReg(CgInstruction &MI, LiveReg &LR,
 
   MCPhysReg BestReg = 0;
   unsigned BestCost = spillImpossible;
-  ArrayRef<MCPhysReg> CgAllocationOrder = RegClassInfo.getOrder(&RC);
+  ArrayRef<MCPhysReg> CgAllocationOrder = RegClassInfo->getOrder(&RC);
   for (MCPhysReg PhysReg : CgAllocationOrder) {
     // LLVM_DEBUG(dbgs() << "\tRegister: " << printReg(PhysReg, TRI) << '
     // ');

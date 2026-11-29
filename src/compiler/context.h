@@ -22,6 +22,7 @@ class MPointerType;
 class MConstantInt;
 class MConstantFloat;
 class LLVMWorkaround;
+class CgRegisterClassInfo;
 struct FunctionTypeKeyInfo;
 struct PointerTypeKeyInfo;
 struct DenseMapAPFloatKeyInfo;
@@ -74,6 +75,8 @@ public:
   X86MCLowering &getMCLowering() const { return *MCL; }
 
   LLVMWorkaround &getLLVMWorkaround() const { return *Workaround; }
+
+  CgRegisterClassInfo &getFastRAClassInfo();
 
   llvm::LLVMTargetMachine &getTargetMachine() const { return *TM; }
 
@@ -139,6 +142,7 @@ private:
   LLVMWorkaround *Workaround = nullptr;
   std::unique_ptr<llvm::LLVMTargetMachine> TM;
   llvm::TargetSubtargetInfo *STI = nullptr;
+  std::unique_ptr<CgRegisterClassInfo> FastRAClassInfo;
 
   /// ================ MC Related ================
 

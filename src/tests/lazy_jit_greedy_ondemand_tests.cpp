@@ -633,6 +633,7 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
   auto RT = makeRuntime(false, false, true);
   ASSERT_NE(RT, nullptr);
+  RT->setVmMaxMemoryPages(514);
   auto ModRet = RT->loadModule("bucket_growth", Bytes.data(), Bytes.size());
   ASSERT_TRUE(ModRet);
   auto *Mod = *ModRet;
@@ -687,6 +688,34 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   EXPECT_FALSE(RT->callWasmFunction(*A, "read", {"262144"}, Results));
   A->clearError();
   EXPECT_EQ(Call(A, "read", {"65535"}), 222u);
+
+  // The last bucket page grows in place. Crossing the boundary detaches only
+  // A, which can then grow within its independent reservation.
+  ASSERT_EQ(Call(A, "grow", {"508"}), 4u);
+  EXPECT_EQ(A->getDefaultMemoryInst().MemBase, Base);
+  Write(A, "33554431", "19");
+  ASSERT_EQ(Call(A, "grow", {"1"}), 512u);
+  ASSERT_EQ(A->getDefaultMemoryInst().Kind,
+            zen::runtime::WM_MEMORY_DATA_TYPE_SINGLE_MMAP);
+  auto *DetachedBase = A->getDefaultMemoryInst().MemBase;
+  EXPECT_NE(DetachedBase, Base);
+  EXPECT_EQ(Call(A, "read", {"33554431"}), 19u);
+  EXPECT_EQ(Call(A, "scan", {"33554432", "33619968"}), 0u);
+  Write(A, "33619967", "23");
+  EXPECT_EQ(Call(B, "read", {"65536"}), 177u);
+  ASSERT_EQ(Call(A, "grow", {"1"}), 513u);
+  EXPECT_EQ(A->getDefaultMemoryInst().MemBase, DetachedBase);
+  EXPECT_EQ(Call(A, "read", {"33619967"}), 23u);
+  EXPECT_EQ(Call(A, "scan", {"33619968", "33685504"}), 0u);
+  EXPECT_EQ(Call(A, "grow", {"0"}), 514u);
+  EXPECT_EQ(Call(A, "grow", {"1"}), UINT32_MAX);
+  EXPECT_EQ(Call(A, "grow", {"4294967295"}), UINT32_MAX);
+  EXPECT_EQ(A->getDefaultMemoryInst().CurPages, 514u);
+  Results.clear();
+  EXPECT_FALSE(RT->callWasmFunction(*A, "read", {"33685504"}, Results));
+  A->clearError();
+  EXPECT_EQ(Call(B, "read", {"0"}), 42u);
+  EXPECT_EQ(Call(A, "read", {"65536"}), 91u);
 }
 
 TEST(WasmBucketMemory, SlotRetirementAndLargerMappingFallbackStayZero) {

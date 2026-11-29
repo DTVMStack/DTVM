@@ -245,6 +245,15 @@ and the sole internal function export is `_start` with signature
 configured allocator. Its stub publishes directly through the serial lazy
 path. The thread pool remains available for opt-in private promotion.
 
+### Per-context compiler reuse
+
+FastRA caches target register-class orders in its compile context. A
+change in target register information, callee-saved registers or the
+current function's reserved register mask invalidates the orders. The
+loader reads the emitted object from the context's byte buffer and resets
+the buffer size after parsing, relocation extraction and code copying. It
+releases backing allocations larger than 64 KiB.
+
 ### Opt-in private loop tiering
 
 `EnableLazyPrivateTiering` permits demand-compiled private WASM helpers to

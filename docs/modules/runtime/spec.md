@@ -139,4 +139,7 @@ anonymous PROT_NONE pages. Existing mprotect exposes exactly the requested size;
 later growth reuses the reservation, since Wasm memory never shrinks. Existing
 contents, neighbouring items and guard permissions stay unchanged. Accounting,
 protection and bucket retirement operate across both mapping types. Growth past
-the bucket limit retains the existing allocate/copy fallback.
+the bucket limit uses the allocate/copy fallback. The resulting independent
+mapping grows in place within its own reservation. The grow operation checks
+the module and runtime page limits before changing the mapping. The reserved
+tail beyond the current size stays inaccessible.

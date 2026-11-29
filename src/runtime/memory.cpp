@@ -530,13 +530,11 @@ WasmMemoryAllocator::enlargeWasmMemory(const WasmMemoryData &OldMemoryData,
                                        size_t NewMemorySize) {
   bool NeedFreeOldMmap = false;
   if (UseMmap) {
-    // when use bucket with mmap linear-memory,
-    // memory.grow must re-alloc memory to grow
-    bool OldUseMmap = (OldMemoryData.Type == WM_MEMORY_DATA_TYPE_BUCKET_MMAP ||
-                       OldMemoryData.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP);
-    bool InstanceUseMmap =
-        OldUseMmap && (NewMemorySize <= MmapMemoryBucketGrowMaxSize);
-    if (OldUseMmap && InstanceUseMmap) {
+    const bool IsBucket = OldMemoryData.Type == WM_MEMORY_DATA_TYPE_BUCKET_MMAP;
+    const bool IsSingle = OldMemoryData.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP;
+    // A mapping moved out of its bucket already owns the full reservation.
+    if ((IsBucket && NewMemorySize <= MmapMemoryBucketGrowMaxSize) ||
+        (IsSingle && NewMemorySize <= WasmMemoryAllocatorMmapSize)) {
       // the mmap item space has enough space to grow
       const auto &NewMemoryData = WasmMemoryData{
           .Type = OldMemoryData.Type,
@@ -544,7 +542,7 @@ WasmMemoryAllocator::enlargeWasmMemory(const WasmMemoryData &OldMemoryData,
           .MemorySize = NewMemorySize,
           .NeedMprotect = false,
       };
-      if (OldMemoryData.Type == WM_MEMORY_DATA_TYPE_BUCKET_MMAP) {
+      if (IsBucket) {
 #ifndef ZEN_ENABLE_SGX
         // SGX's mmap shim does not implement fixed-address replacement.
         const size_t InitialSize =
@@ -576,9 +574,7 @@ WasmMemoryAllocator::enlargeWasmMemory(const WasmMemoryData &OldMemoryData,
       return NewMemoryData;
     }
 
-    if (OldUseMmap && !InstanceUseMmap) {
-      NeedFreeOldMmap = true;
-    }
+    NeedFreeOldMmap = IsBucket || IsSingle;
   }
   auto *OldMemoryAddr = OldMemoryData.MemoryData;
   auto OldMemorySize = OldMemoryData.MemorySize;
