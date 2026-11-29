@@ -254,6 +254,12 @@ loader reads the emitted object from the context's byte buffer and resets
 the buffer size after parsing, relocation extraction and code copying. It
 releases backing allocations larger than 64 KiB.
 
+On Linux without perf/JIT dump support, Lazy Multipass also reuses the
+LLVM MC context and streamer after a completed object of up to 64 KiB.
+The streamer releases its per-object references before the context resets
+its symbols and sections. The next object starts with fresh sections.
+Automatic x86 branch padding uses a fresh context and streamer.
+
 ### Opt-in private loop tiering
 
 `EnableLazyPrivateTiering` permits demand-compiled private WASM helpers to

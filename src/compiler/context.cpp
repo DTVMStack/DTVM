@@ -175,14 +175,14 @@ CgRegisterClassInfo &CompileContext::getFastRAClassInfo() {
 void CompileContext::reinitialize() {
   ZEN_ASSERT(MCL);
   ZEN_ASSERT(MCCtx);
+  ZEN_ASSERT(ObjBuffer.empty());
+#if defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_LINUX_PERF)
+  if (MCL->tryReuseObject()) {
+    return;
+  }
+#endif
   ThreadMemPool.deleteObject(MCL);
   ThreadMemPool.deleteObject(MCCtx);
-
-  // Ensure ObjBuffer is empty for upcoming compilation
-  ZEN_ASSERT(ObjBuffer.empty());
-
-  // All sections in object files are created and stored in MCContext, so we
-  // need to create a new MCContext
   initializeMC();
 }
 
@@ -214,8 +214,7 @@ void CompileContext::initializeTargetMachine() {
 void CompileContext::initializeMC() {
   MCCtx = ThreadMemPool.newObject<llvm::MCContext>(
       TM->getTargetTriple(), TM->getMCAsmInfo(), TM->getMCRegisterInfo(),
-      TM->getMCSubtargetInfo(), nullptr, &TM->Options.MCOptions,
-      false); // TODO: AutoReset?
+      TM->getMCSubtargetInfo(), nullptr, &TM->Options.MCOptions, false);
 
   MCCtx->setObjectFileInfo(TM->getObjFileLowering());
 
