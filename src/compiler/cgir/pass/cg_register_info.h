@@ -409,7 +409,6 @@ public:
   Register createIncompleteVirtualRegister() {
     Register Reg = Register::index2VirtReg(getNumVirtRegs());
     VRegInfo.grow(Reg);
-    RegAllocHints.grow(Reg);
     return Reg;
   }
   bool recomputeRegClass(Register Reg);
@@ -776,16 +775,17 @@ public:
   /// case of an earlier hint it will be overwritten.
   void setRegAllocationHint(Register VReg, unsigned Type, Register PrefReg) {
     assert(VReg.isVirtual());
-    RegAllocHints[VReg].first = Type;
-    RegAllocHints[VReg].second.clear();
-    RegAllocHints[VReg].second.push_back(PrefReg);
+    auto &Hint = getOrCreateRegAllocationHints(VReg);
+    Hint.first = Type;
+    Hint.second.clear();
+    Hint.second.push_back(PrefReg);
   }
 
   /// addRegAllocationHint - Add a register allocation hint to the hints
   /// vector for VReg.
   void addRegAllocationHint(Register VReg, Register PrefReg) {
     assert(Register::isVirtualRegister(VReg));
-    RegAllocHints[VReg].second.push_back(PrefReg);
+    getOrCreateRegAllocationHints(VReg).second.push_back(PrefReg);
   }
 
   /// Specify the preferred (target independent) register allocation hint
@@ -795,6 +795,9 @@ public:
   }
 
   void clearSimpleHint(Register VReg) {
+    assert(VRegInfo.inBounds(VReg));
+    if (!RegAllocHints.inBounds(VReg))
+      return;
     assert(!RegAllocHints[VReg].first &&
            "Expected to clear a non-target hint!");
     RegAllocHints[VReg].second.clear();
@@ -804,12 +807,8 @@ public:
   /// specified virtual register. If there are many hints, this returns
   /// the one with the greatest weight.
   std::pair<Register, Register> getRegAllocationHint(Register VReg) const {
-    assert(VReg.isVirtual());
-    Register BestHint = (RegAllocHints[VReg.id()].second.size()
-                             ? RegAllocHints[VReg.id()].second[0]
-                             : Register());
-    return std::pair<Register, Register>(RegAllocHints[VReg.id()].first,
-                                         BestHint);
+    const auto &Hint = getRegAllocationHints(VReg);
+    return {Hint.first, Hint.second.empty() ? Register() : Hint.second.front()};
   }
 
   /// getSimpleHint - same as getRegAllocationHint except it will only
@@ -824,11 +823,24 @@ public:
   /// register allocation hints for VReg.
   const std::pair<Register, SmallVector<Register, 4>> &
   getRegAllocationHints(Register VReg) const {
-    assert(VReg.isVirtual());
-    return RegAllocHints[VReg];
+    assert(VReg.isVirtual() && VRegInfo.inBounds(VReg));
+    if (RegAllocHints.inBounds(VReg))
+      return RegAllocHints[VReg];
+    static const std::pair<Register, SmallVector<Register, 4>> Empty;
+    return Empty;
   }
 
 private:
+  std::pair<Register, SmallVector<Register, 4>> &
+  getOrCreateRegAllocationHints(Register VReg) {
+    assert(VRegInfo.inBounds(VReg));
+    // FastRA does not use this table. Size it when a caller first sets a hint.
+    if (RegAllocHints.size() == 0)
+      RegAllocHints.resize(getNumVirtRegs());
+    RegAllocHints.grow(VReg);
+    return RegAllocHints[VReg];
+  }
+
   const llvm::MCPhysReg *
   getCalleeSavedRegs(const llvm::TargetRegisterInfo &target_reg_info) const;
 

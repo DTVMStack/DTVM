@@ -380,6 +380,17 @@ OOB). Load/store Scale stays 1. See
   memory operations remain unchanged. This does not enable FMA or globally
   enable AVX target features.
 
+### CGIR register lookup
+
+Lowering indexes variable registers by the MIR parameter and local IDs.
+Create a virtual register on first use. The separate expression cache
+preserves whether a particular MIR instruction was already materialized.
+This distinction also covers expressions with no result register.
+
+Allocate the register allocation hint table on the first hint write. An
+unwritten entry returns an empty hint. Greedy uses the same hint types and
+insertion order. FastRA can allocate registers without populating this table.
+
 ### Scalar x86 conversion dependency breaking
 
 At final x86 MC emission, register forms `CVTSI2SSrr`, `CVTSI2SDrr`,
