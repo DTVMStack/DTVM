@@ -42,6 +42,20 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 - **WasmFrontendContext**: WASM module reference, thread context
 - **EVMFrontendContext**: EVM bytecode, Gas metering toggle, Gas chunk metadata, `evmc_revision`
 
+### Wasm branch tables
+
+Decode every branch depth before removing a suffix that targets the default.
+The retained entries keep their unsigned selector indices. Selector evaluation
+preserves traps and side effects even when all entries choose the same target.
+Allocate branch targets and link dMIR successors in first bytecode occurrence
+order. Resultless branches use the destination directly. Branches that carry a
+result share the copy block for each depth.
+
+A dense dMIR switch has one i32 selector operand and a destination list whose
+positions give the case values. Its text dump includes those values. EVM and
+text MIR use explicit case operands. MC lowering can reuse offset expressions
+within a jump table while emitting every entry in order.
+
 ### Compilation Entry Points
 
 - **EagerJITCompiler**: WASM full compilation

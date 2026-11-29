@@ -585,18 +585,29 @@ public:
         MemPool, Cases.size() + 1, Ctx, Condition, DefaultBlock, Cases);
   }
 
+  // Wasm br_table encodes consecutive i32 cases starting at zero.
+  static SwitchInstruction *create(CompileMemPool &MemPool, CompileContext &Ctx,
+                                   MInstruction *Condition,
+                                   MBasicBlock *DefaultBlock,
+                                   llvm::ArrayRef<MBasicBlock *> Cases) {
+    return DynamicOperandInstruction::createWithMemPool<SwitchInstruction>(
+        MemPool, 1, Ctx, Condition, DefaultBlock, Cases);
+  }
+
   static bool classof(const MInstruction *Instr) {
     return Instr->getOpcode() == OP_switch;
   }
 
-  uint32_t getNumCases() const { return getNumOperands() - 1; }
+  uint32_t getNumCases() const { return Blocks.size() - 1; }
+
+  bool hasDenseCaseValues() const { return DenseCaseValues; }
 
   const MInstruction *getCondition() const { return getOperand<0>(); }
 
   const MBasicBlock *getDefaultBlock() const { return Blocks[0]; }
 
   const ConstantInstruction *getCaseValue(uint32_t I) const {
-    ZEN_ASSERT(I < getNumCases());
+    ZEN_ASSERT(!hasDenseCaseValues() && I < getNumCases());
     return llvm::cast<ConstantInstruction>(getOperand(I + 1));
   }
 
@@ -621,7 +632,19 @@ protected:
     }
   }
 
+  SwitchInstruction(CompileMemPool &MemPool, CompileContext &Ctx,
+                    MInstruction *Condition, MBasicBlock *DefaultBlock,
+                    llvm::ArrayRef<MBasicBlock *> Cases)
+      : DynamicOperandInstruction(MInstruction::SWITCH, OP_switch, 1,
+                                  &Ctx.VoidType),
+        Blocks(Cases.size() + 1, MemPool), DenseCaseValues(true) {
+    setOperand(0, Condition);
+    Blocks[0] = DefaultBlock;
+    std::copy(Cases.begin(), Cases.end(), Blocks.begin() + 1);
+  }
+
   CompileVector<MBasicBlock *> Blocks;
+  bool DenseCaseValues = false;
 };
 
 class ReturnInstruction : public DynamicOperandInstruction {

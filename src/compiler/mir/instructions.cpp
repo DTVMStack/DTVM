@@ -136,10 +136,13 @@ void MInstruction::print(llvm::raw_ostream &OS) const {
        << sw->getDefaultBlock()->getIdx() << " [\n";
     uint32_t num_cases = sw->getNumCases();
     for (uint32_t i = 0; i < num_cases; i++) {
-      auto &case_value =
-          llvm::cast<MConstantInt>(sw->getCaseValue(i)->getConstant());
-      OS << kDumpIndent4 << case_value << " -> @"
-         << sw->getCaseBlock(i)->getIdx();
+      OS << kDumpIndent4;
+      if (sw->hasDenseCaseValues()) {
+        OS << i;
+      } else {
+        OS << llvm::cast<MConstantInt>(sw->getCaseValue(i)->getConstant());
+      }
+      OS << " -> @" << sw->getCaseBlock(i)->getIdx();
       if (i == num_cases - 1) {
         OS << '\n';
       } else {
