@@ -166,7 +166,116 @@ void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
   }
 }
 
-void JITCompilerBase::emitObjectBuffer(CompileContext *Ctx) {
+static void copyObjectText(CompileContext &Ctx, llvm::ArrayRef<uint8_t> Text) {
+  Ctx.CodeSize = Text.size();
+  const size_t Align = Ctx.Lazy ? common::CodeMemPool::PageSize
+                                : common::CodeMemPool::DefaultAlign;
+  Ctx.CodePtr = reinterpret_cast<uint8_t *>(
+      Ctx.CodeMPool->allocate(TO_MPROTECT_CODE_SIZE(Ctx.CodeSize), Align));
+  Ctx.CodeOffset = Ctx.CodePtr - Ctx.CodeMPool->getMemStart();
+  std::memcpy(Ctx.CodePtr, Text.data(), Ctx.CodeSize);
+}
+
+#if defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_LINUX_PERF) &&    \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+// A lazy WASM object defines one function at the start of .text. The caller
+// already knows its entry offset and needs only the undefined call targets.
+static bool loadLazyWasmELF(CompileContext &Ctx, llvm::StringRef Bytes,
+                            uint32_t NumFunctions) {
+  using namespace llvm::ELF;
+  using ElfType = llvm::object::ELF64LE;
+  auto File = llvm::object::ELFFile<ElfType>::create(Bytes);
+  if (!File) {
+    llvm::consumeError(File.takeError());
+    return false;
+  }
+
+  const auto &Header = File->getHeader();
+  if (!Header.checkMagic() || Header.getFileClass() != ELFCLASS64 ||
+      Header.getDataEncoding() != ELFDATA2LSB || Header.e_type != ET_REL ||
+      Header.e_machine != EM_X86_64)
+    return false;
+
+  auto Sections = File->sections();
+  if (!Sections) {
+    llvm::consumeError(Sections.takeError());
+    return false;
+  }
+
+  const ElfType::Shdr *Text = nullptr;
+  const ElfType::Shdr *Relocations = nullptr;
+  for (const auto &Section : *Sections) {
+    if (Section.sh_flags & SHF_EXECINSTR) {
+      if (Text || Section.sh_type != SHT_PROGBITS)
+        return false;
+      Text = &Section;
+    } else if (Section.sh_size && Section.sh_type == SHT_RELA) {
+      if (Relocations)
+        return false;
+      Relocations = &Section;
+    } else if (Section.sh_size && Section.sh_type == SHT_REL) {
+      return false;
+    }
+  }
+  if (!Text)
+    return false;
+
+  auto Code = File->getSectionContents(*Text);
+  if (!Code) {
+    llvm::consumeError(Code.takeError());
+    return false;
+  }
+
+  auto &ExternRelocs = Ctx.ExternRelocs;
+  ZEN_ASSERT(Ctx.Lazy && ExternRelocs.empty());
+  auto Discard = llvm::make_scope_exit([&] { ExternRelocs.clear(); });
+  if (Relocations) {
+    if (Relocations->sh_info !=
+            static_cast<uint32_t>(Text - Sections->data()) ||
+        Relocations->sh_link >= Sections->size())
+      return false;
+    const auto &Symtab = (*Sections)[Relocations->sh_link];
+    auto Symbols = File->symbols(&Symtab);
+    auto Strings = File->getStringTableForSymtab(Symtab, *Sections);
+    auto Relas = File->relas(*Relocations);
+    if (!Symbols || !Strings || !Relas) {
+      llvm::consumeError(Symbols.takeError());
+      llvm::consumeError(Strings.takeError());
+      llvm::consumeError(Relas.takeError());
+      return false;
+    }
+
+    ExternRelocs.reserve(Relas->size());
+    constexpr llvm::StringLiteral Prefix(JIT_FUNCTION_NAME_PREFIX);
+    for (const auto &Rela : *Relas) {
+      const uint64_t Offset = Rela.r_offset;
+      const uint32_t Symbol = Rela.getSymbol(false);
+      if (Rela.getType(false) != R_X86_64_PLT32 || Offset > Code->size() ||
+          Code->size() - Offset < sizeof(int32_t) ||
+          Symbol >= Symbols->size() || (*Symbols)[Symbol].st_shndx != SHN_UNDEF)
+        return false;
+
+      auto Name = (*Symbols)[Symbol].getName(*Strings);
+      if (!Name) {
+        llvm::consumeError(Name.takeError());
+        return false;
+      }
+      uint32_t FuncIdx;
+      if (!Name->consume_front(Prefix) || Name->getAsInteger(10, FuncIdx) ||
+          FuncIdx >= NumFunctions)
+        return false;
+      ExternRelocs.emplace_back(Offset, Rela.r_addend, FuncIdx);
+    }
+  }
+
+  copyObjectText(Ctx, *Code);
+  Discard.release();
+  return true;
+}
+#endif
+
+static void emitObjectBufferImpl(CompileContext *Ctx,
+                                 [[maybe_unused]] uint32_t LazyWasmFunctions) {
   ZEN_ASSERT(Ctx);
 
   // Do nothing if no function is compiled in current thread
@@ -190,6 +299,12 @@ void JITCompilerBase::emitObjectBuffer(CompileContext *Ctx) {
   // Keep the backing capacity in this compilation context for the next object.
   const llvm::MemoryBufferRef ObjectToLoad(
       llvm::StringRef(Buffer.data(), Buffer.size()), "");
+#if defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_LINUX_PERF) &&    \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+  if (LazyWasmFunctions &&
+      loadLazyWasmELF(*Ctx, ObjectToLoad.getBuffer(), LazyWasmFunctions))
+    return;
+#endif
   auto LoadedObject = llvm::object::ObjectFile::createObjectFile(ObjectToLoad);
   if (!LoadedObject) {
     throw getError(ErrorCode::ObjectFileCreationFailed);
@@ -373,25 +488,21 @@ void JITCompilerBase::emitObjectBuffer(CompileContext *Ctx) {
   dumpAsm(ObjectToLoad.getBufferStart(), ObjectToLoad.getBufferSize());
 #endif
 
-  Ctx->CodeSize = TextSection->getSize();
-  size_t Align = Ctx->Lazy ? common::CodeMemPool::PageSize
-                           : common::CodeMemPool::DefaultAlign;
-
-  Ctx->CodePtr = reinterpret_cast<uint8_t *>(
-      Ctx->CodeMPool->allocate(TO_MPROTECT_CODE_SIZE(Ctx->CodeSize), Align));
-  Ctx->CodeOffset = Ctx->CodePtr - Ctx->CodeMPool->getMemStart();
-
   auto CodeOrErr = TextSection->getContents();
   if (!CodeOrErr) {
     throw getError(ErrorCode::ObjectFileResolvingFailed);
   }
-  std::memcpy(Ctx->CodePtr, CodeOrErr->data(), Ctx->CodeSize);
+  copyObjectText(*Ctx, llvm::arrayRefFromStringRef(*CodeOrErr));
 
 #if defined(ZEN_ENABLE_EVM) && defined(ZEN_ENABLE_LINUX_PERF) &&               \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
   dumpAsm(ObjectToLoad.getBufferStart(), ObjectToLoad.getBufferSize(),
           Ctx->CodePtr);
 #endif
+}
+
+void JITCompilerBase::emitObjectBuffer(CompileContext *Ctx) {
+  emitObjectBufferImpl(Ctx, 0);
 }
 
 bool WasmJITCompiler::compileWasmToMC(
@@ -835,7 +946,7 @@ LazyJITCompiler::compileFunction(WasmFrontendContext &Ctx, uint32_t FuncIdx,
                       AllowLoopGreedy, &BudgetTimer, CollectPrivateMetadata);
   if (SelectedLoopGreedy)
     *SelectedLoopGreedy = LoopGreedy;
-  emitObjectBuffer(&Ctx);
+  emitObjectBufferImpl(&Ctx, NumInternalFunctions);
   uint8_t *JITCode = const_cast<uint8_t *>(Ctx.CodeMPool->getMemStart());
   for (const auto &Reloc : Ctx.ExternRelocs) {
     uint64_t RelOffset = Ctx.CodeOffset + Reloc.Offset;
