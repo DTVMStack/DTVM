@@ -9,6 +9,7 @@
 #include "compiler/llvm-prebuild/Target/X86/X86Subtarget.h"
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/opcode.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
@@ -26,8 +27,8 @@ public:
         TRI(cg_func.getRegisterInfo()), TII(cg_func.getTargetInstrInfo()),
         TLI(*cg_func.getContext().getSubtargetInfo().getTargetLowering()),
         MRI(cg_func.getRegInfo()),
-        _expr_reg_map(_mir_func.getNumInstructions(), _mpool),
-        _var_reg_map(_mir_func.getNumVariables(), _mpool),
+        _expr_reg_map(_mir_func.getNumInstructions()),
+        VariableRegisters(_mir_func.getNumVariables(), _mpool),
         BBMap(_mir_func.getNumBasicBlocks(), nullptr, _mpool) {}
 
   void lower() {
@@ -59,7 +60,9 @@ public:
   }
 
   CgRegister getVarReg(uint32_t VarIdx) const {
-    return _var_reg_map.at(VarIdx);
+    CgRegister Reg = VariableRegisters.at(VarIdx);
+    ZEN_ASSERT(Reg.isValid());
+    return Reg;
   }
 
 protected:
@@ -286,16 +289,10 @@ protected:
     _expr_reg_map[&Inst] = ResultReg;
   }
 
-  CgRegister lowerDreadExpr(const DreadInstruction &inst) {
-    CgRegister ret;
-    auto var_idx = inst.getVarIdx();
-    auto it = _var_reg_map.find(var_idx);
-    if (it != _var_reg_map.end()) {
-      ret = it->second;
-    } else {
-      ret = SELF.lowerVariable(var_idx);
-    }
-    return ret;
+  CgRegister lowerDreadExpr(const DreadInstruction &Inst) {
+    const uint32_t VarIdx = Inst.getVarIdx();
+    CgRegister Reg = VariableRegisters[VarIdx];
+    return Reg.isValid() ? Reg : SELF.lowerVariable(VarIdx);
   }
 
   CgRegister lowerUnaryOpExpr(const MInstruction &inst, Opcode Opcode) {
@@ -771,20 +768,20 @@ protected:
     MF->createCgInstruction(*CurBB, II, Operands);
   }
 
-  CgRegister getOrCreateVarReg(uint32_t var_idx,
-                               const llvm::TargetRegisterClass *reg_class) {
-    auto pair = _var_reg_map.emplace(var_idx, 0);
-    if (pair.second) {
-      pair.first->second = createReg(reg_class);
+  CgRegister getOrCreateVarReg(uint32_t VarIdx,
+                               const llvm::TargetRegisterClass *RegClass) {
+    CgRegister &Reg = VariableRegisters[VarIdx];
+    if (!Reg.isValid()) {
+      Reg = createReg(RegClass);
     }
-    return pair.first->second;
+    return Reg;
   }
   CgRegister createReg(const llvm::TargetRegisterClass *reg_class) {
     return MRI.createVirtualRegister(reg_class);
   }
   void updateVarReg(uint32_t var_idx, CgRegister reg,
                     const llvm::TargetRegisterClass *reg_class) {
-    _var_reg_map[var_idx] = reg;
+    VariableRegisters[var_idx] = reg;
     MRI.setRegClass(reg, reg_class);
   }
 
@@ -801,8 +798,9 @@ protected:
 
   CgRegisterInfo &MRI;
   CgBasicBlock *CurBB = nullptr;
-  CompileUnorderedMap<const MInstruction *, CgRegister> _expr_reg_map;
-  CompileUnorderedMap<uint32_t, CgRegister> _var_reg_map;
+  llvm::DenseMap<const MInstruction *, CgRegister> _expr_reg_map;
+  // MIR parameters and locals share one contiguous variable index space.
+  CompileVector<CgRegister> VariableRegisters;
   // Map from MIR BB to CgIR BB; the key is the index of MIR BB
   CompileVector<CgBasicBlock *> BBMap;
 };

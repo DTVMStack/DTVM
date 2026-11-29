@@ -26,7 +26,6 @@ CgRegisterInfo::CgRegisterInfo(CgFunction &mf)
     : MF(mf), TracksSubRegLiveness(MF.getSubtarget().enableSubRegLiveness()) {
   unsigned NumRegs = MF.getSubtarget().getRegisterInfo()->getNumRegs();
   VRegInfo.reserve(256);
-  RegAllocHints.reserve(256);
   PhysRegUseDefLists.reset(new CgOperand *[NumRegs]());
   UsedPhysRegMask.resize(NumRegs);
 
