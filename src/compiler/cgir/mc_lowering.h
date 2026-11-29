@@ -32,6 +32,38 @@ public:
       ZEN_UNREACHABLE();
     }
     Streamer = std::move(*StreamerOrErr);
+    initializeSections();
+  }
+
+  void finalize() {
+    Streamer->finish();
+    Streamer->reset();
+    // Reset retains some LLVM container capacity. Rebuild after large objects.
+    constexpr size_t MaxReusableObjectBytes = 64 * 1024;
+    // LLVM 15's x86 backend retains branch-padding state across reset().
+    Reusable =
+        !Streamer->getAllowAutoPadding() && OS.tell() <= MaxReusableObjectBytes;
+  }
+
+  bool tryReuseObject() {
+    if (!Reusable) {
+      return false;
+    }
+    Reusable = false;
+    // finalize() cleared streamer references before the sections are freed.
+    Context.reset();
+    MF = nullptr;
+    initializeSections();
+    return true;
+  }
+
+  void runOnCgFunction(CgFunction &MF) {
+    this->MF = &MF;
+    emitFunctionBody();
+  }
+
+protected:
+  void initializeSections() {
     TM.getObjFileLowering()->Initialize(Context, TM);
     Streamer->initSections(false, *STI);
 #if defined(ZEN_ENABLE_LINUX_PERF) && defined(ZEN_ENABLE_EVM)
@@ -42,17 +74,6 @@ public:
 #endif // ZEN_ENABLE_LINUX_PERF
   }
 
-  void finalize() {
-    Streamer->finish();
-    Streamer->reset();
-  }
-
-  void runOnCgFunction(CgFunction &MF) {
-    this->MF = &MF;
-    emitFunctionBody();
-  }
-
-protected:
   void emitFunctionBody() {
     llvm::MCSymbol *FuncSym = MF->getSymbol();
     Streamer->emitSymbolAttribute(FuncSym, llvm::MCSA_ELF_TypeFunction);
@@ -200,6 +221,7 @@ protected:
   llvm::raw_svector_ostream OS;
   std::unique_ptr<llvm::MCStreamer> Streamer;
   const llvm::MCSubtargetInfo *STI = nullptr;
+  bool Reusable = false;
 
   // Following fields are used for single function lowering
   CgFunction *MF = nullptr;
