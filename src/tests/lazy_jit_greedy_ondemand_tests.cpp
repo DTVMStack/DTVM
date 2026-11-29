@@ -633,6 +633,7 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
   auto RT = makeRuntime(false, false, true);
   ASSERT_NE(RT, nullptr);
+  RT->setVmMaxMemoryPages(514);
   auto ModRet = RT->loadModule("bucket_growth", Bytes.data(), Bytes.size());
   ASSERT_TRUE(ModRet);
   auto *Mod = *ModRet;
@@ -707,7 +708,8 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   EXPECT_EQ(Call(A, "read", {"33619967"}), 23u);
   EXPECT_EQ(Call(A, "scan", {"33619968", "33685504"}), 0u);
   EXPECT_EQ(Call(A, "grow", {"0"}), 514u);
-  EXPECT_EQ(Call(A, "grow", {"511"}), UINT32_MAX);
+  EXPECT_EQ(Call(A, "grow", {"1"}), UINT32_MAX);
+  EXPECT_EQ(Call(A, "grow", {"4294967295"}), UINT32_MAX);
   EXPECT_EQ(A->getDefaultMemoryInst().CurPages, 514u);
   Results.clear();
   EXPECT_FALSE(RT->callWasmFunction(*A, "read", {"33685504"}, Results));
