@@ -3,6 +3,7 @@
 #include "compiler/target/x86/x86lowering.h"
 #include "compiler/target/x86/x86_constants.h"
 #include "compiler/utils/array.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include <array>
 
 using namespace COMPILER;
@@ -1993,27 +1994,32 @@ void X86CgLowering::lowerSwitchStmt(const SwitchInstruction &Inst) {
 
   ZEN_ASSERT(NumCases > 0 && "NumCases should be greater than 0");
 
+  const bool Dense = Inst.hasDenseCaseValues();
   CompileVector<int64_t> CaseImmList(MF->getContext().MemPool);
-  CompileVector<CgBasicBlock *> CaseMBBList(MF->getContext().MemPool);
-  for (uint32_t I = 0; I < NumCases; I++) {
-    const ConstantInstruction *CaseValue = Inst.getCaseValue(I);
-    const APInt &CaseInt =
-        llvm::cast<MConstantInt>(CaseValue->getConstant()).getValue();
-    CaseImmList.push_back(CaseInt.getSExtValue());
-    CgBasicBlock *CaseMBB = getOrCreateCgBB(Inst.getCaseBlock(I));
-    CaseMBBList.push_back(CaseMBB);
+  if (!Dense) {
+    CaseImmList.reserve(NumCases);
+    for (uint32_t I = 0; I < NumCases; ++I) {
+      const auto &Value = Inst.getCaseValue(I)->getConstant();
+      CaseImmList.push_back(
+          llvm::cast<MConstantInt>(Value).getValue().getSExtValue());
+    }
   }
+  CompileVector<CgBasicBlock *> CaseMBBList(MF->getContext().MemPool);
+  CaseMBBList.reserve(NumCases);
+  for (uint32_t I = 0; I < NumCases; ++I)
+    CaseMBBList.push_back(getOrCreateCgBB(Inst.getCaseBlock(I)));
 
   const MInstruction *Operand = Inst.getOperand<0>();
   MVT VT = getMVT(*Operand->getType());
   CgRegister OperandReg = lowerExpr(*Operand);
 
-  if (isJumpTableSuitable(CaseImmList)) {
+  if (Dense ? NumCases > 3 : isJumpTableSuitable(CaseImmList)) {
     const TargetRegisterClass *RC = TLI.getRegClassFor(VT);
     CgRegister CaseReg = OperandReg;
-    if (CaseImmList[0] != 0) {
-      unsigned ADDriOpc = getADDriOpcode(VT == MVT::i64, -CaseImmList[0]);
-      CaseReg = fastEmitInst_ri(ADDriOpc, RC, CaseReg, -CaseImmList[0]);
+    const int64_t FirstCase = Dense ? 0 : CaseImmList.front();
+    if (FirstCase != 0) {
+      unsigned ADDriOpc = getADDriOpcode(VT == MVT::i64, -FirstCase);
+      CaseReg = fastEmitInst_ri(ADDriOpc, RC, CaseReg, -FirstCase);
     }
     ZEN_ASSERT(NumCases >= 1);
     fastEmitNoDefInst_ri(X86::CMP32ri, CaseReg, NumCases - 1);
@@ -2056,8 +2062,15 @@ void X86CgLowering::lowerSwitchStmt(const SwitchInstruction &Inst) {
         CgOperand::createRegOperand(JumpTargetReg, false),
     };
     MF->createCgInstruction(*CurBB, TII.get(X86::JMP64r), JumpOperands);
-    for (CgBasicBlock *CaseMBB : CaseMBBList) {
-      CurBB->addSuccessorWithoutProb(CaseMBB);
+    if (Dense) {
+      llvm::SmallPtrSet<CgBasicBlock *, 8> Linked;
+      for (CgBasicBlock *CaseMBB : CaseMBBList) {
+        if (Linked.insert(CaseMBB).second)
+          CurBB->addSuccessorWithoutProb(CaseMBB);
+      }
+    } else {
+      for (CgBasicBlock *CaseMBB : CaseMBBList)
+        CurBB->addSuccessorWithoutProb(CaseMBB);
     }
     return;
   }
@@ -2065,7 +2078,7 @@ void X86CgLowering::lowerSwitchStmt(const SwitchInstruction &Inst) {
 #ifdef ZEN_ENABLE_EVM
   // When NumCases is large, use binary search
   static constexpr uint32_t MinBinarySearchCases = 8;
-  if (NumCases > MinBinarySearchCases) {
+  if (!Dense && NumCases > MinBinarySearchCases) {
     // Sort the case list by case value
     for (uint32_t I = 0; I < NumCases - 1; I++) {
       for (uint32_t J = 0; J < NumCases - I - 1; J++) {
@@ -2143,7 +2156,7 @@ void X86CgLowering::lowerSwitchStmt(const SwitchInstruction &Inst) {
 
   // Use naive compare and jump pattern
   for (uint32_t I = 0; I < NumCases; ++I) {
-    fastEmitNoDefInst_ri(X86::CMP32ri, OperandReg, CaseImmList[I]);
+    fastEmitNoDefInst_ri(X86::CMP32ri, OperandReg, Dense ? I : CaseImmList[I]);
     fastEmitCondBranch(CaseMBBList[I], X86::CondCode::COND_E);
 
     if (I == NumCases - 1) {

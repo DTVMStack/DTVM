@@ -860,6 +860,12 @@ private:
       }
       Levels.push_back(TargetLevel);
     }
+    // A suffix targeting the default is equivalent to the out-of-range
+    // default path. Decode and validate all original depths before trimming.
+    size_t TrimmedSize = Levels.size();
+    while (TrimmedSize > 1 && Levels[TrimmedSize - 2] == Levels.back())
+      --TrimmedSize;
+    Levels.resize(TrimmedSize);
     Operand Opnd = pop();
     Operand StackTop = (Type == WASMType::VOID) ? Operand() : getTop();
     Builder.handleBranchTable(Opnd, StackTop, Levels);

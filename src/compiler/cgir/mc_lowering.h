@@ -9,6 +9,7 @@
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/Target/TargetMachine.h"
+#include <array>
 
 #ifdef ZEN_ENABLE_LINUX_PERF
 #include "llvm/MC/MCAsmInfo.h"
@@ -203,14 +204,22 @@ protected:
       }
       llvm::MCSymbol *JTISymbol = MF->getJTISymbol(JTI);
       Streamer->emitLabel(JTISymbol);
+      const auto *Base = llvm::MCSymbolRefExpr::create(JTISymbol, Context);
+      struct Entry {
+        const CgBasicBlock *Target = nullptr;
+        const llvm::MCExpr *Offset = nullptr;
+      };
+      // Keep a small cache for repeated targets without changing entry order.
+      std::array<Entry, 8> RecentTargets{};
       for (const auto &MBB : JTBBs) {
-        const llvm::MCExpr *Value =
-            llvm::MCSymbolRefExpr::create(MBB->getSymbol(), Context);
-        const llvm::MCExpr *Base =
-            llvm::MCSymbolRefExpr::create(JTISymbol, Context);
-        Value = llvm::MCBinaryExpr::createSub(Value, Base, Context);
+        auto &Cached = RecentTargets[MBB->getNumber() % RecentTargets.size()];
+        if (Cached.Target != MBB) {
+          const auto *Target =
+              llvm::MCSymbolRefExpr::create(MBB->getSymbol(), Context);
+          Cached = {MBB, llvm::MCBinaryExpr::createSub(Target, Base, Context)};
+        }
         // Beware of size(Rel32, 4 bytes)
-        Streamer->emitValue(Value, JTEntrySize);
+        Streamer->emitValue(Cached.Offset, JTEntrySize);
       }
     }
   }

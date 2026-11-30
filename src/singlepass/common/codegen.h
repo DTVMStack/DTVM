@@ -225,6 +225,8 @@ public:
     // Get label associated with the block
     uint32_t getLabel() const { return Label; }
 
+    uint32_t &branchTableLabel() { return BranchTableLabel; }
+
     // Get native stack size associated with the block
     uint32_t getStackSize() const { return StackSize; }
 
@@ -244,12 +246,12 @@ public:
 
   private:
     CtrlBlockKind Kind;
+    bool HasElseLabel = false;
+    bool Reachable = true;
+    uint32_t BranchTableLabel = InvalidLabelId;
     Operand Result;
     uint32_t Label;
     uint32_t StackSize;
-
-    bool HasElseLabel = false;
-    bool Reachable = true;
   };
 
   OnePassCodeGen(asmjit::CodeHolder *Code, OnePassDataLayout &Layout,
@@ -374,7 +376,7 @@ public:
 
   // ==================== Block Methods ====================
 
-  const BlockInfo &getBlockInfo(uint32_t Level) {
+  BlockInfo &getBlockInfo(uint32_t Level) {
     ZEN_ASSERT(Level < Stack.size());
     return Stack[Stack.size() - Level - 1];
   }
@@ -460,17 +462,37 @@ public:
 
   void handleBranchTable(Operand Index, Operand StackTop,
                          const std::vector<uint32_t> &Levels) {
+    ZEN_ASSERT(!Levels.empty());
+    if (Levels.size() == 1) {
+      const auto &Info = getBlockInfo(Levels.front());
+      if (Info.getType() != WASMType::VOID &&
+          Info.getKind() != CtrlBlockKind::LOOP) {
+        makeAssignment<ScopedTempReg0>(Info.getType(), Info.getResult(),
+                                       StackTop);
+      }
+      self().branch(Info.getLabel());
+      return;
+    }
+
     std::vector<uint32_t> Labels;
     Labels.reserve(Levels.size());
-    std::generate_n(std::back_inserter(Labels), Levels.size(),
-                    [this] { return createLabel(); });
-
+    // Share the branch stub for entries that target the same block.
+    // Use the target's control record as scratch space for this table.
+    std::vector<uint32_t> TargetDepths;
+    for (uint32_t Level : Levels) {
+      uint32_t &Label = getBlockInfo(Level).branchTableLabel();
+      if (Label == InvalidLabelId) {
+        Label = createLabel();
+        TargetDepths.push_back(Level);
+      }
+      Labels.push_back(Label);
+    }
     self().handleBranchTableImpl(Index, Labels);
 
-    // TODO: no need to emit extra jumps if there's no result value
-    for (size_t I = 0; I < Levels.size(); ++I) {
-      bindLabel(Labels[I]);
-      const auto &Info = Stack.at(Stack.size() - Levels[I] - 1);
+    for (uint32_t Level : TargetDepths) {
+      auto &Info = getBlockInfo(Level);
+      bindLabel(Info.branchTableLabel());
+      Info.branchTableLabel() = InvalidLabelId;
       if (Info.getType() != WASMType::VOID &&
           Info.getKind() != CtrlBlockKind::LOOP) {
         makeAssignment<ScopedTempReg0>(Info.getType(), Info.getResult(),

@@ -321,13 +321,18 @@ void MVerifier::visitSwitchInstruction(SwitchInstruction &I) {
   CHECK(CondType->isInteger(),
         "The condition type of switch instruction must be integer");
 
+  const bool Dense = I.hasDenseCaseValues();
+  CHECK(!Dense || CondType->isI32(),
+        "The condition type of a dense switch must be i32");
+
   uint32_t NumCases = I.getNumCases();
   CHECK(I.getDefaultBlock()->getIdx() < NumBasicBlocks,
         "The default block index of switch instruction must be less than "
         "number of basic blocks");
 
   for (uint32_t i = 0; i < NumCases; i++) {
-    CHECK(CondType->getKind() == I.getCaseValue(i)->getType()->getKind(),
+    CHECK(Dense ||
+              CondType->getKind() == I.getCaseValue(i)->getType()->getKind(),
           "The type of switch instruction condition must be the same as the "
           "case value type");
     CHECK(I.getCaseBlock(i)->getIdx() < NumBasicBlocks,

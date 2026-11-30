@@ -4,11 +4,12 @@
 #include "action/bytecode_visitor.h"
 #include "compiler/mir/module.h"
 #include "compiler/mir/pointer.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/DivisionByConstantInfo.h"
 #include "llvm/Support/MathExtras.h"
-#include <unordered_map>
-#include <unordered_set>
 
 namespace COMPILER {
 
@@ -551,63 +552,61 @@ void FunctionMirBuilder::handleBranchIf(Operand CondOp, uint32_t Level,
 
 void FunctionMirBuilder::handleBranchTable(
     Operand Index, Operand StackTop, const std::vector<uint32_t> &Levels) {
-  // Remove duplicate levels and create target basic blocks for them
-  CompileUnorderedSet<uint32_t> LevelsSet(Levels.begin(), Levels.end(),
-                                          Levels.size(), Ctx.MemPool);
-  CompileVector<uint32_t> NewLevels(LevelsSet.begin(), LevelsSet.end(),
-                                    Ctx.MemPool);
-  CompileUnorderedMap<uint32_t, MBasicBlock *> BlockMap(Ctx.MemPool);
-  for (const uint32_t Level : NewLevels) {
-    BlockMap.emplace(Level, createBasicBlock());
+  ZEN_ASSERT(!Levels.empty());
+  const bool CopiesResult = !StackTop.isEmpty();
+
+  // Keep the source order independent of allocation addresses or hash buckets.
+  llvm::SmallDenseMap<uint32_t, MBasicBlock *, 8> TargetsByDepth;
+  llvm::SmallVector<uint32_t, 8> TargetDepths;
+  for (uint32_t Depth : Levels) {
+    auto [It, Inserted] = TargetsByDepth.try_emplace(Depth, nullptr);
+    if (Inserted) {
+      It->second = CopiesResult ? createBasicBlock()
+                                : getBlockInfo(Depth).getJumpBlock();
+      TargetDepths.push_back(Depth);
+    }
   }
 
-  // Save stack top value into the variable
-  MInstruction *StackTopVarInstr = nullptr;
-  if (!StackTop.isEmpty()) {
-    MType *StackTopType = Ctx.getMIRTypeFromWASMType(StackTop.getType());
-    Variable *StackTopVar = CurFunc->createVariable(StackTopType);
-    MInstruction *RawStackTop = extractOperand(StackTop);
-    createInstruction<DassignInstruction>(true, &(Ctx.VoidType), RawStackTop,
-                                          StackTopVar->getVarIdx());
-    StackTopVarInstr = createInstruction<DreadInstruction>(
-        false, StackTopType, StackTopVar->getVarIdx());
+  MInstruction *Result = nullptr;
+  if (CopiesResult) {
+    MType *Type = Ctx.getMIRTypeFromWASMType(StackTop.getType());
+    Variable *Var = CurFunc->createVariable(Type);
+    createInstruction<DassignInstruction>(
+        true, &Ctx.VoidType, extractOperand(StackTop), Var->getVarIdx());
+    Result = createInstruction<DreadInstruction>(false, Type, Var->getVarIdx());
   }
 
-  uint32_t TableSize = Levels.size() - 1;
-  MBasicBlock *DefaultBlock = BlockMap[Levels[TableSize]];
-  CompileSet<MBasicBlock *> SwitchSuccessors(Ctx.MemPool);
-  SwitchSuccessors.insert(DefaultBlock);
-
+  const uint32_t TableSize = Levels.size() - 1;
+  MBasicBlock *Default = TargetsByDepth.lookup(Levels.back());
   if (TableSize == 0) {
-    createInstruction<BrInstruction>(true, Ctx, DefaultBlock);
+    createInstruction<BrInstruction>(true, Ctx, Default);
   } else {
-    MInstruction *Condition = extractOperand(Index);
-    CompileVector<std::pair<ConstantInstruction *, MBasicBlock *>> Cases(
-        TableSize, Ctx.MemPool);
-    for (uint32_t I = 0; I < TableSize; I++) {
-      Cases[I].first = createIntConstInstruction(&Ctx.I32Type, I);
-      MBasicBlock *Block = BlockMap[Levels[I]];
-      Cases[I].second = Block;
-      SwitchSuccessors.insert(Block);
-    }
-    createInstruction<SwitchInstruction>(true, Ctx, Condition, DefaultBlock,
-                                         Cases);
+    CompileVector<MBasicBlock *> Cases(Ctx.MemPool);
+    Cases.reserve(TableSize);
+    for (uint32_t I = 0; I < TableSize; ++I)
+      Cases.push_back(TargetsByDepth.lookup(Levels[I]));
+    createInstruction<SwitchInstruction>(true, Ctx, extractOperand(Index),
+                                         Default, Cases);
   }
 
-  // Add successors without duplicate
-  for (MBasicBlock *Succ : SwitchSuccessors) {
-    addSuccessor(Succ);
+  llvm::SmallPtrSet<MBasicBlock *, 8> Linked;
+  for (uint32_t Depth : TargetDepths) {
+    MBasicBlock *Target = TargetsByDepth.lookup(Depth);
+    if (Linked.insert(Target).second)
+      addSuccessor(Target);
   }
 
-  for (const uint32_t Level : NewLevels) {
-    setInsertBlock(BlockMap[Level]);
-    const auto &Info = getBlockInfo(Level);
-    if (Info.getType() != WASMType::VOID &&
-        Info.getKind() != CtrlBlockKind::LOOP) {
-      makeAssignment(Info.getType(), Info.getResult(),
-                     Operand(StackTopVarInstr, StackTop.getType()));
+  if (CopiesResult) {
+    for (uint32_t Depth : TargetDepths) {
+      setInsertBlock(TargetsByDepth.lookup(Depth));
+      const auto &Info = getBlockInfo(Depth);
+      if (Info.getType() != WASMType::VOID &&
+          Info.getKind() != CtrlBlockKind::LOOP) {
+        makeAssignment(Info.getType(), Info.getResult(),
+                       Operand(Result, StackTop.getType()));
+      }
+      handleBranch(Depth, Info);
     }
-    handleBranch(Level, Info);
   }
 }
 
