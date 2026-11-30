@@ -21,6 +21,8 @@
 #include "singlepass/x64/datalayout.h"
 #include "singlepass/x64/machine.h"
 #include "singlepass/x64/operand.h"
+#include <algorithm>
+#include <cstring>
 
 namespace zen::singlepass {
 
@@ -110,6 +112,13 @@ public:
   }
 
 private:
+  struct Literal {
+    uint64_t Bits;
+    asmjit::Label Label;
+    uint32_t Size;
+  };
+  std::vector<Literal> Literals;
+
   //
   // prolog and epilog
   //
@@ -288,6 +297,15 @@ public:
     _ setOffset(CurFuncState.FrameSizePatchOffset);
     _ long_().sub(ABI.getStackPointerReg(), Layout.getStackBudget());
     _ setOffset(CurrOffset);
+    // Emit literals after the return and exception paths.
+    for (const auto &Lit : Literals) {
+      _ align(asmjit::AlignMode::kData, Lit.Size);
+      _ bind(Lit.Label);
+      if (Lit.Size == 4)
+        _ embedUInt32(static_cast<uint32_t>(Lit.Bits));
+      else
+        _ embedUInt64(Lit.Bits);
+    }
   }
 
 public:
@@ -479,24 +497,18 @@ public:
                         X64Reg::getRegRef<X64::I64>(RegNum));
       return Ret;
     }
-    // allocate memory on stack and fill stack/return Mem on stack
-    Operand Ret = getTempStackOperand(Ty);
-    ZEN_ASSERT(Ret.isMem() && Ret.getBase() == ABI.getFrameBase());
-    int32_t Offset = Ret.getOffset();
-    if (sizeof(Val) == 4) {
-      int32_t I32;
-      memcpy(&I32, &Val, sizeof(int32_t));
-      _ mov(asmjit::x86::Mem(ABI.getFrameBaseReg(), Offset, 4), I32);
-    } else if (sizeof(Val) == 8) {
-      int64_t I64;
-      memcpy(&I64, &Val, sizeof(int64_t));
-      _ mov(asmjit::x86::Mem(ABI.getFrameBaseReg(), Offset, 4), (int32_t)I64);
-      _ mov(asmjit::x86::Mem(ABI.getFrameBaseReg(), Offset + 4, 4),
-            (int32_t)(I64 >> 32));
-    } else {
-      ZEN_ASSERT_TODO();
+    uint64_t Bits = 0;
+    std::memcpy(&Bits, &Val, sizeof(Val));
+    // Reuse the first few literals without a hash table or an unbounded scan.
+    constexpr size_t MaxLookups = 8;
+    for (size_t I = 0, End = std::min(Literals.size(), MaxLookups); I < End;
+         ++I) {
+      if (Literals[I].Bits == Bits && Literals[I].Size == sizeof(Val))
+        return Operand(Ty, Literals[I].Label);
     }
-    return Ret;
+    asmjit::Label Label(createLabel());
+    Literals.push_back({Bits, Label, sizeof(Val)});
+    return Operand(Ty, Label);
   }
 
   // convert from SrcType to DestType (between integer and float-point)

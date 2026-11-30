@@ -29,7 +29,7 @@ enum X64OperandKind {
   OK_BaseIndexScale2 = 5, // memloc for base + index * 2 + offset
   OK_BaseIndexScale4 = 6, // memloc for base + index * 4 + offset
   OK_BaseIndexScale8 = 7, // memloc for base + index * 8 + offset
-  OK_Label = 8,           // label
+  OK_Label = 8,           // read-only literal addressed by label
   OK_Function = 9,        // function
   OK_Last,
 }; // X64OperandKind
@@ -65,6 +65,11 @@ public:
     ZEN_ASSERT(Type == WASMType::I32 || Type == WASMType::I64);
   }
 
+  X64InstOperand(WASMType Type, asmjit::Label Label)
+      : OpKind(OK_Label), WType(Type), Value(Label.id()) {
+    ZEN_ASSERT(Type == WASMType::F32 || Type == WASMType::F64);
+  }
+
   X64InstOperand(WASMType Type, X64::RegNum Base, uint32_t Offset,
                  OperandFlags Flags)
       : WType(Type), Reg1(Base), Value(Offset) {
@@ -92,7 +97,7 @@ public:
     return Value;
   }
   X64::RegNum getBase() const {
-    ZEN_ASSERT(isMem());
+    ZEN_ASSERT(isMem() && getKind() != OK_Label);
     return (X64::RegNum)Reg1;
   }
   X64::RegNum getIndex() const {
@@ -100,7 +105,7 @@ public:
     return (X64::RegNum)Reg2;
   }
   int32_t getOffset() const {
-    ZEN_ASSERT(isMem());
+    ZEN_ASSERT(isMem() && getKind() != OK_Label);
     return Value;
   }
   OperandFlags getFlags() const {
@@ -110,7 +115,8 @@ public:
   bool isReg() const { return getKind() == OK_Register; }
   bool isImm() const { return getKind() == OK_IntConst; }
   bool isMem() const {
-    return getKind() >= OK_BaseOffset && getKind() <= OK_BaseIndexScale8;
+    return (getKind() >= OK_BaseOffset && getKind() <= OK_BaseIndexScale8) ||
+           getKind() == OK_Label;
   }
   bool isNone() const { return getKind() == OK_None; }
   bool isSIB() const {
@@ -153,6 +159,10 @@ public:
     }
     if (getKind() == OK_BaseIndexScale1) {
       return asmjit::x86::Mem(getIndexReg(), getBaseReg(), 0, getOffset(),
+                              Size);
+    }
+    if (getKind() == OK_Label) {
+      return asmjit::x86::ptr(asmjit::Label(static_cast<uint32_t>(Value)), 0,
                               Size);
     }
     ZEN_UNREACHABLE();
