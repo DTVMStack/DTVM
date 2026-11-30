@@ -21,7 +21,6 @@
 #include "singlepass/x64/datalayout.h"
 #include "singlepass/x64/machine.h"
 #include "singlepass/x64/operand.h"
-#include <algorithm>
 #include <cstring>
 
 namespace zen::singlepass {
@@ -499,12 +498,21 @@ public:
     }
     uint64_t Bits = 0;
     std::memcpy(&Bits, &Val, sizeof(Val));
-    // Reuse the first few literals without a hash table or an unbounded scan.
-    constexpr size_t MaxLookups = 8;
-    for (size_t I = 0, End = std::min(Literals.size(), MaxLookups); I < End;
-         ++I) {
-      if (Literals[I].Bits == Bits && Literals[I].Size == sizeof(Val))
-        return Operand(Ty, Literals[I].Label);
+    constexpr size_t MaxPooledLiterals = 8;
+    for (const auto &Lit : Literals) {
+      if (Lit.Bits == Bits && Lit.Size == sizeof(Val))
+        return Operand(Ty, Lit.Label);
+    }
+    if (Literals.size() == MaxPooledLiterals) {
+      Operand Ret = getTempStackOperand(Ty);
+      if constexpr (sizeof(Val) == 4) {
+        _ mov(Ret.getMem<X64::I32>(), static_cast<int32_t>(Bits));
+      } else {
+        auto BitsReg = Layout.getScopedTempReg<X64::I64, ScopedTempReg0>();
+        _ movabs(BitsReg, Bits);
+        _ mov(Ret.getMem<X64::I64>(), BitsReg);
+      }
+      return Ret;
     }
     asmjit::Label Label(createLabel());
     Literals.push_back({Bits, Label, sizeof(Val)});

@@ -34,6 +34,23 @@
     (drop (call $identity (f32.const 1)))
     i64.reinterpret_f64)
 
+  (func (export "literal_after_pool_full") (param $wide i32) (result i64)
+    (drop (f64.const 1))
+    (drop (f64.const 2))
+    (drop (f64.const 3))
+    (drop (f64.const 4))
+    (drop (f64.const 5))
+    (drop (f64.const 6))
+    (drop (f64.const 7))
+    (drop (f64.const 8))
+    (if (result i64) (local.get $wide)
+      (then
+        (f64.const -nan:0x832123456789a)
+        (drop (call $identity (f32.const 1)))
+        i64.reinterpret_f64)
+      (else
+        (i64.extend_i32_u (i32.reinterpret_f32 (f32.const -0.0))))))
+
   (func (export "sub32") (param $addr i32) (result f32)
     (f32.sub (f32.const 10) (f32.load offset=4 align=1 (local.get $addr))))
 
@@ -58,6 +75,8 @@
 (assert_return (invoke "literal_nan64") (i64.const 0xfff8123456789abc))
 (assert_return (invoke "literal_widths") (i64.const 0x0000000100000003))
 (assert_return (invoke "literal_across_call") (i64.const 0xfff832123456789a))
+(assert_return (invoke "literal_after_pool_full" (i32.const 1)) (i64.const 0xfff832123456789a))
+(assert_return (invoke "literal_after_pool_full" (i32.const 0)) (i64.const 0x80000000))
 (assert_return (invoke "sub32" (i32.const 0)) (f32.const 8.5))
 (assert_return (invoke "mul64" (f64.const -2)) (f64.const -4))
 (assert_return (invoke "add64" (i32.const 12)) (f64.const 0.5))

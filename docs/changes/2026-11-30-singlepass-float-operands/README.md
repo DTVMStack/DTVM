@@ -6,8 +6,9 @@
 
 ## Overview
 
-Store immutable floating-point literals with their containing function and
-reference their exact bits through read-only operands.
+Pool up to eight scalar floating-point literals per function and reference
+their exact bits through read-only operands. Additional distinct literals
+use a full-width store to a temporary stack slot.
 
 ## Motivation
 
