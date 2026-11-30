@@ -35,6 +35,14 @@ The singlepass module is DTVM's **single-pass JIT compiler**; responsibilities:
 - **Locals**: Params prefer ABI param regs; overflow and locals on stack; DataLayout assigns stack frame offsets
 - **Temporary space**: Scoped temp regs (short-lived) vs Temp regs (across bytecode); stack temps from `getTempStackOperand`
 
+On x64, each function pools the first eight distinct scalar floating-point
+literals in first occurrence order. The pool follows the return and trap
+paths. Consumers read pooled values through RIP-relative memory operands.
+After the pool fills, later uses can reuse its entries. A new literal uses
+one full-width store to a temporary stack slot. Both paths preserve exact
+bits, including signed zeros and NaN payloads. Finalization binds all
+literal labels before flattening and relocation.
+
 ### Exceptions and Traps
 
 - **WASM traps**: Handled by software checks or CPU exception (`ZEN_ENABLE_CPU_EXCEPTION`)
