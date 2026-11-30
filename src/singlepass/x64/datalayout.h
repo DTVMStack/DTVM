@@ -112,6 +112,7 @@ public:
     } // for (...)
 
     // layout rest locals
+    uint16_t F64LoopLocal = Ctx->Mod->getF64LoopLocal(Ctx->InternalFuncIdx);
     for (uint32_t I = 0; I < Func->NumLocals; ++I) {
       switch (Func->LocalTypes[I]) {
       case WASMType::I32:
@@ -124,7 +125,14 @@ public:
         layoutLocal<WASMType::F32>(StackTop);
         break;
       case WASMType::F64:
-        layoutLocal<WASMType::F64>(StackTop);
+        if (I == F64LoopLocal) {
+          // A non-argument temporary register. Removing it from the available
+          // mask also makes the normal call path save and restore its value.
+          VmState.clearAvailReg<X64::F64>(X64::XMM10);
+          Locals.emplace_back(WASMType::F64, X64::XMM10, 0);
+        } else {
+          layoutLocal<WASMType::F64>(StackTop);
+        }
         break;
       default:
         ZEN_ABORT();
