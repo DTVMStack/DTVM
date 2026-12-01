@@ -700,6 +700,57 @@ public:
     return Ret;
   }
 
+  template <bool IsRem>
+  Operand tryEmitU32ConstantDivRem(Operand Dividend, uint32_t Divisor) {
+    ZEN_ASSERT(Divisor != 0);
+    const auto EAX = X64Reg::getRegRef<X64::I32>(X64::RAX);
+    const auto EDX = X64Reg::getRegRef<X64::I32>(X64::RDX);
+    const auto ECX = X64Reg::getRegRef<X64::I32>(X64::RCX);
+    const unsigned Shift = 31 - __builtin_clz(Divisor);
+    const bool IsPowerOfTwo = (Divisor & (Divisor - 1)) == 0;
+    uint32_t Reciprocal = 0;
+    if (!IsPowerOfTwo) {
+      const uint64_t Scale = uint64_t{1} << (32 + Shift);
+      const uint32_t Residual = Scale % Divisor;
+      // Use the reciprocal only when the quotient needs a multiply and
+      // shift. The correction sequence expands this hot code path and can
+      // shift later loops across native instruction fetch boundaries.
+      if (Divisor - Residual >= (uint32_t{1} << Shift)) {
+        return {};
+      }
+      Reciprocal = Scale / Divisor + 1;
+    }
+    mov<X64::I32>(X64::RAX, Dividend);
+
+    X64::GP ResultReg = X64::RAX;
+    if (IsPowerOfTwo) {
+      if constexpr (IsRem) {
+        _ and_(EAX, Divisor - 1);
+      } else if (Shift != 0) {
+        _ shr(EAX, Shift);
+      }
+    } else {
+      _ mov(ECX, Reciprocal);
+      _ mul(ECX);
+      if (Shift != 0) {
+        _ shr(EDX, Shift);
+      }
+      ResultReg = X64::RDX;
+
+      if constexpr (IsRem) {
+        _ imul(EDX, EDX, Divisor);
+        mov<X64::I32>(X64::RCX, Dividend);
+        _ sub(ECX, EDX);
+        ResultReg = X64::RCX;
+      }
+    }
+
+    Operand Result = getTempOperand(WASMType::I32);
+    mov<X64::I32, ScopedTempReg0>(
+        Result, Operand(WASMType::I32, ResultReg, Operand::FLAG_NONE));
+    return Result;
+  }
+
   // integer div
   template <WASMType Type, BinaryOperator Opr>
   Operand handleIDivOpImpl(Operand LHS, Operand RHS) {
@@ -713,6 +764,15 @@ public:
         (Opr == BinaryOperator::BO_DIV_U || Opr == BinaryOperator::BO_REM_U);
     constexpr bool IsRem =
         (Opr == BinaryOperator::BO_REM_U || Opr == BinaryOperator::BO_REM_S);
+
+    if constexpr (Type == WASMType::I32 && IsUnsigned) {
+      if (RHS.isImm() && RHS.getImm() != 0) {
+        Operand Result = tryEmitU32ConstantDivRem<IsRem>(LHS, RHS.getImm());
+        if (Result.getKind() != OK_None) {
+          return Result;
+        }
+      }
+    }
 
     uint32_t NormalPathLabel = 0;
     uint32_t EndLabel = 0;

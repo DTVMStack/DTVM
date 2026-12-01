@@ -118,7 +118,21 @@ private:
 
   const ControlBlock &checkBranch();
 
-  WASMType readLocal();
+  WASMType readLocal(uint8_t Opcode);
+
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+  struct F64LoopLocalUse {
+    uint32_t ReadDepth = 0;
+    uint32_t WriteDepth = 0;
+    uint32_t Accesses = 0;
+  };
+
+  void selectF64LoopLocal();
+
+  bool TrackF64LoopLocals = false;
+  uint32_t LoopDepth = 0;
+  std::vector<F64LoopLocalUse> F64LoopLocalUses;
+#endif
 
   uint32_t FuncIdx;
   const runtime::TypeEntry &FuncTypeEntry;

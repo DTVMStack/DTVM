@@ -5,6 +5,10 @@
 #include "utils/others.h"
 #include "utils/wasm.h"
 
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#include "runtime/runtime.h"
+#endif
+
 namespace zen::action {
 
 using namespace common;
@@ -250,7 +254,7 @@ const FunctionLoader::ControlBlock &FunctionLoader::checkBranch() {
   return TargetBlock;
 }
 
-WASMType FunctionLoader::readLocal() {
+WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   uint32_t LocalIdx = readU32();
   uint32_t NumParams = FuncTypeEntry.NumParams;
   // The overflow has been checked in module loader
@@ -260,10 +264,54 @@ WASMType FunctionLoader::readLocal() {
   if (LocalIdx < NumParams) {
     return FuncTypeEntry.getParamTypes()[LocalIdx];
   }
-  return FuncCodeEntry.LocalTypes[LocalIdx - NumParams];
+  uint32_t Index = LocalIdx - NumParams;
+  WASMType Type = FuncCodeEntry.LocalTypes[Index];
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+  if (Type == WASMType::F64 && LoopDepth != 0 &&
+      !ControlBlocks.back().StackPolymorphic) {
+    if (F64LoopLocalUses.empty()) {
+      F64LoopLocalUses.resize(FuncCodeEntry.NumLocals);
+    }
+    F64LoopLocalUse &Use = F64LoopLocalUses[Index];
+    uint32_t &Depth = Opcode == GET_LOCAL ? Use.ReadDepth : Use.WriteDepth;
+    Depth = std::max(Depth, LoopDepth);
+    // Each access consumes at least one byte of the bounded function body.
+    ZEN_STATIC_ASSERT(PresetMaxFunctionSize < UINT32_MAX);
+    ++Use.Accesses;
+  }
+#endif
+  return Type;
 }
 
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+void FunctionLoader::selectF64LoopLocal() {
+  uint32_t BestDepth = 0;
+  uint32_t BestAccesses = 0;
+  uint16_t BestIndex = Module::NoF64LoopLocal;
+  for (uint32_t I = 0; I < F64LoopLocalUses.size(); ++I) {
+    const F64LoopLocalUse &Use = F64LoopLocalUses[I];
+    // Rank locals both read and written inside a loop. Equal scores keep the
+    // smaller index so the result depends only on the function bytecode.
+    uint32_t Depth = std::min(Use.ReadDepth, Use.WriteDepth);
+    if (Depth != 0 && (Depth > BestDepth ||
+                       (Depth == BestDepth && Use.Accesses > BestAccesses))) {
+      BestDepth = Depth;
+      BestAccesses = Use.Accesses;
+      BestIndex = static_cast<uint16_t>(I);
+    }
+  }
+  if (BestIndex != Module::NoF64LoopLocal) {
+    Mod.setF64LoopLocal(FuncIdx - Mod.getNumImportFunctions(), BestIndex);
+  }
+}
+#endif
+
 void FunctionLoader::load() {
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+  TrackF64LoopLocals =
+      FuncCodeEntry.NumLocals != 0 &&
+      Mod.getRuntime()->getConfig().Mode == RunMode::SinglepassMode;
+#endif
   pushBlock(LABEL_FUNCTION, ControlBlockType(&FuncTypeEntry), Ptr);
 #ifdef ZEN_ENABLE_DWASM
   uint32_t NumOpcodes = 0;
@@ -291,6 +339,11 @@ void FunctionLoader::load() {
       ControlBlockType BlockType = Type;
       auto BlockLabelTy = static_cast<LabelType>(LABEL_BLOCK + Opcode - BLOCK);
       pushBlock(BlockLabelTy, BlockType, Ptr);
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+      if (BlockLabelTy == LABEL_LOOP && TrackF64LoopLocals) {
+        ++LoopDepth;
+      }
+#endif
 
       pushBlockParamTypes();
       break;
@@ -354,6 +407,11 @@ void FunctionLoader::load() {
     case END: {
       ControlBlock &Block = ControlBlocks.back();
       checkBlockStack();
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+      if (Block.LabelType == LABEL_LOOP && TrackF64LoopLocals) {
+        --LoopDepth;
+      }
+#endif
 
       // block in if satisfies param types == return types
       if (Block.LabelType == LABEL_IF && !Block.ElsePtr) {
@@ -381,17 +439,17 @@ void FunctionLoader::load() {
       break;
     }
     case GET_LOCAL: {
-      WASMType LocalType = readLocal();
+      WASMType LocalType = readLocal(Opcode);
       pushValueType(LocalType);
       break;
     }
     case SET_LOCAL: {
-      WASMType LocalType = readLocal();
+      WASMType LocalType = readLocal(Opcode);
       popValueType(LocalType);
       break;
     }
     case TEE_LOCAL: {
-      WASMType LocalType = readLocal();
+      WASMType LocalType = readLocal(Opcode);
       popValueType(LocalType);
       pushValueType(LocalType);
       break;
@@ -890,6 +948,10 @@ void FunctionLoader::load() {
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
   Mod.CallSeqMap[FuncIdx] = std::move(CalleeIdxSeq);
+#endif
+
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+  selectF64LoopLocal();
 #endif
 
   FuncCodeEntry.MaxStackSize = MaxStackSize;

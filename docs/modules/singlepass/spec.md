@@ -32,7 +32,7 @@ The singlepass module is DTVM's **single-pass JIT compiler**; responsibilities:
 ### Stack and Data Layout
 
 - **Globals**: Laid out per Module import/internal order; accessed via `global_base + offset`
-- **Locals**: Params prefer ABI param regs; overflow and locals on stack; DataLayout assigns stack frame offsets
+- **Locals**: DataLayout assigns parameters to ABI registers where available and gives other locals stack slots. On x64, Singlepass can keep one non-parameter `f64` local that is read and written in loops in a temporary register for the life of the function. The call sequence saves and restores that register with the other occupied floating-point temporaries.
 - **Temporary space**: Scoped temp regs (short-lived) vs Temp regs (across bytecode); stack temps from `getTempStackOperand`
 
 On x64, each function pools the first eight distinct scalar floating-point

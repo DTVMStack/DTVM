@@ -460,6 +460,16 @@ public:
 
   CodeEntry *getCodeEntry(uint32_t FuncIdx) const;
 
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+  static constexpr uint16_t NoF64LoopLocal = UINT16_MAX;
+
+  uint16_t getF64LoopLocal(uint32_t InternalFuncIdx) const {
+    ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
+    return F64LoopLocals.empty() ? NoF64LoopLocal
+                                 : F64LoopLocals[InternalFuncIdx];
+  }
+#endif
+
   DataEntry *getDataEntry(uint32_t DataSegIdx) const {
     ZEN_ASSERT(DataSegIdx < NumDataSegments);
     return DataTable + DataSegIdx;
@@ -622,6 +632,16 @@ private:
     return initItemTable(CodeTable, NumCodeSegments, N);
   }
 
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+  void setF64LoopLocal(uint32_t InternalFuncIdx, uint16_t LocalIndex) {
+    ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
+    if (F64LoopLocals.empty()) {
+      F64LoopLocals.resize(NumCodeSegments, NoF64LoopLocal);
+    }
+    F64LoopLocals[InternalFuncIdx] = LocalIndex;
+  }
+#endif
+
   DataEntry *initDataTable(uint32_t N) {
     return initItemTable(DataTable, NumDataSegments, N);
   }
@@ -676,6 +696,12 @@ private:
   ElemEntry *ElementTable = nullptr;
   CodeEntry *CodeTable = nullptr;
   DataEntry *DataTable = nullptr;
+
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+  // Populated only for Singlepass modules with a qualifying local. Indices
+  // are relative to the first non-parameter local in each function.
+  std::vector<uint16_t> F64LoopLocals;
+#endif
 
   // ==================== Layout Members ====================
 
