@@ -12,8 +12,9 @@ a fixed register in x64 Singlepass. The normal call sequence preserves it
 across guest calls and runtime helpers.
 
 Lower unsigned `i32` division and remainder by a nonzero constant to shifts,
-masks, or multiply-high sequences in x64 Singlepass. Zero divisors use the
-existing trap path.
+masks, or compact multiply-high sequences in x64 Singlepass. When a reciprocal
+requires an additional correction, use the existing native division. Zero
+divisors use the existing trap path.
 
 ## Motivation
 

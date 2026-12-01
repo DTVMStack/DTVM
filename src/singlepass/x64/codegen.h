@@ -701,41 +701,37 @@ public:
   }
 
   template <bool IsRem>
-  Operand emitU32ConstantDivRem(Operand Dividend, uint32_t Divisor) {
+  Operand tryEmitU32ConstantDivRem(Operand Dividend, uint32_t Divisor) {
     ZEN_ASSERT(Divisor != 0);
     const auto EAX = X64Reg::getRegRef<X64::I32>(X64::RAX);
     const auto EDX = X64Reg::getRegRef<X64::I32>(X64::RDX);
     const auto ECX = X64Reg::getRegRef<X64::I32>(X64::RCX);
     const unsigned Shift = 31 - __builtin_clz(Divisor);
+    const bool IsPowerOfTwo = (Divisor & (Divisor - 1)) == 0;
+    uint32_t Reciprocal = 0;
+    if (!IsPowerOfTwo) {
+      const uint64_t Scale = uint64_t{1} << (32 + Shift);
+      const uint32_t Residual = Scale % Divisor;
+      // Use the reciprocal only when the quotient needs a multiply and
+      // shift. The correction sequence expands this hot code path and can
+      // shift later loops across native instruction fetch boundaries.
+      if (Divisor - Residual >= (uint32_t{1} << Shift)) {
+        return {};
+      }
+      Reciprocal = Scale / Divisor + 1;
+    }
     mov<X64::I32>(X64::RAX, Dividend);
 
     X64::GP ResultReg = X64::RAX;
-    if ((Divisor & (Divisor - 1)) == 0) {
+    if (IsPowerOfTwo) {
       if constexpr (IsRem) {
         _ and_(EAX, Divisor - 1);
       } else if (Shift != 0) {
         _ shr(EAX, Shift);
       }
     } else {
-      // Round up the scaled reciprocal. When its rounding error is too large
-      // for a 32-bit dividend, use one extra bit of precision and apply the
-      // extra high bit with an overflow-free add before the final shift.
-      const uint64_t Scale = uint64_t{1} << (32 + Shift);
-      const uint32_t Residual = Scale % Divisor;
-      uint32_t Reciprocal = Scale / Divisor;
-      const bool NeedsCorrection = Divisor - Residual >= (uint32_t{1} << Shift);
-      if (NeedsCorrection) {
-        Reciprocal *= 2;
-        Reciprocal += uint64_t{2} * Residual >= Divisor;
-      }
-      _ mov(ECX, Reciprocal + 1);
+      _ mov(ECX, Reciprocal);
       _ mul(ECX);
-      if (NeedsCorrection) {
-        mov<X64::I32>(X64::RCX, Dividend);
-        _ sub(ECX, EDX);
-        _ shr(ECX, 1);
-        _ add(EDX, ECX);
-      }
       if (Shift != 0) {
         _ shr(EDX, Shift);
       }
@@ -771,7 +767,10 @@ public:
 
     if constexpr (Type == WASMType::I32 && IsUnsigned) {
       if (RHS.isImm() && RHS.getImm() != 0) {
-        return emitU32ConstantDivRem<IsRem>(LHS, RHS.getImm());
+        Operand Result = tryEmitU32ConstantDivRem<IsRem>(LHS, RHS.getImm());
+        if (Result.getKind() != OK_None) {
+          return Result;
+        }
       }
     }
 
