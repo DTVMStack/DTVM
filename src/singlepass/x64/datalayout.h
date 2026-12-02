@@ -77,6 +77,24 @@ private:
     Locals.push_back(LocalInfo(Type, -StkSize));
   }
 
+  template <WASMType Type>
+  void layoutFloatLocal(uint32_t Index, uint32_t &StkSize,
+                        const Module::FloatLoopLocalIndices &LoopLocals) {
+    auto Home = std::find(LoopLocals.begin(), LoopLocals.end(), Index);
+    if (Home == LoopLocals.end()) {
+      layoutLocal<Type>(StkSize);
+      return;
+    }
+
+    // These registers are outside the argument set. Reserving them makes
+    // the normal call path save and restore the local values.
+    static constexpr std::array HomeRegs = {X64::XMM10, X64::XMM9, X64::XMM8};
+    ZEN_STATIC_ASSERT(HomeRegs.size() == Module::NoFloatLoopLocals.size());
+    X64::FP Reg = HomeRegs[Home - LoopLocals.begin()];
+    VmState.clearAvailReg<getX64TypeFromWASMType<Type>()>(Reg);
+    Locals.emplace_back(Type, Reg, 0);
+  }
+
 public:
   void initFunction(JITCompilerContext *Ctx) {
     auto *FuncType = Ctx->FuncType;
@@ -112,7 +130,7 @@ public:
     } // for (...)
 
     // layout rest locals
-    uint16_t F64LoopLocal = Ctx->Mod->getF64LoopLocal(Ctx->InternalFuncIdx);
+    const auto &LoopLocals = Ctx->Mod->getFloatLoopLocals(Ctx->InternalFuncIdx);
     for (uint32_t I = 0; I < Func->NumLocals; ++I) {
       switch (Func->LocalTypes[I]) {
       case WASMType::I32:
@@ -122,17 +140,10 @@ public:
         layoutLocal<WASMType::I64>(StackTop);
         break;
       case WASMType::F32:
-        layoutLocal<WASMType::F32>(StackTop);
+        layoutFloatLocal<WASMType::F32>(I, StackTop, LoopLocals);
         break;
       case WASMType::F64:
-        if (I == F64LoopLocal) {
-          // A non-argument temporary register. Removing it from the available
-          // mask also makes the normal call path save and restore its value.
-          VmState.clearAvailReg<X64::F64>(X64::XMM10);
-          Locals.emplace_back(WASMType::F64, X64::XMM10, 0);
-        } else {
-          layoutLocal<WASMType::F64>(StackTop);
-        }
+        layoutFloatLocal<WASMType::F64>(I, StackTop, LoopLocals);
         break;
       default:
         ZEN_ABORT();

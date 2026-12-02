@@ -220,7 +220,12 @@ void CompileContext::initializeMC() {
 
 #ifdef ZEN_BUILD_TARGET_X86_64
   MCL = ThreadMemPool.newObject<X86MCLowering>(*TM, *MCCtx, ObjBuffer);
+#if defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_LINUX_PERF) &&    \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+  MCL->initialize(Lazy);
+#else
   MCL->initialize();
+#endif
 #else
 #error "Unsupported target"
 #endif

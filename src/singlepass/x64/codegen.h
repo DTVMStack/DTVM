@@ -22,6 +22,7 @@
 #include "singlepass/x64/machine.h"
 #include "singlepass/x64/operand.h"
 #include <cstring>
+#include <type_traits>
 
 namespace zen::singlepass {
 
@@ -700,17 +701,25 @@ public:
     return Ret;
   }
 
-  template <bool IsRem>
-  Operand tryEmitU32ConstantDivRem(Operand Dividend, uint32_t Divisor) {
+  template <WASMType Type, bool IsRem>
+  Operand tryEmitUnsignedConstantDivRem(Operand Dividend, uint32_t Divisor) {
+    ZEN_STATIC_ASSERT(Type == WASMType::I32 || Type == WASMType::I64);
     ZEN_ASSERT(Divisor != 0);
-    const auto EAX = X64Reg::getRegRef<X64::I32>(X64::RAX);
-    const auto EDX = X64Reg::getRegRef<X64::I32>(X64::RDX);
-    const auto ECX = X64Reg::getRegRef<X64::I32>(X64::RCX);
+    ZEN_ASSERT(Type == WASMType::I32 || Divisor <= INT32_MAX);
+    constexpr auto X64Type = getX64TypeFromWASMType<Type>();
+    constexpr bool Is32Bit = Type == WASMType::I32;
+    constexpr unsigned Bits = Is32Bit ? 32 : 64;
+    using Word = std::conditional_t<Is32Bit, uint32_t, uint64_t>;
+    using DoubleWord = std::conditional_t<Is32Bit, uint64_t, __uint128_t>;
+
+    const auto AX = X64Reg::getRegRef<X64Type>(X64::RAX);
+    const auto DX = X64Reg::getRegRef<X64Type>(X64::RDX);
+    const auto CX = X64Reg::getRegRef<X64Type>(X64::RCX);
     const unsigned Shift = 31 - __builtin_clz(Divisor);
     const bool IsPowerOfTwo = (Divisor & (Divisor - 1)) == 0;
-    uint32_t Reciprocal = 0;
+    Word Reciprocal = 0;
     if (!IsPowerOfTwo) {
-      const uint64_t Scale = uint64_t{1} << (32 + Shift);
+      const DoubleWord Scale = DoubleWord{1} << (Bits + Shift);
       const uint32_t Residual = Scale % Divisor;
       // Use the reciprocal only when the quotient needs a multiply and
       // shift. The correction sequence expands this hot code path and can
@@ -720,34 +729,38 @@ public:
       }
       Reciprocal = Scale / Divisor + 1;
     }
-    mov<X64::I32>(X64::RAX, Dividend);
+    mov<X64Type>(X64::RAX, Dividend);
 
     X64::GP ResultReg = X64::RAX;
     if (IsPowerOfTwo) {
       if constexpr (IsRem) {
-        _ and_(EAX, Divisor - 1);
+        _ and_(AX, Divisor - 1);
       } else if (Shift != 0) {
-        _ shr(EAX, Shift);
+        _ shr(AX, Shift);
       }
     } else {
-      _ mov(ECX, Reciprocal);
-      _ mul(ECX);
+      if constexpr (Is32Bit) {
+        _ mov(CX, Reciprocal);
+      } else {
+        _ movabs(CX, Reciprocal);
+      }
+      _ mul(CX);
       if (Shift != 0) {
-        _ shr(EDX, Shift);
+        _ shr(DX, Shift);
       }
       ResultReg = X64::RDX;
 
       if constexpr (IsRem) {
-        _ imul(EDX, EDX, Divisor);
-        mov<X64::I32>(X64::RCX, Dividend);
-        _ sub(ECX, EDX);
+        _ imul(DX, DX, Divisor);
+        mov<X64Type>(X64::RCX, Dividend);
+        _ sub(CX, DX);
         ResultReg = X64::RCX;
       }
     }
 
-    Operand Result = getTempOperand(WASMType::I32);
-    mov<X64::I32, ScopedTempReg0>(
-        Result, Operand(WASMType::I32, ResultReg, Operand::FLAG_NONE));
+    Operand Result = getTempOperand(Type);
+    mov<X64Type, ScopedTempReg0>(Result,
+                                 Operand(Type, ResultReg, Operand::FLAG_NONE));
     return Result;
   }
 
@@ -765,11 +778,19 @@ public:
     constexpr bool IsRem =
         (Opr == BinaryOperator::BO_REM_U || Opr == BinaryOperator::BO_REM_S);
 
-    if constexpr (Type == WASMType::I32 && IsUnsigned) {
-      if (RHS.isImm() && RHS.getImm() != 0) {
-        Operand Result = tryEmitU32ConstantDivRem<IsRem>(LHS, RHS.getImm());
-        if (Result.getKind() != OK_None) {
-          return Result;
+    if constexpr (IsUnsigned) {
+      if (RHS.isImm()) {
+        const int32_t Immediate = RHS.getImm();
+        // i64 literals use a signed 32-bit immediate. The remainder sequence
+        // multiplies by the same positive immediate with sign extension.
+        const bool CanLower =
+            Type == WASMType::I32 ? Immediate != 0 : Immediate > 0;
+        if (CanLower) {
+          Operand Result =
+              tryEmitUnsignedConstantDivRem<Type, IsRem>(LHS, Immediate);
+          if (!Result.isNone()) {
+            return Result;
+          }
         }
       }
     }
