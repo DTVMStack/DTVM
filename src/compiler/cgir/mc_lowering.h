@@ -4,7 +4,10 @@
 
 #include "compiler/cgir/cg_function.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCObjectFileInfo.h"
+#include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
@@ -17,6 +20,16 @@
 
 namespace COMPILER {
 
+// Lazy Wasm emits a single ELF text section without data or debug directives.
+class LazyWasmObjectFileInfo final : public llvm::MCObjectFileInfo {
+public:
+  void initialize(llvm::MCContext &Context) {
+    TextSection =
+        Context.getELFSection(".text", llvm::ELF::SHT_PROGBITS,
+                              llvm::ELF::SHF_EXECINSTR | llvm::ELF::SHF_ALLOC);
+  }
+};
+
 template <typename T> class MCLowering : public NonCopyable {
 public:
   MCLowering(llvm::LLVMTargetMachine &TM, llvm::MCContext &Context,
@@ -25,7 +38,11 @@ public:
 
   ~MCLowering() = default;
 
-  void initialize() {
+  void initialize(bool TextOnly = false) {
+    if (TextOnly) {
+      TextSections = std::make_unique<LazyWasmObjectFileInfo>();
+      Context.setObjectFileInfo(TextSections.get());
+    }
     auto StreamerOrErr = TM.createMCStreamer(
         OS, nullptr, llvm::CodeGenFileType::CGFT_ObjectFile, Context);
     if (auto Err = StreamerOrErr.takeError()) {
@@ -65,7 +82,11 @@ public:
 
 protected:
   void initializeSections() {
-    TM.getObjFileLowering()->Initialize(Context, TM);
+    if (TextSections) {
+      TextSections->initialize(Context);
+    } else {
+      TM.getObjFileLowering()->Initialize(Context, TM);
+    }
     Streamer->initSections(false, *STI);
 #if defined(ZEN_ENABLE_LINUX_PERF) && defined(ZEN_ENABLE_EVM)
     // Because actual dwarf source is evm bytecode, set to ./evm-bytecode
@@ -228,6 +249,7 @@ protected:
   llvm::LLVMTargetMachine &TM;
   llvm::MCContext &Context;
   llvm::raw_svector_ostream OS;
+  std::unique_ptr<LazyWasmObjectFileInfo> TextSections;
   std::unique_ptr<llvm::MCStreamer> Streamer;
   const llvm::MCSubtargetInfo *STI = nullptr;
   bool Reusable = false;

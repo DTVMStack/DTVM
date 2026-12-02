@@ -40,7 +40,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 ```
 
 - **ModuleLoader**: Inherits from `LoaderCommon`, parses Type/Import/Func/Table/Memory/Global/Export/Start/Elem/DataCount/Code/Data sections in WASM specification order.
-- **FunctionLoader**: Verifies control flow and stack types for each function body and computes `MaxStackSize` and `MaxBlockDepth`. For x64 Singlepass it can also select a non-parameter `f64` local to keep in a register based on loop accesses.
+- **FunctionLoader**: Verifies control flow and stack types for each function body and computes `MaxStackSize` and `MaxBlockDepth`. For x64 Singlepass it also ranks non-parameter scalar float locals with reads and writes in loops. It selects one `f64` local when eligible, or two to three `f32` locals when at least two are eligible. Loop depth, access count and local index determine the order.
 - **EVMModuleLoader**: Copies raw EVM bytecode by length; supports empty bytecode (retains non-null code pointer).
 
 ### 2. Interpretation Execution Model

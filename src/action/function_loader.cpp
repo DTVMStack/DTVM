@@ -267,12 +267,12 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   uint32_t Index = LocalIdx - NumParams;
   WASMType Type = FuncCodeEntry.LocalTypes[Index];
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  if (Type == WASMType::F64 && LoopDepth != 0 &&
+  if (LoopDepth != 0 && (Type == WASMType::F32 || Type == WASMType::F64) &&
       !ControlBlocks.back().StackPolymorphic) {
-    if (F64LoopLocalUses.empty()) {
-      F64LoopLocalUses.resize(FuncCodeEntry.NumLocals);
+    if (FloatLoopLocalUses.empty()) {
+      FloatLoopLocalUses.resize(FuncCodeEntry.NumLocals);
     }
-    F64LoopLocalUse &Use = F64LoopLocalUses[Index];
+    FloatLoopLocalUse &Use = FloatLoopLocalUses[Index];
     uint32_t &Depth = Opcode == GET_LOCAL ? Use.ReadDepth : Use.WriteDepth;
     Depth = std::max(Depth, LoopDepth);
     // Each access consumes at least one byte of the bounded function body.
@@ -284,31 +284,68 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
 }
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-void FunctionLoader::selectF64LoopLocal() {
-  uint32_t BestDepth = 0;
-  uint32_t BestAccesses = 0;
-  uint16_t BestIndex = Module::NoF64LoopLocal;
-  for (uint32_t I = 0; I < F64LoopLocalUses.size(); ++I) {
-    const F64LoopLocalUse &Use = F64LoopLocalUses[I];
-    // Rank locals both read and written inside a loop. Equal scores keep the
-    // smaller index so the result depends only on the function bytecode.
+void FunctionLoader::selectFloatLoopLocals() {
+  struct RankedLocal {
+    uint32_t Depth = 0;
+    uint32_t Accesses = 0;
+    uint16_t Index = Module::NoFloatLoopLocal;
+
+    bool ranksBefore(const RankedLocal &Other) const {
+      if (Depth != Other.Depth) {
+        return Depth > Other.Depth;
+      }
+      if (Accesses != Other.Accesses) {
+        return Accesses > Other.Accesses;
+      }
+      return Index < Other.Index;
+    }
+  };
+
+  RankedLocal BestF64;
+  std::array<RankedLocal, Module::FloatLoopLocalIndices{}.size()> BestF32;
+  for (uint32_t I = 0; I < FloatLoopLocalUses.size(); ++I) {
+    const auto &Use = FloatLoopLocalUses[I];
     uint32_t Depth = std::min(Use.ReadDepth, Use.WriteDepth);
-    if (Depth != 0 && (Depth > BestDepth ||
-                       (Depth == BestDepth && Use.Accesses > BestAccesses))) {
-      BestDepth = Depth;
-      BestAccesses = Use.Accesses;
-      BestIndex = static_cast<uint16_t>(I);
+    if (Depth == 0) {
+      continue;
+    }
+
+    RankedLocal Candidate{Depth, Use.Accesses, static_cast<uint16_t>(I)};
+    if (FuncCodeEntry.LocalTypes[I] == WASMType::F64) {
+      if (Candidate.ranksBefore(BestF64)) {
+        BestF64 = Candidate;
+      }
+      continue;
+    }
+
+    for (RankedLocal &Selected : BestF32) {
+      if (Candidate.ranksBefore(Selected)) {
+        std::swap(Candidate, Selected);
+      }
+      if (Candidate.Depth == 0) {
+        break;
+      }
     }
   }
-  if (BestIndex != Module::NoF64LoopLocal) {
-    Mod.setF64LoopLocal(FuncIdx - Mod.getNumImportFunctions(), BestIndex);
+
+  auto Selected = Module::NoFloatLoopLocals;
+  if (BestF64.Depth != 0) {
+    Selected[0] = BestF64.Index;
+  } else if (BestF32[1].Depth != 0) {
+    // Reserve f32 registers only when several locals can share the benefit.
+    for (size_t I = 0; I < Selected.size(); ++I) {
+      Selected[I] = BestF32[I].Index;
+    }
+  } else {
+    return;
   }
+  Mod.setFloatLoopLocals(FuncIdx - Mod.getNumImportFunctions(), Selected);
 }
 #endif
 
 void FunctionLoader::load() {
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  TrackF64LoopLocals =
+  TrackFloatLoopLocals =
       FuncCodeEntry.NumLocals != 0 &&
       Mod.getRuntime()->getConfig().Mode == RunMode::SinglepassMode;
 #endif
@@ -340,7 +377,7 @@ void FunctionLoader::load() {
       auto BlockLabelTy = static_cast<LabelType>(LABEL_BLOCK + Opcode - BLOCK);
       pushBlock(BlockLabelTy, BlockType, Ptr);
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-      if (BlockLabelTy == LABEL_LOOP && TrackF64LoopLocals) {
+      if (BlockLabelTy == LABEL_LOOP && TrackFloatLoopLocals) {
         ++LoopDepth;
       }
 #endif
@@ -408,7 +445,7 @@ void FunctionLoader::load() {
       ControlBlock &Block = ControlBlocks.back();
       checkBlockStack();
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-      if (Block.LabelType == LABEL_LOOP && TrackF64LoopLocals) {
+      if (Block.LabelType == LABEL_LOOP && TrackFloatLoopLocals) {
         --LoopDepth;
       }
 #endif
@@ -951,7 +988,7 @@ void FunctionLoader::load() {
 #endif
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  selectF64LoopLocal();
+  selectFloatLoopLocals();
 #endif
 
   FuncCodeEntry.MaxStackSize = MaxStackSize;

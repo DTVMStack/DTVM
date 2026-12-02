@@ -274,6 +274,10 @@ The streamer releases its per-object references before the context resets
 its symbols and sections. The next object starts with fresh sections.
 Automatic x86 branch padding uses a fresh context and streamer.
 
+When JIT logging and perf diagnostics are disabled, Linux Lazy Wasm
+initializes only its ELF text section at streamer creation and reuse.
+LLVM still writes the ELF header, symbols, and call relocations.
+
 ### Opt-in private loop tiering
 
 `EnableLazyPrivateTiering` permits demand-compiled private WASM helpers to

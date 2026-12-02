@@ -9,6 +9,7 @@
 #include "runtime/memory.h"
 #include "runtime/object.h"
 #include "utils/safe_map.h"
+#include <array>
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
 namespace COMPILER {
@@ -461,12 +462,16 @@ public:
   CodeEntry *getCodeEntry(uint32_t FuncIdx) const;
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  static constexpr uint16_t NoF64LoopLocal = UINT16_MAX;
+  static constexpr uint16_t NoFloatLoopLocal = UINT16_MAX;
+  using FloatLoopLocalIndices = std::array<uint16_t, 3>;
+  static constexpr FloatLoopLocalIndices NoFloatLoopLocals = {
+      NoFloatLoopLocal, NoFloatLoopLocal, NoFloatLoopLocal};
 
-  uint16_t getF64LoopLocal(uint32_t InternalFuncIdx) const {
+  const FloatLoopLocalIndices &
+  getFloatLoopLocals(uint32_t InternalFuncIdx) const {
     ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
-    return F64LoopLocals.empty() ? NoF64LoopLocal
-                                 : F64LoopLocals[InternalFuncIdx];
+    return FloatLoopLocals.empty() ? NoFloatLoopLocals
+                                   : FloatLoopLocals[InternalFuncIdx];
   }
 #endif
 
@@ -633,12 +638,13 @@ private:
   }
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  void setF64LoopLocal(uint32_t InternalFuncIdx, uint16_t LocalIndex) {
+  void setFloatLoopLocals(uint32_t InternalFuncIdx,
+                          const FloatLoopLocalIndices &LocalIndices) {
     ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
-    if (F64LoopLocals.empty()) {
-      F64LoopLocals.resize(NumCodeSegments, NoF64LoopLocal);
+    if (FloatLoopLocals.empty()) {
+      FloatLoopLocals.resize(NumCodeSegments, NoFloatLoopLocals);
     }
-    F64LoopLocals[InternalFuncIdx] = LocalIndex;
+    FloatLoopLocals[InternalFuncIdx] = LocalIndices;
   }
 #endif
 
@@ -698,9 +704,9 @@ private:
   DataEntry *DataTable = nullptr;
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  // Populated only for Singlepass modules with a qualifying local. Indices
-  // are relative to the first non-parameter local in each function.
-  std::vector<uint16_t> F64LoopLocals;
+  // Populated for Singlepass modules with qualifying locals. Indices are
+  // relative to the first non-parameter local in each function.
+  std::vector<FloatLoopLocalIndices> FloatLoopLocals;
 #endif
 
   // ==================== Layout Members ====================
