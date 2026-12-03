@@ -815,58 +815,8 @@ void LazyJITCompiler::dispatchCompileTask(uint32_t FuncIdx) {
   ZEN_LOG_DEBUG("push function %d compile task into thread pool", FuncIdx);
 }
 
-void LazyJITCompiler::dispatchCompileTasksDepthFirst(WasmFrontendContext &Ctx) {
-  uint32_t NumImportFunctions = WasmMod->getNumImportFunctions();
-  const auto &ExportedFuncIdxs = WasmMod->getExportedFuncIdxs();
-  const auto &CallSeqMap = WasmMod->getCallSeqMap();
-
-  /// \warning not thread-safe and not addressable
-  CompileVector<bool> Visited(NumInternalFunctions, false, Ctx.MemPool);
-  CompileDeque<uint32_t> Stack(Ctx.MemPool);
-
-  // The entry function is already at the end
-  for (uint32_t FuncIdx : ExportedFuncIdxs) {
-    ZEN_ASSERT(FuncIdx >= NumImportFunctions);
-    Stack.push_back(FuncIdx - NumImportFunctions);
-  }
-
-  // Place the start function at the end
-  if (uint32_t StartFuncIdx = WasmMod->getStartFuncIdx(); StartFuncIdx != -1u) {
-    ZEN_ASSERT(StartFuncIdx >= NumImportFunctions);
-    StartFuncIdx -= NumImportFunctions;
-    auto It = std::find(Stack.begin(), Stack.end(), StartFuncIdx);
-    if (It != Stack.end()) {
-      Stack.erase(It);
-    }
-    Stack.push_back(StartFuncIdx);
-  }
-
-  while (!Stack.empty()) {
-    uint32_t FuncIdx = Stack.back();
-    Stack.pop_back();
-    dispatchCompileTask(FuncIdx);
-    Visited[FuncIdx] = true;
-    const auto &CallSeq = CallSeqMap.at(FuncIdx + NumImportFunctions);
-    for (auto It = CallSeq.rbegin(); It != CallSeq.rend(); ++It) {
-      uint32_t CalleeIdx = *It;
-      ZEN_ASSERT(CalleeIdx >= NumImportFunctions);
-      uint32_t CalleeInternalIdx = CalleeIdx - NumImportFunctions;
-      if (!Visited[CalleeInternalIdx]) {
-        Stack.push_back(CalleeInternalIdx);
-      }
-    }
-  }
-}
-
-void LazyJITCompiler::dispatchCompileTasksInOrder(WasmFrontendContext &Ctx) {
-  for (uint32_t I = 0; I < NumInternalFunctions; ++I) {
-    dispatchCompileTask(I);
-  }
-}
-
 void LazyJITCompiler::dispatchEntryCompileTasks(WasmFrontendContext &Ctx) {
-  // Queue only start + exports; CallSeqMap also contains speculative
-  // call_indirect targets. Unexported callees stay on stubs until demanded.
+  // Unexported callees stay on stubs until demanded.
   (void)Ctx;
   uint32_t NumImportFunctions = WasmMod->getNumImportFunctions();
   if (uint32_t StartFuncIdx = WasmMod->getStartFuncIdx();
