@@ -41,7 +41,9 @@ The runtime module is DTVM's **core runtime**, responsible for:
 - **WasmMemoryAllocator**: Per module/thread-local; supports:
   - `WM_MEMORY_DATA_TYPE_MALLOC`: Ordinary heap allocation
   - `WM_MEMORY_DATA_TYPE_SINGLE_MMAP`: Single mmap block (for CPU trap memory checks)
-  - `WM_MEMORY_DATA_TYPE_BUCKET_MMAP`: Multi-copy bucket mmap (shared init data, faster instance creation)
+  - `WM_MEMORY_DATA_TYPE_BUCKET_MMAP`: Private instance mappings of one shared
+    initial image within an anonymous bucket reservation on POSIX. Growth
+    exposes the zero-filled tail. SGX uses its existing multi-copy bucket.
 
 ### VNMI / WNI
 

@@ -748,6 +748,8 @@ TEST(WasmBucketMemory, SlotRetirementAndLargerMappingFallbackStayZero) {
     EXPECT_EQ(Call(Inst, "grow", {"1"}), 1u);
     EXPECT_EQ(Call(Inst, "scan", {"65536", "131072"}), 0u);
     std::vector<TypedValue> Results;
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "write", {"0", "99"}, Results));
+    EXPECT_EQ(Call(Inst, "read", {"0"}), 99u);
     ASSERT_TRUE(RT->callWasmFunction(*Inst, "write", {"65536", "99"}, Results));
     EXPECT_TRUE(Iso->deleteInstance(Inst));
   }

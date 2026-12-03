@@ -1716,6 +1716,58 @@ TEST(MIRPeepholeWasm, SinglepassMatchesMultipass) {
         << "scale02 x=" << X;
   }
 }
+
+TEST(MIRPeepholeWasm, SinglepassLinksCallsAcrossCompileRanges) {
+  constexpr uint32_t NumFunctions = 160;
+  std::vector<uint8_t> Wasm = {0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0};
+  auto AppendULEB = [](std::vector<uint8_t> &Bytes, uint32_t Value) {
+    while (Value >= 0x80) {
+      Bytes.push_back((Value & 0x7f) | 0x80);
+      Value >>= 7;
+    }
+    Bytes.push_back(Value);
+  };
+  auto AppendSection = [&](uint8_t Id, const std::vector<uint8_t> &Payload) {
+    Wasm.push_back(Id);
+    AppendULEB(Wasm, Payload.size());
+    Wasm.insert(Wasm.end(), Payload.begin(), Payload.end());
+  };
+  AppendSection(1, {1, 0x60, 0, 1, 0x7f}); // () -> i32
+  std::vector<uint8_t> Functions;
+  AppendULEB(Functions, NumFunctions);
+  Functions.resize(Functions.size() + NumFunctions, 0);
+  AppendSection(3, Functions);
+  AppendSection(7, {1, 4, 'm', 'a', 'i', 'n', 0, 0});
+
+  std::vector<uint8_t> Code;
+  AppendULEB(Code, NumFunctions);
+  for (uint32_t I = 0; I < NumFunctions; ++I) {
+    // Keep the code section above the parallel compilation threshold.
+    std::vector<uint8_t> Body(480, 0x01); // nop
+    Body[0] = 0;                          // no locals
+    if (I == 0 || I == NumFunctions - 1) {
+      Body.push_back(0x10); // call
+      AppendULEB(Body, I == 0 ? NumFunctions - 1 : 1);
+      Body.insert(Body.end(), {0x41, 1, 0x6a}); // i32.const 1; i32.add
+    } else {
+      Body.insert(Body.end(), {0x41, 40}); // i32.const 40
+    }
+    Body.push_back(0x0b); // end
+    AppendULEB(Code, Body.size());
+    Code.insert(Code.end(), Body.begin(), Body.end());
+  }
+  AppendSection(10, Code);
+
+  auto RT = makeRuntime(RunMode::SinglepassMode);
+  ASSERT_NE(RT, nullptr);
+  auto Mod = RT->loadModule("cross-ranges", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(Mod);
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto Inst = Iso->createInstance(**Mod);
+  ASSERT_TRUE(Inst);
+  EXPECT_EQ(callI32NoArg(*RT, **Inst, "main"), 42);
+}
 #endif
 
 TEST(MIRPeepholeConcurrent, ParallelCompileAndExecute) {

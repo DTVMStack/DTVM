@@ -15,6 +15,16 @@ using namespace zen::common;
 
 constexpr size_t MmapMemoryFileMaxSize = 32 * 1024 * 1024; // 32MB
 
+#ifndef ZEN_ENABLE_SGX
+// Each slot gets its own private mapping of the immutable initial image.
+static void mapInitialMemorySlice(uint8_t *Addr, size_t Size, int Fd) {
+  if (::mmap(Addr, Size, PROT_NONE, MAP_PRIVATE | MAP_FIXED, Fd, 0) ==
+      MAP_FAILED) {
+    ZEN_ABORT();
+  }
+}
+#endif
+
 static bool verifyCanUseMmapBucketByModuleDataSegments(Module *Mod) {
   if (Mod->getNumInternalMemories() != 1) {
     return false;
@@ -145,7 +155,14 @@ WasmMemoryAllocator::WasmMemoryAllocator(
         size_t BucketFileSize =
             MmapMemoryBucketGrowMaxSize * WasmMemoryAllocatorBucketDuplicates;
 
-        if (0 != ::ftruncate(MmapFileFd, BucketFileSize)) {
+#ifdef ZEN_ENABLE_SGX
+        const size_t InitFileSize = BucketFileSize;
+        constexpr size_t ImageCopies = WasmMemoryAllocatorBucketDuplicates;
+#else
+        const size_t InitFileSize = SingleInitFileSize;
+        constexpr size_t ImageCopies = 1;
+#endif
+        if (0 != ::ftruncate(MmapFileFd, InitFileSize)) {
           ZEN_ABORT();
         }
 
@@ -164,8 +181,8 @@ WasmMemoryAllocator::WasmMemoryAllocator(
           }
           ZEN_ASSERT(BaseOffset + (int64_t)Seg->Size <=
                      (int64_t)InitMemorySize);
-          for (size_t I = 0; I < WasmMemoryAllocatorBucketDuplicates; I++) {
-            // copy segments to all copies in memory bucket file
+          for (size_t I = 0; I < ImageCopies; I++) {
+            // Write segments in declaration order to preserve overlaps.
             ::lseek(MmapFileFd, I * MmapMemoryBucketGrowMaxSize + BaseOffset,
                     SEEK_SET);
             if (Seg->Size != os_write(MmapFileFd,
@@ -175,7 +192,7 @@ WasmMemoryAllocator::WasmMemoryAllocator(
             }
           }
         }
-        MmapMemoryInitFileSize = BucketFileSize;
+        MmapMemoryInitFileSize = InitFileSize;
         MmapMemoryInitFd = MmapFileFd;
         MmapBucketItemSize = SingleInitFileSize;
         MmapBucketSize = BucketFileSize;
@@ -193,7 +210,7 @@ WasmMemoryAllocator::~WasmMemoryAllocator() {
   if (UseMmap) {
     if (MmapAddresses) {
       for (const auto &P : *MmapAddresses) {
-        auto MmapSize = (size_t)MmapMemoryInitFileSize;
+        auto MmapSize = WasmMemoryAllocatorMmapSize;
         if (0 != ::munmap(P, MmapSize)) {
           ZEN_ABORT();
         }
@@ -238,12 +255,22 @@ WasmMemoryBucketSlice WasmMemoryAllocator::getOrCreateMmapSpace(
       size_t MmapSize = WasmMemoryAllocatorMmapSize;
       ZEN_ASSERT(sizeof(size_t) > 4);
 
+#ifdef ZEN_ENABLE_SGX
+      constexpr int Flags = MAP_FILE | MAP_PRIVATE;
+      const int Fd = MmapMemoryInitFd;
+#else
+      constexpr int Flags = MAP_ANONYMOUS | MAP_PRIVATE;
+      constexpr int Fd = -1;
+#endif
       auto BucketMemAddr =
-          (uint8_t *)::mmap(nullptr, MmapSize, PROT_NONE,
-                            MAP_FILE | MAP_PRIVATE, MmapMemoryInitFd, 0);
+          (uint8_t *)::mmap(nullptr, MmapSize, PROT_NONE, Flags, Fd, 0);
       if (!BucketMemAddr || (BucketMemAddr == (uint8_t *)-1)) {
         ZEN_ABORT();
       }
+#ifndef ZEN_ENABLE_SGX
+      mapInitialMemorySlice(BucketMemAddr, MmapMemoryInitFileSize,
+                            MmapMemoryInitFd);
+#endif
       MmapAddresses->insert(BucketMemAddr);
       auto *BucketFreeCount = (size_t *)::malloc(sizeof(size_t));
       if (!BucketFreeCount) {
@@ -284,6 +311,10 @@ WasmMemoryBucketSlice WasmMemoryAllocator::getOrCreateMmapSpace(
         .BucketBegin = BucketInstanceForAllocate->MmapAddr,
         .BucketSize = BucketInstanceForAllocate->Size,
     };
+#ifndef ZEN_ENABLE_SGX
+    mapInitialMemorySlice(Result.Address, MmapMemoryInitFileSize,
+                          MmapMemoryInitFd);
+#endif
     BucketInstanceForAllocate->NextOffset +=
         BucketInstanceForAllocate->BucketItemSize;
     if (BucketInstanceForAllocate->NextOffset >=
@@ -543,26 +574,6 @@ WasmMemoryAllocator::enlargeWasmMemory(const WasmMemoryData &OldMemoryData,
           .NeedMprotect = false,
       };
       if (IsBucket) {
-#ifndef ZEN_ENABLE_SGX
-        // SGX's mmap shim does not implement fixed-address replacement.
-        const size_t InitialSize =
-            size_t(CurModule->getDefaultMemoryEntry().InitSize) *
-            DefaultBytesNumPerPage;
-        if (NewMemorySize > OldMemoryData.MemorySize &&
-            OldMemoryData.MemorySize == InitialSize) {
-          // Memory only grows: convert this item's unused zero tail once, on
-          // its first positive growth. Keep the initial data template intact.
-          // Reserve the whole tail as inaccessible anonymous pages; the
-          // existing mprotect below exposes exactly the requested size.
-          auto *Begin = OldMemoryData.MemoryData + InitialSize;
-          size_t Length = MmapMemoryBucketGrowMaxSize - InitialSize;
-          if (::mmap(Begin, Length, PROT_NONE,
-                     MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1,
-                     0) == MAP_FAILED) {
-            ZEN_ABORT();
-          }
-        }
-#endif
         auto *BucketMemAddr = (*MemoryAddrToMmapAddr)[OldMemoryData.MemoryData];
         auto *BucketInstance = ActiveBuckets[BucketMemAddr].get();
         auto IndexInBucket = (OldMemoryData.MemoryData - BucketMemAddr) /
