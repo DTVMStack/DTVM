@@ -118,6 +118,7 @@ private:
     uint32_t Size;
   };
   std::vector<Literal> Literals;
+  size_t FunctionStartOffset = 0;
 
   //
   // prolog and epilog
@@ -125,6 +126,7 @@ private:
 
   // prolog
   void emitProlog(JITCompilerContext *Ctx) {
+    FunctionStartOffset = _ offset();
     // setup stack
     _ push(ABI.getFrameBaseReg());
     _ mov(ABI.getFrameBaseReg(), ABI.getStackPointerReg());
@@ -1351,7 +1353,8 @@ public:
             _ dw(0);
             _ dd(0); // reserve 6 bytes
             ZEN_ASSERT(_ offset() - Offset == 6);
-            Patcher.addCallEntry(Offset, _ offset() - Offset, FuncIdx);
+            Patcher.addCallEntry(Offset - FunctionStartOffset,
+                                 _ offset() - Offset, FuncIdx);
           }
         },
         [this, IsImport]() {

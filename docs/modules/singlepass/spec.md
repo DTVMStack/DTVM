@@ -17,17 +17,24 @@ The singlepass module is DTVM's **single-pass JIT compiler**; responsibilities:
 ### Compilation Pipeline
 
 1. **Init**: `OnePassCompiler::initModule()` inits DataLayout, CodePatcher, ABI
-2. **Per-function compilation**: For each internal function, create `asmjit::CodeHolder`; generate via `WASMByteCodeVisitor` + platform CodeGen (e.g. `X64OnePassCodeGenImpl`)
-3. **Flatten and relocate**: For each function, `Holder.flatten()`, `Holder.resolveUnresolvedLinks()`
-4. **Memory allocation**: Allocate executable buffer from `Mod->getJITCodeMemPool()`; copy and redirect in function order
+2. **Per-function compilation**. Generate code via `WASMByteCodeVisitor` and the platform code generator. Record each function's entry offset within its `asmjit::CodeHolder`.
+3. **Flatten**. Flatten each holder and resolve its label links.
+4. **Memory allocation**. Allocate a buffer from `Mod->getJITCodeMemPool()`, relocate and copy each holder, and record the function entry points in module order.
 5. **Code patching**: `CodePatcher::finalizeModule()` patches in-module `call` instructions (same-module calls)
 6. **Execute permission**: After `mprotect(JITCode, CodeSize, PROT_READ | PROT_EXEC)`, set module JIT code and size
 
-On Linux x64, Singlepass can compile two contiguous ranges of a large
-module concurrently. Each range owns its compiler and patch records.
-The original function order determines placement and relocation after both
-ranges finish. The serial path handles small modules, one available CPU,
-worker creation failures, and builds with instruction logging.
+On Linux x64, modules with at least 128 internal functions group up to
+64 consecutive functions or 512 KiB of Wasm into one holder. A function
+larger than the byte limit gets its own holder. Sharing a holder lets its
+functions share the code buffer, label allocator, and external address table.
+Small modules, SGX, other platforms, and builds with instruction logging use
+one holder per function.
+
+Singlepass can compile two contiguous ranges of groups concurrently on
+Linux x64. The split is between groups near the Wasm byte midpoint. Each
+range owns its compiler and patch records. Group boundaries, native code
+placement, and relocation order follow the module order for serial and
+parallel compilation.
 
 ### Architecture Abstraction
 
