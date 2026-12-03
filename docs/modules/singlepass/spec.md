@@ -27,7 +27,7 @@ On Linux x64, Singlepass can compile two contiguous ranges of a large
 module concurrently. Each range owns its compiler and patch records.
 The original function order determines placement and relocation after both
 ranges finish. The serial path handles small modules, one available CPU,
-and builds with instruction logging.
+worker creation failures, and builds with instruction logging.
 
 ### Architecture Abstraction
 

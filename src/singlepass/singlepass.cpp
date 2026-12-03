@@ -27,6 +27,7 @@
 #define ZEN_SINGLEPASS_PARALLEL_COMPILE
 #include <future>
 #include <sched.h>
+#include <system_error>
 #endif
 
 namespace zen::singlepass {
@@ -128,23 +129,28 @@ void JITCompiler::compile(Module *Mod) {
     return RangeSize;
   };
 
-  size_t CodeSize;
 #ifdef ZEN_SINGLEPASS_PARALLEL_COMPILE
   FunctionCompiler Worker;
   JITCompilerContext WorkerCtx = Ctx;
-  const uint32_t Split = findCompileSplit(*Mod);
+  uint32_t Split = findCompileSplit(*Mod);
+  std::future<size_t> Task;
   if (Split < NumInternalFunctions) {
-    Worker.initModule(&WorkerCtx);
-    auto Task = std::async(std::launch::async | std::launch::deferred, [&] {
-      return CompileRange(Worker, WorkerCtx, Split, NumInternalFunctions);
-    });
-    CodeSize = CompileRange(Compiler, Ctx, 0, Split);
-    CodeSize += Task.get();
-  } else
-#endif
-  {
-    CodeSize = CompileRange(Compiler, Ctx, 0, NumInternalFunctions);
+    try {
+      Task = std::async(std::launch::async, [&] {
+        Worker.initModule(&WorkerCtx);
+        return CompileRange(Worker, WorkerCtx, Split, NumInternalFunctions);
+      });
+    } catch (const std::system_error &) {
+      Split = NumInternalFunctions;
+    }
   }
+  size_t CodeSize = CompileRange(Compiler, Ctx, 0, Split);
+  if (Task.valid()) {
+    CodeSize += Task.get();
+  }
+#else
+  size_t CodeSize = CompileRange(Compiler, Ctx, 0, NumInternalFunctions);
+#endif
 
   // allocate an executable memory buffer
   ZEN_ASSERT(CodeSize <= UINT32_MAX);

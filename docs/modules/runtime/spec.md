@@ -43,7 +43,10 @@ The runtime module is DTVM's **core runtime**, responsible for:
   - `WM_MEMORY_DATA_TYPE_SINGLE_MMAP`: Single mmap block (for CPU trap memory checks)
   - `WM_MEMORY_DATA_TYPE_BUCKET_MMAP`: Private instance mappings of one shared
     initial image within an anonymous bucket reservation on POSIX. Growth
-    exposes the zero-filled tail. SGX uses its existing multi-copy bucket.
+    exposes the zero-filled tail. The reservation covers the full Wasm guard
+    range from each slice.
+    Failed image mappings use individual anonymous reservations and normal
+    data segment initialization. SGX uses its existing multi-copy bucket.
 
 ### VNMI / WNI
 
