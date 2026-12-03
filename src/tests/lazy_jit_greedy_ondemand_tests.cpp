@@ -12,7 +12,9 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -629,6 +631,23 @@ TEST(LazyJitGreedyOndemand, CarriedLocalsHonorAutoGreedyDisable) {
   EXPECT_EQ(LM.Lazy->getForegroundLoopGreedyCount(), 0u);
 }
 
+#if defined(__linux__) && !defined(ZEN_ENABLE_SGX)
+static std::pair<uintptr_t, bool> findMemoryMapping(uintptr_t Address) {
+  std::ifstream Maps("/proc/self/maps");
+  std::string Line;
+  while (std::getline(Maps, Line)) {
+    uintptr_t Begin, End;
+    char Access;
+    if (std::sscanf(Line.c_str(), "%" SCNxPTR "-%" SCNxPTR " %c", &Begin, &End,
+                    &Access) == 3 &&
+        Begin <= Address && Address < End) {
+      return {End, Access == 'r'};
+    }
+  }
+  return {0, false};
+}
+#endif
+
 TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
   auto RT = makeRuntime(false, false, true);
@@ -648,6 +667,16 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   if (A->getDefaultMemoryInst().Kind !=
       zen::runtime::WM_MEMORY_DATA_TYPE_BUCKET_MMAP)
     GTEST_SKIP() << "bucket mmap is unavailable on this platform";
+#if defined(__linux__) && !defined(ZEN_ENABLE_SGX)
+  const auto BAddress =
+      reinterpret_cast<uintptr_t>(B->getDefaultMemoryInst().MemBase);
+  ASSERT_TRUE(findMemoryMapping(BAddress).second);
+  Mod->getMemoryAllocator()->mprotectReadWriteWasmMemoryData(
+      A->getDefaultMemoryInst().getWasmMemoryData(), true);
+  const auto BMapping = findMemoryMapping(BAddress);
+  EXPECT_GT(BMapping.first, BAddress);
+  EXPECT_FALSE(BMapping.second);
+#endif
   auto Call = [&](Instance *Inst, const char *Name,
                   std::vector<std::string> Args) -> uint32_t {
     std::vector<TypedValue> Results;
@@ -748,8 +777,28 @@ TEST(WasmBucketMemory, SlotRetirementAndLargerMappingFallbackStayZero) {
     EXPECT_EQ(Call(Inst, "grow", {"1"}), 1u);
     EXPECT_EQ(Call(Inst, "scan", {"65536", "131072"}), 0u);
     std::vector<TypedValue> Results;
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "write", {"0", "99"}, Results));
+    EXPECT_EQ(Call(Inst, "read", {"0"}), 99u);
     ASSERT_TRUE(RT->callWasmFunction(*Inst, "write", {"65536", "99"}, Results));
+#if defined(__linux__) && !defined(ZEN_ENABLE_SGX)
+    const auto Address =
+        reinterpret_cast<uintptr_t>(Inst->getDefaultMemoryInst().MemBase);
+    if ((I + 1) == zen::runtime::WasmMemoryAllocatorBucketDuplicates) {
+      constexpr size_t GuardOffset = 2 * zen::common::DefaultBytesNumPerPage;
+      const auto Guard = findMemoryMapping(Address + GuardOffset);
+      EXPECT_GE(Guard.first,
+                Address + zen::runtime::WasmMemoryAllocatorMmapSize);
+      EXPECT_FALSE(Guard.second);
+    }
+#endif
     EXPECT_TRUE(Iso->deleteInstance(Inst));
+#if defined(__linux__) && !defined(ZEN_ENABLE_SGX)
+    if ((I + 1) < zen::runtime::WasmMemoryAllocatorBucketDuplicates) {
+      const auto Retired = findMemoryMapping(Address);
+      EXPECT_GT(Retired.first, Address);
+      EXPECT_FALSE(Retired.second);
+    }
+#endif
   }
   auto Ret = Iso->createInstance(*Mod);
   ASSERT_TRUE(Ret);

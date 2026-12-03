@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
 #include "compiler/compiler.h"
 #endif

@@ -1,5 +1,6 @@
 (module
   (memory 1 1024)
+  (data (i32.const 0) "\11")
   (data (i32.const 0) "\2a")
   (data (i32.const 65532) "\ef\be\ad\de")
   (func (export "grow") (param i32) (result i32)

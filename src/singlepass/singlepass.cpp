@@ -22,10 +22,51 @@
 #include "utils/perf.h"
 #endif
 
+#if defined(__linux__) && defined(ZEN_BUILD_TARGET_X86_64) &&                  \
+    !defined(ZEN_ENABLE_SGX) && !defined(ZEN_ENABLE_SINGLEPASS_JIT_LOGGING)
+#define ZEN_SINGLEPASS_PARALLEL_COMPILE
+#include <future>
+#include <sched.h>
+#include <system_error>
+#endif
+
 namespace zen::singlepass {
 
 using namespace common;
 using namespace runtime;
+
+#ifdef ZEN_SINGLEPASS_PARALLEL_COMPILE
+static uint32_t findCompileSplit(const Module &Mod) {
+  const uint32_t NumFunctions = Mod.getNumInternalFunctions();
+  if (NumFunctions < 128) {
+    return NumFunctions;
+  }
+  const uint32_t First = Mod.getNumImportFunctions();
+  const auto *Last = Mod.getCodeEntry(First + NumFunctions - 1);
+  const uint32_t Start = Mod.getCodeEntry(First)->CodeOffset;
+  const uint64_t End = uint64_t{Last->CodeOffset} + Last->CodeSize;
+  if (End - Start < 64 * 1024) {
+    return NumFunctions;
+  }
+  cpu_set_t CPUs;
+  if (sched_getaffinity(0, sizeof(CPUs), &CPUs) != 0 || CPU_COUNT(&CPUs) < 2) {
+    return NumFunctions;
+  }
+
+  const uint64_t Midpoint = Start + (End - Start) / 2;
+  uint32_t Low = 1;
+  uint32_t High = NumFunctions - 1;
+  while (Low < High) {
+    const uint32_t Mid = Low + (High - Low) / 2;
+    if (Mod.getCodeEntry(First + Mid)->CodeOffset < Midpoint) {
+      Low = Mid + 1;
+    } else {
+      High = Mid;
+    }
+  }
+  return Low;
+}
+#endif
 
 void JITCompiler::compile(Module *Mod) {
   auto &Stats = Mod->getRuntime()->getStatistics();
@@ -40,7 +81,6 @@ void JITCompiler::compile(Module *Mod) {
 #endif
 
   asmjit::Environment Env = asmjit::Environment::host();
-  size_t CodeSize = 0;
 
   JITCompilerContext Ctx = {
       .Mod = Mod,
@@ -52,36 +92,65 @@ void JITCompiler::compile(Module *Mod) {
   const uint32_t NumInternalFunctions = Mod->getNumInternalFunctions();
   ZEN_ASSERT(NumInternalFunctions > 0);
 
+  OnePassErrorHandler ErrHandler;
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT_LOGGING
+  asmjit::FileLogger Logger(stdout);
+#endif
   std::vector<asmjit::CodeHolder> CodeHolders(NumInternalFunctions);
 
-  for (uint32_t I = 0; I < NumInternalFunctions; ++I) {
-    uint32_t FuncIdx = I + NumImportFunctions;
-    TypeEntry *FuncType = Mod->getFunctionType(FuncIdx);
-    ZEN_ASSERT(FuncType);
-    CodeEntry *Func = Mod->getCodeEntry(FuncIdx);
-    ZEN_ASSERT(Func);
-    Ctx.FuncType = FuncType;
-    Ctx.Func = Func;
-    Ctx.InternalFuncIdx = I;
-    auto &Holder = CodeHolders[I];
+  using FunctionCompiler = decltype(Compiler);
+  auto CompileRange = [&](FunctionCompiler &RangeCompiler,
+                          JITCompilerContext &RangeCtx, uint32_t Begin,
+                          uint32_t End) {
+    size_t RangeSize = 0;
+    for (uint32_t I = Begin; I < End; ++I) {
+      uint32_t FuncIdx = I + NumImportFunctions;
+      RangeCtx.FuncType = Mod->getFunctionType(FuncIdx);
+      RangeCtx.Func = Mod->getCodeEntry(FuncIdx);
+      ZEN_ASSERT(RangeCtx.FuncType && RangeCtx.Func);
+      RangeCtx.InternalFuncIdx = I;
+      auto &Holder = CodeHolders[I];
 
-    Holder.init(Env);
+      Holder.init(Env);
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT_LOGGING
-    ZEN_LOG_DEBUG("########## Function[%d] ##########\n", I);
-    asmjit::FileLogger Logger(stdout);
-    Holder.setLogger(&Logger);
+      ZEN_LOG_DEBUG("########## Function[%d] ##########\n", I);
+      Holder.setLogger(&Logger);
 #endif
-    OnePassErrorHandler ErrHandler;
-    Holder.setErrorHandler(&ErrHandler);
-    Compiler.compile(&Holder);
+      Holder.setErrorHandler(&ErrHandler);
+      RangeCompiler.compile(&Holder);
 
-    Holder.flatten();
-    Holder.resolveUnresolvedLinks();
+      Holder.flatten();
+      Holder.resolveUnresolvedLinks();
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT_LOGGING
-    ZEN_LOG_DEBUG("\n\n");
+      ZEN_LOG_DEBUG("\n\n");
 #endif
-    CodeSize += Holder.codeSize();
+      RangeSize += Holder.codeSize();
+    }
+    return RangeSize;
+  };
+
+#ifdef ZEN_SINGLEPASS_PARALLEL_COMPILE
+  FunctionCompiler Worker;
+  JITCompilerContext WorkerCtx = Ctx;
+  uint32_t Split = findCompileSplit(*Mod);
+  std::future<size_t> Task;
+  if (Split < NumInternalFunctions) {
+    try {
+      Task = std::async(std::launch::async, [&] {
+        Worker.initModule(&WorkerCtx);
+        return CompileRange(Worker, WorkerCtx, Split, NumInternalFunctions);
+      });
+    } catch (const std::system_error &) {
+      Split = NumInternalFunctions;
+    }
   }
+  size_t CodeSize = CompileRange(Compiler, Ctx, 0, Split);
+  if (Task.valid()) {
+    CodeSize += Task.get();
+  }
+#else
+  size_t CodeSize = CompileRange(Compiler, Ctx, 0, NumInternalFunctions);
+#endif
 
   // allocate an executable memory buffer
   ZEN_ASSERT(CodeSize <= UINT32_MAX);
@@ -114,6 +183,11 @@ void JITCompiler::compile(Module *Mod) {
 
   // do some code patching
   Compiler.finalizeModule();
+#ifdef ZEN_SINGLEPASS_PARALLEL_COMPILE
+  if (Split < NumInternalFunctions) {
+    Worker.finalizeModule();
+  }
+#endif
 
 #ifdef ZEN_ENABLE_LINUX_PERF
   utils::JitDumpWriter DumpWriter;

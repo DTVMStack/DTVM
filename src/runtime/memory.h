@@ -10,7 +10,6 @@
 #include <list>
 #include <memory>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace zen::runtime {
@@ -46,7 +45,7 @@ struct WasmMemoryBucketSlice {
   size_t BucketSize = 0;
 };
 
-// the init-linear-memory duplicates count that init linear-memory file contains
+// Number of independent slices in a memory bucket.
 constexpr size_t WasmMemoryAllocatorBucketDuplicates = 10;
 
 // when use cpu-trap to check memory overflow, must use 4GB mmap size, to avoid
@@ -68,7 +67,8 @@ public:
   MmapBucketInstance(const MmapBucketInstance &&Other)
       : MmapAddr(Other.MmapAddr), ItemsUsedSizes(Other.ItemsUsedSizes),
         NextOffset(Other.NextOffset), Size(Other.Size),
-        BucketItemSize(Other.BucketItemSize), MmapSize(Other.MmapSize) {}
+        BucketItemSize(Other.BucketItemSize), MmapSize(Other.MmapSize),
+        ReleasedSlots(Other.ReleasedSlots) {}
   ~MmapBucketInstance() = default;
 
   // the mmap bucket starting address
@@ -80,6 +80,7 @@ public:
   size_t Size = 0;
   size_t BucketItemSize = 0;
   size_t MmapSize = 0;
+  size_t ReleasedSlots = 0;
 };
 
 /**
@@ -126,22 +127,13 @@ private:
   // otherwise mmap another copy and copy data
   size_t MmapMemoryBucketGrowMaxSize = 0;
   int MmapMemoryInitFd = -1; // when <0, means not create memory file
-  char *MmapMemoryFilepath = nullptr;
   // use pointers so when MMAP_BUCKET enabled but the module has no memory,
   // then no need to create the objects
 
-  // set of mmap-addr
-  std::unordered_set<uint8_t *> *MmapAddresses = nullptr;
   // memory-data-addr => mmap-bucket-addr
   std::unordered_map<uint8_t *, uint8_t *> *MemoryAddrToMmapAddr = nullptr;
-  // the freed times of mmap-bucket, when meet
-  // WasmMemoryAllocatorBucketDuplicates, then munmap the bucket
-  std::unordered_map<uint8_t *, size_t *> *MmapBucketsFreedCount = nullptr;
   // each mmap bucket bytes size
   size_t MmapBucketSize = 0;
-  // each item in mmap bucket bytes size
-  size_t MmapBucketItemSize = 0;
-
   common::Mutex BucketLock;
   // bucket starting addr => bucket-instance
   std::unordered_map<uint8_t *, std::shared_ptr<MmapBucketInstance>>

@@ -23,6 +23,12 @@ The singlepass module is DTVM's **single-pass JIT compiler**; responsibilities:
 5. **Code patching**: `CodePatcher::finalizeModule()` patches in-module `call` instructions (same-module calls)
 6. **Execute permission**: After `mprotect(JITCode, CodeSize, PROT_READ | PROT_EXEC)`, set module JIT code and size
 
+On Linux x64, Singlepass can compile two contiguous ranges of a large
+module concurrently. Each range owns its compiler and patch records.
+The original function order determines placement and relocation after both
+ranges finish. The serial path handles small modules, one available CPU,
+worker creation failures, and builds with instruction logging.
+
 ### Architecture Abstraction
 
 - **OnePassCompiler\<Impl\>**: Template-driven; `Impl` provides `OnePassABI`, `OnePassDataLayout`, `CodePatcher`, `OnePassCodeGenImpl`

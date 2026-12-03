@@ -76,10 +76,12 @@ class X64CodePatcher {
 private:
   std::vector<PatchInfo> PatchInfos;
   Module *Mod = nullptr;
+  uint32_t FirstFunction = 0;
 
   uintptr_t getFunctionAddress(uint32_t Index) {
-    ZEN_ASSERT(Index < PatchInfos.size());
-    return PatchInfos[Index].getFunctionAddress();
+    ZEN_ASSERT(Index < Mod->getNumInternalFunctions());
+    const auto *Func = Mod->getCodeEntry(Index + Mod->getNumImportFunctions());
+    return reinterpret_cast<uintptr_t>(Func->JITCodePtr);
   }
 
 public:
@@ -89,7 +91,10 @@ public:
   }
 
   void initFunction(CodeEntry *Func, uint32_t Index) {
-    ZEN_ASSERT(PatchInfos.size() == Index);
+    if (PatchInfos.empty()) {
+      FirstFunction = Index;
+    }
+    ZEN_ASSERT(FirstFunction + PatchInfos.size() == Index);
     PatchInfos.push_back(PatchInfo(Func));
   }
 
@@ -105,7 +110,7 @@ public:
       ZEN_ASSERT(Base);
       for (auto P = It->begin(), EE = It->end(); P != EE; ++P) {
         ZEN_ASSERT(P->getSize() == 6);
-        ZEN_ASSERT(P->getArg() < PatchInfos.size());
+        ZEN_ASSERT(P->getArg() < Mod->getNumInternalFunctions());
         ZEN_ASSERT(P->getKind() == PatchInfo::PKCall);
         uint8_t *Target = (uint8_t *)getFunctionAddress(P->getArg());
         int64_t Diff =
