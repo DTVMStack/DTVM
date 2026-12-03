@@ -11,6 +11,7 @@
 #include "compiler/common/llvm_workaround.h"
 #include "compiler/context.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/IndexedMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SparseSet.h"
@@ -87,6 +88,8 @@ public:
   LLVMWorkaround *_llvm_workaround = nullptr;
   CgRegisterInfo *MRI = nullptr;
   CgBasicBlock *MBB = nullptr;
+  bool HasSelfLoop = false;
+  DenseMap<const CgInstruction *, unsigned> SelfLoopInstructionOrder;
 
   std::vector<unsigned> RegUnitStates; // RegUnitState or vreg
 
@@ -146,6 +149,15 @@ public:
 
   void allocateCgBasicBlock(CgBasicBlock &bb) {
     MBB = &bb;
+    HasSelfLoop = bb.isSuccessor(&bb);
+    SelfLoopInstructionOrder.clear();
+    if (HasSelfLoop && isLongBlock(bb)) {
+      // FastRA inserts instructions during allocation. It keeps the relative
+      // order of existing ones and erases coalesced copies after allocation.
+      unsigned Position = 0;
+      for (const CgInstruction &Inst : bb)
+        SelfLoopInstructionOrder.try_emplace(&Inst, Position++);
+    }
 
     RegUnitStates.assign(TRI->getNumRegUnits(), regFree);
     coalesced.clear();
@@ -160,6 +172,27 @@ public:
       bb.erase(it);
   }
 
+  static bool isLongBlock(const CgBasicBlock &BB) {
+    // Short self-loops can use the list walk without allocating an index.
+    constexpr unsigned Threshold = 32;
+    auto It = BB.begin();
+    for (unsigned I = 0; I < Threshold && It != BB.end(); ++I)
+      ++It;
+    return It != BB.end();
+  }
+
+  bool dominatesInBlock(const CgInstruction &A, const CgInstruction &B) const {
+    if (!SelfLoopInstructionOrder.empty()) {
+      auto AOrder = SelfLoopInstructionOrder.find(&A);
+      auto BOrder = SelfLoopInstructionOrder.find(&B);
+      if (AOrder != SelfLoopInstructionOrder.end() &&
+          BOrder != SelfLoopInstructionOrder.end())
+        return AOrder->second <= BOrder->second;
+    }
+    // An instruction inserted during allocation has no ordinal.
+    return dominates(*MBB, A.getIterator(), B.getIterator());
+  }
+
   /// Returns false if \p VirtReg is known to not live out of the current
   /// block.
   bool mayLiveOut(Register VirtReg) {
@@ -172,15 +205,14 @@ public:
 
     // If this block loops back to itself, it is necessary to check whether
     // the use comes after the def.
-    if (MBB->isSuccessor(MBB)) {
+    if (HasSelfLoop) {
       // Find the first def in the self loop MBB.
       for (const auto &DefInst : MRI->def_instructions(VirtReg)) {
         if (DefInst.getParent() != MBB) {
           MayLiveAcrossBlocks.set(Register::virtReg2Index(VirtReg));
           return true;
         } else {
-          if (!SelfLoopDef || dominates(*MBB, DefInst.getIterator(),
-                                        SelfLoopDef->getIterator()))
+          if (!SelfLoopDef || dominatesInBlock(DefInst, *SelfLoopDef))
             SelfLoopDef = &DefInst;
         }
       }
@@ -205,8 +237,7 @@ public:
         // Try to handle some simple cases to avoid spilling and
         // reloading every value inside a self looping block.
         if (SelfLoopDef == &UseInst ||
-            !dominates(*MBB, SelfLoopDef->getIterator(),
-                       UseInst.getIterator())) {
+            !dominatesInBlock(*SelfLoopDef, UseInst)) {
           MayLiveAcrossBlocks.set(Register::virtReg2Index(VirtReg));
           return true;
         }
