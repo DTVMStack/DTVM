@@ -5,6 +5,7 @@
 #include "zetaengine.h"
 
 #include <gtest/gtest.h>
+#include <vector>
 
 namespace zen::test {
 
@@ -162,6 +163,90 @@ TEST(C_API, Trap) {
 
   ZenDeleteRuntime(Runtime);
 }
+
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+TEST(C_API, CallsAcrossSinglepassCodeGroups) {
+  using Bytes = std::vector<uint8_t>;
+  auto AppendU32 = [](Bytes &Out, uint32_t Val) {
+    while (Val >= 0x80) {
+      Out.push_back(static_cast<uint8_t>(Val) | 0x80);
+      Val >>= 7;
+    }
+    Out.push_back(static_cast<uint8_t>(Val));
+  };
+
+  Bytes Wasm{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+  auto AppendSection = [&](uint8_t Id, const Bytes &Section) {
+    Wasm.push_back(Id);
+    AppendU32(Wasm, Section.size());
+    Wasm.insert(Wasm.end(), Section.begin(), Section.end());
+  };
+
+  // Every function has type () -> i32. Entry 1 calls 5, 65, 128 and 0
+  // in that order, crossing groups and exercising nonzero local offsets.
+  constexpr uint32_t NumFunctions = 129;
+  AppendSection(1, {1, 0x60, 0, 1, 0x7f});
+  Bytes Functions;
+  AppendU32(Functions, NumFunctions);
+  Functions.resize(Functions.size() + NumFunctions, 0);
+  AppendSection(3, Functions);
+  AppendSection(7, {1, 5, 'e', 'n', 't', 'r', 'y', 0, 1});
+
+  Bytes Code;
+  AppendU32(Code, NumFunctions);
+  for (uint32_t I = 0; I < NumFunctions; ++I) {
+    Bytes Body{0};
+    if (I == 0) {
+      Body.insert(Body.end(), {0x41, 1});
+    } else {
+      uint32_t Target = 0;
+      switch (I) {
+      case 1:
+        Target = 5;
+        break;
+      case 5:
+        Target = 65;
+        break;
+      case 65:
+        Target = 128;
+        break;
+      }
+      Body.push_back(0x10); // call
+      AppendU32(Body, Target);
+      Body.insert(Body.end(), {0x41, 3, 0x6a}); // i32.const 3; i32.add
+    }
+    Body.push_back(0x0b);
+    AppendU32(Code, Body.size());
+    Code.insert(Code.end(), Body.begin(), Body.end());
+  }
+  AppendSection(10, Code);
+
+  ZenRuntimeRef Runtime = ZenCreateRuntime(&RuntimeConfig);
+  ASSERT_NE(Runtime, nullptr);
+  char ErrBuf[128] = {};
+  ZenModuleRef Module =
+      ZenLoadModuleFromBuffer(Runtime, "cross-group-calls", Wasm.data(),
+                              Wasm.size(), ErrBuf, sizeof(ErrBuf));
+  ASSERT_NE(Module, nullptr) << ErrBuf;
+  ZenIsolationRef Isolation = ZenCreateIsolation(Runtime);
+  ASSERT_NE(Isolation, nullptr);
+  ZenInstanceRef Instance =
+      ZenCreateInstance(Isolation, Module, ErrBuf, sizeof(ErrBuf));
+  ASSERT_NE(Instance, nullptr) << ErrBuf;
+  ZenValue Result{};
+  uint32_t Count = 0;
+  EXPECT_TRUE(ZenCallWasmFuncByName(Runtime, Instance, "entry", nullptr, 0,
+                                    &Result, &Count));
+  EXPECT_EQ(Count, 1);
+  EXPECT_EQ(Result.Type, ZenTypeI32);
+  EXPECT_EQ(Result.Value.I32, 13);
+
+  EXPECT_TRUE(ZenDeleteInstance(Isolation, Instance));
+  EXPECT_TRUE(ZenDeleteIsolation(Runtime, Isolation));
+  EXPECT_TRUE(ZenDeleteModule(Runtime, Module));
+  ZenDeleteRuntime(Runtime);
+}
+#endif
 
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);
