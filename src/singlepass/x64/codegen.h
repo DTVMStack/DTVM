@@ -764,6 +764,50 @@ public:
     return Result;
   }
 
+  template <WASMType Type, bool IsRem>
+  Operand tryEmitSignedPowerOfTwoDivRem(Operand Dividend, int32_t Divisor) {
+    constexpr auto X64Type = getX64TypeFromWASMType<Type>();
+    const uint32_t Magnitude =
+        Divisor < 0 ? uint32_t{0} - static_cast<uint32_t>(Divisor)
+                    : static_cast<uint32_t>(Divisor);
+    if (Magnitude == 0 || (Magnitude & (Magnitude - 1)) != 0 ||
+        (!IsRem && Divisor == -1)) {
+      return {};
+    }
+    if (IsRem && Magnitude == 1) {
+      return Operand(Type, 0);
+    }
+
+    const auto AX = X64Reg::getRegRef<X64Type>(X64::RAX);
+    mov<X64Type>(X64::RAX, Dividend);
+
+    if (Magnitude != 1) {
+      const uint32_t Mask = Magnitude - 1;
+      const auto DX = X64Reg::getRegRef<X64Type>(X64::RDX);
+      if constexpr (Type == WASMType::I32) {
+        ASM.cdq();
+      } else {
+        ASM.cqo();
+      }
+      // Bias negative dividends so the quotient rounds toward zero.
+      _ and_(DX, Mask);
+      _ add(AX, DX);
+      if constexpr (IsRem) {
+        _ and_(AX, Mask);
+        _ sub(AX, DX);
+      } else {
+        _ sar(AX, 31 - __builtin_clz(Magnitude));
+        if (Divisor < 0) {
+          _ neg(AX);
+        }
+      }
+    }
+
+    Operand Result = getTempOperand(Type);
+    mov<X64Type>(Result, X64::RAX);
+    return Result;
+  }
+
   // integer div
   template <WASMType Type, BinaryOperator Opr>
   Operand handleIDivOpImpl(Operand LHS, Operand RHS) {
@@ -778,20 +822,22 @@ public:
     constexpr bool IsRem =
         (Opr == BinaryOperator::BO_REM_U || Opr == BinaryOperator::BO_REM_S);
 
-    if constexpr (IsUnsigned) {
-      if (RHS.isImm()) {
-        const int32_t Immediate = RHS.getImm();
+    if (RHS.isImm()) {
+      const int32_t Immediate = RHS.getImm();
+      Operand Result;
+      if constexpr (IsUnsigned) {
         // i64 literals use a signed 32-bit immediate. The remainder sequence
         // multiplies by the same positive immediate with sign extension.
         const bool CanLower =
             Type == WASMType::I32 ? Immediate != 0 : Immediate > 0;
         if (CanLower) {
-          Operand Result =
-              tryEmitUnsignedConstantDivRem<Type, IsRem>(LHS, Immediate);
-          if (!Result.isNone()) {
-            return Result;
-          }
+          Result = tryEmitUnsignedConstantDivRem<Type, IsRem>(LHS, Immediate);
         }
+      } else {
+        Result = tryEmitSignedPowerOfTwoDivRem<Type, IsRem>(LHS, Immediate);
+      }
+      if (!Result.isNone()) {
+        return Result;
       }
     }
 

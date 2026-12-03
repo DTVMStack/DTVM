@@ -826,12 +826,6 @@ void ModuleLoader::loadElementSection() {
         throw getError(ErrorCode::UnknownFunction);
       }
       FuncIdxs[J] = FuncIdx;
-#ifdef ZEN_ENABLE_MULTIPASS_JIT
-      if (ZEN_LIKELY(FuncIdx >= Mod.NumImportFunctions)) {
-        uint32_t TypeIdx = Mod.getFunctionTypeIdx(FuncIdx);
-        Mod.TypedFuncRefs[TypeIdx].push_back(FuncIdx);
-      }
-#endif
     }
 
     Entry->TableIdx = TableIdx;

@@ -353,11 +353,6 @@ void FunctionLoader::load() {
 #ifdef ZEN_ENABLE_DWASM
   uint32_t NumOpcodes = 0;
 #endif
-#ifdef ZEN_ENABLE_MULTIPASS_JIT
-  std::vector<bool> CalleeIdxBitset(Mod.NumImportFunctions, true);
-  CalleeIdxBitset.resize(Mod.getNumTotalFunctions(), false);
-  std::vector<uint32_t> CalleeIdxSeq;
-#endif
   while (Ptr < End) {
     uint8_t Opcode = to_underlying(readByte());
     switch (Opcode) {
@@ -898,12 +893,6 @@ void FunctionLoader::load() {
       for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
         pushValueType(CalleeFuncType->ReturnTypes[I]);
       }
-#ifdef ZEN_ENABLE_MULTIPASS_JIT
-      if (!CalleeIdxBitset[CalleeIdx]) {
-        CalleeIdxBitset[CalleeIdx] = true;
-        CalleeIdxSeq.push_back(CalleeIdx);
-      }
-#endif
       break;
     }
     case CALL_INDIRECT: {
@@ -933,15 +922,6 @@ void FunctionLoader::load() {
       for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
         pushValueType(CalleeFuncType->ReturnTypes[I]);
       }
-#ifdef ZEN_ENABLE_MULTIPASS_JIT
-      const auto &LikelyCalleeIdxs = Mod.TypedFuncRefs[TypeIdx];
-      for (uint32_t CalleeIdx : LikelyCalleeIdxs) {
-        if (!CalleeIdxBitset[CalleeIdx]) {
-          CalleeIdxBitset[CalleeIdx] = true;
-          CalleeIdxSeq.push_back(CalleeIdx);
-        }
-      }
-#endif
       FuncCodeEntry.Stats |= Module::SF_table;
       break;
     }
@@ -982,10 +962,6 @@ void FunctionLoader::load() {
   if (Ptr != End) {
     throw getError(ErrorCode::UnexpectedEnd);
   }
-
-#ifdef ZEN_ENABLE_MULTIPASS_JIT
-  Mod.CallSeqMap[FuncIdx] = std::move(CalleeIdxSeq);
-#endif
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   selectFloatLoopLocals();

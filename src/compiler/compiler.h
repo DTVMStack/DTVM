@@ -76,10 +76,6 @@ public:
 
   void dispatchCompileTask(uint32_t FuncIdx);
 
-  void dispatchCompileTasksDepthFirst(WasmFrontendContext &Ctx);
-
-  void dispatchCompileTasksInOrder(WasmFrontendContext &Ctx);
-
   void dispatchEntryCompileTasks(WasmFrontendContext &Ctx);
 
   void precompile();

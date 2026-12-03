@@ -527,8 +527,6 @@ public:
   }
 
   const auto &getExportedFuncIdxs() const { return ExportedFuncIdxs; }
-
-  const auto &getCallSeqMap() const { return CallSeqMap; }
 #endif // ZEN_ENABLE_MULTIPASS_JIT
 
 #endif // ZEN_ENABLE_JIT
@@ -744,9 +742,6 @@ private:
   std::unique_ptr<COMPILER::LazyJITCompiler> LazyJITCompiler;
   // All exported function indexes excluding import functions
   std::vector<uint32_t> ExportedFuncIdxs;
-  std::unordered_map<uint32_t, std::vector<uint32_t>> TypedFuncRefs;
-  // Call Graph excluding import functions
-  std::unordered_map<uint32_t, std::vector<uint32_t>> CallSeqMap;
 #endif // ZEN_ENABLE_MULTIPASS_JIT
 
 #endif // ZEN_ENABLE_JIT
