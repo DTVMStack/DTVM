@@ -958,11 +958,10 @@ public:
 
     ZEN_ASSERT(LHS.getType() == RHS.getType());
     switch (LHS.getType()) {
-    // TODO: use cmov for integer type
     case WASMType::I32:
-      return fusedCompareSelectWithIf<WASMType::I32, Opr>(LHS, RHS, Exchanged);
+      return selectWithCMovOnFlags<WASMType::I32, Opr>(LHS, RHS, Exchanged);
     case WASMType::I64:
-      return fusedCompareSelectWithIf<WASMType::I64, Opr>(LHS, RHS, Exchanged);
+      return selectWithCMovOnFlags<WASMType::I64, Opr>(LHS, RHS, Exchanged);
     case WASMType::F32:
       return fusedCompareSelectWithIf<WASMType::F32, Opr>(LHS, RHS, Exchanged);
     case WASMType::F64:
@@ -1501,59 +1500,49 @@ public:
   }
 
 private:
-  // select, return value in type
-  // test   cond
-  // mov    rhs, res
-  // cmovne lhs, rhs
   template <WASMType Type>
   Operand selectWithCMov(Operand Cond, Operand LHS, Operand RHS) {
-    // handle condition
     test<ScopedTempReg1>(Cond);
+    return selectWithCMovOnFlags<Type, CompareOperator::CO_NE>(LHS, RHS, false);
+  }
 
+  template <WASMType Type, CompareOperator Opr>
+  Operand selectWithCMovOnFlags(Operand LHS, Operand RHS,
+                                bool CompareExchanged) {
     constexpr X64::Type X64Type = getX64TypeFromWASMType<Type>();
     typename X64TypeAttr<X64Type>::RegNum ResReg;
-    bool Exchanged = false;
+    bool KeepRHS = false;
     if (LHS.isReg() && LHS.isTempReg()) {
-      // reuse lhs as return value
       ResReg = (typename X64TypeAttr<X64Type>::RegNum)LHS.getReg();
       Layout.clearAvailReg<X64Type>(ResReg);
     } else if (RHS.isReg() && RHS.isTempReg()) {
-      // reuse rhs as return value
       ResReg = (typename X64TypeAttr<X64Type>::RegNum)RHS.getReg();
       Layout.clearAvailReg<X64Type>(ResReg);
-      Exchanged = true;
+      KeepRHS = true;
     } else if (LHS.isImm()) {
-      // need a scoped temp for result, load lhs to temp at first
       ResReg = Layout.getScopedTemp<X64Type, ScopedTempReg0>();
       mov<X64Type>(ResReg, LHS);
     } else {
-      // need a scoped temp for result, load rhs to temp at first
       ResReg = Layout.getScopedTemp<X64Type, ScopedTempReg0>();
       mov<X64Type>(ResReg, RHS);
-      Exchanged = true;
+      KeepRHS = true;
     }
 
-    // cmov rhs to lhsReg
-    Exchanged ? cmovne<X64Type, ScopedTempReg1>(ResReg, LHS)
-              : cmove<X64Type, ScopedTempReg1>(ResReg, RHS);
+    Operand Other = KeepRHS ? LHS : RHS;
+    if (CompareExchanged) {
+      constexpr CompareOperator ExchangedOpr =
+          getExchangedCompareOperator<Opr>();
+      cmovcc<X64Type, ExchangedOpr>(ResReg, Other, KeepRHS);
+    } else {
+      cmovcc<X64Type, Opr>(ResReg, Other, KeepRHS);
+    }
 
     if (ResReg != Layout.getScopedTemp<X64Type, ScopedTempReg0>()) {
-      return Exchanged ? RHS : LHS;
+      return KeepRHS ? RHS : LHS;
     }
 
-    // store lhsReg to return operand
-    typename X64TypeAttr<X64Type>::RegNum RetReg;
-    Operand Ret;
-    if (Layout.hasAvailTempReg<X64Type>(RetReg)) {
-      Ret = Operand(Type, RetReg, Operand::FLAG_TEMP_REG);
-      Layout.clearAvailReg<X64Type>(RetReg);
-      ASM.mov<X64Type>(X64Reg::getRegRef<X64Type>(RetReg),
-                       X64Reg::getRegRef<X64Type>(ResReg));
-    } else {
-      Ret = getTempStackOperand(Type);
-      ASM.mov<X64Type>(Ret.getMem<X64Type>(),
-                       X64Reg::getRegRef<X64Type>(ResReg));
-    }
+    Operand Ret = getTempOperand(Type);
+    mov<X64Type>(Ret, ResReg);
     return Ret;
   }
 
@@ -1606,39 +1595,28 @@ private:
   // helper functions, move to op_assembler_x64.h?
   //
 
-  // conditional move value from rhs (reg, mem, imm to lhs (reg only)
-  template <X64::Type Ty, uint32_t TempRegIndex>
-  void cmove(X64::RegNum LHS, Operand RHS) {
-    typedef typename X64TypeAttr<Ty>::Type RegType;
-    const RegType &LHSReg = X64Reg::getRegRef<Ty>(LHS);
-    if (RHS.isReg()) {
-      _ cmove(LHSReg, RHS.getRegRef<Ty>());
-    } else if (RHS.isMem()) {
-      _ cmove(LHSReg, RHS.getMem<Ty>());
-    } else if (RHS.isImm()) {
-      auto Tmp = Layout.getScopedTempReg<Ty, TempRegIndex>();
-      ASM.mov<Ty>(Tmp, RHS.getImm());
-      _ cmove(LHSReg, Tmp);
+  template <X64::Type Ty, CompareOperator Opr>
+  void cmovcc(X64::RegNum Dest, Operand Value, bool OnTrue) {
+    const auto &DestReg = X64Reg::getRegRef<Ty>(Dest);
+    auto Emit = [&](const auto &Src) {
+      switch (Opr) {
+#define DECL_OPERATOR(M, C, T, F)                                              \
+  case CompareOperator::CO_##C:                                                \
+    if (OnTrue)                                                                \
+      _ T(DestReg, Src);                                                       \
+    else                                                                       \
+      _ F(DestReg, Src);                                                       \
+    return;
+        DECL_CMOVCC_OPERATOR()
+#undef DECL_OPERATOR
+      }
+      ZEN_UNREACHABLE();
+    };
+    if (Value.isMem()) {
+      Emit(Value.getMem<Ty>());
     } else {
-      ZEN_ABORT();
-    }
-  }
-
-  // conditional move value from rhs (reg, mem, imm to lhs (reg only)
-  template <X64::Type Ty, uint32_t TempRegIndex>
-  void cmovne(X64::RegNum LHS, Operand RHS) {
-    typedef typename X64TypeAttr<Ty>::Type RegType;
-    const RegType &LHSReg = X64Reg::getRegRef<Ty>(LHS);
-    if (RHS.isReg()) {
-      _ cmovne(LHSReg, RHS.getRegRef<Ty>());
-    } else if (RHS.isMem()) {
-      _ cmovne(LHSReg, RHS.getMem<Ty>());
-    } else if (RHS.isImm()) {
-      auto Tmp = Layout.getScopedTempReg<Ty, TempRegIndex>();
-      ASM.mov<Ty>(Tmp, RHS.getImm());
-      _ cmovne(LHSReg, Tmp);
-    } else {
-      ZEN_ABORT();
+      auto Src = toReg<Ty, ScopedTempReg1>(Value);
+      Emit(X64Reg::getRegRef<Ty>(Src));
     }
   }
 

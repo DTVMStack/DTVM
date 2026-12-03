@@ -111,6 +111,11 @@ unit-to-live-entry lookup stays constant time for large sets; truncated sparse
 indices can require a dense-set probe walk. Allocation choices, spill order,
 publication and guest call-clobber behavior remain unchanged.
 
+FastRA indexes the original instruction order of self-loop basic blocks
+with more than 32 instructions. Its within-block liveness queries use
+this order while allocating the block. Instructions inserted during
+allocation can be compared with the original list walk.
+
 ### Lexicographic two-limb comparisons
 
 X86 lowering recognizes i32 boolean selects expressing lexicographic i128

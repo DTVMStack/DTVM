@@ -49,6 +49,10 @@ multiplication. For `i64` the optimized literal is positive and fits its
 signed 32-bit immediate representation. Zero divisors retain the ordinary
 trap path.
 
+The x64 backend can consume an integer comparison's flags directly in an
+integer `select`. It shares conditional move lowering with ordinary
+integer selects and preserves evaluation of both guest operands.
+
 ### Exceptions and Traps
 
 - **WASM traps**: Handled by software checks or CPU exception (`ZEN_ENABLE_CPU_EXCEPTION`)
