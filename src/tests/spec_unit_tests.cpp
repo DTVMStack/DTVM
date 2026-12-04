@@ -205,5 +205,5 @@ GTEST_API_ int main(int argc, char *argv[]) {
     TestCategory = "core"; // default category
   }
   testWithUnitName({TestCategory, TestUnit});
-  return EXIT_SUCCESS;
+  return testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS;
 }
