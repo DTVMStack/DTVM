@@ -7,6 +7,9 @@
 #include "utils/unicode.h"
 #include "utils/wasm.h"
 
+#include <algorithm>
+#include <array>
+
 #ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
 #include "action/hook.h"
 #endif
@@ -396,6 +399,25 @@ void ModuleLoader::loadCustomSection() {
   }
 }
 
+static bool compareTypeEntries(const TypeEntry *LHS, const TypeEntry *RHS) {
+  if (LHS->NumParams != RHS->NumParams) {
+    return LHS->NumParams < RHS->NumParams;
+  }
+  if (LHS->NumReturns != RHS->NumReturns) {
+    return LHS->NumReturns < RHS->NumReturns;
+  }
+  int Params = std::memcmp(LHS->getParamTypes(), RHS->getParamTypes(),
+                           sizeof(WASMType) * LHS->NumParams);
+  if (Params != 0) {
+    return Params < 0;
+  }
+  int Returns = std::memcmp(LHS->ReturnTypes, RHS->ReturnTypes,
+                            sizeof(WASMType) * LHS->NumReturns);
+  // Before sorting, every remaining entry holds its own declaration index.
+  return Returns != 0 ? Returns < 0
+                      : LHS->SmallestTypeIdx < RHS->SmallestTypeIdx;
+}
+
 void ModuleLoader::loadTypeSection() {
   uint32_t NumTypes = readU32();
   if (NumTypes > PresetMaxNumTypes) {
@@ -403,6 +425,11 @@ void ModuleLoader::loadTypeSection() {
   }
 
   TypeEntry *Entry = Mod.initTypeTable(NumTypes);
+  // Most modules declare few distinct signatures. Keep their first
+  // occurrences in a bounded table and sort only entries outside it.
+  std::array<TypeEntry *, 32> CommonTypes;
+  size_t NumCommonTypes = 0;
+  std::vector<TypeEntry *> RemainingTypes;
   for (uint32_t I = 0; I < NumTypes; ++I) {
     Byte Flag = readByte();
     if (Flag != Byte(0x60)) {
@@ -457,15 +484,31 @@ void ModuleLoader::loadTypeSection() {
     Entry->NumReturnCells = static_cast<uint8_t>(NumReturnCells);
     Entry->SmallestTypeIdx = I;
 
-    for (uint32_t J = 0; J < I; ++J) {
-      TypeEntry *Type = Mod.getDeclaredType(J);
+    for (size_t J = 0; J < NumCommonTypes; ++J) {
+      auto *Type = CommonTypes[J];
       if (TypeEntry::isEqual(Entry, Type)) {
-        Entry->SmallestTypeIdx = J;
+        Entry->SmallestTypeIdx = Type->SmallestTypeIdx;
         break;
+      }
+    }
+    if (Entry->SmallestTypeIdx == I) {
+      if (NumCommonTypes < CommonTypes.size()) {
+        CommonTypes[NumCommonTypes++] = Entry;
+      } else {
+        RemainingTypes.push_back(Entry);
       }
     }
 
     ++Entry;
+  }
+
+  std::sort(RemainingTypes.begin(), RemainingTypes.end(), compareTypeEntries);
+  TypeEntry *CanonicalType = nullptr;
+  for (auto *Type : RemainingTypes) {
+    if (!CanonicalType || !TypeEntry::isEqual(CanonicalType, Type)) {
+      CanonicalType = Type;
+    }
+    Type->SmallestTypeIdx = CanonicalType->SmallestTypeIdx;
   }
 }
 

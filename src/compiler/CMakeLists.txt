@@ -54,6 +54,7 @@ set(COMPILER_SRCS
     target/x86/x86lowering_fallback.cpp
     target/x86/x86lowering_wasm.cpp
     target/x86/x86_mc_inst_lower.cpp
+    target/x86/x86_mc_lowering.cpp
     target/x86/x86_llvm_workaround.cpp
     target/x86/x86_cg_peephole.cpp
     cgir/pass/fast_ra.cpp
