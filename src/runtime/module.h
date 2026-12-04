@@ -462,16 +462,18 @@ public:
   CodeEntry *getCodeEntry(uint32_t FuncIdx) const;
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  static constexpr uint16_t NoFloatLoopLocal = UINT16_MAX;
+  static constexpr uint16_t NoLoopLocal = UINT16_MAX;
   using FloatLoopLocalIndices = std::array<uint16_t, 3>;
-  static constexpr FloatLoopLocalIndices NoFloatLoopLocals = {
-      NoFloatLoopLocal, NoFloatLoopLocal, NoFloatLoopLocal};
+  struct LoopLocalIndices {
+    FloatLoopLocalIndices Float;
+    uint16_t Int;
+  };
+  static constexpr LoopLocalIndices NoLoopLocals = {
+      {NoLoopLocal, NoLoopLocal, NoLoopLocal}, NoLoopLocal};
 
-  const FloatLoopLocalIndices &
-  getFloatLoopLocals(uint32_t InternalFuncIdx) const {
+  const LoopLocalIndices &getLoopLocals(uint32_t InternalFuncIdx) const {
     ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
-    return FloatLoopLocals.empty() ? NoFloatLoopLocals
-                                   : FloatLoopLocals[InternalFuncIdx];
+    return LoopLocals.empty() ? NoLoopLocals : LoopLocals[InternalFuncIdx];
   }
 #endif
 
@@ -636,13 +638,12 @@ private:
   }
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  void setFloatLoopLocals(uint32_t InternalFuncIdx,
-                          const FloatLoopLocalIndices &LocalIndices) {
+  void setLoopLocals(uint32_t InternalFuncIdx, LoopLocalIndices LocalIndices) {
     ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
-    if (FloatLoopLocals.empty()) {
-      FloatLoopLocals.resize(NumCodeSegments, NoFloatLoopLocals);
+    if (LoopLocals.empty()) {
+      LoopLocals.resize(NumCodeSegments, NoLoopLocals);
     }
-    FloatLoopLocals[InternalFuncIdx] = LocalIndices;
+    LoopLocals[InternalFuncIdx] = LocalIndices;
   }
 #endif
 
@@ -704,7 +705,7 @@ private:
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   // Populated for Singlepass modules with qualifying locals. Indices are
   // relative to the first non-parameter local in each function.
-  std::vector<FloatLoopLocalIndices> FloatLoopLocals;
+  std::vector<LoopLocalIndices> LoopLocals;
 #endif
 
   // ==================== Layout Members ====================

@@ -44,7 +44,8 @@ using utils::skipCurrentBlock;
 //
 // ============================================================================
 
-template <typename IRBuilder> class WASMByteCodeVisitor {
+template <typename IRBuilder, bool FoldLoads = false>
+class WASMByteCodeVisitor {
   typedef typename IRBuilder::CtrlBlockKind CtrlBlockKind;
   typedef typename IRBuilder::ArgumentInfo ArgumentInfo;
   typedef typename IRBuilder::BlockInfo CtrlBlockInfo;
@@ -228,6 +229,19 @@ private:
       case Opcode::TEE_LOCAL:
         Ip = readSafeLEBNumber(Ip, IpEnd, U32);
         handleTeeLocal(U32);
+        if constexpr (FoldLoads) {
+          if (CurBlock.getKind() == CtrlBlockKind::LOOP && Ip < IpEnd &&
+              *Ip == Opcode::GET_LOCAL && !getTop().isImm()) {
+            uint32_t ReadLocal;
+            const auto *Load = readSafeLEBNumber(Ip + 1, IpEnd, ReadLocal);
+            if (ReadLocal == U32 && Load < IpEnd && *Load >= Opcode::I32_LOAD &&
+                *Load <= Opcode::I64_LOAD32_U) {
+              // The load can read the tee value without consuming its slot.
+              TeeFeedsLoad = true;
+              Ip = Load;
+            }
+          }
+        }
         break;
 
       case Opcode::GET_GLOBAL:
@@ -979,7 +993,24 @@ private:
     uint32_t Offset;
     Ip = readSafeLEBNumber(Ip, End, Align);
     Ip = readSafeLEBNumber(Ip, End, Offset);
-    Operand Base = pop();
+    Operand Base;
+    if constexpr (FoldLoads) {
+      Base = TeeFeedsLoad ? getTop() : pop();
+      TeeFeedsLoad = false;
+    } else {
+      Base = pop();
+    }
+    if constexpr (FoldLoads && DestType == SrcType &&
+                  common::isWASMTypeInteger<DestType>()) {
+      constexpr auto Add =
+          DestType == WASMType::I32 ? Opcode::I32_ADD : Opcode::I64_ADD;
+      if (Ip < End && *Ip == Add &&
+          Builder.getCurrentBlockInfo().getKind() == CtrlBlockKind::LOOP) {
+        Operand LHS = pop();
+        push(Builder.template handleLoadAdd<DestType>(LHS, Base, Offset));
+        return Ip + 1;
+      }
+    }
     Operand Result = Builder.template handleLoad<DestType, SrcType, Sext>(
         Base, Offset, Align);
     push(Result);
@@ -1257,6 +1288,7 @@ private:
   CompilerContext *Ctx; // context
   const runtime::Module *CurMod;
   const runtime::CodeEntry *CurFunc;
+  [[maybe_unused]] bool TeeFeedsLoad = false;
 };
 
 } // namespace zen::action

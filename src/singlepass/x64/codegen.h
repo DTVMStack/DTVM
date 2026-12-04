@@ -171,6 +171,12 @@ private:
     Layout.markAvailRegMask<X64::I64>(IntPresMask);
     ZEN_ASSERT(PresSaveSize == Layout.getIntPresSavedCount() * ABI.GpRegWidth);
 
+    if (Layout.hasIntLoopLocal()) {
+      _ mov(asmjit::x86::ptr(ABI.getFrameBaseReg(),
+                             Layout.getIntLoopLocalSaveOffset()),
+            ABI.getMemorySizeReg());
+    }
+
     // initialize all locals to zero
     for (uint32_t I = 0; I < Ctx->Func->NumLocals; ++I) {
       auto Local = Layout.getLocal(I + Ctx->FuncType->NumParams);
@@ -232,6 +238,11 @@ private:
       const X64::GP Reg = ABI.getPresRegNum<X64::I64>(I);
       _ mov(X64Reg::getRegRef<X64::I64>(Reg),
             asmjit::x86::Mem(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth));
+    }
+    if (Layout.hasIntLoopLocal()) {
+      _ mov(ABI.getMemorySizeReg(),
+            asmjit::x86::ptr(ABI.getFrameBaseReg(),
+                             Layout.getIntLoopLocalSaveOffset()));
     }
     _ mov(ABI.getStackPointerReg(), ABI.getFrameBaseReg());
     _ pop(ABI.getFrameBaseReg());
@@ -1037,11 +1048,9 @@ public:
     ASM.mov<Ty>(Mem, Val);
   }
 
-  // load from memory in SrcType and return in DestType
-  template <WASMType DestType, WASMType SrcType, bool Sext>
-  Operand handleLoadImpl(Operand Base, uint32_t Offset, uint32_t Align) {
-    constexpr X64::Type X64DestType = getX64TypeFromWASMType<DestType>();
-    constexpr X64::Type X64SrcType = getX64TypeFromWASMType<SrcType>();
+private:
+  template <WASMType SrcType>
+  asmjit::x86::Mem getLoadAddress(Operand Base, uint32_t Offset) {
     constexpr X64::Type AddrType =
         getX64TypeFromWASMType<X64OnePassABI::WASMAddrType>();
     ZEN_ASSERT(Base.getType() == X64OnePassABI::WASMAddrType);
@@ -1082,12 +1091,6 @@ public:
       ZEN_ABORT();
     }
 
-    typename X64TypeAttr<X64DestType>::RegNum ValReg;
-    bool HasTempReg = Layout.hasAvailTempReg<X64DestType>(ValReg);
-    if (!HasTempReg) {
-      ValReg = Layout.getScopedTemp<X64DestType, ScopedTempReg0>();
-    }
-
     Addr = UseImmAddr ? asmjit::x86::Mem(ABI.getMemoryBaseReg(), Offset,
                                          getWASMTypeSize<SrcType>())
                       : asmjit::x86::Mem(ABI.getMemoryBaseReg(),
@@ -1104,6 +1107,32 @@ public:
                               getWASMTypeSize<SrcType>());
     }
 
+    return Addr;
+  }
+
+public:
+  template <WASMType Type>
+  Operand handleLoadAdd(Operand LHS, Operand Base, uint32_t Offset) {
+    constexpr auto Ty = getX64TypeFromWASMType<Type>();
+    auto Addr = getLoadAddress<Type>(Base, Offset);
+    auto Reg = toReg<Ty, ScopedTempReg0>(LHS);
+    ASM.add<Ty>(X64Reg::getRegRef<Ty>(Reg), Addr);
+    auto Result = getTempOperand(Type);
+    mov<Ty>(Result, Reg);
+    return Result;
+  }
+
+  // load from memory in SrcType and return in DestType
+  template <WASMType DestType, WASMType SrcType, bool Sext>
+  Operand handleLoadImpl(Operand Base, uint32_t Offset, uint32_t Align) {
+    constexpr X64::Type X64DestType = getX64TypeFromWASMType<DestType>();
+    constexpr X64::Type X64SrcType = getX64TypeFromWASMType<SrcType>();
+    auto Addr = getLoadAddress<SrcType>(Base, Offset);
+    typename X64TypeAttr<X64DestType>::RegNum ValReg;
+    bool HasTempReg = Layout.hasAvailTempReg<X64DestType>(ValReg);
+    if (!HasTempReg) {
+      ValReg = Layout.getScopedTemp<X64DestType, ScopedTempReg0>();
+    }
     LoadOperatorImpl<X64DestType, X64SrcType, Sext>::emit(
         ASM, X64Reg::getRegRef<X64DestType>(ValReg), Addr);
     if (HasTempReg) {
@@ -1500,11 +1529,12 @@ public:
           asmjit::Label CallFail = _ newLabel();
           _ cmp(ABI.getRetReg<X64::I32>(), 0);
           _ jl(CallFail); // less than 0, jump to call fail
-          // call success, update r13 for mem base, r12 for mem size
           auto InstReg = ABI.getModuleInstReg();
-          _ mov(ABI.getMemorySizeReg(),
-                asmjit::x86::Mem(InstReg,
-                                 Ctx->Mod->getLayout().MemorySizeOffset));
+          if (Ctx->UseSoftMemCheck) {
+            _ mov(ABI.getMemorySizeReg(),
+                  asmjit::x86::Mem(InstReg,
+                                   Ctx->Mod->getLayout().MemorySizeOffset));
+          }
           _ mov(ABI.getMemoryBaseReg(),
                 asmjit::x86::Mem(InstReg,
                                  Ctx->Mod->getLayout().MemoryBaseOffset));
@@ -1519,9 +1549,14 @@ public:
     const auto &RetReg =
         Ret.isReg() ? Ret.getRegRef<X64::I32>()
                     : Layout.getScopedTempReg<X64::I32, ScopedTempReg1>();
-    // Mov r12 to retReg and shift 16 (64KB)
-    _ mov(RetReg, X64Reg::getRegRef<X64::I32>(ABI.getMemorySize()));
-    _ shr(RetReg, 16);
+    if (Ctx->UseSoftMemCheck) {
+      _ mov(RetReg, X64Reg::getRegRef<X64::I32>(ABI.getMemorySize()));
+      _ shr(RetReg, 16);
+    } else {
+      _ mov(RetReg,
+            asmjit::x86::dword_ptr(ABI.getModuleInstReg(),
+                                   Ctx->Mod->getLayout().MemoryPagesOffset));
+    }
     if (Ret.isMem()) {
       // mov retReg to return memory
       _ mov(Ret.getMem<X64::I32>(), RetReg);

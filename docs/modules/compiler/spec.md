@@ -348,6 +348,12 @@ displacement: x86-64 `[MemBase + zext(x) + (N+C)]` is not wrap-equivalent
 OOB). Load/store Scale stays 1. See
 `tests/wast/multipass/address_add_imm_wrap.wast`.
 
+### Singlepass integer loop operands
+
+x64 Singlepass can keep one integer local in `r12` in a hardware-bounds-check build. The loader ranks locals with a read before a write in a nested loop by depth, access count and local index. Functions with a register home save and restore `r12`. `memory.size` reads the instance and `memory.grow` updates the memory base. With software bounds checks, `r12` holds the cached memory size.
+
+Within a loop, an adjacent full-width integer load can supply the memory operand of an `add`. When `local.tee` is followed by a read of the same local and then a load, the load takes its address from the value already on the operand stack. Both fusions use the ordinary linear-memory addressing and bounds checks.
+
 ### dMIR Invariants
 
 - `MBasicBlock`s in `MFunction` are connected by control flow; `MInstruction`s belong to an `MBasicBlock` or are embedded as expressions in another `MInstruction`

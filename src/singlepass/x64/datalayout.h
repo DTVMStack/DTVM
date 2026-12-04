@@ -31,6 +31,7 @@ class X64OnePassDataLayout : public OnePassDataLayout<X64OnePassABI> {
 protected:
   // VM state to track register/stack status
   X64MachineState VmState;
+  bool HasIntLoopLocal = false;
 
   // each time stack increase 32-byte
   constexpr static uint32_t StackIncrement = 32;
@@ -89,7 +90,7 @@ private:
     // These registers are outside the argument set. Reserving them makes
     // the normal call path save and restore the local values.
     static constexpr std::array HomeRegs = {X64::XMM10, X64::XMM9, X64::XMM8};
-    ZEN_STATIC_ASSERT(HomeRegs.size() == Module::NoFloatLoopLocals.size());
+    ZEN_STATIC_ASSERT(HomeRegs.size() == Module::NoLoopLocals.Float.size());
     X64::FP Reg = HomeRegs[Home - LoopLocals.begin()];
     VmState.clearAvailReg<getX64TypeFromWASMType<Type>()>(Reg);
     Locals.emplace_back(Type, Reg, 0);
@@ -102,6 +103,12 @@ public:
     VmState.initFunction();
     OnePassDataLayout<X64OnePassABI>::initFunction(Ctx);
 
+    // Hardware bounds checks leave the callee-saved size register available.
+    const auto &LoopLocals = Ctx->Mod->getLoopLocals(Ctx->InternalFuncIdx);
+    const auto IntLoopLocal =
+        Ctx->UseSoftMemCheck ? Module::NoLoopLocal : LoopLocals.Int;
+    HasIntLoopLocal = IntLoopLocal != Module::NoLoopLocal;
+
     ZEN_ASSERT(Locals.empty());
     Locals.reserve(FuncType->NumParams + Func->NumLocals);
 
@@ -109,6 +116,9 @@ public:
     uint32_t FpParamCnt = 0;
     uint32_t UpStackOffset = X64OnePassABI::FormalStackOffset;
     uint32_t StackTop = GpPresSavedArea + FpPresSavedArea;
+    if (HasIntLoopLocal) {
+      StackTop += X64OnePassABI::GpRegWidth;
+    }
     const auto *ParamTypes = FuncType->getParamTypes();
     for (uint32_t I = 0; I < FuncType->NumParams; ++I) {
       switch (ParamTypes[I]) {
@@ -130,8 +140,13 @@ public:
     } // for (...)
 
     // layout rest locals
-    const auto &LoopLocals = Ctx->Mod->getFloatLoopLocals(Ctx->InternalFuncIdx);
     for (uint32_t I = 0; I < Func->NumLocals; ++I) {
+      if (I == IntLoopLocal) {
+        ZEN_ASSERT(Func->LocalTypes[I] == WASMType::I32 ||
+                   Func->LocalTypes[I] == WASMType::I64);
+        Locals.emplace_back(Func->LocalTypes[I], Abi.getMemorySize(), 0);
+        continue;
+      }
       switch (Func->LocalTypes[I]) {
       case WASMType::I32:
         layoutLocal<WASMType::I32>(StackTop);
@@ -140,10 +155,10 @@ public:
         layoutLocal<WASMType::I64>(StackTop);
         break;
       case WASMType::F32:
-        layoutFloatLocal<WASMType::F32>(I, StackTop, LoopLocals);
+        layoutFloatLocal<WASMType::F32>(I, StackTop, LoopLocals.Float);
         break;
       case WASMType::F64:
-        layoutFloatLocal<WASMType::F64>(I, StackTop, LoopLocals);
+        layoutFloatLocal<WASMType::F64>(I, StackTop, LoopLocals.Float);
         break;
       default:
         ZEN_ABORT();
@@ -163,6 +178,13 @@ public:
     // check _vm_state
     OnePassDataLayout<X64OnePassABI>::finalizeFunction();
     VmState.finalizeFunction();
+  }
+
+  bool hasIntLoopLocal() const { return HasIntLoopLocal; }
+
+  int32_t getIntLoopLocalSaveOffset() const {
+    return -static_cast<int32_t>(GpPresSavedArea + FpPresSavedArea +
+                                 X64OnePassABI::GpRegWidth);
   }
 
 public:
