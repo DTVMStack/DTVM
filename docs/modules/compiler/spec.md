@@ -280,8 +280,13 @@ its symbols and sections. The next object starts with fresh sections.
 Automatic x86 branch padding uses a fresh context and streamer.
 
 When JIT logging and perf diagnostics are disabled, Linux Lazy Wasm
-initializes only its ELF text section at streamer creation and reuse.
-LLVM still writes the ELF header, symbols, and call relocations.
+can encode x64 text directly with the LLVM instruction encoder. The
+compiler resolves block branches, self calls and jump tables within
+the function. Calls to other guest functions use the existing stub
+relocations before executable permissions are set. Unsupported fixups,
+automatic branch padding and functions beyond the direct layout limits
+use the ELF path. The fallback initializes only the ELF text section.
+Both paths use the same dMIR, register allocation and code publication.
 
 ### Opt-in private loop tiering
 

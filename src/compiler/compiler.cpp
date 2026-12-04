@@ -295,6 +295,12 @@ static void emitObjectBufferImpl(CompileContext *Ctx,
       Buffer.clear();
     }
   });
+  if (Ctx->getMCLowering().hasDirectText()) {
+    const auto *Text = reinterpret_cast<const uint8_t *>(Buffer.data());
+    copyObjectText(*Ctx, {Text, Buffer.size()});
+    return;
+  }
+
   // ObjectFile and its section views borrow the bytes until copying finishes.
   // Keep the backing capacity in this compilation context for the next object.
   const llvm::MemoryBufferRef ObjectToLoad(
@@ -571,7 +577,8 @@ bool WasmJITCompiler::compileWasmToMC(
   Ctx.CollectTieringMetadata = CollectPrivateMetadata && DisableGreedyRA &&
                                Ctx.NumWasmLoops && !Ctx.NumGuestCalls;
   compileMIRToCgIR(Mod, MFunc, CgFunc, DisableGreedyRA);
-  Ctx.getMCLowering().runOnCgFunction(CgFunc);
+  Ctx.getMCLowering().runOnCgFunction(CgFunc,
+                                      Ctx.Lazy ? NumInternalFunctions : 0);
   return LoopGreedy;
 }
 

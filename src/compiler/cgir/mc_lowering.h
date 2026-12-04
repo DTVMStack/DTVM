@@ -53,8 +53,9 @@ public:
     initializeSections();
   }
 
-  void finalize() {
-    Streamer->finish();
+  void finalize(bool WriteObject) {
+    if (WriteObject)
+      Streamer->finish();
     Streamer->reset();
     // Reset retains some LLVM container capacity. Rebuild after large objects.
     constexpr size_t MaxReusableObjectBytes = 64 * 1024;
@@ -73,11 +74,6 @@ public:
     MF = nullptr;
     initializeSections();
     return true;
-  }
-
-  void runOnCgFunction(CgFunction &MF) {
-    this->MF = &MF;
-    emitFunctionBody();
   }
 
 protected:
