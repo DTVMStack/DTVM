@@ -5,7 +5,7 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #include "compiler/target/x86/x86_mc_lowering.h"
-#include "MCTargetDesc/X86FixupKinds.h"
+#include "MCTargetDesc/X86BaseInfo.h"
 #include "compiler/mir/function.h"
 #include "compiler/target/x86/x86_mc_inst_lower.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -13,7 +13,6 @@
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCObjectStreamer.h"
-#include "llvm/MC/MCValue.h"
 #include "llvm/Support/Endian.h"
 using namespace COMPILER;
 
@@ -185,6 +184,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   BlockOffsets.reserve(MF->size());
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
+  constexpr unsigned TableDisplacement = 1 + X86::AddrDisp;
   auto ValidBlock = [&](const CgBasicBlock *BB) {
     return BB && BB->getNumber() < MF->size() &&
            MF->getCgBasicBlock(BB->getNumber()) == BB;
@@ -229,33 +229,55 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
         Bytes.append(4, 0);
         break;
       }
-      default: {
-        InstrFixups.clear();
-        const auto Start = Bytes.size();
+      case X86::LEA64r:
+        if (MI.getNumOperands() > TableDisplacement &&
+            MI.getOperand(TableDisplacement).isJTI()) {
+          if (MI.getNumOperands() != 1 + X86::AddrNumOperands)
+            return false;
+
+          const auto IsRegister = [&](unsigned Index, unsigned Reg) {
+            const auto &Op = MI.getOperand(Index);
+            return Op.isReg() && !Op.isImplicit() && Op.getReg() == Reg;
+          };
+          const auto &Dest = MI.getOperand(0);
+          const auto &Scale = MI.getOperand(1 + X86::AddrScaleAmt);
+          const uint32_t JTI = MI.getOperand(TableDisplacement).getIndex();
+          if (!Dest.isReg() || Dest.isImplicit() ||
+              !X86::GR64RegClass.contains(Dest.getReg()) ||
+              !IsRegister(1 + X86::AddrBaseReg, X86::RIP) || !Scale.isImm() ||
+              Scale.getImm() != 0 ||
+              !IsRegister(1 + X86::AddrIndexReg, X86::NoRegister) ||
+              !IsRegister(1 + X86::AddrSegmentReg, X86::NoRegister) ||
+              JTI >= JumpTables.size() || JumpTables[JTI].empty())
+            return false;
+
+          // Encode the RIP-relative LEA with a placeholder disp32. The
+          // direct layout owns the table offset and needs no LLVM expression.
+          MCInst Inst;
+          Inst.setOpcode(X86::LEA64r);
+          Inst.addOperand(MCOperand::createReg(Dest.getReg()));
+          Inst.addOperand(MCOperand::createReg(X86::RIP));
+          Inst.addOperand(MCOperand::createImm(0));
+          Inst.addOperand(MCOperand::createReg(X86::NoRegister));
+          Inst.addOperand(MCOperand::createImm(0));
+          Inst.addOperand(MCOperand::createReg(X86::NoRegister));
+          const auto Start = Bytes.size();
+          Encoder.encodeInstruction(Inst, OS, InstrFixups, *STI);
+          // REX, opcode, ModR/M, and the four-byte displacement.
+          if (!InstrFixups.empty() || Bytes.size() - Start != 7)
+            return false;
+          Fixups.push_back(
+              {uint32_t(Bytes.size() - 4), JTI, FixupKind::JumpTable});
+          break;
+        }
+        [[fallthrough]];
+      default:
         emitInstructions(&MI, [&](const MCInst &Inst) {
           Encoder.encodeInstruction(Inst, OS, InstrFixups, *STI);
         });
-        if (InstrFixups.empty())
-          break;
-        if (MI.getOpcode() != X86::LEA64r || !MI.getOperand(4).isJTI() ||
-            InstrFixups.size() != 1 || Bytes.size() - Start < 4 ||
-            InstrFixups[0].getOffset() != Bytes.size() - Start - 4 ||
-            InstrFixups[0].getTargetKind() != X86::reloc_riprel_4byte)
+        if (!InstrFixups.empty())
           return false;
-
-        const uint32_t JTI = MI.getOperand(4).getIndex();
-        MCValue Value;
-        if (JTI >= JumpTables.size() || JumpTables[JTI].empty() ||
-            !InstrFixups[0].getValue()->evaluateAsRelocatable(Value, nullptr,
-                                                              nullptr) ||
-            Value.getSymB() || !Value.getSymA() || Value.getConstant() != -4 ||
-            Value.getSymA()->getKind() != MCSymbolRefExpr::VK_None ||
-            &Value.getSymA()->getSymbol() != MF->getJTISymbol(JTI))
-          return false;
-        Fixups.push_back(
-            {uint32_t(Bytes.size() - 4), JTI, FixupKind::JumpTable});
         break;
-      }
       }
       if (Bytes.size() > MaxTextBytes)
         return false;
