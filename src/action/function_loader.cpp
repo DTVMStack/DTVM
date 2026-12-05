@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "action/function_loader.h"
+#include "action/interp_opcode.h"
+#include "runtime/runtime.h"
 #include "utils/others.h"
 #include "utils/wasm.h"
-
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-#include "runtime/runtime.h"
-#endif
 
 namespace zen::action {
 
@@ -259,19 +257,34 @@ static constexpr uint32_t MinIntLoopLocalDepth = 3;
 #endif
 
 WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
+  const Byte *Immediate = Ptr;
   uint32_t LocalIdx = readU32();
   uint32_t NumParams = FuncTypeEntry.NumParams;
   // The overflow has been checked in module loader
   if (LocalIdx >= NumParams + FuncCodeEntry.NumLocals) {
     throw getError(ErrorCode::UnknownLocal);
   }
-  if (LocalIdx < NumParams) {
-    return FuncTypeEntry.getParamTypes()[LocalIdx];
+  const bool IsParameter = LocalIdx < NumParams;
+  const uint32_t Index = LocalIdx - NumParams;
+  const WASMType Type = IsParameter ? FuncTypeEntry.getParamTypes()[LocalIdx]
+                                    : FuncCodeEntry.LocalTypes[Index];
+  if (PrepareInterpreter && Ptr == Immediate + 1) {
+    const uint32_t LocalCell = FuncCodeEntry.LocalOffsets[LocalIdx];
+    if (LocalCell < 128) {
+      constexpr uint8_t Direct[] = {GET_LOCAL32_DIRECT, SET_LOCAL32_DIRECT,
+                                    TEE_LOCAL32_DIRECT};
+      const auto Offset = reinterpret_cast<const uint8_t *>(Immediate - 1) -
+                          FuncCodeEntry.CodePtr;
+      const bool Wide = getWASMTypeCellNum(Type) == 2;
+      InterpreterPatches.push_back(
+          {static_cast<uint32_t>(Offset),
+           static_cast<uint8_t>(Direct[Opcode - GET_LOCAL] + Wide),
+           static_cast<uint8_t>(LocalCell)});
+    }
   }
-  uint32_t Index = LocalIdx - NumParams;
-  WASMType Type = FuncCodeEntry.LocalTypes[Index];
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  if (LoopDepth != 0 && !ControlBlocks.back().StackPolymorphic) {
+  if (!IsParameter && LoopDepth != 0 &&
+      !ControlBlocks.back().StackPolymorphic) {
     const bool IsFloat = Type == WASMType::F32 || Type == WASMType::F64;
     if (!IsFloat && (!TrackIntLoopLocals || LoopDepth < MinIntLoopLocalDepth)) {
       return Type;
@@ -291,6 +304,47 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   }
 #endif
   return Type;
+}
+
+void FunctionLoader::fuseInterpreterInstruction(const Byte *OpcodePtr,
+                                                const Byte *PreviousOpcodePtr,
+                                                uint8_t Opcode) {
+  auto &Last = InterpreterPatches.back();
+  if (Last.Opcode != GET_LOCAL32_DIRECT) {
+    return;
+  }
+
+  const auto Offset =
+      reinterpret_cast<const uint8_t *>(OpcodePtr) - FuncCodeEntry.CodePtr;
+  if (Opcode == I32_ADD) {
+    if (*PreviousOpcodePtr == Byte(I32_CONST) &&
+        reinterpret_cast<const uint8_t *>(PreviousOpcodePtr) ==
+            FuncCodeEntry.CodePtr + Last.Offset + 2) {
+      Last.Opcode = LOCAL_ADD_CONST_I32;
+    } else if (Last.Offset + 2 == Offset && InterpreterPatches.size() >= 2) {
+      auto &First = InterpreterPatches[InterpreterPatches.size() - 2];
+      if (First.Opcode == GET_LOCAL32_DIRECT &&
+          First.Offset + 2 == Last.Offset) {
+        First.Opcode = LOCAL_ADD_LOCAL_I32;
+      }
+    }
+    return;
+  }
+
+  if (Last.Offset + 2 == Offset) {
+    switch (Opcode) {
+    case I32_LOAD:
+    case F32_LOAD:
+      Last.Opcode = LOCAL_LOAD32;
+      break;
+    case I64_LOAD:
+    case F64_LOAD:
+      Last.Opcode = LOCAL_LOAD64;
+      break;
+    default:
+      break;
+    }
+  }
 }
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
@@ -363,18 +417,31 @@ void FunctionLoader::selectLoopLocals() {
 }
 #endif
 
-void FunctionLoader::load() {
+size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
+#if defined(__GNUC__) && !defined(ZEN_ENABLE_DEBUG_INTERP) &&                  \
+    !defined(ZEN_ENABLE_SGX)
+  constexpr size_t MaxPreparedBodySize = 256 * 1024;
+  PrepareInterpreter =
+      Mod.getRuntime()->getConfig().Mode == RunMode::InterpMode &&
+      FuncCodeEntry.CodeSize <= MaxPreparedBodySize &&
+      FuncCodeEntry.CodeSize <= InterpreterByteBudget;
+#endif
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   TrackLoopLocals =
       FuncCodeEntry.NumLocals != 0 &&
       Mod.getRuntime()->getConfig().Mode == RunMode::SinglepassMode;
   TrackIntLoopLocals = TrackLoopLocals && !Mod.checkUseSoftLinearMemoryCheck();
 #endif
+  const bool EligibleForPreparation = PrepareInterpreter;
+  PrepareInterpreter = false;
+  uint32_t InterpreterLoops = 0;
   pushBlock(LABEL_FUNCTION, ControlBlockType(&FuncTypeEntry), Ptr);
 #ifdef ZEN_ENABLE_DWASM
   uint32_t NumOpcodes = 0;
 #endif
+  const Byte *PreviousOpcodePtr = Ptr;
   while (Ptr < End) {
+    const Byte *OpcodePtr = Ptr;
     uint8_t Opcode = to_underlying(readByte());
     switch (Opcode) {
     case UNREACHABLE:
@@ -392,6 +459,10 @@ void FunctionLoader::load() {
       ControlBlockType BlockType = Type;
       auto BlockLabelTy = static_cast<LabelType>(LABEL_BLOCK + Opcode - BLOCK);
       pushBlock(BlockLabelTy, BlockType, Ptr);
+      if (EligibleForPreparation && Opcode == LOOP) {
+        ++InterpreterLoops;
+        PrepareInterpreter = true;
+      }
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
       if (BlockLabelTy == LABEL_LOOP && TrackLoopLocals) {
         ++LoopDepth;
@@ -473,6 +544,9 @@ void FunctionLoader::load() {
         }
       }
 
+      if (EligibleForPreparation && Block.LabelType == LABEL_LOOP) {
+        PrepareInterpreter = --InterpreterLoops != 0;
+      }
       if (Block.LabelType == LABEL_FUNCTION) {
         ZEN_ASSERT(ControlBlocks.size() == 1);
         popBlock();
@@ -951,6 +1025,13 @@ void FunctionLoader::load() {
                                      getOpcodeHexString(Opcode));
     }
 
+    if (PrepareInterpreter) {
+      if (!InterpreterPatches.empty()) {
+        fuseInterpreterInstruction(OpcodePtr, PreviousOpcodePtr, Opcode);
+      }
+      PreviousOpcodePtr = OpcodePtr;
+    }
+
 #ifdef ZEN_ENABLE_DWASM
     size_t CurBlockDepth = ControlBlocks.size();
     // check children blocks number
@@ -990,6 +1071,18 @@ void FunctionLoader::load() {
 
   FuncCodeEntry.MaxStackSize = MaxStackSize;
   FuncCodeEntry.MaxBlockDepth = MaxBlockDepth;
+  if (!InterpreterPatches.empty()) {
+    // Keep the validated body available to the JIT and share the prepared
+    // copy read-only across interpreter instances.
+    uint8_t *Body =
+        Mod.copyInterpreterBody(FuncIdx - Mod.getNumImportFunctions());
+    for (const auto &Patch : InterpreterPatches) {
+      Body[Patch.Offset] = Patch.Opcode;
+      Body[Patch.Offset + 1] = Patch.LocalCell;
+    }
+    return FuncCodeEntry.CodeSize;
+  }
+  return 0;
 }
 
 } // namespace zen::action

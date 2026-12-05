@@ -59,7 +59,7 @@ public:
       : LoaderCommon(M, PtrStart, PtrEnd), FuncIdx(FuncIdx), FuncTypeEntry(TE),
         FuncCodeEntry(CE) {}
 
-  void load();
+  size_t load(size_t InterpreterByteBudget);
 
 private:
   static bool checkMemoryAlign(uint8_t Opcode, uint32_t Align);
@@ -119,6 +119,9 @@ private:
   const ControlBlock &checkBranch();
 
   WASMType readLocal(uint8_t Opcode);
+  void fuseInterpreterInstruction(const Byte *OpcodePtr,
+                                  const Byte *PreviousOpcodePtr,
+                                  uint8_t Opcode);
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   struct LoopLocalUse {
@@ -139,6 +142,14 @@ private:
   uint32_t FuncIdx;
   const runtime::TypeEntry &FuncTypeEntry;
   runtime::CodeEntry &FuncCodeEntry;
+
+  struct InterpreterPatch {
+    uint32_t Offset;
+    uint8_t Opcode;
+    uint8_t LocalCell;
+  };
+  bool PrepareInterpreter = false;
+  std::vector<InterpreterPatch> InterpreterPatches;
 
   uint32_t StackSize = 0;
   uint32_t MaxStackSize = 0;
