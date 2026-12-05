@@ -637,6 +637,8 @@ private:
     return initItemTable(CodeTable, NumCodeSegments, N);
   }
 
+  uint8_t *copyInterpreterBody(uint32_t InternalFuncIdx);
+
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   void setLoopLocals(uint32_t InternalFuncIdx, LoopLocalIndices LocalIndices) {
     ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
@@ -701,6 +703,9 @@ private:
   ElemEntry *ElementTable = nullptr;
   CodeEntry *CodeTable = nullptr;
   DataEntry *DataTable = nullptr;
+
+  // Same-size private execution views, populated during interpreter loading.
+  std::vector<uint8_t *> InterpreterBodies;
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   // Populated for Singlepass modules with qualifying locals. Indices are

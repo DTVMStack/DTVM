@@ -50,6 +50,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **InterpFrame**: Single frame contains `FunctionInstance`, `Ip`, value stack pointer, control stack pointer, local pointer; supports `valuePeek`/`valuePush`/`valuePop`/`blockPush`/`blockPop`.
 - **BaseInterpreter**: Main interpretation loop, driven by `InterpreterExecContext`; distinguishes Native/ByteCode calls via `callFuncInst`.
 - **Opcode dispatch**. GCC and Clang builds use a table of relative handler offsets. Reserved opcode bytes land on the invalid-opcode handler. The interpreter uses switch dispatch for instruction tracing, SGX, and other compilers.
+- **Prepared function bodies**. In interpreter mode, validation can record direct cell offsets for short local operations and combine adjacent local reads with integer addition or full-width loads inside loops. It applies these edits to a same-size execution copy after validation. The interpreter can read the alignment and offset of a memory operand together when both fit in one byte.
 - **BlockInfo**: Control structure info (`TargetAddr`, `ValueStackPtr`, `CellNum`, `LabelType`).
 
 ### 3. Instantiation Flow

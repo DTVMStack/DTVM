@@ -125,7 +125,11 @@ void Instantiator::instantiateFunctions(Instance &Inst) {
       FuncInst.LocalOffsets = Code.LocalOffsets;
       FuncInst.MaxStackSize = Code.MaxStackSize;
       FuncInst.MaxBlockDepth = Code.MaxBlockDepth;
-      FuncInst.CodePtr = Code.CodePtr;
+      const uint8_t *PreparedCode =
+          Mod.InterpreterBodies.empty()
+              ? nullptr
+              : Mod.InterpreterBodies[InternalFuncIdx];
+      FuncInst.CodePtr = PreparedCode ? PreparedCode : Code.CodePtr;
 #ifdef ZEN_ENABLE_JIT
       FuncInst.JITCodePtr = Code.JITCodePtr;
 #endif

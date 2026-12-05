@@ -25,6 +25,7 @@ The runtime module is DTVM's **core runtime**, responsible for:
 ### Module and Instance
 
 - **Module**: Parsed WASM bytecode; type table, import/export table, code segment, data segment, JIT metadata
+- **Interpreter bodies**. Modules loaded in interpreter mode may own same-size execution copies of validated bodies. Their lifetimes match the module. Instances read the copies without modifying them. JIT compilation uses the validated code entries.
 - **HostModule**: Native host module; described by `BuiltinModuleDesc`; load/unload functions via VNMI
 - **EVMModule**: EVM bytecode module; Code, CodeSize, evmc::Host, JIT code (optional)
 - **Instance**: Instantiated Module; function table, tables, memory, globals, etc.

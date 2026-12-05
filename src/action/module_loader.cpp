@@ -892,6 +892,8 @@ void ModuleLoader::loadCodeSection() {
   uint32_t CodeOffset = 0;
 
   CodeEntry *Entry = Mod.initCodeTable(NumCodes);
+  // Bound the total size of same-size interpreter copies per module.
+  size_t InterpreterByteBudget = 16 * 1024 * 1024;
   uint32_t NumImportFunctions = Mod.getNumImportFunctions();
   uint32_t NumTotalFunctions = NumImportFunctions + NumCodes;
   for (uint32_t I = NumImportFunctions; I < NumTotalFunctions; ++I) {
@@ -1002,7 +1004,7 @@ void ModuleLoader::loadCodeSection() {
     }
 
     FunctionLoader FuncLoader(Mod, Ptr, CodePtrEnd, I, *FuncType, *Entry);
-    FuncLoader.load();
+    InterpreterByteBudget -= FuncLoader.load(InterpreterByteBudget);
 
     Ptr = CodePtrEnd;
     if (addOverflow(CodeOffset, ActualCodeSize, CodeOffset) ||
