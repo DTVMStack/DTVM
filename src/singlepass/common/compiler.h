@@ -47,7 +47,11 @@ public:
   bool compile(asmjit::CodeHolder *Code) {
     ZEN_ASSERT(Code != nullptr);
     CodeGenImpl CodeGen(Layout, Patcher, Code, Ctx);
+#ifdef ZEN_BUILD_TARGET_X86_64
+    action::WASMByteCodeVisitor<CodeGenImpl, true> Visitor(CodeGen, Ctx);
+#else
     action::WASMByteCodeVisitor<CodeGenImpl> Visitor(CodeGen, Ctx);
+#endif
     return Visitor.compile();
   }
 

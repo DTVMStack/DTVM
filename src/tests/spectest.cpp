@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tests/spectest.h"
+#include "common/errors.h"
 
 #define RAPIDJSON_HAS_STDSTRING 1
 #if defined(__SSE4_2__)
@@ -289,6 +290,12 @@ bool SpecTest::stringContains(std::string_view Expected,
   if (Expected.find(ExceptionPrefix) == 0) {
     Expected.remove_prefix(ExceptionPrefix.size());
   }
+#ifdef ZEN_ENABLE_DWASM
+  if (Expected == "out of bounds memory access"sv &&
+      Got == getError(ErrorCode::OutOfBoundsMemory).getFormattedMessage()) {
+    return true;
+  }
+#endif
   // one case in binary.wast
   if (Expected == "unexpected end of section or function"sv) {
     if (Got.find("unexpected end"sv) != std::string::npos)
