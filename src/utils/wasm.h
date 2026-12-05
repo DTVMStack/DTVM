@@ -72,9 +72,10 @@ const uint8_t *readLEBNumber(const uint8_t *Ip, const uint8_t *End, T &Value) {
   return Ip;
 }
 
+// Keep the bounded multi-byte decoder out of the dispatch and visitor loops.
 template <typename T>
-static const uint8_t *readSafeLEBNumber(const uint8_t *Ip, const uint8_t *End,
-                                        T &Value) {
+[[gnu::noinline]] static const uint8_t *
+readSafeLEBNumberSlow(const uint8_t *Ip, const uint8_t *End, T &Value) {
   using common::ErrorCode;
   using common::getError;
 
@@ -114,6 +115,23 @@ static const uint8_t *readSafeLEBNumber(const uint8_t *Ip, const uint8_t *End,
 
   Value = Result;
   return Ip;
+}
+
+template <typename T>
+static inline const uint8_t *readSafeLEBNumber(const uint8_t *Ip,
+                                               const uint8_t *End, T &Value) {
+  if (Ip < End) {
+    const uint8_t First = *Ip;
+    if (First < 0x80) {
+      if constexpr (std::is_signed<T>::value) {
+        Value = static_cast<T>((First ^ 0x40) - 0x40);
+      } else {
+        Value = static_cast<T>(First);
+      }
+      return Ip + 1;
+    }
+  }
+  return readSafeLEBNumberSlow(Ip, End, Value);
 }
 
 // read fixed-length number from byte array to value, return new pointer to the
