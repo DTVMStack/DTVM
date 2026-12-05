@@ -49,6 +49,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **InterpStack**: Interpreter value stack (`Bottom`/`Top`/`TopBoundary`), holds locals, frames, control stack, and value stack.
 - **InterpFrame**: Single frame contains `FunctionInstance`, `Ip`, value stack pointer, control stack pointer, local pointer; supports `valuePeek`/`valuePush`/`valuePop`/`blockPush`/`blockPop`.
 - **BaseInterpreter**: Main interpretation loop, driven by `InterpreterExecContext`; distinguishes Native/ByteCode calls via `callFuncInst`.
+- **Opcode dispatch**. GCC and Clang builds use a table of relative handler offsets. Reserved opcode bytes land on the invalid-opcode handler. The interpreter uses switch dispatch for instruction tracing, SGX, and other compilers.
 - **BlockInfo**: Control structure info (`TargetAddr`, `ValueStackPtr`, `CellNum`, `LabelType`).
 
 ### 3. Instantiation Flow
@@ -70,6 +71,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 ### 5. Bytecode Visitors
 
 - **WASMByteCodeVisitor&lt;IRBuilder&gt;**: Traverses WASM function body, invokes IRBuilder `handle*` for each opcode; supports macro fusion (Compare+If, Compare+BrIf, Compare+Select).
+- **Immediate decoding**. The interpreter and JIT bytecode visitors decode one-byte LEB128 immediates inline. Longer inputs use the same bounded decoder, including its signed extension and error handling.
 - **EVMByteCodeVisitor&lt;IRBuilder&gt;** (`COMPILER` namespace, defined in `action/`): Uses `EVMAnalyzer` for basic block analysis, handles JUMPDEST, dead code, stack-height checks; calls `handleUndefined` or fallback for undefined opcodes.
 
 ## External Contracts

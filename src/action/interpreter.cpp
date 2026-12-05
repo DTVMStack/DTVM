@@ -1105,9 +1105,54 @@ void BaseInterpreterImpl::callFuncInst(
   }
 }
 
+#if defined(__GNUC__) && !defined(ZEN_ENABLE_DEBUG_INTERP) &&                  \
+    !defined(ZEN_ENABLE_SGX)
+#define ZEN_THREADED_WASM_INTERPRETER
+#endif
+
+#if defined(ZEN_THREADED_WASM_INTERPRETER) && !defined(__clang__)
+// GCC must keep the targets and the base label in the same section.
+__attribute__((optimize("no-reorder-blocks-and-partition")))
+#endif
 void BaseInterpreterImpl::interpret() {
-#define DIRECT_DISPATCH 0
-#if !DIRECT_DISPATCH
+#ifdef ZEN_THREADED_WASM_INTERPRETER
+  static_assert([] {
+    constexpr uint8_t Values[] = {
+#define DEFINE_WASM_OPCODE(Name, Value, Text) Value,
+#include "common/wasm_defs/opcode.def"
+#undef DEFINE_WASM_OPCODE
+    };
+    for (size_t I = 0; I < sizeof(Values); ++I) {
+      if (Values[I] != I)
+        return false;
+    }
+    return true;
+  }());
+  const auto *Invalid = static_cast<const char *>(&&InvalidOpcode);
+  // opcode.def lists bytes in order. Reserved and trailing bytes have a zero
+  // offset and land on InvalidOpcode. Relative offsets need no relocations.
+  static const int32_t OpcodeOffsets[256] = {
+#define DEFINE_WASM_OPCODE(Name, Value, Text)                                  \
+  static_cast<int32_t>(static_cast<const char *>(&&Handle_##Name) -            \
+                       static_cast<const char *>(&&InvalidOpcode)),
+#define DEFINE_WASM_RESERVED_OPCODE(Name, Value, Text) 0,
+#include "common/wasm_defs/opcode.def"
+#undef DEFINE_WASM_RESERVED_OPCODE
+#undef DEFINE_WASM_OPCODE
+  };
+#define SWITCH(Ip)
+#define CASE(Op) Handle_##Op
+#define DEFAULT InvalidOpcode
+  // The computed jump stays within the dispatch loop. Keep live handler
+  // temporaries trivially destructible at dispatch sites.
+#define BREAK                                                                  \
+  do {                                                                         \
+    if (Ip >= IpEnd)                                                           \
+      return;                                                                  \
+    Opcode = *Ip++;                                                            \
+    goto *(Invalid + OpcodeOffsets[Opcode]);                                   \
+  } while (false)
+#else
 #define SWITCH(Ip) switch (Opcode = *Ip++)
 #define CASE(Op) case Op
 #define DEFAULT default
@@ -1118,11 +1163,6 @@ void BaseInterpreterImpl::interpret() {
 #else
 #define BREAK break
 #endif // ZEN_ENABLE_DEBUG_INTERP
-#else  // TODO
-#define SWITCH(Ip) switch (Opcode = *Ip++)
-#define CASE(Op) case Op
-#define DEFAULT default
-#define BREAK break
 #endif
   InterpFrame *Frame = Context.getCurFrame();
   ZEN_ASSERT(Frame != nullptr);
@@ -1160,6 +1200,9 @@ void BaseInterpreterImpl::interpret() {
 
   while (Ip < IpEnd) {
     SWITCH(Ip) {
+#ifdef ZEN_THREADED_WASM_INTERPRETER
+      BREAK;
+#endif
       CASE(UNREACHABLE) : { throw getError(ErrorCode::Unreachable); }
       CASE(NOP) : { BREAK; }
       CASE(SELECT) : {
@@ -2023,18 +2066,27 @@ void BaseInterpreterImpl::interpret() {
 
           BREAK;
         }
+#if defined(ZEN_THREADED_WASM_INTERPRETER) ||                                  \
+    !defined(ZEN_ENABLE_CHECKED_ARITHMETIC)
+        // The checked arithmetic hook breaks out before a normal call.
+        do {
+#endif
 #ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
-        Frame->ValueStackPtr = ValStackPtr;
+          Frame->ValueStackPtr = ValStackPtr;
 #define HANDLE_CHECKED_ARITHMETIC_CALL_POSTHOOK                                \
   ValStackPtr = Frame->ValueStackPtr;
 
-        HANDLE_CHECKED_ARITHMETIC_CALL(Mod, FuncIdx)
+          HANDLE_CHECKED_ARITHMETIC_CALL(Mod, FuncIdx)
 #undef HANDLE_CHECKED_ARITHMETIC_CALL_POSTHOOK
 #endif // ZEN_ENABLE_CHECKED_ARITHMETIC
 
-        FunctionInstance *FuncInstCallee = ModInst->getFunctionInst(FuncIdx);
-        callFuncInst(FuncInstCallee, Context, Ip, IpEnd, Frame, ValStackPtr,
-                     ControlStackPtr, LocalPtr, FuncInst);
+          FunctionInstance *FuncInstCallee = ModInst->getFunctionInst(FuncIdx);
+          callFuncInst(FuncInstCallee, Context, Ip, IpEnd, Frame, ValStackPtr,
+                       ControlStackPtr, LocalPtr, FuncInst);
+#if defined(ZEN_THREADED_WASM_INTERPRETER) ||                                  \
+    !defined(ZEN_ENABLE_CHECKED_ARITHMETIC)
+        } while (false);
+#endif
         BREAK;
       }
       CASE(CALL_INDIRECT) : {
@@ -2083,7 +2135,11 @@ void BaseInterpreterImpl::interpret() {
           Context.setCurFrame(Frame);
 
           if (Frame == nullptr) {
+#ifdef ZEN_THREADED_WASM_INTERPRETER
+            return;
+#else
             BREAK;
+#endif
           }
 
           // update frame
@@ -2093,13 +2149,20 @@ void BaseInterpreterImpl::interpret() {
         BREAK;
       }
     DEFAULT : {
-      ZEN_LOG_ERROR("munimplemented opcode: 0x%x", Opcode);
+      ZEN_LOG_ERROR("unimplemented opcode: 0x%x", Opcode);
       ZEN_ASSERT_TODO();
+      return;
     }
     }
     // TODO: write back ValueStackPtr, Ip, CtrlStackPtr to Frame
   }
 }
+
+#undef BREAK
+#undef DEFAULT
+#undef CASE
+#undef SWITCH
+#undef ZEN_THREADED_WASM_INTERPRETER
 
 void BaseInterpreter::interpret() {
   BaseInterpreterImpl Impl(Context);
