@@ -323,6 +323,10 @@ private:
     const uint8_t *EndPtr = nullptr;
   };
   std::unordered_map<const uint8_t *, CacheValue> BlockAddrCache;
+  // Each interpreter invocation owns its host-call scratch, including when a
+  // host function enters another Wasm invocation on the same thread.
+  std::vector<TypedValue> NativeArgs;
+  std::vector<TypedValue> NativeResults;
 
   void findBlockAddr(const uint8_t *Start, const uint8_t *End,
                      const uint8_t *&ElseAddr, const uint8_t *&EndAddr) {
@@ -1047,7 +1051,8 @@ void BaseInterpreterImpl::callFuncInst(
     // Prepare slots to pass arguments
     int32_t ParamCount = Callee->NumParams;
     WASMType *ParamTypes = Callee->getParamTypes();
-    std::vector<TypedValue> Args(ParamCount);
+    auto &Args = NativeArgs;
+    Args.resize(ParamCount);
 
     for (int32_t I = ParamCount - 1; I >= 0; --I) {
       WASMType Type = ParamTypes[I];
@@ -1073,7 +1078,8 @@ void BaseInterpreterImpl::callFuncInst(
 
     // Prepare slots to receive the return values.
     size_t ReturnCount = Callee->NumReturns;
-    std::vector<TypedValue> Result(ReturnCount);
+    auto &Result = NativeResults;
+    Result.resize(ReturnCount);
     for (size_t I = 0; I < ReturnCount; ++I) {
       Result[I].Type = Callee->ReturnTypes[I];
     }

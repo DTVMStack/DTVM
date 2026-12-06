@@ -42,6 +42,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **ModuleLoader**: Inherits from `LoaderCommon`, parses Type/Import/Func/Table/Memory/Global/Export/Start/Elem/DataCount/Code/Data sections in WASM specification order.
 - **Function signatures**. Equal parameter and result sequences use the smallest declared type index. The loader checks a bounded table of canonical signatures first and sorts the remaining declarations by signature and index.
 - **FunctionLoader**: Verifies control flow and stack types for each function body and computes `MaxStackSize` and `MaxBlockDepth`. For x64 Singlepass it also ranks non-parameter locals for register homes. It selects one `f64` local when eligible, or two to three `f32` locals with reads and writes in loops. With hardware bounds checks it can also select one integer local with a read before an update at loop depth three or greater. Loop depth, access count and local index determine the order.
+- **Validation hot paths**. The loader decodes one-byte LEB128 operands directly and uses the validating decoder for longer encodings. Branch and block type checks read the operand stack suffix in place.
 - **EVMModuleLoader**: Copies raw EVM bytecode by length; supports empty bytecode (retains non-null code pointer).
 
 ### 2. Interpretation Execution Model
@@ -49,6 +50,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **InterpStack**: Interpreter value stack (`Bottom`/`Top`/`TopBoundary`), holds locals, frames, control stack, and value stack.
 - **InterpFrame**: Single frame contains `FunctionInstance`, `Ip`, value stack pointer, control stack pointer, local pointer; supports `valuePeek`/`valuePush`/`valuePop`/`blockPush`/`blockPop`.
 - **BaseInterpreter**: Main interpretation loop, driven by `InterpreterExecContext`; distinguishes Native/ByteCode calls via `callFuncInst`.
+- **Host calls**. An interpreter invocation reuses its argument and result buffers across native calls. A nested Wasm entry creates its own interpreter and buffers.
 - **Opcode dispatch**. GCC and Clang builds use a table of relative handler offsets. Reserved opcode bytes land on the invalid-opcode handler. The interpreter uses switch dispatch for instruction tracing, SGX, and other compilers.
 - **Prepared function bodies**. In interpreter mode, validation can record direct cell offsets for short local operations and combine adjacent local reads with integer addition or full-width loads inside loops. It applies these edits to a same-size execution copy after validation. The interpreter can read the alignment and offset of a memory operand together when both fit in one byte.
 - **BlockInfo**: Control structure info (`TargetAddr`, `ValueStackPtr`, `CellNum`, `LabelType`).
