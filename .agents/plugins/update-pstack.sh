@@ -8,7 +8,10 @@ SOURCE_NOTE="$REPO_ROOT/.agents/plugins/SOURCE.md"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-git clone --depth 1 --filter=blob:none --sparse https://github.com/cursor/plugins.git "$TMP/cursor-plugins"
+# Partial clone keeps the commit graph so "last commit that touched
+# pstack/" is accurate even when HEAD did not change pstack. Only
+# pstack blobs are downloaded.
+git clone --filter=blob:none --sparse https://github.com/cursor/plugins.git "$TMP/cursor-plugins"
 cd "$TMP/cursor-plugins"
 git sparse-checkout set pstack
 SHA=$(git rev-parse HEAD)
@@ -75,6 +78,11 @@ From the repository root:
 That script replaces \`.agents/plugins/pstack\` from current
 \`cursor/plugins\` \`main\` and rewrites this pin file. Review the diff
 and commit.
+
+PNG files under this tree are stored with Git LFS via
+\`.agents/plugins/**/*.png\` in \`.gitattributes\`. Do not use a
+repo-wide \`*.png\` rule: \`main\` still has regular PNG blobs under
+\`resources/\` and \`docs/changes/\`.
 EOF
 
 echo "Updated pstack to version ${VERSION} at cursor/plugins ${SHA}"
