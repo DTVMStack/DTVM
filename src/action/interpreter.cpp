@@ -3,6 +3,7 @@
 
 #include "action/interpreter.h"
 #include "action/hook.h"
+#include "action/interp_opcode.h"
 #include "common/errors.h"
 #include "entrypoint/entrypoint.h"
 #include "runtime/instance.h"
@@ -390,6 +391,27 @@ private:
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
         break;
       }
+      case GET_LOCAL32_DIRECT:
+      case GET_LOCAL64_DIRECT:
+      case SET_LOCAL32_DIRECT:
+      case SET_LOCAL64_DIRECT:
+      case TEE_LOCAL32_DIRECT:
+      case TEE_LOCAL64_DIRECT:
+        ++Ptr;
+        break;
+      case LOCAL_ADD_LOCAL_I32:
+        Ptr += 4;
+        break;
+      case LOCAL_ADD_CONST_I32:
+        Ptr += 2;
+        Ptr = skipLEBNumber<int32_t>(Ptr, End) + 1;
+        break;
+      case LOCAL_LOAD32:
+      case LOCAL_LOAD64:
+        Ptr += 2;
+        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+        break;
       case GET_LOCAL:
       case SET_LOCAL:
       case TEE_LOCAL:
@@ -900,13 +922,25 @@ private:
     Frame->valuePush<decltype(Ret)>(ValStackPtr, Ret);
   }
 
-  template <typename SrcType, typename DestType>
-  void storeOp(MemoryInstance &Memory, const uint8_t *&Ip, const uint8_t *IpEnd,
-               InterpFrame *Frame, uint32_t *&ValStackPtr,
-               uint64_t LinearMemSize) {
+  static inline uint32_t readMemoryOffset(const uint8_t *&Ip,
+                                          const uint8_t *IpEnd) {
+    if (IpEnd - Ip >= 2 && ((Ip[0] | Ip[1]) & 0x80) == 0) {
+      uint32_t Offset = Ip[1];
+      Ip += 2;
+      return Offset;
+    }
+
     uint32_t Align, Offset;
     Ip = readSafeLEBNumber(Ip, IpEnd, Align);
     Ip = readSafeLEBNumber(Ip, IpEnd, Offset);
+    return Offset;
+  }
+
+  template <typename SrcType, typename DestType>
+  [[gnu::always_inline]] void
+  storeOp(MemoryInstance &Memory, const uint8_t *&Ip, const uint8_t *IpEnd,
+          InterpFrame *Frame, uint32_t *&ValStackPtr, uint64_t LinearMemSize) {
+    const uint32_t Offset = readMemoryOffset(Ip, IpEnd);
     SrcType Val = Frame->valuePop<SrcType>(ValStackPtr);
     uint32_t Addr = Frame->valuePop<uint32_t>(ValStackPtr);
     if ((uint64_t)Offset + sizeof(DestType) + Addr > LinearMemSize) {
@@ -921,13 +955,19 @@ private:
   }
 
   template <typename DestType, typename SrcType>
-  void loadOp(MemoryInstance &Memory, const uint8_t *&Ip, const uint8_t *IpEnd,
-              InterpFrame *Frame, uint32_t *&ValStackPtr,
-              uint64_t LinearMemSize) {
-    uint32_t Align, Offset;
-    Ip = readSafeLEBNumber(Ip, IpEnd, Align);
-    Ip = readSafeLEBNumber(Ip, IpEnd, Offset);
+  [[gnu::always_inline]] void
+  loadOp(MemoryInstance &Memory, const uint8_t *&Ip, const uint8_t *IpEnd,
+         InterpFrame *Frame, uint32_t *&ValStackPtr, uint64_t LinearMemSize) {
+    const uint32_t Offset = readMemoryOffset(Ip, IpEnd);
     uint32_t Addr = Frame->valuePop<uint32_t>(ValStackPtr);
+    pushMemoryValue<DestType, SrcType>(Memory, Frame, ValStackPtr,
+                                       LinearMemSize, Addr, Offset);
+  }
+
+  template <typename DestType, typename SrcType>
+  inline void pushMemoryValue(MemoryInstance &Memory, InterpFrame *Frame,
+                              uint32_t *&ValStackPtr, uint64_t LinearMemSize,
+                              uint32_t Addr, uint32_t Offset) {
     if ((uint64_t)Offset + sizeof(SrcType) + Addr > LinearMemSize) {
       throw getError(ErrorCode::OutOfBoundsMemory);
     }
@@ -1121,6 +1161,9 @@ void BaseInterpreterImpl::interpret() {
 #define DEFINE_WASM_OPCODE(Name, Value, Text) Value,
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+#define DEFINE_INTERP_OPCODE(Name, Value) Value,
+#include "action/interp_opcode.def"
+#undef DEFINE_INTERP_OPCODE
     };
     for (size_t I = 0; I < sizeof(Values); ++I) {
       if (Values[I] != I)
@@ -1132,13 +1175,16 @@ void BaseInterpreterImpl::interpret() {
   // opcode.def lists bytes in order. Reserved and trailing bytes have a zero
   // offset and land on InvalidOpcode. Relative offsets need no relocations.
   static const int32_t OpcodeOffsets[256] = {
-#define DEFINE_WASM_OPCODE(Name, Value, Text)                                  \
+#define DEFINE_INTERP_OPCODE(Name, Value)                                      \
   static_cast<int32_t>(static_cast<const char *>(&&Handle_##Name) -            \
                        static_cast<const char *>(&&InvalidOpcode)),
+#define DEFINE_WASM_OPCODE(Name, Value, Text) DEFINE_INTERP_OPCODE(Name, Value)
 #define DEFINE_WASM_RESERVED_OPCODE(Name, Value, Text) 0,
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_RESERVED_OPCODE
 #undef DEFINE_WASM_OPCODE
+#include "action/interp_opcode.def"
+#undef DEFINE_INTERP_OPCODE
   };
 #define SWITCH(Ip)
 #define CASE(Op) Handle_##Op
@@ -1292,6 +1338,77 @@ void BaseInterpreterImpl::interpret() {
         Ip = readSafeLEBNumber(Ip, IpEnd, GlobalIdx);
         uint8_t *GlobalAddr = ModInst->getGlobalAddr(GlobalIdx);
         *(int64_t *)GlobalAddr = Frame->valuePop<int64_t>(ValStackPtr);
+        BREAK;
+      }
+      CASE(GET_LOCAL32_DIRECT) : {
+        uint32_t *Slot = LocalPtr + *Ip++;
+        Frame->valuePush<uint32_t>(
+            ValStackPtr, Frame->valueGet<uint32_t>(ValStackPtr, Slot));
+        BREAK;
+      }
+      CASE(GET_LOCAL64_DIRECT) : {
+        uint32_t *Slot = LocalPtr + *Ip++;
+        Frame->valuePush<uint64_t>(
+            ValStackPtr, Frame->valueGet<uint64_t>(ValStackPtr, Slot));
+        BREAK;
+      }
+      CASE(SET_LOCAL32_DIRECT) : {
+        uint32_t *Slot = LocalPtr + *Ip++;
+        Frame->valueSet<uint32_t>(ValStackPtr, Slot,
+                                  Frame->valuePop<uint32_t>(ValStackPtr));
+        BREAK;
+      }
+      CASE(SET_LOCAL64_DIRECT) : {
+        uint32_t *Slot = LocalPtr + *Ip++;
+        Frame->valueSet<uint64_t>(ValStackPtr, Slot,
+                                  Frame->valuePop<uint64_t>(ValStackPtr));
+        BREAK;
+      }
+      CASE(TEE_LOCAL32_DIRECT) : {
+        uint32_t *Slot = LocalPtr + *Ip++;
+        Frame->valueSet<uint32_t>(ValStackPtr, Slot,
+                                  Frame->valuePeek<uint32_t>(ValStackPtr));
+        BREAK;
+      }
+      CASE(TEE_LOCAL64_DIRECT) : {
+        uint32_t *Slot = LocalPtr + *Ip++;
+        Frame->valueSet<uint64_t>(ValStackPtr, Slot,
+                                  Frame->valuePeek<uint64_t>(ValStackPtr));
+        BREAK;
+      }
+      CASE(LOCAL_ADD_LOCAL_I32) : {
+        uint32_t Lhs = Frame->valueGet<uint32_t>(ValStackPtr, LocalPtr + Ip[0]);
+        uint32_t Rhs = Frame->valueGet<uint32_t>(ValStackPtr, LocalPtr + Ip[2]);
+        Ip += 4;
+        Frame->valuePush<uint32_t>(ValStackPtr, Lhs + Rhs);
+        BREAK;
+      }
+      CASE(LOCAL_ADD_CONST_I32) : {
+        uint32_t Lhs = Frame->valueGet<uint32_t>(ValStackPtr, LocalPtr + Ip[0]);
+        Ip += 2;
+        int32_t Rhs;
+        Ip = readSafeLEBNumber(Ip, IpEnd, Rhs);
+        ++Ip;
+        Frame->valuePush<uint32_t>(ValStackPtr,
+                                   Lhs + static_cast<uint32_t>(Rhs));
+        BREAK;
+      }
+      CASE(LOCAL_LOAD32) : {
+        uint32_t Addr =
+            Frame->valueGet<uint32_t>(ValStackPtr, LocalPtr + Ip[0]);
+        Ip += 2;
+        const uint32_t Offset = readMemoryOffset(Ip, IpEnd);
+        pushMemoryValue<uint32_t, uint32_t>(*Memory, Frame, ValStackPtr,
+                                            LinearMemSize, Addr, Offset);
+        BREAK;
+      }
+      CASE(LOCAL_LOAD64) : {
+        uint32_t Addr =
+            Frame->valueGet<uint32_t>(ValStackPtr, LocalPtr + Ip[0]);
+        Ip += 2;
+        const uint32_t Offset = readMemoryOffset(Ip, IpEnd);
+        pushMemoryValue<uint64_t, uint64_t>(*Memory, Frame, ValStackPtr,
+                                            LinearMemSize, Addr, Offset);
         BREAK;
       }
       CASE(GET_LOCAL) : {

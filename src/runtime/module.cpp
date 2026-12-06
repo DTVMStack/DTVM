@@ -344,7 +344,22 @@ void Module::destroyElemTable() {
   deallocate(ElementTable);
 }
 
+uint8_t *Module::copyInterpreterBody(uint32_t InternalFuncIdx) {
+  ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
+  if (InterpreterBodies.empty()) {
+    InterpreterBodies.resize(NumCodeSegments);
+  }
+  const CodeEntry &Entry = CodeTable[InternalFuncIdx];
+  uint8_t *Body = static_cast<uint8_t *>(allocate(Entry.CodeSize));
+  std::memcpy(Body, Entry.CodePtr, Entry.CodeSize);
+  InterpreterBodies[InternalFuncIdx] = Body;
+  return Body;
+}
+
 void Module::destroyCodeTable() {
+  for (auto *Body : InterpreterBodies) {
+    deallocate(Body);
+  }
   for (uint32_t I = 0; I < NumCodeSegments; ++I) {
     if (CodeTable[I].LocalTypes) {
       deallocate(CodeTable[I].LocalTypes);
