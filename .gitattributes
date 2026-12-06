@@ -4,3 +4,8 @@ resources/DTVM_paper.pdf filter=lfs diff=lfs merge=lfs -text
 benchmarks/paper/**/*.wasm filter=lfs diff=lfs merge=lfs -text
 benchmarks/paper/**/*.expected filter=lfs diff=lfs merge=lfs -text
 benchmarks/paper/**/*.png filter=lfs diff=lfs merge=lfs -text
+
+# Plugin PNG assets (this PR and later). Do not use a repo-wide *.png
+# rule: main still has regular git blobs under resources/ and
+# docs/changes/ that must not be rewritten here.
+.agents/plugins/**/*.png filter=lfs diff=lfs merge=lfs -text
