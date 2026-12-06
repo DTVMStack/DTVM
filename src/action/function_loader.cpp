@@ -188,23 +188,19 @@ void FunctionLoader::checkTopTypes(ControlBlock &Block, uint32_t NumTypes,
 void FunctionLoader::checkTargetBlockStack(uint32_t NumTypes,
                                            const WASMType *Types,
                                            uint32_t AvailStackSize) {
-  /* Check stack top values match target block type */
-  std::vector<WASMType> FuncValueTypes(ValueTypes);
+  auto Value = ValueTypes.rbegin();
   for (int32_t I = static_cast<int32_t>(NumTypes) - 1; I >= 0; --I) {
     WASMType RetType = Types[I];
     uint32_t TypeSize = getWASMTypeSize(RetType);
     if (TypeSize > AvailStackSize) {
       throw getError(ErrorCode::TypeMismatchExpectDataStackEmpty);
     }
-    WASMType Type = FuncValueTypes.back();
-    FuncValueTypes.pop_back();
+    WASMType Type = *Value++;
     if (Type != RetType) {
       throw getErrorWithExtraMessage(ErrorCode::TypeMismatch,
                                      getTypeErrorMsg(Type, RetType));
     }
-    if (subOverflow(AvailStackSize, TypeSize, AvailStackSize)) {
-      throw getError(ErrorCode::TypeMismatchStackSize);
-    }
+    AvailStackSize -= TypeSize;
   }
 }
 

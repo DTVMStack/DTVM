@@ -46,6 +46,20 @@ protected:
     if (Ptr >= End) {
       throw getError(ErrorCode::UnexpectedEnd);
     }
+    const uint8_t First = common::to_underlying(*Ptr);
+    if (First < 0x80) {
+      ++Ptr;
+      if constexpr (std::is_signed<T>::value) {
+        return static_cast<T>((First ^ 0x40) - 0x40);
+      } else {
+        return static_cast<T>(First);
+      }
+    }
+    return readLongLEB<T>(Ptr, End);
+  }
+
+  template <typename T>
+  [[gnu::noinline]] static T readLongLEB(const Byte *&Ptr, const Byte *End) {
     T Result;
     const uint8_t *LEBPtr = reinterpret_cast<const uint8_t *>(Ptr);
     const uint8_t *LEBEnd = reinterpret_cast<const uint8_t *>(End);
