@@ -48,6 +48,13 @@ The runtime module is DTVM's **core runtime**, responsible for:
     range from each slice.
     Failed image mappings use individual anonymous reservations and normal
     data segment initialization. SGX uses its existing multi-copy bucket.
+  - Native bucket images batch ordered, non-overlapping data segments with
+    nearby offsets. Writes use a bounded buffer and preserve the existing
+    declaration-order path for overlaps and out-of-order segments.
+  - Repeated entries reuse writable bucket slots. Sibling revocation updates
+    the slot state, and newly allocated, grown or explicitly restored memory
+    receives the required permissions. Standalone mappings remain writable
+    for their live prefix and keep the rest inaccessible.
 
 ### VNMI / WNI
 

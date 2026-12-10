@@ -180,10 +180,12 @@ WasmMemoryAllocator *Instance::getWasmMemoryAllocator() {
   return const_cast<Module *>(Mod)->getMemoryAllocator();
 }
 
-void Instance::protectMemory() {
+void Instance::protectMemory(WasmMemoryAllocator::ProtectionMode Mode) {
+  const bool Force = Mode == WasmMemoryAllocator::ProtectionMode::Refresh;
   for (uint32_t MemIdx = 0; MemIdx < NumTotalMemories; ++MemIdx) {
     MemoryInstance *Mem = &Memories[MemIdx];
-    if (!Mem->MemBase) {
+    if (!Mem->MemBase ||
+        (!Force && Mem->Kind != WM_MEMORY_DATA_TYPE_BUCKET_MMAP)) {
       continue;
     }
 
@@ -191,16 +193,18 @@ void Instance::protectMemory() {
     auto *TLS = common::traphandler::CallThreadState::current();
     // when not instance call instance, then the bucket is mprotect none
     // before.
-    bool UnprotectBucket = TLS != nullptr && TLS->parent() != nullptr;
+    bool ProtectSiblings = TLS != nullptr && TLS->parent() != nullptr;
 #else
-    bool UnprotectBucket = true;
+    bool ProtectSiblings = true;
 #endif // ZEN_ENABLE_CPU_EXCEPTION
     getWasmMemoryAllocator()->mprotectReadWriteWasmMemoryData(
-        Mem->getWasmMemoryData(), UnprotectBucket);
+        Mem->getWasmMemoryData(), ProtectSiblings, Mode);
   }
 }
 
-void Instance::protectMemoryAgain() { protectMemory(); }
+void Instance::protectMemoryAgain() {
+  protectMemory(WasmMemoryAllocator::ProtectionMode::Refresh);
+}
 
 bool Instance::growLinearMemory(uint32_t MemIdx, uint32_t GrowPagesDelta) {
   if (MemIdx >= NumTotalMemories) {

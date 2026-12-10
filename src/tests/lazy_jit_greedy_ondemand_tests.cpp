@@ -668,14 +668,29 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
       zen::runtime::WM_MEMORY_DATA_TYPE_BUCKET_MMAP)
     GTEST_SKIP() << "bucket mmap is unavailable on this platform";
 #if defined(__linux__) && !defined(ZEN_ENABLE_SGX)
+  const auto AAddress =
+      reinterpret_cast<uintptr_t>(A->getDefaultMemoryInst().MemBase);
   const auto BAddress =
       reinterpret_cast<uintptr_t>(B->getDefaultMemoryInst().MemBase);
+  auto *Allocator = Mod->getMemoryAllocator();
+  using ProtectionMode = zen::runtime::WasmMemoryAllocator::ProtectionMode;
   ASSERT_TRUE(findMemoryMapping(BAddress).second);
-  Mod->getMemoryAllocator()->mprotectReadWriteWasmMemoryData(
-      A->getDefaultMemoryInst().getWasmMemoryData(), true);
+  auto Prepare = [&](Instance *Inst, bool ProtectSiblings) {
+    Allocator->mprotectReadWriteWasmMemoryData(
+        Inst->getDefaultMemoryInst().getWasmMemoryData(), ProtectSiblings,
+        ProtectionMode::IfNeeded);
+  };
+  Prepare(A, true);
+  EXPECT_TRUE(findMemoryMapping(AAddress).second);
   const auto BMapping = findMemoryMapping(BAddress);
   EXPECT_GT(BMapping.first, BAddress);
   EXPECT_FALSE(BMapping.second);
+  Prepare(B, false);
+  EXPECT_TRUE(findMemoryMapping(BAddress).second);
+  Prepare(A, true);
+  EXPECT_FALSE(findMemoryMapping(BAddress).second);
+  B->protectMemoryAgain();
+  EXPECT_TRUE(findMemoryMapping(BAddress).second);
 #endif
   auto Call = [&](Instance *Inst, const char *Name,
                   std::vector<std::string> Args) -> uint32_t {

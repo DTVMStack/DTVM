@@ -6,6 +6,7 @@
 
 #include "common/defines.h"
 #include "platform/memory.h"
+#include <bitset>
 #include <cstdint>
 #include <list>
 #include <memory>
@@ -66,15 +67,16 @@ public:
   }
   MmapBucketInstance(const MmapBucketInstance &&Other)
       : MmapAddr(Other.MmapAddr), ItemsUsedSizes(Other.ItemsUsedSizes),
-        NextOffset(Other.NextOffset), Size(Other.Size),
-        BucketItemSize(Other.BucketItemSize), MmapSize(Other.MmapSize),
-        ReleasedSlots(Other.ReleasedSlots) {}
+        WritableSlots(Other.WritableSlots), NextOffset(Other.NextOffset),
+        Size(Other.Size), BucketItemSize(Other.BucketItemSize),
+        MmapSize(Other.MmapSize), ReleasedSlots(Other.ReleasedSlots) {}
   ~MmapBucketInstance() = default;
 
   // the mmap bucket starting address
   uint8_t *MmapAddr = nullptr;
   // each bucket-item used size
   std::array<size_t, WasmMemoryAllocatorBucketDuplicates> ItemsUsedSizes;
+  std::bitset<WasmMemoryAllocatorBucketDuplicates> WritableSlots;
   // next available offset of mmap-addr bucket
   size_t NextOffset = 0;
   size_t Size = 0;
@@ -108,8 +110,10 @@ public:
   WasmMemoryData reallocateNonBucketMemoryAndFillZerosToNew(
       const WasmMemoryData &OldMemoryData, size_t NewMemorySize);
 
-  void mprotectReadWriteWasmMemoryData(const WasmMemoryData &Data,
-                                       bool UnprotectBucket);
+  enum class ProtectionMode { IfNeeded, Refresh };
+  void mprotectReadWriteWasmMemoryData(
+      const WasmMemoryData &Data, bool ProtectSiblings,
+      ProtectionMode Mode = ProtectionMode::Refresh);
 
   inline WasmMemoryDataType getDefaultMemoryType() const {
     return DefaultMemoryType;
