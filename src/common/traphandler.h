@@ -48,8 +48,8 @@ class CallThreadState {
 
 public:
   CallThreadState(runtime::Instance *Inst, sigjmp_buf *Env, void *FrameAddr,
-                  void *PC = nullptr)
-      : Inst(Inst) {
+                  void *PC = nullptr, bool SaveSignalMask = true)
+      : Inst(Inst), SaveSignalMask(SaveSignalMask) {
     StartFrame = {.PC = PC, .FrameAddr = FrameAddr};
     Parent = currentThreadStateOrUpdate(nullptr, false);
     currentThreadStateOrUpdate(this, false);
@@ -113,6 +113,8 @@ public:
 
   bool handling() const { return Handling; }
 
+  bool savesSignalMask() const { return SaveSignalMask; }
+
   void setJITTraces();
 
   const std::vector<void *> getTraces() const { return Traces; }
@@ -134,6 +136,7 @@ private:
   FrameCapture StartFrame;
   CallThreadState *Parent = nullptr;
   bool Handling = false;
+  bool SaveSignalMask;
 
   sigjmp_buf *JmpBuf = nullptr; // must be default nullptr
   // the frames count to ignore when dump wasm call stack by trap_frame_addr_

@@ -7,7 +7,6 @@
 #include "compiler/cgir/pass/prolog_epilog_inserter.h"
 #include "compiler/cgir/pass/cg_frame_info.h"
 #include "compiler/context.h"
-#include "llvm/ADT/DepthFirstIterator.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/Support/Debug.h"
 
@@ -246,16 +245,17 @@ private:
     if (FrameSetupOpcode == ~0u && FrameDestroyOpcode == ~0u)
       return;
 
-    std::vector<CgBasicBlock::iterator> FrameSDOps;
     for (CgBasicBlock *BB : MF) {
-      for (CgBasicBlock::iterator I = BB->begin(); I != BB->end(); ++I) {
-        if (_llvm_workaround->isFrameInstr(TII, *I)) {
-          unsigned Size = _llvm_workaround->getFrameSize(TII, *I);
-          if (Size > MaxCallFrameSize)
-            MaxCallFrameSize = Size;
-          AdjustsStack = true;
-          FrameSDOps.push_back(I);
-        }
+      for (auto I = BB->begin(), E = BB->end(); I != E;) {
+        auto Cur = I++;
+        const auto Opcode = Cur->getOpcode();
+        if (Opcode != FrameSetupOpcode && Opcode != FrameDestroyOpcode)
+          continue;
+        MaxCallFrameSize = std::max(
+            MaxCallFrameSize,
+            static_cast<unsigned>(_llvm_workaround->getFrameSize(TII, *Cur)));
+        AdjustsStack = true;
+        BB->erase(Cur);
       }
     }
 
@@ -264,11 +264,6 @@ private:
                 MFI.adjustsStack() == AdjustsStack));
     MFI.setAdjustsStack(AdjustsStack);
     MFI.setMaxCallFrameSize(MaxCallFrameSize);
-
-    for (CgBasicBlock::iterator I : FrameSDOps) {
-      // TODO: TFI->canSimplifyCallFramePseudos(MF)
-      I->getParent()->erase(I);
-    }
   }
 
   void calculateSaveRestoreBlocks(CgFunction &MF) {
@@ -868,39 +863,16 @@ private:
     int64_t StackSize = Offset - LocalAreaOffset;
     MFI.setStackSize(StackSize);
   }
-  // TODO, check llvm replaceFrameIndices
-  void replaceFrameIndices(CgBasicBlock *BB, CgFunction &MF, int &SPAdj) {
-    assert(MF.getSubtarget().getRegisterInfo() &&
-           "getRegisterInfo() must be implemented!");
-    // const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
-    const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();
-    // const TargetFrameLowering *TFI =
-    // MF.getSubtarget().getFrameLowering();
-    for (CgBasicBlock::iterator I = BB->begin(); I != BB->end();) {
-      CgInstruction &MI = *I;
-      bool DoIncr = true;
-      // bool DidFinishLoop = true;
-      for (unsigned i = 0, e = MI.getNumOperands(); i != e; ++i) {
-        if (!MI.getOperand(i).isFI())
-          continue;
-        bool AtBeginning = (I == BB->begin());
-        if (!AtBeginning)
-          --I;
-
-        _llvm_workaround->eliminateFrameIndex(TRI, MI, SPAdj, i, nullptr);
-
-        // Reset the iterator if we were at the beginning of the BB.
-        if (AtBeginning) {
-          I = BB->begin();
-          DoIncr = false;
-        }
-
-        // DidFinishLoop = false;
-        break;
+  void replaceFrameIndices(CgBasicBlock *BB, const TargetRegisterInfo &TRI) {
+    // The x86 hook updates the reference in place without changing the list.
+    for (CgInstruction &MI : *BB) {
+      unsigned OperandIndex = 0;
+      for (const CgOperand &Operand : MI.operands()) {
+        if (Operand.isFI())
+          _llvm_workaround->eliminateFrameIndex(TRI, MI, 0, OperandIndex,
+                                                nullptr);
+        ++OperandIndex;
       }
-
-      if (DoIncr && I != BB->end())
-        ++I;
     }
   }
 
@@ -909,43 +881,11 @@ private:
     const TargetFrameLowering &TFI = *ST.getFrameLowering();
     if (!_llvm_workaround->needsFrameIndexResolution(TFI, MF))
       return;
-#if 0
-        const TargetRegisterInfo *TRI = ST.getRegisterInfo();
-
-        // Allow the target to determine this after knowing the frame size.
-        FrameIndexEliminationScavenging = (RS && !FrameIndexVirtualScavenging) ||
-        TRI->requiresFrameIndexReplacementScavenging(MF);
-#endif
-    // Store SPAdj at exit of a basic block.
-    SmallVector<int, 8> SPState;
-    SPState.resize(MF.getNumBlockIDs());
-    df_iterator_default_set<CgBasicBlock *> Reachable;
-
-    // Iterate over the reachable blocks in DFS order.
-    for (auto DFI = df_ext_begin(&MF, Reachable),
-              DFE = df_ext_end(&MF, Reachable);
-         DFI != DFE; ++DFI) {
-      int SPAdj = 0;
-      // Check the exit state of the DFS stack predecessor.
-      if (DFI.getPathLength() >= 2) {
-        auto *StackPred = DFI.getPath(DFI.getPathLength() - 2);
-        assert(Reachable.count(StackPred) &&
-               "DFS stack predecessor is already visited.\n");
-        SPAdj = SPState[StackPred->getNumber()];
-      }
-      CgBasicBlock *BB = *DFI;
-      replaceFrameIndices(BB, MF, SPAdj);
-      SPState[BB->getNumber()] = SPAdj;
-    }
-
-    // Handle the unreachable blocks.
-    for (auto *BB : MF) {
-      if (Reachable.count(BB))
-        // Already handled in DFS traversal.
-        continue;
-      int SPAdj = 0;
-      replaceFrameIndices(BB, MF, SPAdj);
-    }
+    // Call-frame pseudos were removed before frame layout. Every x86 frame
+    // index uses the same fixed stack adjustment, independent of CFG order.
+    const TargetRegisterInfo &TRI = *ST.getRegisterInfo();
+    for (auto *BB : MF)
+      replaceFrameIndices(BB, TRI);
   }
 };
 

@@ -354,6 +354,12 @@ x64 Singlepass can keep one integer local in `r12` in a hardware-bounds-check bu
 
 Within a loop, an adjacent full-width integer load can supply the memory operand of an `add`. When `local.tee` is followed by a read of the same local and then a load, the load takes its address from the value already on the operand stack. Both fusions use the ordinary linear-memory addressing and bounds checks.
 
+### x86 frame finalization
+
+After register allocation, the x86 prologue and epilogue pass removes call
+frame pseudos during frame sizing. It resolves ordinary frame-index operands
+in layout order once the stack offsets are fixed.
+
 ### dMIR Invariants
 
 - `MBasicBlock`s in `MFunction` are connected by control flow; `MInstruction`s belong to an `MBasicBlock` or are embedded as expressions in another `MInstruction`
