@@ -43,6 +43,68 @@ static bool writeMemoryImageSegment(int Fd, size_t Offset, const uint8_t *Data,
   return true;
 }
 
+static size_t getImageSegmentOffset(const DataEntry &Seg) {
+  return Seg.InitExprKind == Opcode::I32_CONST ? Seg.InitExprVal.I32
+                                               : Seg.InitExprVal.I64;
+}
+
+#ifndef ZEN_ENABLE_SGX
+static bool hasOrderedImageSegments(const Module &Mod) {
+  if (Mod.getNumDataSegments() < 32) {
+    return false;
+  }
+  size_t End = 0;
+  for (uint32_t I = 0; I < Mod.getNumDataSegments(); ++I) {
+    const auto &Seg = *Mod.getDataEntry(I);
+    size_t Offset = getImageSegmentOffset(Seg);
+    if (Offset < End) {
+      return false;
+    }
+    End = Offset + Seg.Size;
+  }
+  return true;
+}
+
+static bool writeOrderedMemoryImage(int Fd, const Module &Mod) {
+  constexpr size_t MaxGap = 64;
+  std::array<uint8_t, 16 * 1024> Batch;
+  size_t BatchOffset = 0;
+  size_t BatchSize = 0;
+  for (uint32_t I = 0; I < Mod.getNumDataSegments(); ++I) {
+    const auto &Seg = *Mod.getDataEntry(I);
+    if (!Seg.Size) {
+      continue;
+    }
+    const size_t Offset = getImageSegmentOffset(Seg);
+    const uint8_t *Data = Mod.getWASMBytecode() + Seg.Offset;
+    size_t Gap = BatchSize ? Offset - (BatchOffset + BatchSize) : 0;
+    if (BatchSize &&
+        (Gap > MaxGap || BatchSize + Gap + Seg.Size > Batch.size())) {
+      if (!writeMemoryImageSegment(Fd, BatchOffset, Batch.data(), BatchSize)) {
+        return false;
+      }
+      BatchSize = 0;
+    }
+    if (Seg.Size >= Batch.size()) {
+      if (!writeMemoryImageSegment(Fd, Offset, Data, Seg.Size)) {
+        return false;
+      }
+      continue;
+    }
+    if (BatchSize == 0) {
+      BatchOffset = Offset;
+      Gap = 0;
+    }
+    std::memset(Batch.data() + BatchSize, 0, Gap);
+    BatchSize += Gap;
+    std::memcpy(Batch.data() + BatchSize, Data, Seg.Size);
+    BatchSize += Seg.Size;
+  }
+  return !BatchSize ||
+         writeMemoryImageSegment(Fd, BatchOffset, Batch.data(), BatchSize);
+}
+#endif
+
 static bool verifyCanUseMmapBucketByModuleDataSegments(Module *Mod) {
   if (Mod->getNumInternalMemories() != 1) {
     return false;
@@ -166,18 +228,23 @@ WasmMemoryAllocator::WasmMemoryAllocator(
       constexpr size_t ImageCopies = 1;
 #endif
       bool ImageReady = ::ftruncate(MmapFileFd, InitFileSize) == 0;
-      for (size_t I = 0; ImageReady && I < Mod->getNumDataSegments(); ++I) {
-        const auto *Seg = Mod->getDataEntry(I);
-        const size_t Offset = Seg->InitExprKind == Opcode::I32_CONST
-                                  ? Seg->InitExprVal.I32
-                                  : Seg->InitExprVal.I64;
-        // Write segments in declaration order to preserve overlaps.
-        for (size_t Copy = 0; Copy < ImageCopies; ++Copy) {
-          if (!writeMemoryImageSegment(
-                  MmapFileFd, Copy * MmapMemoryFileMaxSize + Offset,
-                  Mod->getWASMBytecode() + Seg->Offset, Seg->Size)) {
-            ImageReady = false;
-            break;
+#ifndef ZEN_ENABLE_SGX
+      if (ImageReady && hasOrderedImageSegments(*Mod)) {
+        ImageReady = writeOrderedMemoryImage(MmapFileFd, *Mod);
+      } else
+#endif
+      {
+        for (size_t I = 0; ImageReady && I < Mod->getNumDataSegments(); ++I) {
+          const auto *Seg = Mod->getDataEntry(I);
+          const size_t Offset = getImageSegmentOffset(*Seg);
+          // Write segments in declaration order to preserve overlaps.
+          for (size_t Copy = 0; Copy < ImageCopies; ++Copy) {
+            if (!writeMemoryImageSegment(
+                    MmapFileFd, Copy * MmapMemoryFileMaxSize + Offset,
+                    Mod->getWASMBytecode() + Seg->Offset, Seg->Size)) {
+              ImageReady = false;
+              break;
+            }
           }
         }
       }
@@ -318,38 +385,49 @@ WasmMemoryBucketSlice WasmMemoryAllocator::getOrCreateMmapSpace(
 }
 
 void WasmMemoryAllocator::mprotectReadWriteWasmMemoryData(
-    const WasmMemoryData &Data, bool UnprotectBucket) {
-  if (Data.Type != WasmMemoryDataType::WM_MEMORY_DATA_TYPE_BUCKET_MMAP &&
-      Data.Type != WasmMemoryDataType::WM_MEMORY_DATA_TYPE_SINGLE_MMAP) {
+    const WasmMemoryData &Data, bool ProtectSiblings, ProtectionMode Mode) {
+  const bool IsBucket = Data.Type == WM_MEMORY_DATA_TYPE_BUCKET_MMAP;
+  if (!Data.MemoryData ||
+      (!IsBucket && Data.Type != WM_MEMORY_DATA_TYPE_SINGLE_MMAP)) {
     return;
   }
-  if (!Data.MemoryData) {
-    return;
-  }
-  if (UseMmap) {
-    if (UnprotectBucket &&
-        Data.Type == WasmMemoryDataType::WM_MEMORY_DATA_TYPE_BUCKET_MMAP) {
 
-      auto BucketIt = MemoryAddrToMmapAddr->find(Data.MemoryData);
-      ZEN_ASSERT(BucketIt != MemoryAddrToMmapAddr->end());
-      auto *Bucket = BucketIt->second;
-      auto *BucketInstance = ActiveBuckets[Bucket].get();
-      for (size_t I = 0; I < BucketInstance->ItemsUsedSizes.size(); I++) {
-        auto ItemSize = BucketInstance->ItemsUsedSizes[I];
-        if (ItemSize <= 0) {
-          continue;
-        }
-        auto ItemBeginAddr =
-            BucketInstance->MmapAddr + I * BucketInstance->BucketItemSize;
-        if (0 != ::mprotect(ItemBeginAddr, ItemSize, PROT_NONE)) {
-          ZEN_ABORT();
-        }
-      }
+  MmapBucketInstance *Bucket = nullptr;
+  size_t Slot = 0;
+  if (IsBucket && MemoryAddrToMmapAddr) {
+    const auto It = MemoryAddrToMmapAddr->find(Data.MemoryData);
+    if (It != MemoryAddrToMmapAddr->end()) {
+      auto *Base = It->second;
+      Bucket = ActiveBuckets.at(Base).get();
+      Slot = (Data.MemoryData - Base) / Bucket->BucketItemSize;
     }
   }
-  if (0 !=
-      ::mprotect(Data.MemoryData, Data.MemorySize, PROT_READ | PROT_WRITE)) {
+  if (Bucket) {
+    if (ProtectSiblings) {
+      for (size_t I = 0; I < Bucket->ItemsUsedSizes.size(); ++I) {
+        if (I == Slot || !Bucket->ItemsUsedSizes[I]) {
+          continue;
+        }
+        auto *Address = Bucket->MmapAddr + I * Bucket->BucketItemSize;
+        if (::mprotect(Address, Bucket->ItemsUsedSizes[I], PROT_NONE) != 0) {
+          ZEN_ABORT();
+        }
+        Bucket->WritableSlots.reset(I);
+      }
+    }
+    if (Mode == ProtectionMode::IfNeeded && Bucket->WritableSlots.test(Slot)) {
+      return;
+    }
+  } else {
+    ZEN_ASSERT(!IsBucket || !ProtectSiblings);
+  }
+
+  if (::mprotect(Data.MemoryData, Data.MemorySize, PROT_READ | PROT_WRITE) !=
+      0) {
     ZEN_ABORT();
+  }
+  if (Bucket) {
+    Bucket->WritableSlots.set(Slot);
   }
 }
 
@@ -470,18 +548,7 @@ WasmMemoryData WasmMemoryAllocator::allocInitWasmMemory(
     Result.MemoryData = MmapSlice.Address;
     Result.MemorySize = MemorySize;
     Result.NeedMprotect = true;
-    // Protect every sibling before exposing the newly allocated slot.
-    auto *BucketInstance = ActiveBuckets.at(MmapSlice.BucketBegin).get();
-    for (size_t I = 0; I < BucketInstance->ItemsUsedSizes.size(); ++I) {
-      size_t ItemSize = BucketInstance->ItemsUsedSizes[I];
-      auto *Address =
-          BucketInstance->MmapAddr + I * BucketInstance->BucketItemSize;
-      if (ItemSize && Address != Result.MemoryData &&
-          ::mprotect(Address, ItemSize, PROT_NONE) != 0) {
-        ZEN_ABORT();
-      }
-    }
-    mprotectReadWriteWasmMemoryData(Result, false);
+    mprotectReadWriteWasmMemoryData(Result, true, ProtectionMode::IfNeeded);
     return Result;
   }
   Result = allocateNonBucketMemory(MemorySize);
@@ -508,6 +575,7 @@ void WasmMemoryAllocator::internalFreeWasmMemory(const WasmMemoryData &Data) {
       ZEN_ABORT();
     }
     Bucket->ItemsUsedSizes[Slot] = 0;
+    Bucket->WritableSlots.reset(Slot);
     if (++Bucket->ReleasedSlots == WasmMemoryAllocatorBucketDuplicates) {
       if (0 != ::munmap(MmapBucket, Bucket->MmapSize)) {
         ZEN_ABORT();
