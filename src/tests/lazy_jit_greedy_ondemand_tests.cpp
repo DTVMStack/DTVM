@@ -21,6 +21,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__) && defined(ZEN_ENABLE_CPU_EXCEPTION) &&                 \
+    !defined(ZEN_ENABLE_VIRTUAL_STACK)
+#include <pthread.h>
+#endif
+
 using COMPILER::LazyJITCompiler;
 using zen::common::RunMode;
 using zen::common::TypedValue;
@@ -761,6 +766,70 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   EXPECT_EQ(Call(B, "read", {"0"}), 42u);
   EXPECT_EQ(Call(A, "read", {"65536"}), 91u);
 }
+
+#if defined(__linux__) && defined(ZEN_ENABLE_CPU_EXCEPTION) &&                 \
+    !defined(ZEN_ENABLE_VIRTUAL_STACK)
+TEST(WasmJITSignalMask, RestoresEntryMaskAfterLazyCompilerCallback) {
+  auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
+  auto RT = makeRuntime(true, true, true);
+  ASSERT_NE(RT, nullptr);
+  auto Mod = RT->loadModule("signal_mask", Bytes.data(), Bytes.size());
+  ASSERT_TRUE(Mod);
+  ASSERT_EQ((*Mod)->getNumImportFunctions(), 0u);
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto Created = Iso->createInstance(**Mod);
+  ASSERT_TRUE(Created);
+  auto &Inst = **Created;
+
+  sigset_t Signal;
+  ASSERT_EQ(sigemptyset(&Signal), 0);
+  ASSERT_EQ(sigaddset(&Signal, SIGUSR1), 0);
+  sigset_t Original;
+  ASSERT_EQ(pthread_sigmask(SIG_UNBLOCK, &Signal, &Original), 0);
+  struct RestoreHostState {
+    sigset_t Mask;
+    std::shared_ptr<zen::utils::ILogger> Logger;
+    ~RestoreHostState() {
+      zen::setGlobalLogger(Logger);
+      pthread_sigmask(SIG_SETMASK, &Mask, nullptr);
+    }
+  } Restore{Original, zen::utils::Logging::getInstance().getLogger()};
+
+  class MaskChangingLogger final : public zen::utils::ILogger {
+  public:
+    explicit MaskChangingLogger(const sigset_t &Signal) : Signal(Signal) {}
+
+    void debug(const std::string &, const char *, int, const char *) override {
+      if (!Changed) {
+        Changed = pthread_sigmask(SIG_BLOCK, &Signal, nullptr) == 0;
+      }
+    }
+    void trace(const std::string &, const char *, int, const char *) override {}
+    void info(const std::string &, const char *, int, const char *) override {}
+    void warn(const std::string &, const char *, int, const char *) override {}
+    void error(const std::string &, const char *, int, const char *) override {}
+    void fatal(const std::string &, const char *, int, const char *) override {}
+
+    bool Changed = false;
+
+  private:
+    sigset_t Signal;
+  };
+
+  auto Logger = std::make_shared<MaskChangingLogger>(Signal);
+  zen::setGlobalLogger(Logger);
+  std::vector<TypedValue> Results;
+  ASSERT_FALSE(RT->callWasmFunction(Inst, "read", {"65536"}, Results));
+  EXPECT_EQ(Inst.getError().getCode(),
+            zen::common::ErrorCode::OutOfBoundsMemory);
+  ASSERT_TRUE(Logger->Changed);
+
+  sigset_t Actual;
+  ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &Actual), 0);
+  EXPECT_EQ(sigismember(&Actual, SIGUSR1), 0);
+}
+#endif
 
 TEST(WasmBucketMemory, SlotRetirementAndLargerMappingFallbackStayZero) {
   auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
