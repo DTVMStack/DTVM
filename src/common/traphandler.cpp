@@ -136,14 +136,6 @@ bool initPlatformTrapHandler() {
     // capture traces until outside tls.start_frame
     CurrentTLS->setJITTraces();
 
-#if defined(__linux__) && !defined(ZEN_ENABLE_VIRTUAL_STACK)
-    // Without an entry snapshot, restore the mask from before delivery of
-    // the fault. The jump bypasses the kernel's normal signal return.
-    if (!CurrentTLS->savesSignalMask()) {
-      int Result = sigprocmask(SIG_SETMASK, &UCtx->uc_sigmask, nullptr);
-      ZEN_ASSERT(Result == 0);
-    }
-#endif
     CurrentTLS->jmpToMarked(SigNum);
   };
 

@@ -63,11 +63,6 @@ The runtime module is DTVM's **core runtime**, responsible for:
 
 ### Entrypoint
 
-For Linux Wasm JIT calls without native function imports, the trap handler
-restores the pre-delivery signal mask from the kernel context. Native imports,
-tracing, and virtual-stack builds use an entry mask snapshot.
-
-
 - **callNative**: Assembly JIT call stub:
   - Save/restore callee-saved registers
   - Layout parameters by ABI (FP regs, GPRs, stack params)

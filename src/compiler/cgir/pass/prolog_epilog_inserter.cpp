@@ -883,9 +883,10 @@ private:
       return;
     // Call-frame pseudos were removed before frame layout. Every x86 frame
     // index uses the same fixed stack adjustment, independent of CFG order.
-    const TargetRegisterInfo &TRI = *ST.getRegisterInfo();
+    const TargetRegisterInfo *TRI = ST.getRegisterInfo();
+    assert(TRI && "getRegisterInfo() must be implemented!");
     for (auto *BB : MF)
-      replaceFrameIndices(BB, TRI);
+      replaceFrameIndices(BB, *TRI);
   }
 };
 

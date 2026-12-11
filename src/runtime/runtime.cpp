@@ -836,17 +836,9 @@ void Runtime::callWasmFunctionInJITMode(Instance &Inst, uint32_t FuncIdx,
       GenericFunctionPointer(IsImport ? Func->CodePtr : Func->JITCodePtr);
 
 #ifdef ZEN_ENABLE_CPU_EXCEPTION
-#if defined(__linux__) && !defined(ZEN_ENABLE_VIRTUAL_STACK)
-  // Native imports and the tracing hook can run outside the guest. Save the
-  // entry mask when those paths are available.
-  const bool SaveSignalMask = Inst.getModule()->getNumImportFunctions() != 0 ||
-                              Config.EnableGdbTracingHook;
-#else
-  constexpr bool SaveSignalMask = true;
-#endif
   sigjmp_buf JmpBuf;
-  common::traphandler::CallThreadState TLS(
-      &Inst, &JmpBuf, __builtin_frame_address(0), nullptr, SaveSignalMask);
+  common::traphandler::CallThreadState TLS(&Inst, &JmpBuf,
+                                           __builtin_frame_address(0), nullptr);
 
   // siglongjmp from signal handlers skips C++ unwinding on intermediate frames.
   // Keep this wrapper minimal and avoid introducing non-trivial RAII objects
@@ -854,7 +846,7 @@ void Runtime::callWasmFunctionInJITMode(Instance &Inst, uint32_t FuncIdx,
   // longjmp with asan(in gcc-9) not works well, it affects the asan stack
   // malloc. so use wrapper func to recover the stack
   auto CallWasmFnWrapper = [&]() {
-    int JmpSignum = ::sigsetjmp(JmpBuf, SaveSignalMask);
+    int JmpSignum = ::sigsetjmp(JmpBuf, 1);
     if (JmpSignum == 0) {
       TLS.restartHandler();
 

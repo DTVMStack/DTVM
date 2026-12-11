@@ -769,43 +769,65 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
 
 #if defined(__linux__) && defined(ZEN_ENABLE_CPU_EXCEPTION) &&                 \
     !defined(ZEN_ENABLE_VIRTUAL_STACK)
-TEST(WasmJITSignalMask, RestoresMaskAfterRepeatedTrapsWithoutNativeImports) {
+TEST(WasmJITSignalMask, RestoresEntryMaskAfterLazyCompilerCallback) {
   auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
-  sigset_t Block;
-  ASSERT_EQ(sigemptyset(&Block), 0);
-  ASSERT_EQ(sigaddset(&Block, SIGUSR1), 0);
-  sigset_t Original;
-  ASSERT_EQ(pthread_sigmask(SIG_BLOCK, &Block, &Original), 0);
-  struct RestoreMask {
-    const sigset_t &Mask;
-    ~RestoreMask() { pthread_sigmask(SIG_SETMASK, &Mask, nullptr); }
-  } Restore{Original};
-  sigset_t Expected;
-  ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &Expected), 0);
+  auto RT = makeRuntime(true, true, true);
+  ASSERT_NE(RT, nullptr);
+  auto Mod = RT->loadModule("signal_mask", Bytes.data(), Bytes.size());
+  ASSERT_TRUE(Mod);
+  ASSERT_EQ((*Mod)->getNumImportFunctions(), 0u);
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto Created = Iso->createInstance(**Mod);
+  ASSERT_TRUE(Created);
+  auto &Inst = **Created;
 
-  for (bool Lazy : {false, true}) {
-    auto RT = makeRuntime(Lazy, false, true);
-    ASSERT_NE(RT, nullptr);
-    auto Mod = RT->loadModule("signal_mask", Bytes.data(), Bytes.size());
-    ASSERT_TRUE(Mod);
-    auto *Iso = RT->createManagedIsolation();
-    ASSERT_NE(Iso, nullptr);
-    auto Created = Iso->createInstance(**Mod);
-    ASSERT_TRUE(Created);
-    auto &Inst = **Created;
-    for (unsigned I = 0; I < 8; ++I) {
-      EXPECT_EQ(callI32(*RT, Inst, "read", 0), 42);
-      std::vector<TypedValue> Results;
-      ASSERT_FALSE(RT->callWasmFunction(Inst, "read", {"65536"}, Results));
-      EXPECT_EQ(Inst.getError().getCode(),
-                zen::common::ErrorCode::OutOfBoundsMemory);
-      Inst.clearError();
-      sigset_t Actual;
-      ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &Actual), 0);
-      for (int Signal = 1; Signal < NSIG; ++Signal)
-        EXPECT_EQ(sigismember(&Actual, Signal), sigismember(&Expected, Signal));
+  sigset_t Signal;
+  ASSERT_EQ(sigemptyset(&Signal), 0);
+  ASSERT_EQ(sigaddset(&Signal, SIGUSR1), 0);
+  sigset_t Original;
+  ASSERT_EQ(pthread_sigmask(SIG_UNBLOCK, &Signal, &Original), 0);
+  struct RestoreHostState {
+    sigset_t Mask;
+    std::shared_ptr<zen::utils::ILogger> Logger;
+    ~RestoreHostState() {
+      zen::setGlobalLogger(Logger);
+      pthread_sigmask(SIG_SETMASK, &Mask, nullptr);
     }
-  }
+  } Restore{Original, zen::utils::Logging::getInstance().getLogger()};
+
+  class MaskChangingLogger final : public zen::utils::ILogger {
+  public:
+    explicit MaskChangingLogger(const sigset_t &Signal) : Signal(Signal) {}
+
+    void debug(const std::string &, const char *, int, const char *) override {
+      if (!Changed) {
+        Changed = pthread_sigmask(SIG_BLOCK, &Signal, nullptr) == 0;
+      }
+    }
+    void trace(const std::string &, const char *, int, const char *) override {}
+    void info(const std::string &, const char *, int, const char *) override {}
+    void warn(const std::string &, const char *, int, const char *) override {}
+    void error(const std::string &, const char *, int, const char *) override {}
+    void fatal(const std::string &, const char *, int, const char *) override {}
+
+    bool Changed = false;
+
+  private:
+    sigset_t Signal;
+  };
+
+  auto Logger = std::make_shared<MaskChangingLogger>(Signal);
+  zen::setGlobalLogger(Logger);
+  std::vector<TypedValue> Results;
+  ASSERT_FALSE(RT->callWasmFunction(Inst, "read", {"65536"}, Results));
+  EXPECT_EQ(Inst.getError().getCode(),
+            zen::common::ErrorCode::OutOfBoundsMemory);
+  ASSERT_TRUE(Logger->Changed);
+
+  sigset_t Actual;
+  ASSERT_EQ(pthread_sigmask(SIG_SETMASK, nullptr, &Actual), 0);
+  EXPECT_EQ(sigismember(&Actual, SIGUSR1), 0);
 }
 #endif
 
