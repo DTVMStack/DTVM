@@ -136,6 +136,18 @@ public:
 #endif
   }
 
+  void reset() {
+#ifndef NDEBUG
+    ZEN_ASSERT(AllocSizes.size() == 0);
+#endif
+    constexpr size_t MaxRetainedBytes = 256 * 1024;
+    if (AllocImpl.getTotalMemory() > MaxRetainedBytes) {
+      AllocImpl = llvm::BumpPtrAllocator();
+    } else {
+      AllocImpl.Reset();
+    }
+  }
+
   template <typename T, typename... Arguments>
   T *newObject(Arguments &&...Args) {
     void *Ptr = allocate(sizeof(T), alignof(T));

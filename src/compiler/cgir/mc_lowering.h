@@ -5,14 +5,17 @@
 #include "compiler/cgir/cg_function.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/BinaryFormat/ELF.h"
+#include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbol.h"
+#include "llvm/MC/TargetRegistry.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/Target/TargetMachine.h"
 #include <array>
+#include <mutex>
 
 #ifdef ZEN_ENABLE_LINUX_PERF
 #include "llvm/MC/MCAsmInfo.h"
@@ -39,21 +42,24 @@ public:
   ~MCLowering() = default;
 
   void initialize(bool TextOnly = false) {
+    TextOnlyMode = TextOnly;
     if (TextOnly) {
-      TextSections = std::make_unique<LazyWasmObjectFileInfo>();
-      Context.setObjectFileInfo(TextSections.get());
+      DirectEncoder.reset(
+          TM.getTarget().createMCCodeEmitter(*TM.getMCInstrInfo(), Context));
+      if (!DirectEncoder) {
+        ZEN_LOG_FATAL("failed to create MCCodeEmitter");
+        ZEN_UNREACHABLE();
+      }
+      return;
     }
-    auto StreamerOrErr = TM.createMCStreamer(
-        OS, nullptr, llvm::CodeGenFileType::CGFT_ObjectFile, Context);
-    if (auto Err = StreamerOrErr.takeError()) {
-      ZEN_LOG_FATAL("failed to create MCStreamer");
-      ZEN_UNREACHABLE();
-    }
-    Streamer = std::move(*StreamerOrErr);
-    initializeSections();
+    createStreamerAndSections();
   }
 
   void finalize(bool WriteObject) {
+    if (!WriteObject && !StreamerUsed) {
+      Reusable = true;
+      return;
+    }
     if (WriteObject)
       Streamer->finish();
     Streamer->reset();
@@ -69,14 +75,50 @@ public:
       return false;
     }
     Reusable = false;
+    MF = nullptr;
+    if (!StreamerUsed) {
+      return true;
+    }
+    StreamerUsed = false;
     // finalize() cleared streamer references before the sections are freed.
     Context.reset();
-    MF = nullptr;
     initializeSections();
     return true;
   }
 
 protected:
+  void ensureStreamer() {
+    if (!Streamer) {
+      createStreamerAndSections();
+    }
+    StreamerUsed = true;
+  }
+
+  void createStreamerAndSections() {
+    if (TextOnlyMode) {
+      TextSections = std::make_unique<LazyWasmObjectFileInfo>();
+      Context.setObjectFileInfo(TextSections.get());
+      static std::mutex StreamerCreateMtx;
+      std::lock_guard<std::mutex> Lock(StreamerCreateMtx);
+      auto StreamerOrErr = TM.createMCStreamer(
+          OS, nullptr, llvm::CodeGenFileType::CGFT_ObjectFile, Context);
+      if (auto Err = StreamerOrErr.takeError()) {
+        ZEN_LOG_FATAL("failed to create MCStreamer");
+        ZEN_UNREACHABLE();
+      }
+      Streamer = std::move(*StreamerOrErr);
+    } else {
+      auto StreamerOrErr = TM.createMCStreamer(
+          OS, nullptr, llvm::CodeGenFileType::CGFT_ObjectFile, Context);
+      if (auto Err = StreamerOrErr.takeError()) {
+        ZEN_LOG_FATAL("failed to create MCStreamer");
+        ZEN_UNREACHABLE();
+      }
+      Streamer = std::move(*StreamerOrErr);
+    }
+    initializeSections();
+  }
+
   void initializeSections() {
     if (TextSections) {
       TextSections->initialize(Context);
@@ -242,7 +284,10 @@ protected:
   llvm::raw_svector_ostream OS;
   std::unique_ptr<LazyWasmObjectFileInfo> TextSections;
   std::unique_ptr<llvm::MCStreamer> Streamer;
+  std::unique_ptr<llvm::MCCodeEmitter> DirectEncoder;
   const llvm::MCSubtargetInfo *STI = nullptr;
+  bool TextOnlyMode = false;
+  bool StreamerUsed = false;
   bool Reusable = false;
 
   // Following fields are used for single function lowering

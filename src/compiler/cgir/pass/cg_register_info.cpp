@@ -23,11 +23,10 @@ using namespace llvm;
 void CgRegisterInfo::Delegate::anchor() {}
 
 CgRegisterInfo::CgRegisterInfo(CgFunction &mf)
-    : MF(mf), TracksSubRegLiveness(MF.getSubtarget().enableSubRegLiveness()) {
-  unsigned NumRegs = MF.getSubtarget().getRegisterInfo()->getNumRegs();
+    : MF(mf), TracksSubRegLiveness(MF.getSubtarget().enableSubRegLiveness()),
+      NumPhysRegs(MF.getSubtarget().getRegisterInfo()->getNumRegs()) {
   VRegInfo.reserve(256);
-  PhysRegUseDefLists.reset(new CgOperand *[NumRegs]());
-  UsedPhysRegMask.resize(NumRegs);
+  UsedPhysRegMask.resize(NumPhysRegs);
 
   _llvm_workaround = &(MF.getContext().getLLVMWorkaround());
 }
@@ -46,8 +45,10 @@ const MCPhysReg *CgRegisterInfo::getCalleeSavedRegs() const {
 }
 
 void CgRegisterInfo::freezeReservedRegs(const CgFunction &MF) {
-  ReservedRegs =
-      _llvm_workaround->getReservedRegs(*getTargetRegisterInfo(), MF);
+  if (!ReservedRegs.empty()) {
+    return;
+  }
+  ReservedRegs = MF.getContext().getCachedReservedRegs(MF);
   ZEN_ASSERT(ReservedRegs.size() == getTargetRegisterInfo()->getNumRegs() &&
              "Invalid ReservedRegs vector from target");
 }
@@ -58,6 +59,14 @@ bool CgRegisterInfo::isPhysRegModified(MCRegister PhysReg,
     return true;
   }
   const TargetRegisterInfo *TRI = getTargetRegisterInfo();
+  if (!TrackPhysRegUseDef) {
+    for (MCRegAliasIterator AI(PhysReg, TRI, true); AI.isValid(); ++AI) {
+      if (UsedPhysRegMask.test(*AI)) {
+        return true;
+      }
+    }
+    return false;
+  }
   for (MCRegAliasIterator AI(PhysReg, TRI, true); AI.isValid(); ++AI) {
     for (const auto &MO : def_operands(*AI)) {
       // if (!SkipNoReturnDef && isNoReturnDef(MO))

@@ -7,6 +7,7 @@
 #include "compiler/mir/constants.h"
 #include "compiler/mir/type.h"
 #include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
@@ -22,7 +23,9 @@ class MPointerType;
 class MConstantInt;
 class MConstantFloat;
 class LLVMWorkaround;
+class CgFunction;
 class CgRegisterClassInfo;
+class FastRA;
 struct FunctionTypeKeyInfo;
 struct PointerTypeKeyInfo;
 struct DenseMapAPFloatKeyInfo;
@@ -77,6 +80,10 @@ public:
   LLVMWorkaround &getLLVMWorkaround() const { return *Workaround; }
 
   CgRegisterClassInfo &getFastRAClassInfo();
+
+  FastRA &getFastRA();
+
+  const llvm::BitVector &getCachedReservedRegs(const CgFunction &MF);
 
   llvm::LLVMTargetMachine &getTargetMachine() const { return *TM; }
 
@@ -140,9 +147,16 @@ private:
   /// ================ LLVM Related ================
 
   LLVMWorkaround *Workaround = nullptr;
-  std::unique_ptr<llvm::LLVMTargetMachine> TM;
+  std::unique_ptr<llvm::LLVMTargetMachine> OwnedTM;
+  llvm::LLVMTargetMachine *TM = nullptr;
   llvm::TargetSubtargetInfo *STI = nullptr;
+  bool OwnsTarget = true;
   std::unique_ptr<CgRegisterClassInfo> FastRAClassInfo;
+  std::unique_ptr<FastRA> CachedFastRA;
+  llvm::BitVector CachedReservedNoFP;
+  llvm::BitVector CachedReservedWithFP;
+  bool HasCachedReservedNoFP = false;
+  bool HasCachedReservedWithFP = false;
 
   /// ================ MC Related ================
 

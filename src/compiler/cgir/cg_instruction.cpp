@@ -14,7 +14,8 @@ using namespace COMPILER;
 
 CgInstruction::CgInstruction(const llvm::MCInstrDesc &mcid,
                              llvm::ArrayRef<CgOperand> operands,
-                             bool no_implicit, CompileContext &Context)
+                             bool no_implicit, CompileContext &Context,
+                             CgOperand *InlineOperands)
     : ContextObject(Context), MCID(&mcid) {
   unsigned NumExplicitOperands = operands.size();
   unsigned NumImplicitOperands =
@@ -26,8 +27,10 @@ CgInstruction::CgInstruction(const llvm::MCInstrDesc &mcid,
     return;
   }
 
-  Operands = reinterpret_cast<CgOperand *>(
-      Context.MemPool.allocate(CapOperands * sizeof(CgOperand)));
+  Operands = InlineOperands
+                 ? InlineOperands
+                 : reinterpret_cast<CgOperand *>(Context.MemPool.allocate(
+                       CapOperands * sizeof(CgOperand)));
 
   unsigned i = 0;
   for (; i < NumExplicitOperands; ++i) {
@@ -49,30 +52,39 @@ CgInstruction::CgInstruction(const llvm::MCInstrDesc &mcid,
     }
   }
 
+  const llvm::MCOperandInfo *OpInfo = mcid.OpInfo;
+  const unsigned DescNumOps = mcid.NumOperands;
   for (i = 0; i < NumOperands; ++i) {
     auto &opnd = getOperand(i);
     opnd.setParent(this);
-    if (opnd.isReg() && opnd.isUse()) {
-      int def_idx = mcid.getOperandConstraint(i, llvm::MCOI::TIED_TO);
-      if (def_idx != -1) {
-        tieOperands(def_idx, i);
+    if (OpInfo && i < DescNumOps && OpInfo[i].Constraints != 0) {
+      if (opnd.isReg() && opnd.isUse()) {
+        int def_idx = mcid.getOperandConstraint(i, llvm::MCOI::TIED_TO);
+        if (def_idx != -1) {
+          tieOperands(def_idx, i);
+        }
       }
+      if (MCID->getOperandConstraint(i, MCOI::EARLY_CLOBBER) != -1)
+        opnd.setIsEarlyClobber(true);
     }
-    if (MCID->getOperandConstraint(i, MCOI::EARLY_CLOBBER) != -1)
-      opnd.setIsEarlyClobber(true);
   }
 }
 
 /// CgInstruction ctor - Copies CgInstruction arg exactly.
 /// Does not copy the number from debug instruction numbering, to preserve
 /// uniqueness.
-CgInstruction::CgInstruction(CgFunction &MF, const CgInstruction &MI)
+CgInstruction::CgInstruction(CgFunction &MF, const CgInstruction &MI,
+                             CgOperand *InlineOperands)
     : ContextObject(MF.getContext()), MCID(&MI.getDesc()) {
 
-  // CapOperands = OperandCapacity::get(MI.getNumOperands());
   CapOperands = MI.getNumOperands();
-  Operands = reinterpret_cast<CgOperand *>(
-      MF.getContext().MemPool.allocate(CapOperands * sizeof(CgOperand)));
+  if (CapOperands > 0) {
+    Operands =
+        InlineOperands
+            ? InlineOperands
+            : reinterpret_cast<CgOperand *>(MF.getContext().MemPool.allocate(
+                  CapOperands * sizeof(CgOperand)));
+  }
 
   // Copy operands.
   for (const CgOperand &MO : MI.operands())
@@ -83,7 +95,9 @@ CgInstruction::CgInstruction(CgFunction &MF, const CgInstruction &MI)
 }
 
 CgInstruction::~CgInstruction() {
-  getMF()->getContext().MemPool.deallocate(Operands);
+  if (Operands && Operands != inlineOperandsPtr()) {
+    getMF()->getContext().MemPool.deallocate(Operands);
+  }
 }
 
 const CgFunction *CgInstruction::getMF() const {
@@ -178,7 +192,8 @@ void CgInstruction::addOperand(CgFunction &MF, const CgOperand &Op) {
   ++NumOperands;
 
   // Deallocate the old operand array.
-  if (OldOperands != Operands && OldOperands) {
+  if (OldOperands != Operands && OldOperands &&
+      OldOperands != inlineOperandsPtr()) {
     MemPool.deallocate(OldOperands);
   }
 

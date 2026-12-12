@@ -320,10 +320,6 @@ private:
         insertCSRSaves(*SaveBlock, CSI);
       }
 
-      // Update the live-in information of all the blocks up to the save
-      // point.
-      updateLiveness(MF);
-
       for (CgBasicBlock *RestoreBlock : RestoreBlocks) {
         insertCSRRestores(*RestoreBlock, CSI);
       }
@@ -796,9 +792,7 @@ private:
 
     // Now walk the objects and actually assign base offsets to them.
     for (auto &Object : ObjectsToAllocate)
-      if (!scavengeStackSlot(MFI, Object, StackGrowsDown, MaxAlign,
-                             StackBytesFree))
-        AdjustStackOffset(MFI, Object, StackGrowsDown, Offset, MaxAlign, Skew);
+      AdjustStackOffset(MFI, Object, StackGrowsDown, Offset, MaxAlign, Skew);
 
     // Make sure the special register scavenging spill slot is closest to
     // the stack pointer.
@@ -890,9 +884,10 @@ private:
   }
 };
 
-PrologEpilogInserter::PrologEpilogInserter() : _impl(new Impl()) {}
+PrologEpilogInserter::PrologEpilogInserter() = default;
 PrologEpilogInserter::~PrologEpilogInserter() = default;
 
 void PrologEpilogInserter::runOnCgFunction(CgFunction &cg_func) {
-  _impl->runOnCgFunction(cg_func);
+  Impl Runner;
+  Runner.runOnCgFunction(cg_func);
 }

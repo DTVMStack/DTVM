@@ -434,17 +434,48 @@ public:
     VRegInfo[reg].first = reg_class;
   }
 
+  void disablePhysRegUseDefTracking() { TrackPhysRegUseDef = false; }
+  void disableAllUseDefTracking() {
+    TrackPhysRegUseDef = false;
+    TrackVRegUseDef = false;
+  }
+  bool tracksPhysRegUseDef() const { return TrackPhysRegUseDef; }
+
+  void markPhysRegDef(Register Reg) {
+    ZEN_ASSERT(Reg.isPhysical());
+    UsedPhysRegMask.set(Reg.id());
+  }
+
+  void setOperandReg(CgOperand &MO, CgRegister Reg) {
+    ZEN_ASSERT(MO.isReg());
+    if (MO.RegNo == Reg)
+      return;
+    if (ZEN_LIKELY(!TrackVRegUseDef && !TrackPhysRegUseDef)) {
+      MO.RegNo = Reg;
+      if (MO.isDef() && Reg.isPhysical())
+        UsedPhysRegMask.set(Reg.id());
+      return;
+    }
+    removeRegOperandFromUseList(&MO);
+    MO.RegNo = Reg;
+    addRegOperandToUseList(&MO);
+  }
+
   /// getRegUseDefListHead - Return the head pointer for the register use/def
   /// list for the specified virtual or physical register.
   CgOperand *&getRegUseDefListHead(Register RegNo) {
     if (RegNo.isVirtual())
       return VRegInfo[RegNo.id()].second;
+    if (!PhysRegUseDefLists)
+      PhysRegUseDefLists.reset(new CgOperand *[NumPhysRegs]());
     return PhysRegUseDefLists[RegNo.id()];
   }
 
   CgOperand *getRegUseDefListHead(Register RegNo) const {
     if (RegNo.isVirtual())
       return VRegInfo[RegNo.id()].second;
+    if (!PhysRegUseDefLists)
+      return nullptr;
     return PhysRegUseDefLists[RegNo.id()];
   }
 
@@ -475,8 +506,18 @@ public:
   }
 
   void addRegOperandToUseList(CgOperand *MO) {
+    Register Reg = MO->getReg();
+    if (Reg.isPhysical()) {
+      if (!TrackPhysRegUseDef) {
+        if (MO->isDef())
+          UsedPhysRegMask.set(Reg.id());
+        return;
+      }
+    } else if (!TrackVRegUseDef) {
+      return;
+    }
     assert(!MO->isOnRegUseList() && "Already on list");
-    CgOperand *&HeadRef = getRegUseDefListHead(MO->getReg());
+    CgOperand *&HeadRef = getRegUseDefListHead(Reg);
     CgOperand *const Head = HeadRef;
 
     // Head points to the first list element.
@@ -516,8 +557,15 @@ public:
   }
 
   void removeRegOperandFromUseList(CgOperand *MO) {
+    Register Reg = MO->getReg();
+    if (Reg.isPhysical()) {
+      if (!TrackPhysRegUseDef)
+        return;
+    } else if (!TrackVRegUseDef) {
+      return;
+    }
     assert(MO->isOnRegUseList() && "Operand not on use list");
-    CgOperand *&HeadRef = getRegUseDefListHead(MO->getReg());
+    CgOperand *&HeadRef = getRegUseDefListHead(Reg);
     CgOperand *const Head = HeadRef;
     assert(Head && "List already empty");
 
@@ -561,7 +609,8 @@ public:
       new (Dst) CgOperand(*Src);
 
       // Dst takes Src's place in the use-def chain.
-      if (Src->isReg()) {
+      if (Src->isReg() &&
+          (Src->getReg().isVirtual() ? TrackVRegUseDef : TrackPhysRegUseDef)) {
         CgOperand *&Head = getRegUseDefListHead(Src->getReg());
         CgOperand *Prev = Src->Contents.Reg.Prev;
         CgOperand *Next = Src->Contents.Reg.Next;
@@ -849,6 +898,9 @@ private:
 
   /// True if subregister liveness is tracked.
   const bool TracksSubRegLiveness;
+  unsigned NumPhysRegs = 0;
+  bool TrackPhysRegUseDef = true;
+  bool TrackVRegUseDef = true;
 
   /// VRegInfo - Information we keep for each virtual register.
   ///

@@ -64,14 +64,15 @@ static inline bool isFuncNeedGreedyRA(uint32_t FuncIdx) {
 
 void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
                                        CgFunction &CgFunc, bool DisableGreedyRA,
-                                       bool KeepFirstParamInRegister) {
+                                       bool KeepFirstParamInRegister,
+                                       bool VerifyMIR) {
 #ifdef ZEN_ENABLE_MULTIPASS_JIT_LOGGING
   llvm::DebugFlag = true;
   llvm::dbgs() << "\n########## MIR Dump ##########\n\n";
   MFunc.dump();
 #endif
 
-  {
+  if (VerifyMIR) {
     MVerifier Verifier(MMod, MFunc, llvm::errs());
     if (!Verifier.verify()) {
       throw getError(ErrorCode::MIRVerifyingFailed);
@@ -84,7 +85,7 @@ void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
   DeadMBasicBlockElim MBBDCE;
   MBBDCE.runOnMFunction(MFunc);
 
-  {
+  if (VerifyMIR) {
     MVerifier Verifier(MMod, MFunc, llvm::errs());
     if (!Verifier.verify()) {
       throw getError(ErrorCode::MIRVerifyingFailed);
@@ -98,6 +99,10 @@ void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
   UseFastRA = UseFastRA || !isFuncNeedGreedyRA(MFuncIdx);
 #endif
 
+  if (UseFastRA) {
+    MF.getRegInfo().disablePhysRegUseDefTracking();
+  }
+
   // TODO: refactor to pass
   X86CgLowering CgLowering(MF, UseFastRA);
   X86CgPeephole CgPeephole(MF);
@@ -106,7 +111,7 @@ void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
 
   if (UseFastRA) {
     ZEN_LOG_DEBUG("using fast ra for function %d", MFuncIdx);
-    FastRA RA(MF);
+    MF.getContext().getFastRA().runOnCgFunction(MF);
   } else {
     ZEN_LOG_DEBUG("using greedy ra for function %d", MFuncIdx);
     CgDeadCgInstructionElim DCE(MF);
@@ -523,7 +528,7 @@ bool WasmJITCompiler::compileWasmToMC(
     bool CollectPrivateMetadata) {
   if (Ctx.Inited) {
     // Release all memory allocated by previous function compilation
-    Ctx.MemPool = CompileMemPool();
+    Ctx.MemPool.reset();
     if (Ctx.Lazy) {
       Ctx.reinitialize();
     }
@@ -581,7 +586,12 @@ bool WasmJITCompiler::compileWasmToMC(
   // Background/initial Greedy, callful and loop-free functions cannot use it.
   Ctx.CollectTieringMetadata = CollectPrivateMetadata && DisableGreedyRA &&
                                Ctx.NumWasmLoops && !Ctx.NumGuestCalls;
-  compileMIRToCgIR(Mod, MFunc, CgFunc, DisableGreedyRA);
+#ifdef NDEBUG
+  constexpr bool VerifyWasmMIR = false;
+#else
+  constexpr bool VerifyWasmMIR = true;
+#endif
+  compileMIRToCgIR(Mod, MFunc, CgFunc, DisableGreedyRA, false, VerifyWasmMIR);
   Ctx.getMCLowering().runOnCgFunction(CgFunc,
                                       Ctx.Lazy ? NumInternalFunctions : 0);
   return LoopGreedy;

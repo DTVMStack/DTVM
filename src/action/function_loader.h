@@ -52,12 +52,49 @@ class FunctionLoader final : public LoaderCommon {
 #endif
   };
 
+  struct InterpreterPatch {
+    uint32_t Offset;
+    uint8_t Opcode;
+    uint8_t LocalCell;
+  };
+
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+  struct LoopLocalUse {
+    uint32_t ReadDepth = 0;
+    uint32_t WriteDepth = 0;
+    uint32_t Accesses = 0;
+    uint32_t ReadBeforeWriteDepth = 0;
+  };
+#endif
+
 public:
+  struct Scratch {
+    std::vector<ControlBlock> ControlBlocks;
+    std::vector<WASMType> ValueTypes;
+    std::vector<InterpreterPatch> InterpreterPatches;
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+    std::vector<LoopLocalUse> LoopLocalUses;
+#endif
+  };
+
   explicit FunctionLoader(runtime::Module &M, const Byte *PtrStart,
                           const Byte *PtrEnd, uint32_t FuncIdx,
-                          const runtime::TypeEntry &TE, runtime::CodeEntry &CE)
-      : LoaderCommon(M, PtrStart, PtrEnd), FuncIdx(FuncIdx), FuncTypeEntry(TE),
-        FuncCodeEntry(CE) {}
+                          const runtime::TypeEntry &TE, runtime::CodeEntry &CE,
+                          Scratch &Buf)
+      : LoaderCommon(M, PtrStart, PtrEnd),
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+        LoopLocalUses(Buf.LoopLocalUses),
+#endif
+        FuncIdx(FuncIdx), FuncTypeEntry(TE), FuncCodeEntry(CE),
+        InterpreterPatches(Buf.InterpreterPatches),
+        ControlBlocks(Buf.ControlBlocks), ValueTypes(Buf.ValueTypes) {
+    ControlBlocks.clear();
+    ValueTypes.clear();
+    InterpreterPatches.clear();
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+    LoopLocalUses.clear();
+#endif
+  }
 
   size_t load(size_t InterpreterByteBudget);
 
@@ -124,38 +161,26 @@ private:
                                   uint8_t Opcode);
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-  struct LoopLocalUse {
-    uint32_t ReadDepth = 0;
-    uint32_t WriteDepth = 0;
-    uint32_t Accesses = 0;
-    uint32_t ReadBeforeWriteDepth = 0;
-  };
-
   void selectLoopLocals();
 
   bool TrackLoopLocals = false;
   bool TrackIntLoopLocals = false;
   uint32_t LoopDepth = 0;
-  std::vector<LoopLocalUse> LoopLocalUses;
+  std::vector<LoopLocalUse> &LoopLocalUses;
 #endif
 
   uint32_t FuncIdx;
   const runtime::TypeEntry &FuncTypeEntry;
   runtime::CodeEntry &FuncCodeEntry;
 
-  struct InterpreterPatch {
-    uint32_t Offset;
-    uint8_t Opcode;
-    uint8_t LocalCell;
-  };
   bool PrepareInterpreter = false;
-  std::vector<InterpreterPatch> InterpreterPatches;
+  std::vector<InterpreterPatch> &InterpreterPatches;
 
   uint32_t StackSize = 0;
   uint32_t MaxStackSize = 0;
   uint32_t MaxBlockDepth = 0;
-  std::vector<ControlBlock> ControlBlocks;
-  std::vector<WASMType> ValueTypes;
+  std::vector<ControlBlock> &ControlBlocks;
+  std::vector<WASMType> &ValueTypes;
 };
 
 } // namespace zen::action

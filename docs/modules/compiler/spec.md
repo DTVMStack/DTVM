@@ -280,13 +280,28 @@ its symbols and sections. The next object starts with fresh sections.
 Automatic x86 branch padding uses a fresh context and streamer.
 
 When JIT logging and perf diagnostics are disabled, Linux Lazy Wasm
-can encode x64 text directly with the LLVM instruction encoder. The
-compiler resolves block branches, self calls and jump tables within
-the function. Calls to other guest functions use the existing stub
-relocations before executable permissions are set. Unsupported fixups,
-automatic branch padding and functions beyond the direct layout limits
-use the ELF path. The fallback initializes only the ELF text section.
-Both paths use the same dMIR, register allocation and code publication.
+shares immutable x64 target/subtarget state across compile contexts,
+creates only an `MCCodeEmitter` up front (deferring `MCStreamer` creation
+to the ELF fallback path), and encodes common x64 instructions directly
+into the function text buffer (cross-checked byte-for-byte against LLVM's
+`MCCodeEmitter` in Debug builds), falling back to LLVM encoding for
+uncommon instructions and to the ELF path for unsupported fixups,
+automatic branch padding, or functions beyond the direct layout limits.
+The compiler resolves block branches, self calls and jump tables within
+the function, and applies stub relocations for external guest calls before
+setting executable permissions. Both paths use the same dMIR, register
+allocation, and code publication.
+
+For FastRA compilation, `CompileContext` reuses `FastRA` state and cached
+reserved-register bitsets across functions; `CgLowering` caches lowered
+expression registers inline on `MInstruction`, `CgFunction` co-allocates
+`CgInstruction` with its initial operand array, `FastRA` runs a linear
+pre-scan for cross-block/self-loop liveness and copy hints before
+disabling post-RA use-def list tracking (PEI checks `UsedPhysRegMask`),
+and `ExpandPostRAPseudos` lowers `GR32`/`GR64` `COPY` instructions in
+place. In Release builds (`NDEBUG`), Wasm compilation skips redundant
+`MVerifier` passes on already-validated Wasm MIR while Debug builds keep
+both verification passes active.
 
 ### Opt-in private loop tiering
 

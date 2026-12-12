@@ -891,6 +891,7 @@ void ModuleLoader::loadCodeSection() {
   CodeEntry *Entry = Mod.initCodeTable(NumCodes);
   // Bound the total size of same-size interpreter copies per module.
   size_t InterpreterByteBudget = 16 * 1024 * 1024;
+  FunctionLoader::Scratch LoaderScratch;
   uint32_t NumImportFunctions = Mod.getNumImportFunctions();
   uint32_t NumTotalFunctions = NumImportFunctions + NumCodes;
   for (uint32_t I = NumImportFunctions; I < NumTotalFunctions; ++I) {
@@ -1000,7 +1001,8 @@ void ModuleLoader::loadCodeSection() {
       throw getError(ErrorCode::UnexpectedEnd);
     }
 
-    FunctionLoader FuncLoader(Mod, Ptr, CodePtrEnd, I, *FuncType, *Entry);
+    FunctionLoader FuncLoader(Mod, Ptr, CodePtrEnd, I, *FuncType, *Entry,
+                              LoaderScratch);
     InterpreterByteBudget -= FuncLoader.load(InterpreterByteBudget);
 
     Ptr = CodePtrEnd;

@@ -56,7 +56,7 @@ public:
                    bool IsUndef = false, bool IsEarlyClobber = false,
                    bool IsInternalRead = false, bool IsRenamable = false) {
     CgOperand op(REGISTER);
-    op.setReg(RegNo);
+    op.RegNo = RegNo;
     op.IsDef = IsDef;
     op.IsImplicit = IsImplicit;
     op.IsDeadOrKill = IsKill || IsDead;

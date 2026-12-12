@@ -23,30 +23,8 @@ using namespace COMPILER;
 using namespace llvm;
 
 #define DEBUG_TYPE "regalloc"
-//
-// STATISTIC(NumStores, "Number of stores added");
-// STATISTIC(NumLoads , "Number of loads added");
-// STATISTIC(NumCoalesced, "Number of copies coalesced");
-//
-//
-// static RegisterRegAlloc
-//  fastRegAlloc("fast", "fast register allocator",
-//  createFastRegisterAllocator);
 
 static bool isCoalescable(const CgInstruction &MI) { return MI.isFullCopy(); }
-
-static bool dominates(CgBasicBlock &MBB, CgBasicBlock::const_iterator A,
-                      CgBasicBlock::const_iterator B) {
-  auto MBBEnd = MBB.end();
-  if (B == MBBEnd)
-    return true;
-
-  CgBasicBlock::const_iterator I = MBB.begin();
-  for (; I != A && I != B; ++I)
-    ;
-
-  return I == A;
-}
 
 class FastRA::Impl {
 public:
@@ -80,16 +58,71 @@ public:
     spillImpossible = ~0u
   };
 
+  struct RegUnitEntry {
+    uint16_t Units[2] = {0, 0};
+    uint8_t Count = 0; // >2 falls back to MCRegUnitIterator
+  };
+
+  struct SmallUnitBitSet {
+    static constexpr unsigned InlineBits = 256;
+    uint64_t Words[InlineBits / 64] = {0, 0, 0, 0};
+    BitVector Fallback;
+    bool UseFallback = false;
+
+    void init(unsigned NumBits) {
+      if (NumBits <= InlineBits) {
+        UseFallback = false;
+        Words[0] = Words[1] = Words[2] = Words[3] = 0;
+      } else {
+        UseFallback = true;
+        Fallback.resize(NumBits);
+        Fallback.reset();
+      }
+    }
+
+    void reset() {
+      if (ZEN_LIKELY(!UseFallback)) {
+        Words[0] = Words[1] = Words[2] = Words[3] = 0;
+      } else {
+        Fallback.reset();
+      }
+    }
+
+    void set(unsigned Bit) {
+      if (ZEN_LIKELY(!UseFallback)) {
+        Words[Bit >> 6] |= (uint64_t(1) << (Bit & 63));
+      } else {
+        Fallback.set(Bit);
+      }
+    }
+
+    void resetBit(unsigned Bit) {
+      if (ZEN_LIKELY(!UseFallback)) {
+        Words[Bit >> 6] &= ~(uint64_t(1) << (Bit & 63));
+      } else {
+        Fallback.reset(Bit);
+      }
+    }
+
+    bool test(unsigned Bit) const {
+      if (ZEN_LIKELY(!UseFallback)) {
+        return (Words[Bit >> 6] & (uint64_t(1) << (Bit & 63))) != 0;
+      }
+      return Fallback.test(Bit);
+    }
+  };
+
   CgFunction *_cg_func = nullptr;
   const TargetRegisterInfo *TRI = nullptr;
+  const TargetRegisterInfo *CachedTRI = nullptr;
   const TargetInstrInfo *TII = nullptr;
+  unsigned NumRegUnits = 0;
+  std::vector<RegUnitEntry> PhysRegUnits;
 
   CgFrameInfo *MFI = nullptr;
   LLVMWorkaround *_llvm_workaround = nullptr;
   CgRegisterInfo *MRI = nullptr;
   CgBasicBlock *MBB = nullptr;
-  bool HasSelfLoop = false;
-  DenseMap<const CgInstruction *, unsigned> SelfLoopInstructionOrder;
 
   std::vector<unsigned> RegUnitStates; // RegUnitState or vreg
 
@@ -100,21 +133,149 @@ public:
   // physical units rather than reintroducing a virtual-live-set scan.
   using LiveRegMap = SparseSet<LiveReg, identity<unsigned>, uint32_t>;
   LiveRegMap LiveVirtRegs;
+  unsigned LiveVirtRegsUniverse = 0;
 
   BitVector MayLiveAcrossBlocks;
 
   // These sets use membership queries only. Register units have dense IDs.
-  BitVector UsedInInstr;
-  BitVector PhysRegUses;
+  SmallUnitBitSet UsedInInstr;
+  SmallUnitBitSet PhysRegUses;
   SmallVector<unsigned, 8> DefOperandIndexes;
   SmallVector<CgOperand *, 8> VirtUseOperands;
   // Register masks attached to the current instruction.
   SmallVector<const uint32_t *> RegMasks;
 
   CgRegisterClassInfo *RegClassInfo = nullptr;
-  IndexedMap<int, VirtReg2IndexFunctor> StackSlotForVirtReg;
+  std::vector<int> StackSlotForVirtReg;
+  std::vector<const CgBasicBlock *> VRegBlock;
+  std::vector<MCPhysReg> VRegCopyHint;
+  std::vector<Register> VRegCopySrc;
+  std::vector<uint8_t> VRegDefCount;
+  std::vector<uint32_t> VRegSelfLoopDefGen;
+  uint32_t CurSelfLoopGen = 0;
+  SmallVector<unsigned, 64> CopyHintWorklist;
 
-  Impl() : StackSlotForVirtReg(-1) {}
+  Impl() = default;
+
+  void ensureRegUnitCache() {
+    if (ZEN_LIKELY(CachedTRI == TRI))
+      return;
+    CachedTRI = TRI;
+    NumRegUnits = TRI->getNumRegUnits();
+    unsigned NumRegs = TRI->getNumRegs();
+    PhysRegUnits.assign(NumRegs, RegUnitEntry{});
+    for (unsigned Reg = 1; Reg < NumRegs; ++Reg) {
+      unsigned Count = 0;
+      for (MCRegUnitIterator UI(Reg, TRI); UI.isValid(); ++UI) {
+        if (Count < 2)
+          PhysRegUnits[Reg].Units[Count] = static_cast<uint16_t>(*UI);
+        ++Count;
+      }
+      PhysRegUnits[Reg].Count = Count > 2 ? 3 : static_cast<uint8_t>(Count);
+    }
+    UsedInInstr.init(NumRegUnits);
+    PhysRegUses.init(NumRegUnits);
+  }
+
+  void precomputeVRegInfo(CgFunction &cg_func, unsigned NumVirtRegs) {
+    constexpr unsigned MaxRetainedVRegs = 16384;
+    if (VRegBlock.capacity() > MaxRetainedVRegs && NumVirtRegs <= 4096) {
+      std::vector<const CgBasicBlock *>().swap(VRegBlock);
+      std::vector<MCPhysReg>().swap(VRegCopyHint);
+      std::vector<Register>().swap(VRegCopySrc);
+      std::vector<uint8_t>().swap(VRegDefCount);
+      std::vector<uint32_t>().swap(VRegSelfLoopDefGen);
+      CurSelfLoopGen = 0;
+    }
+    VRegBlock.assign(NumVirtRegs, nullptr);
+    VRegCopyHint.assign(NumVirtRegs, 0);
+    VRegCopySrc.assign(NumVirtRegs, Register());
+    VRegDefCount.assign(NumVirtRegs, 0);
+    CopyHintWorklist.clear();
+
+    for (const CgBasicBlock *BB : cg_func) {
+      const bool IsSelfLoop = BB->isSuccessor(BB);
+      if (IsSelfLoop) {
+        if (VRegSelfLoopDefGen.size() < NumVirtRegs) {
+          VRegSelfLoopDefGen.resize(NumVirtRegs, 0);
+        }
+        ++CurSelfLoopGen;
+        if (CurSelfLoopGen == 0) {
+          std::fill(VRegSelfLoopDefGen.begin(), VRegSelfLoopDefGen.end(), 0);
+          CurSelfLoopGen = 1;
+        }
+      }
+
+      for (const CgInstruction &MI : *BB) {
+        if (IsSelfLoop) {
+          for (const CgOperand &MO : MI) {
+            if (!MO.isReg())
+              continue;
+            Register Reg = MO.getReg();
+            if (!Reg.isVirtual())
+              continue;
+            unsigned Idx = Register::virtReg2Index(Reg);
+            if (MO.readsReg() && VRegSelfLoopDefGen[Idx] != CurSelfLoopGen) {
+              MayLiveAcrossBlocks.set(Idx);
+            }
+          }
+        }
+
+        for (const CgOperand &MO : MI) {
+          if (!MO.isReg())
+            continue;
+          Register Reg = MO.getReg();
+          if (!Reg.isVirtual())
+            continue;
+          unsigned Idx = Register::virtReg2Index(Reg);
+          const CgBasicBlock *PrevBB = VRegBlock[Idx];
+          if (PrevBB == nullptr) {
+            VRegBlock[Idx] = BB;
+          } else if (PrevBB != BB) {
+            MayLiveAcrossBlocks.set(Idx);
+          }
+          if (MO.isDef()) {
+            if (VRegDefCount[Idx] < 2)
+              ++VRegDefCount[Idx];
+            if (IsSelfLoop)
+              VRegSelfLoopDefGen[Idx] = CurSelfLoopGen;
+          }
+        }
+
+        if (isCoalescable(MI)) {
+          Register Dst = MI.getOperand(0).getReg();
+          if (Dst.isVirtual()) {
+            unsigned DstIdx = Register::virtReg2Index(Dst);
+            if (VRegCopyHint[DstIdx] == 0) {
+              Register Src = MI.getOperand(1).getReg();
+              if (Src.isPhysical()) {
+                VRegCopyHint[DstIdx] = Src;
+              } else if (Src.isVirtual() && !VRegCopySrc[DstIdx].isValid()) {
+                VRegCopySrc[DstIdx] = Src;
+                CopyHintWorklist.push_back(DstIdx);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (unsigned DstIdx : CopyHintWorklist) {
+      if (VRegCopyHint[DstIdx] != 0)
+        continue;
+      Register Cur = VRegCopySrc[DstIdx];
+      for (unsigned Hop = 0; Hop <= 3 && Cur.isVirtual(); ++Hop) {
+        unsigned CurIdx = Register::virtReg2Index(Cur);
+        if (VRegDefCount[CurIdx] != 1)
+          break;
+        if (VRegCopyHint[CurIdx] != 0) {
+          VRegCopyHint[DstIdx] = VRegCopyHint[CurIdx];
+          break;
+        }
+        Cur = VRegCopySrc[CurIdx];
+      }
+    }
+  }
 
   void runOnCgFunction(CgFunction &cg_func) {
     _cg_func = &cg_func;
@@ -127,39 +288,47 @@ public:
     MRI->freezeReservedRegs(cg_func);
     RegClassInfo = &cg_func.getContext().getFastRAClassInfo();
     RegClassInfo->runOnCgFunction(cg_func);
+    ensureRegUnitCache();
 
-    unsigned NumRegUnits = TRI->getNumRegUnits();
-    UsedInInstr.resize(NumRegUnits);
     UsedInInstr.reset();
-    PhysRegUses.resize(NumRegUnits);
     PhysRegUses.reset();
 
     unsigned NumVirtRegs = MRI->getNumVirtRegs();
-    StackSlotForVirtReg.resize(NumVirtRegs);
-    LiveVirtRegs.setUniverse(NumVirtRegs);
-    MayLiveAcrossBlocks.clear();
+    constexpr unsigned MaxRetainedVRegs = 16384;
+    if (StackSlotForVirtReg.capacity() > MaxRetainedVRegs &&
+        NumVirtRegs <= 4096) {
+      std::vector<int>().swap(StackSlotForVirtReg);
+    }
+    StackSlotForVirtReg.assign(NumVirtRegs, -1);
+
+    LiveVirtRegs.clear();
+    unsigned TargetUniverse = std::max(NumVirtRegs, 256u);
+    if (NumVirtRegs > LiveVirtRegsUniverse ||
+        (LiveVirtRegsUniverse > MaxRetainedVRegs && NumVirtRegs <= 4096)) {
+      LiveVirtRegs.setUniverse(TargetUniverse);
+      LiveVirtRegsUniverse = TargetUniverse;
+    }
+
     MayLiveAcrossBlocks.resize(NumVirtRegs);
+    MayLiveAcrossBlocks.reset();
+
+    precomputeVRegInfo(cg_func, NumVirtRegs);
+    // No pass after FastRA's pre-scan queries virtual or physical use-def
+    // chains (PEI checks UsedPhysRegMask). Disabling list updates avoids
+    // doubly-linked pointer chasing during operand rewriting, spills, reloads,
+    // PEI, and post-RA pseudo expansion.
+    MRI->disableAllUseDefTracking();
 
     for (auto *bb : cg_func) {
       allocateCgBasicBlock(*bb);
     }
 
-    StackSlotForVirtReg.clear();
+    LiveVirtRegs.clear();
   }
 
   void allocateCgBasicBlock(CgBasicBlock &bb) {
     MBB = &bb;
-    HasSelfLoop = bb.isSuccessor(&bb);
-    SelfLoopInstructionOrder.clear();
-    if (HasSelfLoop && isLongBlock(bb)) {
-      // FastRA inserts instructions during allocation. It keeps the relative
-      // order of existing ones and erases coalesced copies after allocation.
-      unsigned Position = 0;
-      for (const CgInstruction &Inst : bb)
-        SelfLoopInstructionOrder.try_emplace(&Inst, Position++);
-    }
-
-    RegUnitStates.assign(TRI->getNumRegUnits(), regFree);
+    RegUnitStates.assign(NumRegUnits, regFree);
     coalesced.clear();
 
     for (auto &inst : reverse(bb)) {
@@ -172,117 +341,44 @@ public:
       bb.erase(it);
   }
 
-  static bool isLongBlock(const CgBasicBlock &BB) {
-    // Short self-loops can use the list walk without allocating an index.
-    constexpr unsigned Threshold = 32;
-    auto It = BB.begin();
-    for (unsigned I = 0; I < Threshold && It != BB.end(); ++I)
-      ++It;
-    return It != BB.end();
-  }
-
-  bool dominatesInBlock(const CgInstruction &A, const CgInstruction &B) const {
-    if (!SelfLoopInstructionOrder.empty()) {
-      auto AOrder = SelfLoopInstructionOrder.find(&A);
-      auto BOrder = SelfLoopInstructionOrder.find(&B);
-      if (AOrder != SelfLoopInstructionOrder.end() &&
-          BOrder != SelfLoopInstructionOrder.end())
-        return AOrder->second <= BOrder->second;
-    }
-    // An instruction inserted during allocation has no ordinal.
-    return dominates(*MBB, A.getIterator(), B.getIterator());
-  }
-
   /// Returns false if \p VirtReg is known to not live out of the current
   /// block.
-  bool mayLiveOut(Register VirtReg) {
-    if (MayLiveAcrossBlocks.test(Register::virtReg2Index(VirtReg))) {
-      // Cannot be live-out if there are no successors.
-      return !MBB->succ_empty();
-    }
-
-    const CgInstruction *SelfLoopDef = nullptr;
-
-    // If this block loops back to itself, it is necessary to check whether
-    // the use comes after the def.
-    if (HasSelfLoop) {
-      // Find the first def in the self loop MBB.
-      for (const auto &DefInst : MRI->def_instructions(VirtReg)) {
-        if (DefInst.getParent() != MBB) {
-          MayLiveAcrossBlocks.set(Register::virtReg2Index(VirtReg));
-          return true;
-        } else {
-          if (!SelfLoopDef || dominatesInBlock(DefInst, *SelfLoopDef))
-            SelfLoopDef = &DefInst;
-        }
-      }
-      if (!SelfLoopDef) {
-        MayLiveAcrossBlocks.set(Register::virtReg2Index(VirtReg));
-        return true;
-      }
-    }
-
-    // See if the first \p Limit uses of the register are all in the current
-    // block.
-    static const unsigned Limit = 8;
-    unsigned C = 0;
-    for (const auto &UseInst : MRI->use_instructions(VirtReg)) {
-      if (UseInst.getParent() != MBB || ++C >= Limit) {
-        MayLiveAcrossBlocks.set(Register::virtReg2Index(VirtReg));
-        // Cannot be live-out if there are no successors.
-        return !MBB->succ_empty();
-      }
-
-      if (SelfLoopDef) {
-        // Try to handle some simple cases to avoid spilling and
-        // reloading every value inside a self looping block.
-        if (SelfLoopDef == &UseInst ||
-            !dominatesInBlock(*SelfLoopDef, UseInst)) {
-          MayLiveAcrossBlocks.set(Register::virtReg2Index(VirtReg));
-          return true;
-        }
-      }
-    }
-    return false;
+  bool mayLiveOut(Register VirtReg) const {
+    return !MBB->succ_empty() &&
+           MayLiveAcrossBlocks.test(Register::virtReg2Index(VirtReg));
   }
 
-  /// Returns false if \p VirtReg is known to not be live into the current
-  /// block.
-  bool mayLiveIn(Register VirtReg) {
-    if (MayLiveAcrossBlocks.test(Register::virtReg2Index(VirtReg)))
-      return !MBB->pred_empty();
-
-    // See if the first \p Limit def of the register are all in the current
-    // block.
-    static const unsigned Limit = 8;
-    unsigned C = 0;
-    for (const auto &DefInst : MRI->def_instructions(VirtReg)) {
-      if (DefInst.getParent() != MBB || ++C >= Limit) {
-        MayLiveAcrossBlocks.set(Register::virtReg2Index(VirtReg));
-        return !MBB->pred_empty();
-      }
+  unsigned checkUnitSpillCost(unsigned Unit) const {
+    unsigned VirtReg = RegUnitStates[Unit];
+    switch (VirtReg) {
+    case regFree:
+      return 0;
+    case regPreAssigned:
+      return spillImpossible;
+    default: {
+      bool SureSpill =
+          StackSlotForVirtReg[Register::virtReg2Index(VirtReg)] != -1 ||
+          findLiveVirtReg(VirtReg)->LiveOut;
+      return SureSpill ? spillClean : spillDirty;
     }
-
-    return false;
+    }
   }
 
   unsigned calcSpillCost(MCPhysReg PhysReg) const {
+    const auto &E = PhysRegUnits[PhysReg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      return checkUnitSpillCost(E.Units[0]);
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      unsigned Cost = checkUnitSpillCost(E.Units[0]);
+      if (Cost != 0)
+        return Cost;
+      return checkUnitSpillCost(E.Units[1]);
+    }
     for (MCRegUnitIterator UI(PhysReg, TRI); UI.isValid(); ++UI) {
-      unsigned VirtReg = RegUnitStates[*UI];
-      switch (VirtReg) {
-      case regFree:
-        break;
-      case regPreAssigned:
-        //  LLVM_DEBUG(dbgs() << "Cannot spill pre-assigned "
-        //					<< printReg(PhysReg, TRI) <<
-        //'\n');
-        return spillImpossible;
-      default: {
-        bool SureSpill = StackSlotForVirtReg[VirtReg] != -1 ||
-                         findLiveVirtReg(VirtReg)->LiveOut;
-        return SureSpill ? spillClean : spillDirty;
-      }
-      }
+      unsigned Cost = checkUnitSpillCost(*UI);
+      if (Cost != 0)
+        return Cost;
     }
     return 0;
   }
@@ -322,6 +418,16 @@ public:
   }
 
   void setPhysRegState(MCPhysReg preg, unsigned new_state) {
+    const auto &E = PhysRegUnits[preg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      RegUnitStates[E.Units[0]] = new_state;
+      return;
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      RegUnitStates[E.Units[0]] = new_state;
+      RegUnitStates[E.Units[1]] = new_state;
+      return;
+    }
     for (MCRegUnitIterator unit(preg, TRI); unit.isValid(); ++unit)
       RegUnitStates[*unit] = new_state;
   }
@@ -337,6 +443,20 @@ public:
   bool isRegUsedInInstr(MCPhysReg PhysReg, bool LookAtPhysRegUses) const {
     if (LookAtPhysRegUses && isClobberedByRegMasks(PhysReg))
       return true;
+    const auto &E = PhysRegUnits[PhysReg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      unsigned U = E.Units[0];
+      return UsedInInstr.test(U) || (LookAtPhysRegUses && PhysRegUses.test(U));
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      unsigned U0 = E.Units[0];
+      unsigned U1 = E.Units[1];
+      if (UsedInInstr.test(U0) || UsedInInstr.test(U1))
+        return true;
+      if (LookAtPhysRegUses && (PhysRegUses.test(U0) || PhysRegUses.test(U1)))
+        return true;
+      return false;
+    }
     for (MCRegUnitIterator Units(PhysReg, TRI); Units.isValid(); ++Units) {
       if (UsedInInstr.test(*Units))
         return true;
@@ -348,24 +468,62 @@ public:
 
   /// Mark a physreg as used in this instruction.
   void markRegUsedInInstr(MCPhysReg PhysReg) {
+    const auto &E = PhysRegUnits[PhysReg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      UsedInInstr.set(E.Units[0]);
+      return;
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      UsedInInstr.set(E.Units[0]);
+      UsedInInstr.set(E.Units[1]);
+      return;
+    }
     for (MCRegUnitIterator Units(PhysReg, TRI); Units.isValid(); ++Units)
       UsedInInstr.set(*Units);
   }
 
   /// Remove mark of physical register being used in the instruction.
   void unmarkRegUsedInInstr(MCPhysReg PhysReg) {
+    const auto &E = PhysRegUnits[PhysReg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      UsedInInstr.resetBit(E.Units[0]);
+      return;
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      UsedInInstr.resetBit(E.Units[0]);
+      UsedInInstr.resetBit(E.Units[1]);
+      return;
+    }
     for (MCRegUnitIterator Units(PhysReg, TRI); Units.isValid(); ++Units)
-      UsedInInstr.reset(*Units);
+      UsedInInstr.resetBit(*Units);
   }
 
   /// Mark physical register as being used in a register use operand.
   /// This is only used by the special livethrough handling code.
   void markPhysRegUsedInInstr(MCPhysReg PhysReg) {
+    const auto &E = PhysRegUnits[PhysReg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      PhysRegUses.set(E.Units[0]);
+      return;
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      PhysRegUses.set(E.Units[0]);
+      PhysRegUses.set(E.Units[1]);
+      return;
+    }
     for (MCRegUnitIterator Units(PhysReg, TRI); Units.isValid(); ++Units)
       PhysRegUses.set(*Units);
   }
 
   bool isPhysRegFree(MCPhysReg PhysReg) const {
+    const auto &E = PhysRegUnits[PhysReg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      return RegUnitStates[E.Units[0]] == regFree;
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      return RegUnitStates[E.Units[0]] == regFree &&
+             RegUnitStates[E.Units[1]] == regFree;
+    }
     for (MCRegUnitIterator UI(PhysReg, TRI); UI.isValid(); ++UI) {
       if (RegUnitStates[*UI] != regFree)
         return false;
@@ -375,25 +533,16 @@ public:
 
   void setPhysReg(CgInstruction &MI, CgOperand &MO, MCPhysReg PhysReg) {
     if (!MO.getSubReg()) {
-      MO.setReg(PhysReg);
-      // MO.setIsRenamable(true);
+      MRI->setOperandReg(MO, PhysReg);
       return;
     }
 
     // Handle subregister index.
-    MO.setReg(PhysReg ? TRI->getSubReg(PhysReg, MO.getSubReg()) : MCRegister());
-    // MO.setIsRenamable(true);
-    // Note: We leave the subreg number around a little longer in case of
-    // defs.
-    // This is so that the register freeing logic in allocateInstruction can
-    // still recognize this as subregister defs. The code there will clear
-    // the number.
+    MRI->setOperandReg(MO, PhysReg ? TRI->getSubReg(PhysReg, MO.getSubReg())
+                                   : MCRegister());
     if (!MO.isDef()) {
       MO.setSubReg(0);
     }
-
-    // TODO: if (MO.isKill()) { ... }
-    // TODO: if (MO.isDef() && MO.isUndef()) { ... }
   }
 
   LiveRegMap::iterator findLiveVirtReg(CgRegister vreg) {
@@ -408,8 +557,9 @@ public:
   /// the
   /// stack.
   int getStackSpaceFor(Register VirtReg) {
+    unsigned Idx = Register::virtReg2Index(VirtReg);
     // Find the location Reg would belong...
-    int SS = StackSlotForVirtReg[VirtReg];
+    int SS = StackSlotForVirtReg[Idx];
     // Already has space allocated?
     if (SS != -1)
       return SS;
@@ -421,7 +571,7 @@ public:
     int FrameIdx = MFI->CreateSpillStackObject(Size, Alignment);
 
     // Assign the slot.
-    StackSlotForVirtReg[VirtReg] = FrameIdx;
+    StackSlotForVirtReg[Idx] = FrameIdx;
     return FrameIdx;
   }
 
@@ -440,12 +590,8 @@ public:
   }
 
   void reload(inst_iterator Before, Register VirtReg, MCPhysReg PhysReg) {
-    //   LLVM_DEBUG(dbgs() << "Reloading " << printReg(VirtReg, TRI) << "
-    //   into "
-    //                     << printReg(PhysReg, TRI) << '\n');
     int FI = getStackSpaceFor(VirtReg);
     const TargetRegisterClass &RC = *MRI->getRegClass(VirtReg);
-    // TII->loadRegFromStackSlot(*MBB, Before, PhysReg, FI, &RC, TRI);
     _llvm_workaround->loadRegFromStackSlot(*TII, *MBB, Before, PhysReg, FI, &RC,
                                            TRI);
   }
@@ -454,22 +600,6 @@ public:
   void reloadAtBegin(CgBasicBlock &MBB) {
     if (LiveVirtRegs.empty())
       return;
-#if 0
-        for (CgBasicBlock::RegisterMaskPair P : MBB.liveins()) {
-            MCPhysReg Reg = P.PhysReg;
-            // Set state to live-in. This possibly overrides mappings to virtual
-            // registers but we don't care anymore at this point.
-            setPhysRegState(Reg, regLiveIn);
-        }
-#endif
-
-    SmallSet<Register, 2> PrologLiveIns;
-#if 0
-        // The LiveRegMap is keyed by an unsigned (the virtreg number), so the
-        // order of spilling here is deterministic, if arbitrary.
-        CgBasicBlock::iterator InsertBefore =
-            getMBBBeginInsertionPoint(MBB, PrologLiveIns);
-#endif
     CgBasicBlock::iterator InsertBefore = MBB.begin();
 
     for (const LiveReg &LR : LiveVirtRegs) {
@@ -477,97 +607,71 @@ public:
       if (PhysReg == 0)
         continue;
 
-      MCRegister FirstUnit = *MCRegUnitIterator(PhysReg, TRI);
+      const auto &E = PhysRegUnits[PhysReg];
+      unsigned FirstUnit =
+          ZEN_LIKELY(E.Count >= 1 && E.Count <= 2)
+              ? E.Units[0]
+              : static_cast<unsigned>(*MCRegUnitIterator(PhysReg, TRI));
       if (RegUnitStates[FirstUnit] == regLiveIn)
         continue;
-#if 0
-            assert((&MBB != &MBB.getParent()->front() || IgnoreMissingDefs)
-                   && "no reload in start block. Missing vreg def?");
-#endif
-      if (PrologLiveIns.count(PhysReg)) {
-        // FIXME: Theoretically this should use an insert point skipping
-        // labels but I'm not sure how labels should interact with
-        // prolog instruction that need reloads.
-        reload(MBB.begin(), LR.VirtReg, PhysReg);
-      } else
-        reload(InsertBefore, LR.VirtReg, PhysReg);
+      reload(InsertBefore, LR.VirtReg, PhysReg);
     }
     LiveVirtRegs.clear();
   }
 
-  Register traceCopyChain(Register Reg) const {
-    static const unsigned ChainLengthLimit = 3;
-    unsigned C = 0;
-    do {
-      if (Reg.isPhysical())
-        return Reg;
-      ZEN_ASSERT(Reg.isVirtual());
-
-      CgInstruction *VRegDef = MRI->getUniqueVRegDef(Reg);
-      if (!VRegDef || !isCoalescable(*VRegDef))
-        return 0;
-      Reg = VRegDef->getOperand(1).getReg();
-    } while (++C <= ChainLengthLimit);
-    return 0;
+  Register traceCopies(Register VirtReg) const {
+    return VRegCopyHint[Register::virtReg2Index(VirtReg)];
   }
 
-  /// Check if any of \p VirtReg's definitions is a copy. If it is follow the
-  /// chain of copies to check whether we reach a physical register we can
-  /// coalesce with.
-  Register traceCopies(Register VirtReg) const {
-    static const unsigned DefLimit = 3;
-    unsigned C = 0;
+  bool displaceUnit(CgInstruction &inst, unsigned Unit) {
+    unsigned VirtReg = RegUnitStates[Unit];
+    switch (VirtReg) {
+    default: {
+      LiveRegMap::iterator LRI = findLiveVirtReg(VirtReg);
+      ZEN_ASSERT(LRI != LiveVirtRegs.end() && "datastructures in sync");
+      auto ReloadBefore = std::next(inst.getIterator());
+      reload(ReloadBefore, VirtReg, LRI->PhysReg);
 
-    for (const auto &MI : MRI->def_instructions(VirtReg)) {
-      if (isCoalescable(MI)) {
-        Register Reg = MI.getOperand(1).getReg();
-        Reg = traceCopyChain(Reg);
-        if (Reg.isValid())
-          return Reg;
-      }
-
-      if (++C >= DefLimit)
-        break;
+      setPhysRegState(LRI->PhysReg, regFree);
+      LRI->PhysReg = 0;
+      LRI->Reloaded = true;
+      return true;
     }
-    return Register();
+    case regPreAssigned:
+      RegUnitStates[Unit] = regFree;
+      return true;
+    case regFree:
+      return false;
+    }
   }
 
   /// Mark PhysReg as reserved or free after spilling any virtregs. This is
   /// very similar to defineVirtReg except the physreg is reserved instead of
   /// allocated.
   bool displacePhysReg(CgInstruction &inst, MCPhysReg PhysReg) {
-    // CgInstruction &MI = *(*inst_it);
+    const auto &E = PhysRegUnits[PhysReg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      return displaceUnit(inst, E.Units[0]);
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      bool D0 = displaceUnit(inst, E.Units[0]);
+      bool D1 = displaceUnit(inst, E.Units[1]);
+      return D0 || D1;
+    }
     bool displacedAny = false;
-
     for (MCRegUnitIterator UI(PhysReg, TRI); UI.isValid(); ++UI) {
-      unsigned Unit = *UI;
-      unsigned VirtReg = RegUnitStates[Unit];
-      switch (VirtReg) {
-      default: {
-        LiveRegMap::iterator LRI = findLiveVirtReg(VirtReg);
-        ZEN_ASSERT(LRI != LiveVirtRegs.end() && "datastructures in sync");
-        auto ReloadBefore = std::next(inst.getIterator());
-        reload(ReloadBefore, VirtReg, LRI->PhysReg);
-
-        setPhysRegState(LRI->PhysReg, regFree);
-        LRI->PhysReg = 0;
-        LRI->Reloaded = true;
+      if (displaceUnit(inst, *UI))
         displacedAny = true;
-        break;
-      }
-      case regPreAssigned:
-        RegUnitStates[Unit] = regFree;
-        displacedAny = true;
-        break;
-      case regFree:
-        break;
-      }
     }
     return displacedAny;
   }
 
   void freePhysReg(MCPhysReg preg) {
-    MCRegister first_unit = *MCRegUnitIterator(preg, TRI);
+    const auto &E = PhysRegUnits[preg];
+    unsigned first_unit =
+        ZEN_LIKELY(E.Count >= 1 && E.Count <= 2)
+            ? E.Units[0]
+            : static_cast<unsigned>(*MCRegUnitIterator(preg, TRI));
     unsigned state = RegUnitStates[first_unit];
     switch (state) {
     case regFree:
@@ -622,22 +726,16 @@ void FastRA::Impl::allocVirtReg(CgInstruction &MI, LiveReg &LR,
   unsigned BestCost = spillImpossible;
   ArrayRef<MCPhysReg> CgAllocationOrder = RegClassInfo->getOrder(&RC);
   for (MCPhysReg PhysReg : CgAllocationOrder) {
-    // LLVM_DEBUG(dbgs() << "\tRegister: " << printReg(PhysReg, TRI) << '
-    // ');
     if (isRegUsedInInstr(PhysReg, LookAtPhysRegUses)) {
-      // LLVM_DEBUG(dbgs() << "already used in instr.\n");
       continue;
     }
 
     unsigned Cost = calcSpillCost(PhysReg);
-    // LLVM_DEBUG(dbgs() << "Cost: " << Cost << " BestCost: " << BestCost <<
-    // '\n'); Immediate take a register with cost 0.
     if (Cost == 0) {
       assignVirtToPhysReg(MI, LR, PhysReg);
       return;
     }
 
-    // if (PhysReg == Hint0 || PhysReg == Hint1)
     if (PhysReg == Hint0)
       Cost -= spillPrefBonus;
 
@@ -648,13 +746,6 @@ void FastRA::Impl::allocVirtReg(CgInstruction &MI, LiveReg &LR,
   }
 
   if (!BestReg) {
-    // Nothing we can do: Report an error and keep going with an invalid
-    // allocation.
-    // if (MI.isInlineAsm())
-    //  MI.emitError("inline assembly requires more registers than
-    //  available");
-    // else
-    //  MI.emitError("ran out of registers during register allocation");
     throw getError(ErrorCode::RegAllocFailed);
   }
 
@@ -919,9 +1010,6 @@ void FastRA::Impl::allocateCgInstruction(CgInstruction &MI) {
         continue;
       }
       usePhysReg(MI, Reg);
-      // bool displacedAny = usePhysReg(MI, Reg);
-      // if (!displacedAny && !MRI->isReserved(Reg))
-      //     MO.setIsKill(true);
     }
   }
 
@@ -929,7 +1017,6 @@ void FastRA::Impl::allocateCgInstruction(CgInstruction &MI) {
   // original registers and can be visited in their original order.
   for (CgOperand *MO : VirtUseOperands) {
     Register Reg = MO->getReg();
-    mayLiveIn(Reg);
     ZEN_ASSERT(MO->readsReg() && "reading use");
     useVirtReg(MI, *MO, Reg);
   }
@@ -941,6 +1028,7 @@ void FastRA::Impl::allocateCgInstruction(CgInstruction &MI) {
   }
 }
 
+FastRA::FastRA() : _impl(new Impl()) {}
 FastRA::FastRA(CgFunction &MF) : _impl(new Impl()) { runOnCgFunction(MF); }
 FastRA::~FastRA() = default;
 
