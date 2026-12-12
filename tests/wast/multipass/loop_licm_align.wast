@@ -99,6 +99,52 @@
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $L)))
     (i64.xor (local.get $a) (local.get $b)))
+
+  ;; Multiple hoisted ops sharing a chained in-loop COPY of a loop-invariant local.
+  (func (export "shared_copy_multi_op") (param $n i32) (param $k i32) (result i64)
+    (local $i i32)
+    (local $c1 i32)
+    (local $c2 i32)
+    (local $acc i64)
+    (block $done
+      (loop $L
+        (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
+        (local.set $c1 (local.get $k))
+        (local.set $c2 (local.get $c1))
+        (local.set $acc
+          (i64.add
+            (local.get $acc)
+            (i64.add
+              (i64.add
+                (i64.xor (i64.extend_i32_u (local.get $c2))
+                         (i64.extend_i32_s (local.get $c2)))
+                (i64.shl (i64.extend_i32_u (local.get $c2))
+                         (i64.extend_i32_u (local.get $c2))))
+              (i64.extend_i32_u (local.get $i)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $L)))
+    (local.get $acc))
+
+  ;; Loop-invariant parameter read through single-def protectUnsafeValue COPYs
+  ;; feeding multiple hoisted BMI2 shifts and extensions (exercises DeadCopy
+  ;; deduplication and fixpoint cleanup without UAF).
+  (func (export "shared_copy_same_inst") (param $n i32) (param $x i64) (result i64)
+    (local $i i32)
+    (local $acc i64)
+    (block $done
+      (loop $L
+        (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
+        (local.set $acc
+          (i64.add
+            (local.get $acc)
+            (i64.add
+              (i64.add
+                (i64.shl (local.get $x) (local.get $x))
+                (i64.shr_u (local.get $x) (local.get $x)))
+              (i64.extend_i32_u (i32.add (local.get $i) (i32.rem_u (local.get $n) (i32.const 7)))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $L)))
+    (local.get $acc))
 )
 
 (assert_return (invoke "wide_const_and_uext" (i32.const 0)) (i64.const 0))
@@ -118,3 +164,10 @@
 
 (assert_return (invoke "wide_backedge_loop" (i32.const 0)) (i64.const 2))
 (assert_return (invoke "wide_backedge_loop" (i32.const 5)) (i64.const -7851842438529785681))
+
+(assert_return (invoke "shared_copy_multi_op" (i32.const 0) (i32.const -3)) (i64.const 0))
+(assert_return (invoke "shared_copy_multi_op" (i32.const 5) (i32.const 3)) (i64.const 130))
+(assert_return (invoke "shared_copy_multi_op" (i32.const 4) (i32.const -3)) (i64.const 9223372019674906630))
+
+(assert_return (invoke "shared_copy_same_inst" (i32.const 0) (i64.const 0x102030405)) (i64.const 0))
+(assert_return (invoke "shared_copy_same_inst" (i32.const 5) (i64.const 0x102030405)) (i64.const 693271460835))

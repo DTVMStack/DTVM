@@ -6,6 +6,7 @@
 #include "compiler/cgir/pass/cg_loop_info.h"
 #include "compiler/cgir/pass/cg_register_info.h"
 #include "compiler/llvm-prebuild/Target/X86/X86InstrInfo.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 
@@ -228,6 +229,7 @@ void X86CgLoopOpt::hoistLoopInvariants(CgFunction &MF) {
   SmallVector<std::pair<unsigned, Register>, 4> Rewrites;
   SmallVector<CgInstruction *, 4> CandidateCopies;
   SmallVector<CgInstruction *, 8> DeadCopyCandidates;
+  SmallPtrSet<CgInstruction *, 8> DeadCopySeen;
 
   for (CgLoop *L : Worklist) {
     CgBasicBlock *Header = L->getHeader();
@@ -279,6 +281,7 @@ void X86CgLoopOpt::hoistLoopInvariants(CgFunction &MF) {
 
     unsigned HoistedCount = 0;
     DeadCopyCandidates.clear();
+    DeadCopySeen.clear();
     for (CgBasicBlock *BB : LoopBlocks) {
       for (auto It = BB->begin(), End = BB->end(); It != End;) {
         auto CurIt = It++;
@@ -296,7 +299,9 @@ void X86CgLoopOpt::hoistLoopInvariants(CgFunction &MF) {
           MI.getOperand(OpIdx).setReg(NewReg);
         }
         for (CgInstruction *CopyMI : CandidateCopies) {
-          DeadCopyCandidates.push_back(CopyMI);
+          if (DeadCopySeen.insert(CopyMI).second) {
+            DeadCopyCandidates.push_back(CopyMI);
+          }
         }
         for (CgOperand &MO : MI.operands()) {
           if (MO.isReg() && MO.isUse()) {
@@ -311,13 +316,22 @@ void X86CgLoopOpt::hoistLoopInvariants(CgFunction &MF) {
     }
 
     // Clean up any in-loop COPYs that became dead after operand substitution.
-    for (CgInstruction *CopyMI : llvm::reverse(DeadCopyCandidates)) {
-      if (!CopyMI->getParent()) {
-        continue;
-      }
-      const Register CopyDef = CopyMI->getOperand(0).getReg();
-      if (MRI.use_nodbg_empty(CopyDef)) {
-        CopyMI->eraseFromParent();
+    // Candidates are deduplicated via DeadCopySeen and nulled upon erasure so
+    // no freed instruction pointer is ever revisited; iterate to fixpoint to
+    // clean multi-hop COPY chains regardless of discovery order.
+    bool ErasedAny = true;
+    while (ErasedAny) {
+      ErasedAny = false;
+      for (CgInstruction *&CopyMI : DeadCopyCandidates) {
+        if (!CopyMI) {
+          continue;
+        }
+        const Register CopyDef = CopyMI->getOperand(0).getReg();
+        if (MRI.use_nodbg_empty(CopyDef)) {
+          CopyMI->eraseFromParent();
+          CopyMI = nullptr;
+          ErasedAny = true;
+        }
       }
     }
   }
