@@ -36,6 +36,21 @@ range owns its compiler and patch records. Group boundaries, native code
 placement, and relocation order follow the module order for serial and
 parallel compilation.
 
+On Linux x64 (non-SGX, without Singlepass JIT logging or Linux perf),
+modules with at least 64 internal functions use on-demand lazy Singlepass
+compilation (`LazySinglepassCompiler`). `JITCompiler::compile()` emits a
+shared x64 register-saving resolver (preserving all GPRs including `r12`–`r15`
+and `rbx`, plus `fxsave64`/`fxrstor64` SSE/MXCSR state) and a 16-byte stub
+array (`jmp +0` + `call Resolver`) pointing each `CodeEntry::JITCodePtr` to
+its stub. On first call to a function, the resolver serializes compilation
+under a module mutex, reuses a persistent `OnePassCompiler` and soft-reset
+`asmjit::CodeHolder`, packs the compiled body at 16-byte alignment in 64 KiB
+executable slabs (updating `Module::JITCodeSize` before publishing so trap
+backtraces cover all compiled slabs), patches its direct calls, and atomically
+rewrites the stub's 5-byte `jmp rel32` to the compiled body. Smaller modules
+(< 64 internal functions), SGX, other platforms, and perf/logging builds retain
+the eager compilation path.
+
 ### Architecture Abstraction
 
 - **OnePassCompiler\<Impl\>**: Template-driven; `Impl` provides `OnePassABI`, `OnePassDataLayout`, `CodePatcher`, `OnePassCodeGenImpl`

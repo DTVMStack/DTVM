@@ -26,8 +26,12 @@
     !defined(ZEN_ENABLE_SGX) && !defined(ZEN_ENABLE_SINGLEPASS_JIT_LOGGING)
 #define ZEN_SINGLEPASS_PARALLEL_COMPILE
 #include <future>
+#include <mutex>
 #include <sched.h>
 #include <system_error>
+#ifndef ZEN_ENABLE_LINUX_PERF
+#define ZEN_SINGLEPASS_LAZY_COMPILE
+#endif
 #endif
 
 namespace zen::singlepass {
@@ -38,6 +42,9 @@ using namespace runtime;
 static constexpr uint32_t MinGroupedFunctions = 128;
 static constexpr uint32_t MaxFunctionsPerGroup = 64;
 static constexpr uint64_t MaxWasmBytesPerGroup = 512 * 1024;
+#ifdef ZEN_SINGLEPASS_LAZY_COMPILE
+static constexpr uint32_t MinLazySinglepassFunctions = 64;
+#endif
 
 // Choose the same code groups regardless of thread availability. Bound both
 // the number of functions and guest bytes held by any one assembler buffer.
@@ -124,9 +131,256 @@ static void checkAsmJit(asmjit::Error Err) {
   }
 }
 
+#ifdef ZEN_SINGLEPASS_LAZY_COMPILE
+static uint64_t compileSinglepassOnRequestTrampoline(Instance *Inst,
+                                                     uint8_t *NextStubPtr) {
+  auto *Compiler = Inst->getModule()->getLazySinglepassCompiler();
+  ZEN_ASSERT(Compiler);
+  return reinterpret_cast<uint64_t>(
+      Compiler->compileFunctionOnRequest(NextStubPtr));
+}
+
+struct LazySinglepassCompiler::Impl {
+  static constexpr size_t EachStubCodeSize = 16;
+
+  Module *Mod = nullptr;
+  uint8_t *CodeRangeStart = nullptr;
+  uint8_t *ResolverPtr = nullptr;
+  uint8_t *StubsBase = nullptr;
+  size_t TotalStubCodeSize = 0;
+  uint8_t *CodeSlabCursor = nullptr;
+  uint8_t *CodeSlabEnd = nullptr;
+  std::vector<uint8_t *> CompiledBodies;
+  std::mutex CompileMtx;
+  OnePassCompiler<X86OnePassCompiler> Compiler;
+  JITCompilerContext Ctx = {};
+  asmjit::Environment Env = asmjit::Environment::host();
+  asmjit::CodeHolder Holder;
+  OnePassErrorHandler ErrHandler;
+
+  explicit Impl(Module *M) : Mod(M) {
+    Ctx.Mod = M;
+    Ctx.UseSoftMemCheck = M->checkUseSoftLinearMemoryCheck();
+    Compiler.initModule(&Ctx);
+  }
+
+  uint8_t *allocateCodeBytes(size_t CodeSize) {
+    constexpr size_t FuncAlign = 16;
+    constexpr size_t SlabGranularity = 64 * 1024;
+    const size_t AllocBytes =
+        ZEN_ALIGN(std::max<size_t>(CodeSize, 1), FuncAlign);
+    if (!CodeSlabCursor ||
+        static_cast<size_t>(CodeSlabEnd - CodeSlabCursor) < AllocBytes) {
+      const size_t SlabSize = ZEN_ALIGN(std::max(AllocBytes, SlabGranularity),
+                                        CodeMemPool::PageSize);
+      auto &CodeMemPool = Mod->getJITCodeMemPool();
+      uint8_t *Slab = static_cast<uint8_t *>(
+          CodeMemPool.allocate(SlabSize, CodeMemPool::PageSize));
+      if (!Slab) {
+        throw getErrorWithPhase(ErrorCode::MmapFailed, ErrorPhase::Compilation);
+      }
+      platform::mprotect(Slab, SlabSize, PROT_READ | PROT_WRITE | PROT_EXEC);
+      CodeSlabCursor = Slab;
+      CodeSlabEnd = Slab + SlabSize;
+      Mod->setJITCodeAndSize(CodeRangeStart,
+                             static_cast<size_t>(CodeSlabEnd - CodeRangeStart));
+    }
+    uint8_t *Ptr = CodeSlabCursor;
+    CodeSlabCursor += AllocBytes;
+    return Ptr;
+  }
+
+  void precompileStubs() {
+    const uint32_t NumImportFunctions = Mod->getNumImportFunctions();
+    const uint32_t NumInternalFunctions = Mod->getNumInternalFunctions();
+    ZEN_ASSERT(NumInternalFunctions > 0);
+    CompiledBodies.assign(NumInternalFunctions, nullptr);
+
+    auto &CodeMemPool = Mod->getJITCodeMemPool();
+
+    // 1. Emit the x86-64 Singlepass lazy resolver (saves all GPRs + FXSAVE64,
+    // passes Instance* from r15 and NextStubPtr from [rbp+8], overwrites
+    // [rbp+8] with the compiled body, restores state, and jumps via ret).
+    {
+      asmjit::CodeHolder ResHolder;
+      checkAsmJit(ResHolder.init(Env));
+      ResHolder.setErrorHandler(&ErrHandler);
+      asmjit::x86::Assembler A(&ResHolder);
+      using namespace asmjit::x86;
+      A.push(rbp);
+      A.mov(rbp, rsp);
+      A.push(rax);
+      A.push(rbx);
+      A.push(rcx);
+      A.push(rdx);
+      A.push(rdi);
+      A.push(rsi);
+      A.push(r8);
+      A.push(r9);
+      A.push(r10);
+      A.push(r11);
+      A.push(r12);
+      A.push(r13);
+      A.push(r14);
+      A.push(r15);
+      A.sub(rsp, 520);
+      A.fxsave64(ptr(rsp));
+      A.mov(rdi, r15);
+      A.mov(rsi, qword_ptr(rbp, 8));
+      A.mov(rax,
+            reinterpret_cast<uint64_t>(compileSinglepassOnRequestTrampoline));
+      A.call(rax);
+      A.mov(qword_ptr(rbp, 8), rax);
+      A.fxrstor64(ptr(rsp));
+      A.add(rsp, 520);
+      A.pop(r15);
+      A.pop(r14);
+      A.pop(r13);
+      A.pop(r12);
+      A.pop(r11);
+      A.pop(r10);
+      A.pop(r9);
+      A.pop(r8);
+      A.pop(rsi);
+      A.pop(rdi);
+      A.pop(rdx);
+      A.pop(rcx);
+      A.pop(rbx);
+      A.pop(rax);
+      A.pop(rbp);
+      A.ret();
+
+      checkAsmJit(ResHolder.flatten());
+      checkAsmJit(ResHolder.resolveUnresolvedLinks());
+      size_t ResSize = ResHolder.codeSize();
+      size_t ResAligned = ZEN_ALIGN(ResSize, CodeMemPool::PageSize);
+      ResolverPtr = static_cast<uint8_t *>(
+          CodeMemPool.allocate(ResAligned, CodeMemPool::PageSize));
+      if (!ResolverPtr) {
+        throw getErrorWithPhase(ErrorCode::MmapFailed, ErrorPhase::Compilation);
+      }
+      CodeRangeStart = ResolverPtr;
+      checkAsmJit(
+          ResHolder.relocateToBase(reinterpret_cast<uint64_t>(ResolverPtr)));
+      checkAsmJit(ResHolder.copyFlattenedData(
+          ResolverPtr, ResSize, asmjit::CopySectionFlags::kPadSectionBuffer));
+      platform::mprotect(ResolverPtr, ResAligned, PROT_READ | PROT_EXEC);
+    }
+
+    // 2. Emit 16-byte stubs: `jmp +0` (5B), `call Resolver` (5B), 6x `int3`.
+    TotalStubCodeSize = ZEN_ALIGN(
+        size_t{NumInternalFunctions} * EachStubCodeSize, CodeMemPool::PageSize);
+    StubsBase = static_cast<uint8_t *>(
+        CodeMemPool.allocate(TotalStubCodeSize, CodeMemPool::PageSize));
+    if (!StubsBase) {
+      throw getErrorWithPhase(ErrorCode::MmapFailed, ErrorPhase::Compilation);
+    }
+    platform::mprotect(StubsBase, TotalStubCodeSize, PROT_WRITE);
+
+    for (uint32_t I = 0; I < NumInternalFunctions; ++I) {
+      uint8_t *Stub = StubsBase + size_t{I} * EachStubCodeSize;
+      Stub[0] = 0xe9; // jmp rel32 (initially +0 -> falls into call Resolver)
+      std::memset(Stub + 1, 0, 4);
+      Stub[5] = 0xe8; // call rel32
+      int64_t CallRel = ResolverPtr - (Stub + 10);
+      ZEN_ASSERT(INT32_MIN <= CallRel && CallRel <= INT32_MAX);
+      int32_t CallRel32 = static_cast<int32_t>(CallRel);
+      std::memcpy(Stub + 6, &CallRel32, 4);
+      std::memset(Stub + 10, 0xcc, EachStubCodeSize - 10);
+
+      CodeEntry *Func = Mod->getCodeEntry(NumImportFunctions + I);
+      ZEN_ASSERT(Func);
+      Func->JITCodePtr = Stub;
+    }
+
+    platform::mprotect(StubsBase, TotalStubCodeSize,
+                       PROT_READ | PROT_WRITE | PROT_EXEC);
+    Mod->setJITCodeAndSize(
+        CodeRangeStart,
+        static_cast<size_t>((StubsBase + TotalStubCodeSize) - CodeRangeStart));
+  }
+
+  uint8_t *compileFunctionOnRequest(uint8_t *NextStubPtr) {
+    uint8_t *StubPtr = NextStubPtr - 10;
+    ZEN_ASSERT(StubPtr >= StubsBase);
+    ZEN_ASSERT((StubPtr - StubsBase) % EachStubCodeSize == 0);
+    const uint32_t FuncIdx =
+        static_cast<uint32_t>((StubPtr - StubsBase) / EachStubCodeSize);
+    ZEN_ASSERT(FuncIdx < Mod->getNumInternalFunctions());
+
+    std::lock_guard<std::mutex> Lock(CompileMtx);
+    if (CompiledBodies[FuncIdx]) {
+      return CompiledBodies[FuncIdx];
+    }
+
+    auto &Stats = Mod->getRuntime()->getStatistics();
+    auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
+
+    const uint32_t RealFuncIdx = FuncIdx + Mod->getNumImportFunctions();
+    Ctx.FuncType = Mod->getFunctionType(RealFuncIdx);
+    Ctx.Func = Mod->getCodeEntry(RealFuncIdx);
+    ZEN_ASSERT(Ctx.FuncType && Ctx.Func);
+    Ctx.InternalFuncIdx = FuncIdx;
+
+    Holder.reset(asmjit::ResetPolicy::kSoft);
+    checkAsmJit(Holder.init(Env));
+    Holder.setErrorHandler(&ErrHandler);
+    Compiler.compile(&Holder);
+    checkAsmJit(Holder.flatten());
+    checkAsmJit(Holder.resolveUnresolvedLinks());
+
+    const size_t CodeSize = Holder.codeSize();
+    uint8_t *BodyPtr = allocateCodeBytes(CodeSize);
+
+    checkAsmJit(Holder.relocateToBase(reinterpret_cast<uint64_t>(BodyPtr)));
+    checkAsmJit(Holder.copyFlattenedData(
+        BodyPtr, CodeSize, asmjit::CopySectionFlags::kPadSectionBuffer));
+    Compiler.finalizeFunction(BodyPtr, CompiledBodies);
+
+    CompiledBodies[FuncIdx] = BodyPtr;
+
+    // Atomically patch Stub's 5-byte `jmp rel32` to jump straight to BodyPtr.
+    int64_t JmpRel = BodyPtr - (StubPtr + 5);
+    ZEN_ASSERT(INT32_MIN <= JmpRel && JmpRel <= INT32_MAX);
+    int32_t JmpRel32 = static_cast<int32_t>(JmpRel);
+    __atomic_store_n(reinterpret_cast<int32_t *>(StubPtr + 1), JmpRel32,
+                     __ATOMIC_RELEASE);
+
+    Stats.stopRecord(Timer);
+    return BodyPtr;
+  }
+};
+
+LazySinglepassCompiler::LazySinglepassCompiler(Module *Mod)
+    : State(std::make_unique<Impl>(Mod)) {}
+LazySinglepassCompiler::~LazySinglepassCompiler() = default;
+void LazySinglepassCompiler::precompileStubs() { State->precompileStubs(); }
+uint8_t *
+LazySinglepassCompiler::compileFunctionOnRequest(uint8_t *NextStubPtr) {
+  return State->compileFunctionOnRequest(NextStubPtr);
+}
+#else
+struct LazySinglepassCompiler::Impl {};
+LazySinglepassCompiler::LazySinglepassCompiler(Module *) {}
+LazySinglepassCompiler::~LazySinglepassCompiler() = default;
+void LazySinglepassCompiler::precompileStubs() {}
+uint8_t *LazySinglepassCompiler::compileFunctionOnRequest(uint8_t *) {
+  ZEN_UNREACHABLE();
+}
+#endif
+
 void JITCompiler::compile(Module *Mod) {
   auto &Stats = Mod->getRuntime()->getStatistics();
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITCompilation);
+
+#ifdef ZEN_SINGLEPASS_LAZY_COMPILE
+  if (Mod->getNumInternalFunctions() >= MinLazySinglepassFunctions) {
+    auto *LazySP = Mod->newLazySinglepassCompiler();
+    LazySP->precompileStubs();
+    Stats.stopRecord(Timer);
+    return;
+  }
+#endif
 
 #ifdef ZEN_BUILD_TARGET_X86_64
   OnePassCompiler<X86OnePassCompiler> Compiler;

@@ -15,6 +15,9 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+#include "singlepass/singlepass.h"
+#endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
 #include "compiler/compiler.h"
 #endif
@@ -140,6 +143,11 @@ Module::Module(Runtime *RT) : BaseModule(RT, ModuleType::WASM), Layout(*this) {
 Module::~Module() {
   releaseMemoryAllocatorCache();
 
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  if (LazySPCompiler) {
+    LazySPCompiler.reset();
+  }
+#endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
   if (LazyJITCompiler) {
     // Must release LazyJITCompiler before destroying the module elements
@@ -202,6 +210,13 @@ ModuleUniquePtr Module::newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
 }
 
 // ==================== JIT Methods ====================
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+singlepass::LazySinglepassCompiler *Module::newLazySinglepassCompiler() {
+  LazySPCompiler = std::make_unique<singlepass::LazySinglepassCompiler>(this);
+  return LazySPCompiler.get();
+}
+#endif // ZEN_ENABLE_SINGLEPASS_JIT
+
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
 COMPILER::LazyJITCompiler *Module::newLazyJITCompiler() {
   LazyJITCompiler = std::make_unique<COMPILER::LazyJITCompiler>(this);

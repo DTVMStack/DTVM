@@ -44,6 +44,11 @@ public:
     Ctx = nullptr;
   }
 
+  void finalizeFunction(uint8_t *BodyPtr,
+                        const std::vector<uint8_t *> &CompiledBodies) {
+    Patcher.finalizeFunction(BodyPtr, CompiledBodies);
+  }
+
   bool compile(asmjit::CodeHolder *Code) {
     ZEN_ASSERT(Code != nullptr);
     CodeGenImpl CodeGen(Layout, Patcher, Code, Ctx);
