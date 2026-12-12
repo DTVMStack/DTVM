@@ -214,9 +214,14 @@ TEST(C_API, ExportLookupAcrossIndexThreshold) {
     Wasm[Last + 1] = '!';
     Wasm[Last + 3] = 1;
     EXPECT_EQ(Load(), nullptr);
+#ifdef ZEN_ENABLE_DWASM
+    EXPECT_STREQ(Error,
+                 "error_code: 10097\nerror_msg: WasmModuleFormatInvalid");
+#else
     EXPECT_NE(std::string(Error).find("duplicate export name"),
               std::string::npos)
         << Error;
+#endif
   }
   ZenDeleteRuntime(Runtime);
 }

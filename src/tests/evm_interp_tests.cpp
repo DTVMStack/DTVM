@@ -7,6 +7,7 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <iomanip>
+#include <map>
 #include <string_view>
 #include <yaml-cpp/yaml.h>
 

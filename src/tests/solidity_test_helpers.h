@@ -8,6 +8,7 @@
 #include "evm_test_host.hpp"
 #include "host/evm/crypto.h"
 #include "zetaengine.h"
+#include <map>
 #include <rapidjson/istreamwrapper.h>
 
 using namespace zen::common;
