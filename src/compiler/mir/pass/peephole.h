@@ -79,6 +79,9 @@ private:
   // isPureExpr does not reject integer div/rem, wasm_fptosi/fptoui,
   // i128 overflow ops, or EVM_UDIV128_BY64 (they trap on 0 / NaN /
   // overflow / unguarded DIV64r).
+  const DassignInstruction *findLastAssignment(uint32_t VarIdx) const;
+  bool readsVarInBlock(const MInstruction *Inst, uint32_t TargetVar) const;
+  void commuteSelfAssignBinOp(DassignInstruction &DA) const;
   static bool exprMayTrap(const MInstruction *Inst);
   static bool isNontrappingPureExpr(const MInstruction *Inst);
   static void removeEdgeAndPhiIncomings(MBasicBlock &From, MBasicBlock *To);
