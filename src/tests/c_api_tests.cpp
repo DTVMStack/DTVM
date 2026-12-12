@@ -114,7 +114,11 @@ TEST(C_API, LoadError) {
       ZenLoadModuleFromBuffer(Runtime, "test", WASMBufferTmp,
                               sizeof(WASMBufferTmp), ErrBuf, ErrBufSize);
   EXPECT_EQ(Module, nullptr);
+#ifdef ZEN_ENABLE_DWASM
+  EXPECT_STREQ(ErrBuf, "error_code: 10097\nerror_msg: WasmModuleFormatInvalid");
+#else
   EXPECT_STREQ(ErrBuf, "load error: magic header not detected");
+#endif
 
   ZenDeleteRuntime(Runtime);
 }
@@ -153,7 +157,11 @@ TEST(C_API, Trap) {
   EXPECT_FALSE(Ret);
   EXPECT_EQ(NumOutResults, 0);
   EXPECT_TRUE(ZenGetInstanceError(Instance, ErrBuf, ErrBufSize));
+#ifdef ZEN_ENABLE_DWASM
+  EXPECT_STREQ(ErrBuf, "error_code: 90001\nerror_msg: WasmCallStackExceed");
+#else
   EXPECT_STREQ(ErrBuf, "execution error: call stack exhausted");
+#endif
 
   EXPECT_TRUE(ZenDeleteInstance(Isolation, Instance));
 

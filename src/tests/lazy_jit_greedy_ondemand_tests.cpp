@@ -653,7 +653,7 @@ static std::pair<uintptr_t, bool> findMemoryMapping(uintptr_t Address) {
 }
 #endif
 
-TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
+TEST(WasmGuardedMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
   auto RT = makeRuntime(false, false, true);
   ASSERT_NE(RT, nullptr);
@@ -670,32 +670,23 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   auto *A = *ARet;
   auto *B = *BRet;
   if (A->getDefaultMemoryInst().Kind !=
-      zen::runtime::WM_MEMORY_DATA_TYPE_BUCKET_MMAP)
-    GTEST_SKIP() << "bucket mmap is unavailable on this platform";
+      zen::runtime::WM_MEMORY_DATA_TYPE_SINGLE_MMAP)
+    GTEST_SKIP() << "guarded mmap is unavailable on this platform";
 #if defined(__linux__) && !defined(ZEN_ENABLE_SGX)
   const auto AAddress =
       reinterpret_cast<uintptr_t>(A->getDefaultMemoryInst().MemBase);
   const auto BAddress =
       reinterpret_cast<uintptr_t>(B->getDefaultMemoryInst().MemBase);
-  auto *Allocator = Mod->getMemoryAllocator();
-  using ProtectionMode = zen::runtime::WasmMemoryAllocator::ProtectionMode;
-  ASSERT_TRUE(findMemoryMapping(BAddress).second);
-  auto Prepare = [&](Instance *Inst, bool ProtectSiblings) {
-    Allocator->mprotectReadWriteWasmMemoryData(
-        Inst->getDefaultMemoryInst().getWasmMemoryData(), ProtectSiblings,
-        ProtectionMode::IfNeeded);
-  };
-  Prepare(A, true);
-  EXPECT_TRUE(findMemoryMapping(AAddress).second);
-  const auto BMapping = findMemoryMapping(BAddress);
-  EXPECT_GT(BMapping.first, BAddress);
-  EXPECT_FALSE(BMapping.second);
-  Prepare(B, false);
-  EXPECT_TRUE(findMemoryMapping(BAddress).second);
-  Prepare(A, true);
-  EXPECT_FALSE(findMemoryMapping(BAddress).second);
-  B->protectMemoryAgain();
-  EXPECT_TRUE(findMemoryMapping(BAddress).second);
+  const auto Distance =
+      std::max(AAddress, BAddress) - std::min(AAddress, BAddress);
+  EXPECT_GE(Distance, zen::runtime::WasmMemoryAllocatorMmapSize);
+  for (auto Address : {AAddress, BAddress}) {
+    EXPECT_TRUE(findMemoryMapping(Address).second);
+    const auto Guard =
+        findMemoryMapping(Address + zen::common::DefaultBytesNumPerPage);
+    EXPECT_GE(Guard.first, Address + zen::runtime::WasmMemoryAllocatorMmapSize);
+    EXPECT_FALSE(Guard.second);
+  }
 #endif
   auto Call = [&](Instance *Inst, const char *Name,
                   std::vector<std::string> Args) -> uint32_t {
@@ -738,22 +729,20 @@ TEST(WasmBucketMemory, GrowthPreservesPrefixZeroesAndInstanceIsolation) {
   A->clearError();
   EXPECT_EQ(Call(A, "read", {"65535"}), 222u);
 
-  // The last bucket page grows in place. Crossing the boundary detaches only
-  // A, which can then grow within its independent reservation.
+  // Growth crosses the previous image bucket limit without moving.
   ASSERT_EQ(Call(A, "grow", {"508"}), 4u);
   EXPECT_EQ(A->getDefaultMemoryInst().MemBase, Base);
   Write(A, "33554431", "19");
   ASSERT_EQ(Call(A, "grow", {"1"}), 512u);
   ASSERT_EQ(A->getDefaultMemoryInst().Kind,
             zen::runtime::WM_MEMORY_DATA_TYPE_SINGLE_MMAP);
-  auto *DetachedBase = A->getDefaultMemoryInst().MemBase;
-  EXPECT_NE(DetachedBase, Base);
+  EXPECT_EQ(A->getDefaultMemoryInst().MemBase, Base);
   EXPECT_EQ(Call(A, "read", {"33554431"}), 19u);
   EXPECT_EQ(Call(A, "scan", {"33554432", "33619968"}), 0u);
   Write(A, "33619967", "23");
   EXPECT_EQ(Call(B, "read", {"65536"}), 177u);
   ASSERT_EQ(Call(A, "grow", {"1"}), 513u);
-  EXPECT_EQ(A->getDefaultMemoryInst().MemBase, DetachedBase);
+  EXPECT_EQ(A->getDefaultMemoryInst().MemBase, Base);
   EXPECT_EQ(Call(A, "read", {"33619967"}), 23u);
   EXPECT_EQ(Call(A, "scan", {"33619968", "33685504"}), 0u);
   EXPECT_EQ(Call(A, "grow", {"0"}), 514u);
@@ -822,7 +811,8 @@ TEST(WasmJITSignalMask, RestoresEntryMaskAfterLazyCompilerCallback) {
   std::vector<TypedValue> Results;
   ASSERT_FALSE(RT->callWasmFunction(Inst, "read", {"65536"}, Results));
   EXPECT_EQ(Inst.getError().getCode(),
-            zen::common::ErrorCode::OutOfBoundsMemory);
+            zen::common::getError(zen::common::ErrorCode::OutOfBoundsMemory)
+                .getCode());
   ASSERT_TRUE(Logger->Changed);
 
   sigset_t Actual;
@@ -831,10 +821,37 @@ TEST(WasmJITSignalMask, RestoresEntryMaskAfterLazyCompilerCallback) {
 }
 #endif
 
-TEST(WasmBucketMemory, SlotRetirementAndLargerMappingFallbackStayZero) {
+TEST(WasmGuardedMemory, DisabledMappingSelectsSoftwareBoundsChecks) {
+  auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
+  RuntimeConfig Config;
+  Config.Mode = RunMode::MultipassMode;
+  Config.DisableMultipassMultithread = true;
+  Config.DisableWasmMemoryMap = true;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Config.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_NE(RT, nullptr);
+  auto Mod = RT->loadModule("heap_memory", Bytes.data(), Bytes.size());
+  ASSERT_TRUE(Mod);
+  EXPECT_TRUE((*Mod)->checkUseSoftLinearMemoryCheck());
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto Inst = Iso->createInstance(**Mod);
+  ASSERT_TRUE(Inst);
+  EXPECT_EQ((**Inst).getDefaultMemoryInst().Kind,
+            zen::runtime::WM_MEMORY_DATA_TYPE_MALLOC);
+  EXPECT_EQ(callI32(*RT, **Inst, "read", 0), 42);
+  EXPECT_EQ(callI32(*RT, **Inst, "grow", 1), 1);
+  EXPECT_EQ(callI32(*RT, **Inst, "read", 65536), 0);
+}
+
+TEST(WasmGuardedMemory, ReleasedReservationsAndFreshImagesStayIndependent) {
   auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
   auto RT = makeRuntime(false, false, true);
   ASSERT_NE(RT, nullptr);
+  // This fixture grows a one-page image across the old 512-page boundary.
+  RT->setVmMaxMemoryPages(513);
   auto ModRet = RT->loadModule("bucket_retirement", Bytes.data(), Bytes.size());
   ASSERT_TRUE(ModRet);
   auto *Mod = *ModRet;
@@ -854,8 +871,8 @@ TEST(WasmBucketMemory, SlotRetirementAndLargerMappingFallbackStayZero) {
     ASSERT_TRUE(Ret);
     auto *Inst = *Ret;
     if (Inst->getDefaultMemoryInst().Kind !=
-        zen::runtime::WM_MEMORY_DATA_TYPE_BUCKET_MMAP)
-      GTEST_SKIP() << "bucket mmap is unavailable on this platform";
+        zen::runtime::WM_MEMORY_DATA_TYPE_SINGLE_MMAP)
+      GTEST_SKIP() << "guarded mmap is unavailable on this platform";
     EXPECT_EQ(Call(Inst, "read", {"0"}), 42u);
     EXPECT_EQ(Call(Inst, "read", {"65535"}), 222u);
     EXPECT_EQ(Call(Inst, "grow", {"1"}), 1u);
@@ -867,31 +884,24 @@ TEST(WasmBucketMemory, SlotRetirementAndLargerMappingFallbackStayZero) {
 #if defined(__linux__) && !defined(ZEN_ENABLE_SGX)
     const auto Address =
         reinterpret_cast<uintptr_t>(Inst->getDefaultMemoryInst().MemBase);
-    if ((I + 1) == zen::runtime::WasmMemoryAllocatorBucketDuplicates) {
-      constexpr size_t GuardOffset = 2 * zen::common::DefaultBytesNumPerPage;
-      const auto Guard = findMemoryMapping(Address + GuardOffset);
-      EXPECT_GE(Guard.first,
-                Address + zen::runtime::WasmMemoryAllocatorMmapSize);
-      EXPECT_FALSE(Guard.second);
-    }
+    constexpr size_t GuardOffset = 2 * zen::common::DefaultBytesNumPerPage;
+    const auto Guard = findMemoryMapping(Address + GuardOffset);
+    EXPECT_GE(Guard.first, Address + zen::runtime::WasmMemoryAllocatorMmapSize);
+    EXPECT_FALSE(Guard.second);
 #endif
     EXPECT_TRUE(Iso->deleteInstance(Inst));
 #if defined(__linux__) && !defined(ZEN_ENABLE_SGX)
-    if ((I + 1) < zen::runtime::WasmMemoryAllocatorBucketDuplicates) {
-      const auto Retired = findMemoryMapping(Address);
-      EXPECT_GT(Retired.first, Address);
-      EXPECT_FALSE(Retired.second);
-    }
+    EXPECT_EQ(findMemoryMapping(Address).first, 0u);
 #endif
   }
   auto Ret = Iso->createInstance(*Mod);
   ASSERT_TRUE(Ret);
   auto *Inst = *Ret;
   auto *Base = Inst->getDefaultMemoryInst().MemBase;
-  EXPECT_EQ(Call(Inst, "grow", {"512"}), 1u);
+  ASSERT_EQ(Call(Inst, "grow", {"512"}), 1u);
   EXPECT_EQ(Inst->getDefaultMemoryInst().Kind,
             zen::runtime::WM_MEMORY_DATA_TYPE_SINGLE_MMAP);
-  EXPECT_NE(Inst->getDefaultMemoryInst().MemBase, Base);
+  EXPECT_EQ(Inst->getDefaultMemoryInst().MemBase, Base);
   EXPECT_EQ(Call(Inst, "read", {"0"}), 42u);
   EXPECT_EQ(Call(Inst, "read", {"65535"}), 222u);
   EXPECT_EQ(Call(Inst, "read", {"65536"}), 0u);

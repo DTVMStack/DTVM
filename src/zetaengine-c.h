@@ -211,9 +211,7 @@ uint32_t ZenGetErrCodeOutOfBoundsMemory();
 void ZenInstanceExit(ZenInstanceRef Instance, int32_t ExitCode);
 int32_t ZenGetInstanceExitCode(ZenInstanceRef Instance);
 
-// wasm instance enabled by default
-// but after call some child instance, the parent maybe not active
-// need enable it again
+// Refreshes read-write permissions over the current mapped memory extent.
 void ZenInstanceProtectMemoryAgain(ZenInstanceRef Instance);
 
 // ==================== Others ====================

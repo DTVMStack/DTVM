@@ -152,6 +152,8 @@ GTEST_API_ int main(int argc, char *argv[]) {
   CLIParser.add_option("-m,--mode", Config.Mode, "Running mode")
       ->transform(CLI::CheckedTransformer(ModeMap, CLI::ignore_case));
   CLIParser.add_option("-c, --category", TestCategory, "Test Category");
+  CLIParser.add_flag("--disable-wasm-memory-map", Config.DisableWasmMemoryMap,
+                     "Disable Wasm memory mapping");
   CLIParser.add_option("--log-level", LogLevel, "Log level")
       ->transform(CLI::CheckedTransformer(LogMap, CLI::ignore_case));
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
@@ -195,11 +197,21 @@ GTEST_API_ int main(int argc, char *argv[]) {
   T.setConfig(Config);
 
   if (TestUnit.empty()) {
-    if (!TestCategory.empty()) {
-      ZEN_LOG_ERROR("category is specified but unit is not");
+    if (TestCategory.empty()) {
+      return RUN_ALL_TESTS();
+    }
+    bool FoundCategory = false;
+    for (const auto &Unit : T.enumerate()) {
+      if (Unit.first == TestCategory) {
+        FoundCategory = true;
+        testWithUnitName(Unit);
+      }
+    }
+    if (!FoundCategory) {
+      ZEN_LOG_ERROR("unknown test category %s", TestCategory.c_str());
       return EXIT_FAILURE;
     }
-    return RUN_ALL_TESTS();
+    return testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS;
   }
   if (TestCategory.empty()) {
     TestCategory = "core"; // default category

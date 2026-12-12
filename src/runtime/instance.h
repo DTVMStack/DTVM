@@ -303,9 +303,6 @@ private:
 
   WasmMemoryAllocator *getWasmMemoryAllocator();
 
-  void protectMemory(WasmMemoryAllocator::ProtectionMode Mode =
-                         WasmMemoryAllocator::ProtectionMode::IfNeeded);
-
   Isolation *Iso = nullptr;
   const Module *Mod = nullptr;
 

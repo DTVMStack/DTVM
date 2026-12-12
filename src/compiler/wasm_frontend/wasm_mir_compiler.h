@@ -704,9 +704,10 @@ private:
   }
 
   template <typename CallInst, typename Callee>
-  Operand handleCallBase(Callee FuncInstr, const ArgumentInfo &ArgInfo,
-                         const std::vector<Operand> &Args,
-                         bool IsImportOrIndirect) {
+  Operand
+  handleCallBase(Callee FuncInstr, const ArgumentInfo &ArgInfo,
+                 const std::vector<Operand> &Args, bool IsImportOrIndirect,
+                 [[maybe_unused]] MInstruction *IndirectFuncIdx = nullptr) {
     // ensure the first argument is the instance pointer
     CompileVector<MInstruction *> MIRArgs(Args.size() + 1, Ctx.MemPool);
     MIRArgs[0] =
@@ -716,6 +717,24 @@ private:
     }
     WASMType Wtype = ArgInfo.getReturnType();
     MType *Mtype = Ctx.getMIRTypeFromWASMType(Wtype);
+#ifdef ZEN_ENABLE_DWASM
+    const auto &WasmMod = Ctx.getWasmMod();
+    const unsigned NumImports = WasmMod.getNumImportFunctions();
+    const bool MayCallHost = IsImportOrIndirect && NumImports != 0;
+    const auto HostAPIOffset = WasmMod.getLayout().InHostAPIOffset;
+    if (MayCallHost) {
+      MInstruction *InHostAPI;
+      if (IndirectFuncIdx) {
+        auto *ImportLimit = createIntConstInstruction(&Ctx.I32Type, NumImports);
+        InHostAPI = createInstruction<CmpInstruction>(
+            false, CmpInstruction::ICMP_ULT, &Ctx.I8Type, IndirectFuncIdx,
+            ImportLimit);
+      } else {
+        InHostAPI = createIntConstInstruction(&Ctx.I8Type, 1);
+      }
+      setInstanceElement(&Ctx.I8Type, InHostAPI, HostAPIOffset);
+    }
+#endif
     /// There are only two forms of CallInstructions in MIR
     /// 1. $2 = call %0 ($0, $1) when function %0 returns a value, in which
     /// the CallInstruction is the operand of the DassignInstruction.
@@ -732,6 +751,12 @@ private:
                                             ReturnVar->getVarIdx());
     }
 
+#ifdef ZEN_ENABLE_DWASM
+    if (MayCallHost) {
+      auto *Zero = createIntConstInstruction(&Ctx.I8Type, 0);
+      setInstanceElement(&Ctx.I8Type, Zero, HostAPIOffset);
+    }
+#endif
     checkCallException(IsImportOrIndirect);
     updateMemoryBaseAndSize();
 

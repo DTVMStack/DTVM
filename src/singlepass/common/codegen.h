@@ -311,6 +311,10 @@ public:
 
     if (GotExcept != InvalidLabelId) {
       bindLabel(GotExcept);
+#ifdef ZEN_ENABLE_CPU_EXCEPTION
+      // The C++ trap helper may use the gas register before raising SIGILL.
+      self().saveGasVal();
+#endif
       mov<I64>(ABI.template getParamRegNum<I64, 0>(), ABI.getModuleInst());
       self().callAbsolute(uintptr_t(Instance::triggerInstanceExceptionOnJIT));
 
@@ -325,6 +329,7 @@ public:
 
       self().setException();
 #ifdef ZEN_ENABLE_CPU_EXCEPTION
+      self().saveGasVal();
       mov<I64>(ABI.template getParamRegNum<I64, 0>(), ABI.getModuleInst());
       self().callAbsolute(uintptr_t(Instance::throwInstanceExceptionOnJIT));
 #else

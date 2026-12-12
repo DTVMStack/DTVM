@@ -368,7 +368,9 @@ void FunctionMirBuilder::finalizeFunctionBase() {
   bool HasPureSoftException =
       ExceptionSetBBs.size() -
           ExceptionSetBBs.count(ErrorCode::IntegerDivByZero) -
-          ExceptionSetBBs.count(ErrorCode::OutOfBoundsMemory) >
+          (Ctx.UseSoftMemCheck
+               ? 0
+               : ExceptionSetBBs.count(ErrorCode::OutOfBoundsMemory)) >
       0;
 
   if (HasPureSoftException) {
@@ -736,11 +738,12 @@ FunctionMirBuilder::Operand FunctionMirBuilder::handleCallIndirect(
   MInstruction *FuncAddr =
       getInstanceElement(&Ctx.I64Type, sizeof(uintptr_t), ReusableFuncIdx,
                          Ctx.getWasmMod().getLayout().FuncPtrsBaseOffset);
-  return handleCallBase<ICallInstruction>(FuncAddr, ArgInfo, Args, true);
+  return handleCallBase<ICallInstruction>(FuncAddr, ArgInfo, Args, true,
+                                          ReusableFuncIdx);
 }
 
 void FunctionMirBuilder::checkCallException(bool IsImportOrIndirect) {
-#ifdef ZEN_ENABLE_CPU_EXCEPTION
+#if defined(ZEN_ENABLE_CPU_EXCEPTION) && !defined(ZEN_ENABLE_DWASM)
   if (IsImportOrIndirect) {
 #endif
     MInstruction *Exception = getInstanceElement(
@@ -753,7 +756,7 @@ void FunctionMirBuilder::checkCallException(bool IsImportOrIndirect) {
                                        ExceptionReturnBB);
     addUniqueSuccessor(ExceptionReturnBB);
     UseExceptionReturnAfterCall = true;
-#ifdef ZEN_ENABLE_CPU_EXCEPTION
+#if defined(ZEN_ENABLE_CPU_EXCEPTION) && !defined(ZEN_ENABLE_DWASM)
   }
 #endif // ZEN_ENABLE_CPU_EXCEPTION
 }

@@ -319,6 +319,7 @@ class Module final : public BaseModule<Module> {
 
 #ifdef ZEN_ENABLE_DWASM
     size_t StackCostOffset = 0;
+    size_t InHostAPIOffset = 0;
 #endif
 
     uint64_t GasOffset = 0;
@@ -492,13 +493,7 @@ public:
 
   WasmMemoryAllocator *getMemoryAllocator();
 
-  bool checkUseSoftLinearMemoryCheck() const {
-#ifdef ZEN_ENABLE_CPU_EXCEPTION
-    return false;
-#else
-    return true;
-#endif
-  }
+  bool checkUseSoftLinearMemoryCheck() const { return !UseWasmMemoryMap; }
 
   // ==================== JIT Methods ====================
 
@@ -722,7 +717,7 @@ private:
 
   uint32_t GasFuncIdx = -1u;
 
-  WasmMemoryAllocatorOptions MemAllocOptions;
+  bool UseWasmMemoryMap = false;
 
   // thread_id => WasmMemoryAllocator*
   // WasmMemoryAllocator will only run in one thread(needn't lock)

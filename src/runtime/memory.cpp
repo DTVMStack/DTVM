@@ -6,8 +6,8 @@
 #include "runtime/module.h"
 #include "utils/logging.h"
 #include "utils/others.h"
+#include <array>
 #include <cerrno>
-#include <cinttypes>
 #include <cstdio>
 
 namespace zen::runtime {
@@ -17,13 +17,6 @@ using namespace zen::common;
 constexpr size_t MmapMemoryFileMaxSize = 32 * 1024 * 1024; // 32MB
 
 #ifndef ZEN_ENABLE_SGX
-// Each slot gets its own private mapping of the immutable initial image.
-static bool mapInitialMemorySlice(uint8_t *Addr, size_t Size, int Fd) {
-  return ::mmap(Addr, Size, PROT_NONE, MAP_PRIVATE | MAP_FIXED, Fd, 0) !=
-         MAP_FAILED;
-}
-#endif
-
 static bool writeMemoryImageSegment(int Fd, size_t Offset, const uint8_t *Data,
                                     size_t Size) {
   if (::lseek(Fd, Offset, SEEK_SET) < 0) {
@@ -48,7 +41,6 @@ static size_t getImageSegmentOffset(const DataEntry &Seg) {
                                                : Seg.InitExprVal.I64;
 }
 
-#ifndef ZEN_ENABLE_SGX
 static bool hasOrderedImageSegments(const Module &Mod) {
   if (Mod.getNumDataSegments() < 32) {
     return false;
@@ -103,30 +95,13 @@ static bool writeOrderedMemoryImage(int Fd, const Module &Mod) {
   return !BatchSize ||
          writeMemoryImageSegment(Fd, BatchOffset, Batch.data(), BatchSize);
 }
-#endif
-
-static bool verifyCanUseMmapBucketByModuleDataSegments(Module *Mod) {
-  if (Mod->getNumInternalMemories() != 1) {
+static bool hasUsableInitialImage(const Module &Mod, size_t InitMemorySize) {
+  if (InitMemorySize == 0 || InitMemorySize > MmapMemoryFileMaxSize) {
     return false;
   }
-  const auto &Mem = Mod->getDefaultMemoryEntry();
-  size_t InitMemorySize = size_t{Mem.InitSize} * DefaultBytesNumPerPage;
-  if (InitMemorySize == 0) {
-    return false;
-  }
-  if (InitMemorySize > MmapMemoryFileMaxSize) {
-    return false;
-  }
-  if (WasmMemoryAllocatorMmapSize > 0 &&
-      InitMemorySize >
-          WasmMemoryAllocatorMmapSize / WasmMemoryAllocatorBucketDuplicates) {
-    return false;
-  }
-  if (Mod->getNumTotalMemories() != 1 || Mem.InitSize == 0) {
-    return false;
-  }
-  for (size_t I = 0; I < Mod->getNumDataSegments(); I++) {
-    auto *Seg = Mod->getDataEntry(I);
+  bool HasData = false;
+  for (size_t I = 0; I < Mod.getNumDataSegments(); I++) {
+    const auto *Seg = Mod.getDataEntry(I);
     if (Seg->MemIdx != 0) {
       return false;
     }
@@ -146,498 +121,173 @@ static bool verifyCanUseMmapBucketByModuleDataSegments(Module *Mod) {
         Seg->Size > InitMemorySize - uint64_t(BaseOffset)) {
       return false;
     }
+    HasData |= Seg->Size != 0;
   }
-  return true;
+  return HasData;
 }
 
-WasmMemoryAllocator::WasmMemoryAllocator(
-    Module *Mod, const WasmMemoryAllocatorOptions *Options) {
-  CurModule = Mod;
-  CurRuntime = Mod->getRuntime();
-  DefaultMemoryType = WM_MEMORY_DATA_TYPE_MALLOC;
-  if (Options->UseMmap) {
-#ifdef ZEN_ENABLE_CPU_EXCEPTION
-    UseMmap = true;
-#endif // ZEN_ENABLE_CPU_EXCEPTION
-    bool UseMmapBucket = UseMmap;
-    // if wasm module data segments has init-expr which not use i32/i64,
-    // then not use mmap
-    UseMmapBucket =
-        UseMmapBucket && verifyCanUseMmapBucketByModuleDataSegments(Mod);
-    UseMmapBucket = UseMmapBucket && utils::checkSupportRamDisk();
-  try_use_mmap_init:
-    if (UseMmapBucket) {
-      utils::Statistics &Stats = Mod->getRuntime()->getStatistics();
-      auto Timer = Stats.startRecord(utils::StatisticPhase::MemoryBucketMap);
-#ifdef ZEN_ENABLE_SGX
-      char Path[80] = {};
-      static common::Mutex PathMutex;
-      static uint64_t PathIdBegin = 0;
-      {
-        common::LockGuard<common::Mutex> Lock(PathMutex);
-        if (PathIdBegin == 0) {
-          PathIdBegin = static_cast<uint64_t>((intptr_t)Mod);
-        } else {
-          ++PathIdBegin;
-        }
-        std::snprintf(Path, sizeof(Path),
-                      "/dev/shm/zetaengine_init_memory_%" PRIu64 "_%d.memory",
-                      PathIdBegin, Options->MemoryIndex);
-      }
-      int MmapFileFd = ::open(Path, O_RDWR | O_CREAT | O_EXCL, 0600);
-#else
+#endif
+
+WasmMemoryAllocator::WasmMemoryAllocator(Module *Mod, bool UseMmap)
+    : CurRuntime(Mod->getRuntime()), UseMmap(UseMmap) {
+#ifndef ZEN_ENABLE_SGX
+  if (!UseMmap || Mod->getNumInternalMemories() != 1 ||
+      Mod->getNumTotalMemories() != 1) {
+    return;
+  }
+  const size_t Size =
+      size_t{Mod->getDefaultMemoryEntry().InitSize} * DefaultBytesNumPerPage;
+  if (!hasUsableInitialImage(*Mod, Size) || !utils::checkSupportRamDisk()) {
+    return;
+  }
+  auto &Stats = CurRuntime->getStatistics();
+  auto Timer = Stats.startRecord(utils::StatisticPhase::MemoryBucketMap);
 #ifdef ZEN_BUILD_PLATFORM_DARWIN
-      char Path[] = "/Volumes/RAMDisk/zetaengine_init_memory_XXXXXX";
+  char Path[] = "/Volumes/RAMDisk/zetaengine_init_memory_XXXXXX";
+  const int Fd = ::mkstemp(Path);
 #else
-      char Path[] = "/dev/shm/zetaengine_init_memory_XXXXXX";
+  char Path[] = "/dev/shm/zetaengine_init_memory_XXXXXX";
+  const int Fd = ::mkostemp(Path, O_CLOEXEC);
 #endif
-      int MmapFileFd = ::mkstemp(Path);
-#endif
-      if (MmapFileFd < 0) {
-        ZEN_LOG_WARN("failed to create mmap memory file due to '%s'", Path,
-                     std::strerror(errno));
-        UseMmapBucket = false;
-        Stats.revertRecord(Timer);
-        goto try_use_mmap_init;
-      }
-      // Remove the directory entry while keeping the fd open. On POSIX,
-      // remove() on a regular file is equivalent to unlink(): it deletes the
-      // name from the filesystem but the file data remains accessible through
-      // any open fd or mmap. The kernel reclaims the storage automatically
-      // when the last fd/mmap reference is closed — even on abnormal exit
-      // (SIGKILL, crash). This prevents /dev/shm file accumulation.
-      if (::remove(Path) != 0) {
-        ZEN_LOG_WARN("failed to early-unlink mmap file %s due to '%s', "
-                     "disabling mmap-bucket for this module",
-                     Path, std::strerror(errno));
-        ::close(MmapFileFd);
-        MmapFileFd = -1;
-        UseMmapBucket = false;
-        Stats.revertRecord(Timer);
-        goto try_use_mmap_init;
-      }
-      const size_t BucketFileSize =
-          MmapMemoryFileMaxSize * WasmMemoryAllocatorBucketDuplicates;
-#ifdef ZEN_ENABLE_SGX
-      const size_t InitFileSize = BucketFileSize;
-      constexpr size_t ImageCopies = WasmMemoryAllocatorBucketDuplicates;
-#else
-      const size_t InitFileSize =
-          size_t{Mod->getDefaultMemoryEntry().InitSize} *
-          DefaultBytesNumPerPage;
-      constexpr size_t ImageCopies = 1;
-#endif
-      bool ImageReady = ::ftruncate(MmapFileFd, InitFileSize) == 0;
-#ifndef ZEN_ENABLE_SGX
-      if (ImageReady && hasOrderedImageSegments(*Mod)) {
-        ImageReady = writeOrderedMemoryImage(MmapFileFd, *Mod);
-      } else
-#endif
-      {
-        for (size_t I = 0; ImageReady && I < Mod->getNumDataSegments(); ++I) {
-          const auto *Seg = Mod->getDataEntry(I);
-          const size_t Offset = getImageSegmentOffset(*Seg);
-          // Write segments in declaration order to preserve overlaps.
-          for (size_t Copy = 0; Copy < ImageCopies; ++Copy) {
-            if (!writeMemoryImageSegment(
-                    MmapFileFd, Copy * MmapMemoryFileMaxSize + Offset,
-                    Mod->getWASMBytecode() + Seg->Offset, Seg->Size)) {
-              ImageReady = false;
-              break;
-            }
-          }
-        }
-      }
-      if (!ImageReady) {
-        ZEN_LOG_WARN("failed to initialize mmap memory file due to '%s'",
-                     std::strerror(errno));
-        ::close(MmapFileFd);
-        UseMmapBucket = false;
-        Stats.revertRecord(Timer);
-        goto try_use_mmap_init;
-      }
-
-      DefaultMemoryType = WM_MEMORY_DATA_TYPE_BUCKET_MMAP;
-      MmapMemoryBucketGrowMaxSize = MmapMemoryFileMaxSize;
-      MmapMemoryInitFileSize = InitFileSize;
-      MmapMemoryInitFd = MmapFileFd;
-      MmapBucketSize = BucketFileSize;
-      MemoryAddrToMmapAddr = new std::unordered_map<uint8_t *, uint8_t *>();
-      Stats.stopRecord(Timer);
-    } else {
-      // when cpu-trap enabled, jit will not generate soft-memory check
-      // so at least use single mmap mode to mprotect the memory
-      DefaultMemoryType = WasmMemoryDataType::WM_MEMORY_DATA_TYPE_SINGLE_MMAP;
-      MmapMemoryBucketGrowMaxSize = WasmMemoryAllocatorMmapSize;
-    }
+  if (Fd < 0) {
+    ZEN_LOG_WARN("failed to create Wasm memory image: %s",
+                 std::strerror(errno));
+    Stats.revertRecord(Timer);
+    return;
   }
-}
-WasmMemoryAllocator::~WasmMemoryAllocator() {
-  if (UseMmap) {
-    for (const auto &Bucket : ActiveBuckets) {
-      if (0 != ::munmap(Bucket.first, Bucket.second->MmapSize)) {
-        ZEN_ABORT();
-      }
-    }
-    if (MmapMemoryInitFd >= 0) {
-      ::close(MmapMemoryInitFd);
-    }
-    delete MemoryAddrToMmapAddr;
-  }
-}
-bool WasmMemoryAllocator::checkWasmMemoryCanUseMmap() {
-  bool CanUseMmap = false;
-  if (UseMmap) {
-    if (DefaultMemoryType == WM_MEMORY_DATA_TYPE_BUCKET_MMAP &&
-        MmapMemoryInitFd >= 0) {
-      CanUseMmap = true;
-    }
-  }
-  return CanUseMmap;
-}
-WasmMemoryBucketSlice WasmMemoryAllocator::getOrCreateMmapSpace(
-    const uint8_t
-        *BucketAllocSand, // sand to alloc bucket. eg. Module*Instance*
-    size_t InitLinearMemorySize) {
-  if (UseMmap) {
-    common::LockGuard<common::Mutex> _(BucketLock);
-
-    if (!BucketInstanceForAllocate) {
-      ZEN_ASSERT(sizeof(size_t) > 4);
-
-#ifdef ZEN_ENABLE_SGX
-      const size_t MmapSize = WasmMemoryAllocatorMmapSize;
-      constexpr int Flags = MAP_FILE | MAP_PRIVATE;
-      const int Fd = MmapMemoryInitFd;
-#else
-      // The guard must extend a full Wasm address range past the last slot.
-      const size_t MmapSize = WasmMemoryAllocatorMmapSize + MmapBucketSize -
-                              MmapMemoryBucketGrowMaxSize;
-      constexpr int Flags = MAP_ANONYMOUS | MAP_PRIVATE;
-      constexpr int Fd = -1;
-#endif
-      auto BucketMemAddr =
-          (uint8_t *)::mmap(nullptr, MmapSize, PROT_NONE, Flags, Fd, 0);
-      if (!BucketMemAddr || (BucketMemAddr == (uint8_t *)-1)) {
-        return {};
-      }
-#ifndef ZEN_ENABLE_SGX
-      if (!mapInitialMemorySlice(BucketMemAddr, MmapMemoryInitFileSize,
-                                 MmapMemoryInitFd)) {
-        if (::munmap(BucketMemAddr, MmapSize) != 0) {
-          ZEN_ABORT();
-        }
-        return {};
-      }
-#endif
-      const auto [Bucket, Inserted] = ActiveBuckets.emplace(
-          BucketMemAddr, std::make_shared<MmapBucketInstance>(
-                             BucketMemAddr, MmapBucketSize,
-                             MmapMemoryBucketGrowMaxSize, MmapSize));
-      ZEN_ASSERT(Inserted);
-      MemoryAddrToMmapAddr->emplace(BucketMemAddr, BucketMemAddr);
-      auto *NewBucketInstance = Bucket->second.get();
-      BucketInstanceForAllocate = NewBucketInstance;
-
-      NewBucketInstance->ItemsUsedSizes[0] = InitLinearMemorySize;
-      NewBucketInstance->NextOffset += NewBucketInstance->BucketItemSize;
-
-      return WasmMemoryBucketSlice{
-          .Address = BucketMemAddr,
-          .BucketBegin = BucketMemAddr,
-          .BucketSize = NewBucketInstance->Size,
-      };
-    }
-    // use the last bucket instance to allocate.
-    // when the last bucket instance used out, then set
-    // BucketInstanceForAllocate to nullptr
-    auto Result = WasmMemoryBucketSlice{
-        .Address = BucketInstanceForAllocate->MmapAddr +
-                   BucketInstanceForAllocate->NextOffset,
-        .BucketBegin = BucketInstanceForAllocate->MmapAddr,
-        .BucketSize = BucketInstanceForAllocate->Size,
-    };
-#ifndef ZEN_ENABLE_SGX
-    if (!mapInitialMemorySlice(Result.Address, MmapMemoryInitFileSize,
-                               MmapMemoryInitFd)) {
-      return {};
-    }
-#endif
-    const size_t Slot = BucketInstanceForAllocate->NextOffset /
-                        BucketInstanceForAllocate->BucketItemSize;
-    BucketInstanceForAllocate->ItemsUsedSizes[Slot] = InitLinearMemorySize;
-    BucketInstanceForAllocate->NextOffset +=
-        BucketInstanceForAllocate->BucketItemSize;
-    if (BucketInstanceForAllocate->NextOffset >=
-        BucketInstanceForAllocate->Size) {
-      BucketInstanceForAllocate = nullptr;
-    }
-    MemoryAddrToMmapAddr->insert(
-        std::make_pair(Result.Address, Result.BucketBegin));
-
-    return Result;
-  } else {
-    ZEN_ASSERT(false);
-    return WasmMemoryBucketSlice{
-        .Address = nullptr,
-    };
-  }
-}
-
-void WasmMemoryAllocator::mprotectReadWriteWasmMemoryData(
-    const WasmMemoryData &Data, bool ProtectSiblings, ProtectionMode Mode) {
-  const bool IsBucket = Data.Type == WM_MEMORY_DATA_TYPE_BUCKET_MMAP;
-  if (!Data.MemoryData ||
-      (!IsBucket && Data.Type != WM_MEMORY_DATA_TYPE_SINGLE_MMAP)) {
+  if (::remove(Path) != 0) {
+    ZEN_LOG_WARN("failed to unlink Wasm memory image: %s",
+                 std::strerror(errno));
+    ::close(Fd);
+    Stats.revertRecord(Timer);
     return;
   }
 
-  MmapBucketInstance *Bucket = nullptr;
-  size_t Slot = 0;
-  if (IsBucket && MemoryAddrToMmapAddr) {
-    const auto It = MemoryAddrToMmapAddr->find(Data.MemoryData);
-    if (It != MemoryAddrToMmapAddr->end()) {
-      auto *Base = It->second;
-      Bucket = ActiveBuckets.at(Base).get();
-      Slot = (Data.MemoryData - Base) / Bucket->BucketItemSize;
-    }
-  }
-  if (Bucket) {
-    if (ProtectSiblings) {
-      for (size_t I = 0; I < Bucket->ItemsUsedSizes.size(); ++I) {
-        if (I == Slot || !Bucket->ItemsUsedSizes[I]) {
-          continue;
-        }
-        auto *Address = Bucket->MmapAddr + I * Bucket->BucketItemSize;
-        if (::mprotect(Address, Bucket->ItemsUsedSizes[I], PROT_NONE) != 0) {
-          ZEN_ABORT();
-        }
-        Bucket->WritableSlots.reset(I);
-      }
-    }
-    if (Mode == ProtectionMode::IfNeeded && Bucket->WritableSlots.test(Slot)) {
-      return;
-    }
+  bool Ready = ::ftruncate(Fd, Size) == 0;
+  if (Ready && hasOrderedImageSegments(*Mod)) {
+    Ready = writeOrderedMemoryImage(Fd, *Mod);
   } else {
-    ZEN_ASSERT(!IsBucket || !ProtectSiblings);
+    for (uint32_t I = 0; Ready && I < Mod->getNumDataSegments(); ++I) {
+      const auto &Seg = *Mod->getDataEntry(I);
+      Ready = writeMemoryImageSegment(Fd, getImageSegmentOffset(Seg),
+                                      Mod->getWASMBytecode() + Seg.Offset,
+                                      Seg.Size);
+    }
   }
+  if (!Ready) {
+    ZEN_LOG_WARN("failed to initialize Wasm memory image: %s",
+                 std::strerror(errno));
+    ::close(Fd);
+    Stats.revertRecord(Timer);
+    return;
+  }
+  ImageSize = Size;
+  ImageFd = Fd;
+  Stats.stopRecord(Timer);
+#endif
+}
 
-  if (::mprotect(Data.MemoryData, Data.MemorySize, PROT_READ | PROT_WRITE) !=
-      0) {
+WasmMemoryAllocator::~WasmMemoryAllocator() {
+  if (ImageFd >= 0)
+    ::close(ImageFd);
+}
+
+static uint8_t *reserveWasmMemory() {
+  void *Address = ::mmap(nullptr, WasmMemoryAllocatorMmapSize, PROT_NONE,
+                         MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  return Address == reinterpret_cast<void *>(-1)
+             ? nullptr
+             : static_cast<uint8_t *>(Address);
+}
+
+static void releaseWasmMemory(uint8_t *Address) {
+  if (::munmap(Address, WasmMemoryAllocatorMmapSize) != 0)
     ZEN_ABORT();
-  }
-  if (Bucket) {
-    Bucket->WritableSlots.set(Slot);
-  }
 }
 
-// allocate linear memory space when not use mmap-bucket
-WasmMemoryData WasmMemoryAllocator::allocateNonBucketMemory(size_t MemorySize) {
-  if (UseMmap) {
-    // when wasm memory overflow check by cpu,
-    // then all linear memories should allocated by mmap
-    size_t MmapSize = WasmMemoryAllocatorMmapSize;
-    ZEN_ASSERT(sizeof(size_t) > 4);
-
-    auto *MemoryData =
-        (uint8_t *)::mmap(nullptr, MmapSize, PROT_NONE,
-                          MAP_ANONYMOUS | MAP_FILE | MAP_PRIVATE, -1, 0);
-    if (!MemoryData || (MemoryData == (uint8_t *)-1)) {
-      ZEN_ABORT();
-    }
-
-    WasmMemoryData Result = {
-        .Type = WM_MEMORY_DATA_TYPE_SINGLE_MMAP,
-        .MemoryData = MemoryData,
-        .MemorySize = MemorySize,
-        .NeedMprotect = true,
-    };
-    mprotectReadWriteWasmMemoryData(Result, false);
-    return Result;
-  } else {
-    auto *MemoryData = (uint8_t *)CurRuntime->allocateZeros(MemorySize);
-    ZEN_ASSERT(MemoryData);
-    return WasmMemoryData{
-        .Type = WM_MEMORY_DATA_TYPE_MALLOC,
-        .MemoryData = MemoryData,
-        .MemorySize = MemorySize,
-        .NeedMprotect = false,
-    };
+WasmMemoryData WasmMemoryAllocator::allocInitWasmMemory(size_t MemorySize,
+                                                        bool &FilledInitData) {
+  FilledInitData = false;
+  if (!UseMmap) {
+    if (MemorySize == 0)
+      return {};
+    return {WM_MEMORY_DATA_TYPE_MALLOC,
+            static_cast<uint8_t *>(CurRuntime->allocateZeros(MemorySize)),
+            MemorySize};
   }
+
+  // Hardware bounds checks require a private guard even at zero pages.
+  auto *Address = reserveWasmMemory();
+  if (!Address)
+    return {};
+#ifndef ZEN_ENABLE_SGX
+  if (ImageFd >= 0 && MemorySize == ImageSize) {
+    if (::mmap(Address, MemorySize, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_FIXED, ImageFd, 0) != MAP_FAILED) {
+      FilledInitData = true;
+      return {WM_MEMORY_DATA_TYPE_SINGLE_MMAP, Address, MemorySize};
+    }
+    releaseWasmMemory(Address);
+    Address = reserveWasmMemory();
+    if (!Address)
+      return {};
+  }
+#endif
+  if (MemorySize && ::mprotect(Address, MemorySize, PROT_READ | PROT_WRITE)) {
+    releaseWasmMemory(Address);
+    return {};
+  }
+  return {WM_MEMORY_DATA_TYPE_SINGLE_MMAP, Address, MemorySize};
 }
 
-// allocate linear memory space when not use mmap-bucket
-WasmMemoryData WasmMemoryAllocator::reallocateNonBucketMemoryAndFillZerosToNew(
-    const WasmMemoryData &OldMemoryData, size_t NewMemorySize) {
-  if (UseMmap) {
-    // when wasm memory overflow check by cpu,
-    // then all linear memories should allocated by mmap
-    size_t MmapSize = WasmMemoryAllocatorMmapSize;
-    ZEN_ASSERT(sizeof(size_t) > 4);
-    auto *NewMemoryData =
-        (uint8_t *)::mmap(nullptr, MmapSize, PROT_NONE,
-                          MAP_ANONYMOUS | MAP_FILE | MAP_PRIVATE, -1, 0);
-    if (!NewMemoryData || (NewMemoryData == (uint8_t *)-1)) {
-      ZEN_ABORT();
-    }
-
-    WasmMemoryData Result = {
-        .Type = WM_MEMORY_DATA_TYPE_SINGLE_MMAP,
-        .MemoryData = NewMemoryData,
-        .MemorySize = NewMemorySize,
-        .NeedMprotect = true,
-    };
-    WasmMemoryAllocator::mprotectReadWriteWasmMemoryData(Result, false);
-
-    if (OldMemoryData.MemoryData) {
-      ZEN_ASSERT(NewMemorySize >= OldMemoryData.MemorySize);
-      std::memcpy(NewMemoryData, OldMemoryData.MemoryData,
-                  OldMemoryData.MemorySize);
-      internalFreeWasmMemory(OldMemoryData);
-    }
-    return Result;
-  }
-  uint8_t *NewMemoryAddr = nullptr;
-  if (!OldMemoryData.MemoryData) {
-    NewMemoryAddr = (uint8_t *)CurRuntime->allocateZeros(NewMemorySize);
-  } else if (!(NewMemoryAddr = (uint8_t *)CurRuntime->reallocate(
-                   OldMemoryData.MemoryData, OldMemoryData.MemorySize,
-                   NewMemorySize))) {
-    NewMemoryAddr = (uint8_t *)CurRuntime->allocateZeros(NewMemorySize);
-    ZEN_ASSERT(NewMemoryAddr);
-    if (OldMemoryData.MemoryData) {
-      std::memcpy(NewMemoryAddr, OldMemoryData.MemoryData,
-                  OldMemoryData.MemorySize);
-      internalFreeWasmMemory(OldMemoryData);
-    }
-  }
-  ZEN_ASSERT(NewMemoryAddr);
-  if (OldMemoryData.MemoryData) {
-    std::memset(NewMemoryAddr + OldMemoryData.MemorySize, 0x0,
-                NewMemorySize - OldMemoryData.MemorySize);
-  }
-  return WasmMemoryData{
-      .Type = WM_MEMORY_DATA_TYPE_MALLOC,
-      .MemoryData = NewMemoryAddr,
-      .MemorySize = NewMemorySize,
-      .NeedMprotect = false,
-  };
-}
-
-WasmMemoryData WasmMemoryAllocator::allocInitWasmMemory(
-    uint8_t *BucketAllocSand, size_t MemorySize, bool ThisInstanceUseMmap,
-    /* out */ bool *FilledInitData,
-    /* out */ char *ErrorBuf, uint32_t ErrorBufSize) {
-  if (MemorySize == 0) {
-    return WasmMemoryData{
-        .Type = WasmMemoryDataType::WM_MEMORY_DATA_TYPE_NO_DATA,
-        .MemoryData = nullptr,
-        .MemorySize = 0,
-        .NeedMprotect = false,
-    };
-  }
-  const auto MmapSlice = ThisInstanceUseMmap && checkWasmMemoryCanUseMmap()
-                             ? getOrCreateMmapSpace(BucketAllocSand, MemorySize)
-                             : WasmMemoryBucketSlice{};
-  WasmMemoryData Result;
-
-  if (MmapSlice.Address) {
-    if (FilledInitData)
-      *FilledInitData = true;
-    Result.Type = WM_MEMORY_DATA_TYPE_BUCKET_MMAP;
-    Result.MemoryData = MmapSlice.Address;
-    Result.MemorySize = MemorySize;
-    Result.NeedMprotect = true;
-    mprotectReadWriteWasmMemoryData(Result, true, ProtectionMode::IfNeeded);
-    return Result;
-  }
-  Result = allocateNonBucketMemory(MemorySize);
-  if (FilledInitData)
-    *FilledInitData = false;
-  return Result;
-}
-
-void WasmMemoryAllocator::internalFreeWasmMemory(const WasmMemoryData &Data) {
-  if (Data.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP) {
-    if (0 != ::munmap(Data.MemoryData, WasmMemoryAllocatorMmapSize)) {
-      ZEN_ABORT();
-    }
-  } else if (Data.Type == WM_MEMORY_DATA_TYPE_MALLOC) {
-    CurRuntime->deallocate(Data.MemoryData);
-  } else if (Data.Type == WM_MEMORY_DATA_TYPE_BUCKET_MMAP) {
-    common::LockGuard<common::Mutex> _(BucketLock);
-    auto MmapBucketIt = MemoryAddrToMmapAddr->find(Data.MemoryData);
-    ZEN_ASSERT(MmapBucketIt != MemoryAddrToMmapAddr->end());
-    auto *MmapBucket = MmapBucketIt->second;
-    auto *Bucket = ActiveBuckets.at(MmapBucket).get();
-    const size_t Slot = (Data.MemoryData - MmapBucket) / Bucket->BucketItemSize;
-    if (::mprotect(Data.MemoryData, Data.MemorySize, PROT_NONE) != 0) {
-      ZEN_ABORT();
-    }
-    Bucket->ItemsUsedSizes[Slot] = 0;
-    Bucket->WritableSlots.reset(Slot);
-    if (++Bucket->ReleasedSlots == WasmMemoryAllocatorBucketDuplicates) {
-      if (0 != ::munmap(MmapBucket, Bucket->MmapSize)) {
-        ZEN_ABORT();
-      }
-      ActiveBuckets.erase(MmapBucket);
-    }
-    MemoryAddrToMmapAddr->erase(Data.MemoryData);
-  } else {
-    CurRuntime->deallocate(Data.MemoryData);
+void WasmMemoryAllocator::refreshMemoryProtection(const WasmMemoryData &Data) {
+  if (Data.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP && Data.MemorySize &&
+      ::mprotect(Data.MemoryData, Data.MemorySize, PROT_READ | PROT_WRITE)) {
+    ZEN_ABORT();
   }
 }
 
 WasmMemoryData
 WasmMemoryAllocator::enlargeWasmMemory(const WasmMemoryData &OldMemoryData,
                                        size_t NewMemorySize) {
-  bool NeedFreeOldMmap = false;
-  if (UseMmap) {
-    const bool IsBucket = OldMemoryData.Type == WM_MEMORY_DATA_TYPE_BUCKET_MMAP;
-    const bool IsSingle = OldMemoryData.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP;
-    // A mapping moved out of its bucket already owns the full reservation.
-    if ((IsBucket && NewMemorySize <= MmapMemoryBucketGrowMaxSize) ||
-        (IsSingle && NewMemorySize <= WasmMemoryAllocatorMmapSize)) {
-      // the mmap item space has enough space to grow
-      const auto &NewMemoryData = WasmMemoryData{
-          .Type = OldMemoryData.Type,
-          .MemoryData = OldMemoryData.MemoryData,
-          .MemorySize = NewMemorySize,
-          .NeedMprotect = false,
-      };
-      if (IsBucket) {
-        auto *BucketMemAddr = (*MemoryAddrToMmapAddr)[OldMemoryData.MemoryData];
-        auto *BucketInstance = ActiveBuckets[BucketMemAddr].get();
-        auto IndexInBucket = (OldMemoryData.MemoryData - BucketMemAddr) /
-                             BucketInstance->BucketItemSize;
-        BucketInstance->ItemsUsedSizes[IndexInBucket] = NewMemorySize;
-      }
-
-      mprotectReadWriteWasmMemoryData(NewMemoryData, false);
-      return NewMemoryData;
+  auto *OldAddress = OldMemoryData.MemoryData;
+  const size_t OldSize = OldMemoryData.MemorySize;
+  if (OldMemoryData.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP) {
+    if (NewMemorySize > WasmMemoryAllocatorMmapSize) {
+      return {};
     }
-
-    NeedFreeOldMmap = IsBucket || IsSingle;
+    if (::mprotect(OldAddress + OldSize, NewMemorySize - OldSize,
+                   PROT_READ | PROT_WRITE)) {
+#ifdef ZEN_ENABLE_DWASM
+      // The guest limit was already checked. Treat failure here like host OOM.
+      ZEN_ABORT();
+#endif
+      return {};
+    }
+    return {WM_MEMORY_DATA_TYPE_SINGLE_MMAP, OldAddress, NewMemorySize};
   }
-  auto *OldMemoryAddr = OldMemoryData.MemoryData;
-  auto OldMemorySize = OldMemoryData.MemorySize;
-  WasmMemoryData NewMemoryData;
-  if (NeedFreeOldMmap) {
-    NewMemoryData = allocateNonBucketMemory(NewMemorySize);
-    ZEN_ASSERT(NewMemoryData.MemoryData != nullptr);
-    if (OldMemoryAddr) {
-      std::memcpy(NewMemoryData.MemoryData, OldMemoryData.MemoryData,
-                  OldMemorySize);
-      internalFreeWasmMemory(OldMemoryData);
-    }
+  if (!OldAddress) {
+    bool FilledInitData;
+    return allocInitWasmMemory(NewMemorySize, FilledInitData);
+  }
+  auto *Address = static_cast<uint8_t *>(
+      CurRuntime->reallocate(OldAddress, OldSize, NewMemorySize));
+  if (!Address) {
+    Address = static_cast<uint8_t *>(CurRuntime->allocateZeros(NewMemorySize));
+    ZEN_ASSERT(Address);
+    std::memcpy(Address, OldAddress, OldSize);
+    CurRuntime->deallocate(OldAddress);
   } else {
-    NewMemoryData = reallocateNonBucketMemoryAndFillZerosToNew(OldMemoryData,
-                                                               NewMemorySize);
+    std::memset(Address + OldSize, 0, NewMemorySize - OldSize);
   }
-  return NewMemoryData;
+  return {WM_MEMORY_DATA_TYPE_MALLOC, Address, NewMemorySize};
 }
-void WasmMemoryAllocator::freeWasmMemory(const WasmMemoryData &WasmMemoryData) {
-  internalFreeWasmMemory(WasmMemoryData);
+
+void WasmMemoryAllocator::freeWasmMemory(const WasmMemoryData &Data) {
+  if (Data.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP)
+    releaseWasmMemory(Data.MemoryData);
+  else
+    CurRuntime->deallocate(Data.MemoryData);
 }
 
 } // namespace zen::runtime
