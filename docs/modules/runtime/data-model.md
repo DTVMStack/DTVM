@@ -114,12 +114,13 @@ classDiagram
     }
 
     class WasmMemoryAllocator {
-        -Module* CurModule
-        -WasmMemoryDataType DefaultMemoryType
+        -Runtime* CurRuntime
+        -bool UseMmap
+        -int ImageFd
         +allocInitWasmMemory()
         +enlargeWasmMemory()
         +freeWasmMemory()
-        +mprotectReadWriteWasmMemoryData()
+        +refreshMemoryProtection()
     }
 
     class CodeHolder {
@@ -222,9 +223,9 @@ classDiagram
 
 | Field / Method | Description |
 |----------------|-------------|
-| `CurModule` | Associated Module |
-| `DefaultMemoryType` | WasmMemoryDataType |
-| `ActiveBuckets` | MmapBucketInstance map |
+| `CurRuntime` | Associated runtime |
+| `UseMmap` | Allocate private guard reservations |
+| `ImageFd` | Optional shared initial data image |
 | `allocInitWasmMemory()` | Allocate initial linear memory |
 | `enlargeWasmMemory()` | Grow memory |
 | `freeWasmMemory()` | Free memory |
@@ -250,7 +251,6 @@ enum WasmMemoryDataType : uint32_t {
   WM_MEMORY_DATA_TYPE_NO_DATA = 0,
   WM_MEMORY_DATA_TYPE_MALLOC = 1,
   WM_MEMORY_DATA_TYPE_SINGLE_MMAP = 2,
-  WM_MEMORY_DATA_TYPE_BUCKET_MMAP = 3,
 };
 ```
 
@@ -310,7 +310,6 @@ struct WasmMemoryData {
   WasmMemoryDataType Type;
   uint8_t *MemoryData;
   size_t MemorySize;
-  bool NeedMprotect;
 };
 ```
 

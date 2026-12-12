@@ -3,7 +3,11 @@
 
 function(PROCESS_SPEC_FILES SPEC_CATEGORY_DIR)
   get_filename_component(CATEGORY ${SPEC_CATEGORY_DIR} NAME)
-  file(GLOB SPEC_FILE_PATHS "${SPEC_CATEGORY_DIR}/*.wast")
+  if(ARGC GREATER 1)
+    set(SPEC_FILE_PATHS "${SPEC_CATEGORY_DIR}/${ARGV1}.wast")
+  else()
+    file(GLOB SPEC_FILE_PATHS CONFIGURE_DEPENDS "${SPEC_CATEGORY_DIR}/*.wast")
+  endif()
   foreach(SPEC_FILE_PATH ${SPEC_FILE_PATHS})
     get_filename_component(SPEC_NAME ${SPEC_FILE_PATH} NAME_WE)
     set(OUTPUT_SPEC_SUBDIR "${CMAKE_BINARY_DIR}/wast/${CATEGORY}/${SPEC_NAME}")
@@ -50,6 +54,15 @@ if(ZEN_ENABLE_SPEC_TEST)
   endforeach()
 
   add_custom_target(spec_jsons DEPENDS ${SPEC_JSONS})
+
+  # The lazy JIT executable needs this fixture even when dWasm selects its own
+  # spec categories. Keep it out of the dWasm spec suite.
+  if(ZEN_ENABLE_DWASM
+     AND ZEN_ENABLE_MULTIPASS_JIT
+     AND ZEN_BUILD_TARGET_X86_64
+  )
+    process_spec_files("${SPEC_DIR}/multipass" lazy_wasi_entry)
+  endif()
 
   add_executable(mempoolTests mempool_tests.cpp)
   add_executable(cAPITests c_api_tests.cpp)
@@ -380,11 +393,59 @@ if(ZEN_ENABLE_SPEC_TEST)
   if(NOT ZEN_ENABLE_EVM)
     add_dependencies(specUnitTests spec_jsons)
 
-    add_test(
-      NAME specUnitTests
-      COMMAND ${CMAKE_COMMAND} -DTEST_EXECUTABLE=$<TARGET_FILE:specUnitTests>
-              -P ${CMAKE_CURRENT_SOURCE_DIR}/RunSpecTests.cmake
-    )
+    if(ZEN_ENABLE_DWASM)
+      add_test(NAME dwasm.interpreter COMMAND specUnitTests --category dwasm
+                                              --mode interpreter
+      )
+      if(ZEN_ENABLE_CPU_EXCEPTION
+         AND ZEN_BUILD_PLATFORM_LINUX
+         AND NOT ZEN_ENABLE_SGX
+         AND (ZEN_ENABLE_SINGLEPASS_JIT OR ZEN_ENABLE_MULTIPASS_JIT)
+      )
+        target_sources(specUnitTests PRIVATE dwasm_memory_tests.cpp)
+        target_link_options(specUnitTests PRIVATE -Wl,--wrap=mprotect)
+        add_test(NAME dwasm.grow_host_failure COMMAND specUnitTests --mode
+                                                      interpreter
+        )
+        set_tests_properties(
+          dwasm.grow_host_failure PROPERTIES ENVIRONMENT
+                                             "GTEST_FILTER=DWasmMemory.*"
+        )
+      endif()
+      function(add_dwasm_jit_spec_tests NAME)
+        if(ZEN_ENABLE_CPU_EXCEPTION AND NOT ZEN_ENABLE_SGX)
+          add_test(NAME dwasm.${NAME}.guarded COMMAND specUnitTests --category
+                                                      dwasm ${ARGN}
+          )
+        endif()
+        add_test(
+          NAME dwasm.${NAME}.software COMMAND specUnitTests --category dwasm
+                                              --disable-wasm-memory-map ${ARGN}
+        )
+      endfunction()
+      if(ZEN_ENABLE_SINGLEPASS_JIT)
+        add_dwasm_jit_spec_tests(singlepass --mode singlepass)
+      endif()
+      if(ZEN_ENABLE_MULTIPASS_JIT)
+        add_dwasm_jit_spec_tests(
+          eager --mode multipass --disable-multipass-multithread
+        )
+        add_dwasm_jit_spec_tests(
+          lazy
+          --mode
+          multipass
+          --enable-multipass-lazy
+          --num-multipass-threads
+          2
+        )
+      endif()
+    else()
+      add_test(
+        NAME specUnitTests
+        COMMAND ${CMAKE_COMMAND} -DTEST_EXECUTABLE=$<TARGET_FILE:specUnitTests>
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/RunSpecTests.cmake
+      )
+    endif()
   endif()
   add_test(NAME mempoolTests COMMAND mempoolTests)
   add_test(NAME cAPITests COMMAND cAPITests)

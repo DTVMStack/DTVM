@@ -49,22 +49,14 @@ void printTypedValueArray(const std::vector<common::TypedValue> &Results) {
 
 bool checkSupportRamDisk() {
 #ifdef ZEN_BUILD_PLATFORM_DARWIN
-  // 0: not checked, 1: has, -1: not has
-  static int checkedDarwinHasRandisk = 0;
-  // check darwin created /Volumes/RAMDisk
-  if (checkedDarwinHasRandisk == 0) {
+  static const bool HasRamDisk = [] {
     DIR *Dir = opendir("/Volumes/RAMDisk");
-    if (Dir) {
-      closedir(Dir);
-      checkedDarwinHasRandisk = 1;
-    } else {
-      checkedDarwinHasRandisk = -1;
-      // fallback to malloc when ramdisk disabled. so just warning.
-      ZEN_LOG_WARN("Darwin RAMDisk is disabled due to '%s', fallback to malloc",
-                   std::strerror(errno));
-    }
-  }
-  return checkedDarwinHasRandisk > 0;
+    if (!Dir)
+      return false;
+    closedir(Dir);
+    return true;
+  }();
+  return HasRamDisk;
 #elif defined(ZEN_BUILD_PLATFORM_POSIX)
   return true;
 #else

@@ -132,13 +132,9 @@ Module::InstanceLayout::getGlobalTypeAndOffset(uint32_t GlobalIdx) const {
 }
 
 Module::Module(Runtime *RT) : BaseModule(RT, ModuleType::WASM), Layout(*this) {
-  // when not SGX and the memory init size not too small, set use_mmap =
-  // true
-  MemAllocOptions.UseMmap = false;
-#ifdef ZEN_ENABLE_CPU_EXCEPTION
-  MemAllocOptions.UseMmap = !RT->getConfig().DisableWasmMemoryMap;
-#endif // ZEN_ENABLE_CPU_EXCEPTION
-  MemAllocOptions.MemoryIndex = 0;
+#if defined(ZEN_ENABLE_CPU_EXCEPTION) && !defined(ZEN_ENABLE_SGX)
+  UseWasmMemoryMap = !RT->getConfig().DisableWasmMemoryMap;
+#endif
   ThreadLocalMemAllocatorMap =
       new utils::ThreadSafeMap<int64_t, WasmMemoryAllocator *>();
 }
@@ -282,7 +278,7 @@ WasmMemoryAllocator *Module::getMemoryAllocator() {
   auto ThreadId = utils::getThreadLocalUniqueId();
   if (!ThreadLocalMemAllocatorMap->containsKey(ThreadId)) {
     ThreadLocalMemAllocatorMap->put(
-        ThreadId, new WasmMemoryAllocator(this, &MemAllocOptions));
+        ThreadId, new WasmMemoryAllocator(this, UseWasmMemoryMap));
   }
   return ThreadLocalMemAllocatorMap->get(ThreadId);
 }

@@ -20,9 +20,6 @@ WasmMemoryData MemoryInstance::getWasmMemoryData() {
       .Type = Kind,
       .MemoryData = MemBase,
       .MemorySize = MemSize,
-      .NeedMprotect =
-          Kind == WasmMemoryDataType::WM_MEMORY_DATA_TYPE_SINGLE_MMAP ||
-          Kind == WasmMemoryDataType::WM_MEMORY_DATA_TYPE_BUCKET_MMAP,
   };
 }
 
@@ -90,6 +87,7 @@ void Module::InstanceLayout::compute() {
 
 #ifdef ZEN_ENABLE_DWASM
   StackCostOffset = offsetof(Instance, StackCost);
+  InHostAPIOffset = offsetof(Instance, InHostAPI);
 #endif
 }
 
@@ -142,10 +140,9 @@ InstanceUniquePtr Instance::newInstance(Isolation &Iso, const Module &Mod,
 }
 
 Instance::~Instance() {
-  auto *MemAllocator = getWasmMemoryAllocator();
   for (uint32_t I = 0; I < NumTotalMemories; ++I) {
     if (Memories[I].MemBase) {
-      MemAllocator->freeWasmMemory(Memories[I].getWasmMemoryData());
+      getWasmMemoryAllocator()->freeWasmMemory(Memories[I].getWasmMemoryData());
       Memories[I].MemBase = nullptr;
       Memories[I].MemEnd = nullptr;
       Memories[I].MemSize = 0;
@@ -180,30 +177,10 @@ WasmMemoryAllocator *Instance::getWasmMemoryAllocator() {
   return const_cast<Module *>(Mod)->getMemoryAllocator();
 }
 
-void Instance::protectMemory(WasmMemoryAllocator::ProtectionMode Mode) {
-  const bool Force = Mode == WasmMemoryAllocator::ProtectionMode::Refresh;
-  for (uint32_t MemIdx = 0; MemIdx < NumTotalMemories; ++MemIdx) {
-    MemoryInstance *Mem = &Memories[MemIdx];
-    if (!Mem->MemBase ||
-        (!Force && Mem->Kind != WM_MEMORY_DATA_TYPE_BUCKET_MMAP)) {
-      continue;
-    }
-
-#ifdef ZEN_ENABLE_CPU_EXCEPTION
-    auto *TLS = common::traphandler::CallThreadState::current();
-    // when not instance call instance, then the bucket is mprotect none
-    // before.
-    bool ProtectSiblings = TLS != nullptr && TLS->parent() != nullptr;
-#else
-    bool ProtectSiblings = true;
-#endif // ZEN_ENABLE_CPU_EXCEPTION
-    getWasmMemoryAllocator()->mprotectReadWriteWasmMemoryData(
-        Mem->getWasmMemoryData(), ProtectSiblings, Mode);
-  }
-}
-
 void Instance::protectMemoryAgain() {
-  protectMemory(WasmMemoryAllocator::ProtectionMode::Refresh);
+  for (uint32_t I = 0; I < NumTotalMemories; ++I)
+    WasmMemoryAllocator::refreshMemoryProtection(
+        Memories[I].getWasmMemoryData());
 }
 
 bool Instance::growLinearMemory(uint32_t MemIdx, uint32_t GrowPagesDelta) {
@@ -229,14 +206,8 @@ bool Instance::growLinearMemory(uint32_t MemIdx, uint32_t GrowPagesDelta) {
 
   auto *MemAllocator = getWasmMemoryAllocator();
 
-  WasmMemoryData NewMemData = MemAllocator->enlargeWasmMemory(
-      WasmMemoryData{
-          .Type = Mem->Kind,
-          .MemoryData = Mem->MemBase,
-          .MemorySize = Mem->MemSize,
-          .NeedMprotect = false,
-      },
-      NewMemSize);
+  WasmMemoryData NewMemData =
+      MemAllocator->enlargeWasmMemory(Mem->getWasmMemoryData(), NewMemSize);
   void *Buf = NewMemData.MemoryData;
   if (!Buf) {
     return false;
@@ -293,7 +264,12 @@ void Instance::setExecutionError(const Error &NewErr, uint32_t IgnoredDepth,
 
   setError(NewErr);
 
-  if (NewErr.getCode() == ErrorCode::GasLimitExceeded) {
+  const ErrorCode Code = NewErr.getCode();
+  bool OutOfGas = Code == ErrorCode::GasLimitExceeded;
+#ifdef ZEN_ENABLE_DWASM
+  OutOfGas |= Code == ErrorCode::DWasmOutOfGas;
+#endif
+  if (OutOfGas) {
     setGas(0); // gas left
   }
 

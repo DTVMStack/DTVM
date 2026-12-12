@@ -138,7 +138,8 @@ void Instantiator::instantiateFunctions(Instance &Inst) {
 
 #ifdef ZEN_ENABLE_JIT
     Inst.FuncTypeIdxs[I] = TypeIdx;
-    Inst.JITFuncPtrs[I] = reinterpret_cast<uintptr_t>(FuncInst.JITCodePtr);
+    Inst.JITFuncPtrs[I] = reinterpret_cast<uintptr_t>(
+        IsImport ? FuncInst.CodePtr : FuncInst.JITCodePtr);
 #endif
   }
 
@@ -244,16 +245,18 @@ void Instantiator::initMemoryByDataSegments(Instance &Inst) {
 
 void Instantiator::instantiateMemories(Instance &Inst) {
   const Module &Mod = *Inst.Mod;
-  Inst.NumTotalMemories = Mod.getNumTotalMemories();
-  if (Inst.NumTotalMemories > 1) {
+  const uint32_t NumMemories = Mod.getNumTotalMemories();
+  if (NumMemories > 1) {
     throw getErrorWithPhase(ErrorCode::TooManyMemories,
                             ErrorPhase::Instantiation);
   }
 
+  Inst.NumTotalMemories = NumMemories;
   uint32_t VmMaxMemPages = Inst.getRuntime()->getVmMaxMemoryPages();
 
   for (uint32_t I = 0; I < Inst.NumTotalMemories; ++I) {
     MemoryInstance &MemInst = Inst.Memories[I];
+    MemInst = {};
 
     if (I < Mod.NumImportMemories) {
       const auto &ImportMem = Mod.ImportMemoryTable[I];
@@ -272,12 +275,7 @@ void Instantiator::instantiateMemories(Instance &Inst) {
       const auto &Mem = Mod.InternalMemoryTable[InternalMemIdx];
       uint32_t CurMemPages = Mem.InitSize;
 
-      uint32_t MaxMemPages = 0;
-      if (!Mem.MaxSize) {
-        MaxMemPages = MemInst.CurPages;
-      } else {
-        MaxMemPages = Mem.MaxSize;
-      }
+      uint32_t MaxMemPages = Mem.MaxSize;
       checkAndUpdateMemPages(VmMaxMemPages, CurMemPages, &MaxMemPages);
       MemInst.CurPages = CurMemPages;
       MemInst.MaxPages = MaxMemPages;
@@ -297,18 +295,18 @@ void Instantiator::instantiateMemories(Instance &Inst) {
     auto *MemAllocator = Inst.getWasmMemoryAllocator();
     bool DataSegsInited = false;
 
-    WasmMemoryData NewMemDataStruct = MemAllocator->allocInitWasmMemory(
-        (uint8_t *)reinterpret_cast<void *>(&MemInst), TotalMemSize, true,
-        &DataSegsInited, nullptr, 0);
-    if (!NewMemDataStruct.MemoryData && TotalMemSize > 0) {
-      ZEN_ABORT();
+    WasmMemoryData NewMemDataStruct =
+        MemAllocator->allocInitWasmMemory(TotalMemSize, DataSegsInited);
+    if (!NewMemDataStruct.MemoryData &&
+        (TotalMemSize > 0 || !Mod.checkUseSoftLinearMemoryCheck())) {
+      throw getErrorWithPhase(ErrorCode::MmapFailed, ErrorPhase::Instantiation);
     }
     Inst.DataSegsInited = DataSegsInited;
 
     MemInst.MemSize = TotalMemSize;
     MemInst.MemBase = reinterpret_cast<uint8_t *>(NewMemDataStruct.MemoryData);
     MemInst.Kind = NewMemDataStruct.Type;
-    MemInst.MemEnd = MemInst.MemBase + TotalMemSize;
+    MemInst.MemEnd = MemInst.MemBase ? MemInst.MemBase + TotalMemSize : nullptr;
   }
 
   initMemoryByDataSegments(Inst);

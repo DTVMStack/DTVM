@@ -608,8 +608,6 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
 
   auto Timer = Stats.startRecord(utils::StatisticPhase::Execution);
 
-  Inst.protectMemory();
-
 #ifdef ZEN_ENABLE_VIRTUAL_STACK
   VirtualStackInfo StackInfo(&Inst, FuncIdx, &Args, &Results);
   StackInfo.runInVirtualStack(&callWasmFuncFromVirtualStack);
@@ -835,6 +833,10 @@ void Runtime::callWasmFunctionInJITMode(Instance &Inst, uint32_t FuncIdx,
   auto FuncPtr =
       GenericFunctionPointer(IsImport ? Func->CodePtr : Func->JITCodePtr);
 
+#ifdef ZEN_ENABLE_DWASM
+  Inst.setInHostAPI(IsImport);
+#endif
+
 #ifdef ZEN_ENABLE_CPU_EXCEPTION
   sigjmp_buf JmpBuf;
   common::traphandler::CallThreadState TLS(&Inst, &JmpBuf,
@@ -912,10 +914,8 @@ void Runtime::callWasmFunctionInJITMode(Instance &Inst, uint32_t FuncIdx,
         break;
       }
       }
-      if (Inst.getError().getCode() == ErrorCode::GasLimitExceeded) {
-        Inst.setGas(0);
-      } else if (Config.Mode == RunMode::SinglepassMode) {
-        // restore gas left from register when trap in singlepass JIT mode
+      if (Config.Mode == RunMode::SinglepassMode &&
+          CapturedTapErrCode != ErrorCode::NoError) {
         Inst.setGas(TLS.getGasRegisterValue());
       }
       if (CapturedTapErrCode != ErrorCode::NoError) {
@@ -927,6 +927,10 @@ void Runtime::callWasmFunctionInJITMode(Instance &Inst, uint32_t FuncIdx,
   };
   CallWasmFnWrapper();
 #endif // ZEN_ENABLE_CPU_EXCEPTION
+#ifdef ZEN_ENABLE_DWASM
+  Inst.setInHostAPI(false);
+  Inst.StackCost = 0;
+#endif
 }
 
 #ifdef ZEN_ENABLE_EVM

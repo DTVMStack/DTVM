@@ -1,0 +1,26 @@
+;; A trap in a callee must preserve both charges, skip the caller's write,
+;; and leave the same instance ready for an invocation with a fresh budget.
+(module
+  (global $state (mut i32) (i32.const 0))
+  (func $gas (export "__instrumented_use_gas") (param i64))
+  (func $divide (param i32) (result i32)
+    (call $gas (i64.const 31))
+    (i32.div_s (i32.const 42) (local.get 0)))
+  (func (export "run") (param i32)
+    (call $gas (i64.const 11))
+    (global.set $state (call $divide (local.get 0))))
+  (func (export "run$gas") (param i32) (result i64) (i64.const 0))
+  (func (export "state") (result i32) (global.get $state))
+  (func (export "exact") (result i32)
+    (call $gas (i64.const 10000))
+    (i32.const 1))
+  (func (export "exact$gas") (result i64) (i64.const 0)))
+
+(assert_trap (invoke "run" (i32.const 0)) "error_code: 90003\nerror_msg: integer divide by zero")
+(assert_trap (invoke "run$gas" (i32.const 0)) "9958")
+(assert_return (invoke "state") (i32.const 0))
+(assert_return (invoke "run" (i32.const 2)))
+(assert_return (invoke "state") (i32.const 21))
+(assert_return (invoke "run$gas" (i32.const 2)) (i64.const 9958))
+(assert_return (invoke "exact") (i32.const 1))
+(assert_return (invoke "exact$gas") (i64.const 0))

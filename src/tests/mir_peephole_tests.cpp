@@ -1258,6 +1258,41 @@ TEST(MIRPeepholeLitmus, ConstBrIfBecomesUncondAndKillsDeadBlock) {
   finishLitmus(F);
 }
 
+TEST(MIRPeepholeLitmus, DeadBlockEliminationPreservesLivePredecessorOrder) {
+  CompileContext Ctx;
+  MType *I32 = &CompileContext::I32Type;
+  MFunction F(Ctx, 0);
+  F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32}));
+  MBasicBlock *Entry = F.createBasicBlock();
+  MBasicBlock *Left = F.createBasicBlock();
+  MBasicBlock *Right = F.createBasicBlock();
+  MBasicBlock *Dead = F.createBasicBlock();
+  MBasicBlock *Merge = F.createBasicBlock();
+  for (auto *BB : {Entry, Left, Right, Dead, Merge}) {
+    F.appendBlock(BB);
+  }
+
+  auto *Cond = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+  F.createInstruction<BrIfInstruction>(true, *Entry, Ctx, Cond, Left, Right);
+  Entry->addSuccessor(Left);
+  Entry->addSuccessor(Right);
+  for (auto *Pred : {Dead, Left, Right}) {
+    F.createInstruction<BrInstruction>(true, *Pred, Ctx, Merge);
+    Pred->addSuccessor(Merge);
+  }
+  auto *Result = F.createInstruction<DreadInstruction>(false, *Merge, I32, 0);
+  F.createInstruction<ReturnInstruction>(true, *Merge, I32, Result);
+
+  DeadMBasicBlockElim DCE;
+  DCE.runOnMFunction(F);
+
+  const auto LiveEdges = Merge->predecessors();
+  const std::vector<MBasicBlock *> Predecessors(LiveEdges.begin(),
+                                                LiveEdges.end());
+  EXPECT_EQ(Predecessors, (std::vector<MBasicBlock *>{Left, Right}));
+  finishLitmus(F);
+}
+
 TEST(MIRPeepholeLitmus, HoistsNonZeroFPConstOutOfNonEntryBlock) {
   CompileContext Ctx;
   MType *F64 = &CompileContext::F64Type;

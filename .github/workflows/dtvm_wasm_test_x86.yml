@@ -181,7 +181,11 @@ jobs:
           bash .ci/run_test_suite.sh
 
   build_test_evmabi_mock_cli_on_x86:
-    name: Build and test DTVM cli with evm abi hostapis on x86-64
+    name: Test x86-64 dWasm (CPU exceptions ${{ matrix.cpu_exception }})
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu_exception: ["ON", "OFF"]
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -224,10 +228,11 @@ jobs:
             -DZEN_ENABLE_SINGLEPASS_JIT=ON \
             -DZEN_ENABLE_MULTIPASS_JIT=ON \
             -DZEN_ENABLE_CHECKED_ARITHMETIC=ON \
-            -DZEN_ENABLE_CPU_EXCEPTION=OFF \
+            -DZEN_ENABLE_CPU_EXCEPTION=${{ matrix.cpu_exception }} \
+            -DZEN_ENABLE_SPEC_TEST=ON \
             -DZEN_ENABLE_EVMABI_TEST=ON \
             -DZEN_ENABLE_BUILTIN_LIBC=OFF \
             -DZEN_ENABLE_BUILTIN_ENV=OFF
           python3 .ci/print_sccache_stats.py || true
-          # use dtvm to test evm abi wasm files
-          # ./build/dtvm -m 2 -f call counter.wasm
+      - name: Run dWasm conformance tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error

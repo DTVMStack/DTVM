@@ -9,7 +9,7 @@ The runtime module is DTVM's **core runtime**, responsible for:
 1. **Runtime lifecycle**: Create, initialize, and clean up singleton Runtime
 2. **Module management**: Load, merge, and unload WASM modules (Module), EVM modules (EVMModule), and host modules (HostModule)
 3. **Instance lifecycle**: Create and manage WASM Instance and EVMInstance through Isolation
-4. **Memory**: WASM linear memory allocator (WasmMemoryAllocator); malloc, single mmap, bucket mmap backends
+4. **Memory**: WASM linear memory allocator (WasmMemoryAllocator) with heap and independently guarded mappings
 5. **Isolation domain**: Instance isolation; manages instance pool and WNI environment
 6. **VNMI / WNI interfaces**: VNMIEnv (native module interface) and WNIEnv (WASM native interface) for host functions and native modules
 7. **JIT call bridging**: entrypoint provides `callNative` assembly stubs for call boundary between JIT code and host/instance
@@ -39,22 +39,17 @@ The runtime module is DTVM's **core runtime**, responsible for:
 
 ### Memory
 
-- **WasmMemoryAllocator**: Per module/thread-local; supports:
-  - `WM_MEMORY_DATA_TYPE_MALLOC`: Ordinary heap allocation
-  - `WM_MEMORY_DATA_TYPE_SINGLE_MMAP`: Single mmap block (for CPU trap memory checks)
-  - `WM_MEMORY_DATA_TYPE_BUCKET_MMAP`: Private instance mappings of one shared
-    initial image within an anonymous bucket reservation on POSIX. Growth
-    exposes the zero-filled tail. The reservation covers the full Wasm guard
-    range from each slice.
-    Failed image mappings use individual anonymous reservations and normal
-    data segment initialization. SGX uses its existing multi-copy bucket.
-  - Native bucket images batch ordered, non-overlapping data segments with
-    nearby offsets. Writes use a bounded buffer and preserve the existing
-    declaration-order path for overlaps and out-of-order segments.
-  - Repeated entries reuse writable bucket slots. Sibling revocation updates
-    the slot state, and newly allocated, grown or explicitly restored memory
-    receives the required permissions. Standalone mappings remain writable
-    for their live prefix and keep the rest inaccessible.
+- **WasmMemoryAllocator**: Each hardware-checked memory owns an independent
+  8 GiB virtual reservation, including a memory declared with zero initial
+  pages. The live prefix is writable and the tail is inaccessible.
+  Instances can privately map a shared file containing their initial data.
+  Ordered segments may be batched. Overlapping segments retain declaration
+  order. Images that cannot be prepared or mapped use normal initialization.
+- **Software bounds checks**: Heap-backed memories use software checks in
+  both JITs. This includes disabled memory mapping and SGX.
+- **dWasm memory growth**: Guest limit violations return `-1`. A host failure
+  while opening pages for a permitted growth is fatal, matching host allocation
+  failure for heap-backed memory.
 
 ### VNMI / WNI
 
@@ -144,15 +139,7 @@ See the compiler specification for eligibility, lifetime and publication rules.
 `Module::getBinarySize()` returns the byte size of its retained input binary.
 Initial lazy allocation policy uses it for an optional whole-module size gate.
 
-Bucket memory growth retains the initial file-backed data prefix. Outside SGX,
-on the first positive in-bucket growth (old size equals the module's initial
-size), remap the
-unused, page-aligned zero tail through that owned item boundary as private
-anonymous PROT_NONE pages. Existing mprotect exposes exactly the requested size;
-later growth reuses the reservation, since Wasm memory never shrinks. Existing
-contents, neighbouring items and guard permissions stay unchanged. Accounting,
-protection and bucket retirement operate across both mapping types. Growth past
-the bucket limit uses the allocate/copy fallback. The resulting independent
-mapping grows in place within its own reservation. The grow operation checks
-the module and runtime page limits before changing the mapping. The reserved
-tail beyond the current size stays inaccessible.
+Guarded memory grows within its own reservation. The initial file-backed
+prefix keeps its private writes. An anonymous tail supplies zeroed pages,
+and the runtime opens only the newly added range after checking the page
+limits. Each destroyed instance unmaps its reservation.

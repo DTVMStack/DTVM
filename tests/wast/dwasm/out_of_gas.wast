@@ -1,18 +1,17 @@
-;; the error case of out of gas. TODO: the case code need change.
-;; disabled
+;; The harness gives each invocation 10000 gas. A failed charge prevents the
+;; next guest instruction and leaves zero gas behind.
 
 (module
-  (func $func1 (param i32) (param i32) (result i32)
-    (if (result i32) (i32.eqz (local.get 0))
-        (then (local.get 1))
-        (else (call $func1
-                (i32.add (local.get 0) (i32.const -1))
-                (i32.add (local.get 1) (i32.const 1))
-         ))
-    ))
-  (func (export "test") (result i32)
-        (call $func1 (i32.const 1023)
-                     (i32.const 0)))
-)
+  (global $state (mut i32) (i32.const 0))
+  (func $gas (export "__instrumented_use_gas") (param i64))
+  (func (export "test")
+    (call $gas (i64.const 17))
+    (call $gas (i64.const 9984))
+    (global.set $state (i32.const 1)))
+  (func (export "test$gas") (result i64) (i64.const 0))
+  (func (export "state") (result i32)
+    global.get $state))
 
 (assert_trap (invoke "test") "error_code: 90099\nerror_msg: OutOfGas")
+(assert_trap (invoke "test$gas") "0")
+(assert_return (invoke "state") (i32.const 0))

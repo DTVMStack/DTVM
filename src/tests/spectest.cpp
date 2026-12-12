@@ -433,6 +433,8 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
 
     auto Res = OnInvoke(ModName, MethodName, Params);
     if (ExpectedIsGas) {
+      EXPECT_FALSE(std::get<1>(Res).empty())
+          << "Expected a trap while checking gas at line " << LineNumber;
       uint64_t GasLeft = std::get<2>(Res);
       const auto &ExpectedGasLeftText = Text;
       EXPECT_EQ(std::to_string(GasLeft), ExpectedGasLeftText);

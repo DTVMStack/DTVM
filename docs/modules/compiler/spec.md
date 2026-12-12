@@ -364,6 +364,8 @@ in layout order once the stack offsets are fixed.
 
 - `MBasicBlock`s in `MFunction` are connected by control flow; `MInstruction`s belong to an `MBasicBlock` or are embedded as expressions in another `MInstruction`
 - `MVerifier` must pass before entering CgIR lowering
+- `DeadMBasicBlockElim` preserves the relative order of live predecessors
+  when it removes unreachable edges from the CFG.
 - `MIRPeephole` is function-local and deterministic: it rewrites nested
   integer expression trees and constant `br_if` terminators, and hoists
   non-zero FP constants used outside the entry block into an entry

@@ -22,9 +22,22 @@ This module does not include: EVM interpreter (evm), Host implementation (host),
 
 - **SpecTest**: Parse `.wast` to JSON; enumerate `(category, unit)`; run `module`/`action`/`assert_*` commands
 - **CommandID**: `Module`, `Action`, `Register`, `AssertReturn`, `AssertTrap`, `AssertExhaustion`, `AssertMalformed`, `AssertInvalid`, `AssertUnlinkable`, `AssertUninstantiable`
-- **Run mode**: Select interpreter / singlepass / multipass via `RuntimeConfig`; `specUnitTests <case> <mode>`
+- **Run mode**: Select interpreter, singlepass, or multipass with `specUnitTests --mode <mode> --category <category> [case]`.
 - **Directory**: `tests/wast/` (`spec/test/core`, `proposals`, `gas`, `exception`, `multipass`, `dwasm`, etc.)
 - **Dependencies**: `wast2json` converts `.wast` to JSON; `RunSpecTests.cmake` as CTest wrapper
+
+The dWasm CI jobs run all registered CTests, including the C API, compiler,
+and memory isolation suites. The `dwasm.*` groups cover every enabled execution
+mode, including eager and lazy multipass. Builds with CPU exceptions run each
+JIT with both guarded and heap-backed linear memory. Builds without CPU
+exceptions run the software checks. The fixtures cover trap codes and gas,
+zero-page memories, growth limits and contents, recovery after a trap, and
+direct and indirect Host API re-entry. The Linux guarded build also injects
+a failure while opening new pages and checks that execution terminates.
+Gas assertions on traps require an actual error. The nested-call fixture
+checks that both caller and callee charges survive a trap and that spending
+the exact budget still succeeds. At the page limit, the growth fixture
+checks zero, overflow, and rejected growth along with the final valid byte.
 
 ### 2. EVM Assembly Sample Tests
 
