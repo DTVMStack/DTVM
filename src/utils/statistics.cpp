@@ -24,8 +24,8 @@ void Statistics::stopRecord(StatisticTimer Timer) {
     return;
   }
 
-  ZEN_ASSERT(Timers.find(Timer) != Timers.end());
   common::LockGuard<common::Mutex> Lock(Mtx);
+  ZEN_ASSERT(Timers.find(Timer) != Timers.end());
   auto End = common::SteadyClock::now();
   auto Start = Timers[Timer].second;
   float TimeCost =
@@ -40,8 +40,8 @@ void Statistics::revertRecord(StatisticTimer Timer) {
     return;
   }
 
-  ZEN_ASSERT(Timers.find(Timer) != Timers.end());
   common::LockGuard<common::Mutex> Lock(Mtx);
+  ZEN_ASSERT(Timers.find(Timer) != Timers.end());
   Timers.erase(Timer);
 }
 

@@ -21,23 +21,25 @@ namespace zen::singlepass {
 // ============================================================================
 class PatchInfo {
 public:
-  enum PatchKind {
+  enum PatchKind : uint8_t {
     PKCall = 0, // patch direct call
   };
 
 private:
   class PatchEntry {
   private:
-    PatchKind PatKind : 4; // PatchKind
-    uint8_t PatSize : 4;   // patch at most 15 byte
-    uint32_t Ofst : 24;    // where to patch
-    uint32_t PatArg;       // arg for patch
+    // Native code can exceed 16 MiB even for a much smaller Wasm body.
+    static_assert(common::PresetMaxNumFunctions <= UINT16_MAX);
+    PatchKind PatKind;
+    uint8_t PatSize;
+    uint16_t PatArg;
+    uint32_t Ofst;
 
   public:
     PatchEntry(PatchKind Kind, uint32_t Offset, uint32_t Size, uint32_t Arg)
-        : PatKind(Kind), PatSize(Size), Ofst(Offset), PatArg(Arg) {
+        : PatKind(Kind), PatSize(Size), PatArg(Arg), Ofst(Offset) {
       ZEN_ASSERT(Size < (1 << 4));
-      ZEN_ASSERT(Offset < (1 << 24));
+      ZEN_ASSERT(Arg < common::PresetMaxNumFunctions);
     }
 
     PatchKind getKind() const { return PatKind; }

@@ -105,6 +105,10 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
     }
 
     Runtime->callWasmFunction(Inst, FuncIdx, Params, Results);
+#ifdef ZEN_ENABLE_DWASM
+    EXPECT_EQ(Inst.getStackCost(), 0u) << MethodName;
+    EXPECT_FALSE(Inst.inHostAPI()) << MethodName;
+#endif
     const Error &Err = Inst.getError();
     return {Results, Err.getFormattedMessage(), Inst.getGas()};
   };

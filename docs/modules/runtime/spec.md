@@ -25,6 +25,7 @@ The runtime module is DTVM's **core runtime**, responsible for:
 ### Module and Instance
 
 - **Module**: Parsed WASM bytecode; type table, import/export table, code segment, data segment, JIT metadata
+- **Export lookup**. At 64 or more exports a module builds a private symbol index in declaration order. Lookup verifies the full symbol and export kind. The index is read-only after loading.
 - **Interpreter bodies**. Modules loaded in interpreter mode may own same-size execution copies of validated bodies. Their lifetimes match the module. Instances read the copies without modifying them. JIT compilation uses the validated code entries.
 - **HostModule**: Native host module; described by `BuiltinModuleDesc`; load/unload functions via VNMI
 - **EVMModule**: EVM bytecode module; Code, CodeSize, evmc::Host, JIT code (optional)
@@ -86,9 +87,11 @@ The runtime module is DTVM's **core runtime**, responsible for:
 
 1. **Instance and Runtime**: Instance must be used within Runtime lifetime; Isolation lifetime must be subset of Runtime
 2. **Module and Instance**: Instance holds read-only Module reference; before unloading Module, ensure no live Instance references
-3. **Memory**: `WasmMemoryAllocator` is not thread-safe; each thread gets its own allocator via `ThreadLocalMemAllocatorMap`
+3. **Memory**. A module shares an immutable allocator and optional initial image across workers. The module serializes allocator creation. Mappings, growth and writes belong to each individual memory. Release the cache only after all users have quiesced.
 4. **JIT calls**: `callNative` entry must satisfy ABI; `callNative` / `callNative_end` used for JIT stack unwinding
 5. **Symbols**: `newSymbol` / `freeSymbol` not thread-safe; symbols released by `RuntimeObjectDestroyer` when unloading Module
+
+The dWasm interpreter discards all frame charges and clears host-call state on a trap. Gas spent by the invocation remains charged.
 
 ## Error Codes
 

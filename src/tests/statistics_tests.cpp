@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using zen::common::RunMode;
@@ -295,4 +296,25 @@ TEST(StatisticsLifetime, ReportLinesAndLazyRepeat) {
       << First;
   EXPECT_NE(First.find("JIT Lazy Compilation(Fg)"), std::string::npos) << First;
   EXPECT_EQ(First, Second);
+}
+
+TEST(StatisticsConcurrency, IndependentTimers) {
+  Statistics Stats(true);
+  std::vector<std::thread> Workers;
+  for (unsigned I = 0; I < 4; ++I) {
+    Workers.emplace_back([&Stats] {
+      for (unsigned J = 0; J < 512; ++J) {
+        auto Timer = Stats.startRecord(StatisticPhase::JITLazyFgCompilation);
+        if (J % 2) {
+          Stats.stopRecord(Timer);
+        } else {
+          Stats.revertRecord(Timer);
+        }
+      }
+    });
+  }
+  for (auto &Worker : Workers) {
+    Worker.join();
+  }
+  EXPECT_EQ(Stats.getRecordCount(StatisticPhase::JITLazyFgCompilation), 1024u);
 }

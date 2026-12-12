@@ -205,8 +205,9 @@ static void releaseWasmMemory(uint8_t *Address) {
     ZEN_ABORT();
 }
 
-WasmMemoryData WasmMemoryAllocator::allocInitWasmMemory(size_t MemorySize,
-                                                        bool &FilledInitData) {
+WasmMemoryData
+WasmMemoryAllocator::allocInitWasmMemory(size_t MemorySize,
+                                         bool &FilledInitData) const {
   FilledInitData = false;
   if (!UseMmap) {
     if (MemorySize == 0)
@@ -249,7 +250,7 @@ void WasmMemoryAllocator::refreshMemoryProtection(const WasmMemoryData &Data) {
 
 WasmMemoryData
 WasmMemoryAllocator::enlargeWasmMemory(const WasmMemoryData &OldMemoryData,
-                                       size_t NewMemorySize) {
+                                       size_t NewMemorySize) const {
   auto *OldAddress = OldMemoryData.MemoryData;
   const size_t OldSize = OldMemoryData.MemorySize;
   if (OldMemoryData.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP) {
@@ -283,7 +284,7 @@ WasmMemoryAllocator::enlargeWasmMemory(const WasmMemoryData &OldMemoryData,
   return {WM_MEMORY_DATA_TYPE_MALLOC, Address, NewMemorySize};
 }
 
-void WasmMemoryAllocator::freeWasmMemory(const WasmMemoryData &Data) {
+void WasmMemoryAllocator::freeWasmMemory(const WasmMemoryData &Data) const {
   if (Data.Type == WM_MEMORY_DATA_TYPE_SINGLE_MMAP)
     releaseWasmMemory(Data.MemoryData);
   else

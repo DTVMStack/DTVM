@@ -40,6 +40,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 ```
 
 - **ModuleLoader**: Inherits from `LoaderCommon`, parses Type/Import/Func/Table/Memory/Global/Export/Start/Elem/DataCount/Code/Data sections in WASM specification order.
+- **Export names**. Check each interned name against earlier declarations of every kind before reading its kind and index. Duplicate names retain error priority. The index never changes declaration order or JIT entry selection.
 - **Function signatures**. Equal parameter and result sequences use the smallest declared type index. The loader checks a bounded table of canonical signatures first and sorts the remaining declarations by signature and index.
 - **FunctionLoader**: Verifies control flow and stack types for each function body and computes `MaxStackSize` and `MaxBlockDepth`. For x64 Singlepass it also ranks non-parameter locals for register homes. It selects one `f64` local when eligible, or two to three `f32` locals with reads and writes in loops. With hardware bounds checks it can also select one integer local with a read before an update at loop depth three or greater. Loop depth, access count and local index determine the order.
 - **Validation hot paths**. The loader decodes one-byte LEB128 operands directly and uses the validating decoder for longer encodings. Branch and block type checks read the operand stack suffix in place.

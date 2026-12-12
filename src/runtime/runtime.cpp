@@ -671,13 +671,18 @@ void Runtime::callWasmFunctionInInterpMode(Instance &Inst, uint32_t FuncIdx,
 
   BaseInterpreter Interpreter(Context);
   FunctionInstance *Func = Inst.getFunctionInst(FuncIdx);
-  InterpFrame *Frame = Context.allocFrame(Func, (uint32_t *)Bottom);
-  ZEN_ASSERT(Frame != nullptr);
-
   Inst.getRuntime()->startCPUTracing();
   try {
+    if (!Context.allocFrame(Func, (uint32_t *)Bottom)) {
+      throw common::getError(ErrorCode::CallStackExhausted);
+    }
     Interpreter.interpret();
   } catch (const Error &Err) {
+#ifdef ZEN_ENABLE_DWASM
+    // Trapping discards the entire invocation without freeing each frame.
+    Inst.StackCost = 0;
+    Inst.setInHostAPI(false);
+#endif
     Inst.getRuntime()->endCPUTracing();
     Inst.setError(Err);
     return;
