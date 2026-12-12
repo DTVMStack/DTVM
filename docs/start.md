@@ -168,17 +168,17 @@ pip install lit
 Execute the test script:
 
 ```sh
-cd tests/compiler/ && ./test_mir.sh
+cd tests/mir && ./test_mir.sh
 ```
 
 Manual testing:
 
 ```sh
-lit mir/add.ir --no-indirectly-run-check
+lit tests/mir/add.ir --no-indirectly-run-check
 
 # or
 
-lit mir/add.ir mir/sub.ir --no-indirectly-run-check
+lit tests/mir/add.ir tests/mir/sub.ir --no-indirectly-run-check
 ```
 
 ## Running Wasm Files
