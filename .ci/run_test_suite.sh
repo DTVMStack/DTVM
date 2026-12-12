@@ -140,7 +140,8 @@ if [[ ! $repeat =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 run_ctest() {
-    ctest --verbose --no-tests=error --repeat "until-fail:$repeat"
+    echo "Running $TestSuite ($RUN_MODE, $STACK_TYPE, repeat=$repeat)"
+    ctest --verbose --no-tests=error --repeat "until-fail:$repeat" "$@"
 }
 
 export PATH=$PATH:$PWD/build
@@ -173,7 +174,7 @@ for STACK_TYPE in ${STACK_TYPES[@]}; do
     case $TestSuite in
         "microsuite")
             cd build
-            SPEC_TESTS_ARGS="$EXTRA_EXE_OPTIONS" run_ctest
+            SPEC_TESTS_ARGS="$EXTRA_EXE_OPTIONS" run_ctest --timeout 300
             cd ..
             ;;
         "evmtestsuite")
