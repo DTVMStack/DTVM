@@ -8,10 +8,8 @@
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/module.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
-#include <algorithm>
-#include <queue>
-#include <vector>
 
 namespace COMPILER {
 
@@ -24,23 +22,19 @@ public:
     MBasicBlock *EntryBB = F.getEntryBasicBlock();
     LiveBBs.set(EntryBB->getIdx());
 
-    // Host heap, not CompileQueue: std::deque on the LLVM bump slab
-    // reads LLVM ASan red zones after small chunk allocations
-    // (Release+ASan CI, ConstBrIfBecomesUncondAndKillsDeadBlock).
-    std::queue<MBasicBlock *> WorkList;
-    WorkList.push(EntryBB);
+    llvm::SmallVector<MBasicBlock *, 8> WorkList{EntryBB};
     while (!WorkList.empty()) {
-      MBasicBlock *BB = WorkList.front();
-      WorkList.pop();
+      MBasicBlock *BB = WorkList.pop_back_val();
       for (MBasicBlock *Succ : BB->successors()) {
         uint32_t BBIdx = Succ->getIdx();
         if (!LiveBBs[BBIdx]) {
           LiveBBs.set(BBIdx);
-          WorkList.push(Succ);
+          WorkList.push_back(Succ);
         }
       }
     }
 
+    const bool HasDeadBlocks = !LiveBBs.all();
     for (uint32_t I = 0; I < NumBBs; ++I) {
       MBasicBlock *BB = F.getBasicBlock(I);
       if (!LiveBBs[I]) {
@@ -48,17 +42,10 @@ public:
         continue;
       }
 
-      std::vector<MBasicBlock *> DeadPreds;
-      for (MBasicBlock *Pred : BB->predecessors()) {
-        if (!LiveBBs[Pred->getIdx()]) {
-          DeadPreds.push_back(Pred);
-        }
-      }
-      std::sort(DeadPreds.begin(), DeadPreds.end());
-      DeadPreds.erase(std::unique(DeadPreds.begin(), DeadPreds.end()),
-                      DeadPreds.end());
-      for (MBasicBlock *Pred : DeadPreds) {
-        BB->removePredecessor(Pred);
+      if (HasDeadBlocks) {
+        // Keep the relative order of the live edges in the MIR.
+        BB->removePredecessorsIf(
+            [&](const MBasicBlock *Pred) { return !LiveBBs[Pred->getIdx()]; });
       }
 
       // Only registered phis. Walking every statement calls getOpcode

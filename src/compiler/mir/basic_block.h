@@ -5,6 +5,7 @@
 
 #include "compiler/context.h"
 #include "compiler/mir/instruction.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 namespace COMPILER {
@@ -125,6 +126,9 @@ public:
   void removeSuccessor(SuccIterator It);
   void addPredecessor(MBasicBlock *Pred);
   void removePredecessor(MBasicBlock *Pred);
+  template <typename Predicate> void removePredecessorsIf(Predicate Remove) {
+    llvm::erase_if(Predecessors, Remove);
+  }
   void replaceSuccessor(MBasicBlock *Old, MBasicBlock *New);
 #ifdef ZEN_ENABLE_EVM
   void setJumpDestBB(const bool &IsJumpDest) { JumpDestBBFlag = IsJumpDest; }
