@@ -80,7 +80,9 @@ private:
 
       CgBasicBlock *SplitBB = createSplitEdgeBlock(*Pred, BB);
       emitParallelCopies(*SplitBB, SplitBB->end(), Copies);
-      addUnconditionalBranch(*SplitBB, BB);
+      if (!SplitBB->isLayoutSuccessor(&BB)) {
+        addUnconditionalBranch(*SplitBB, BB);
+      }
     }
 
     for (CgInstruction *Phi : Phis) {

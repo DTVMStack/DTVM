@@ -33,6 +33,72 @@ void MIRPeephole::runOnMFunction(MFunction &Func) {
 #endif
 }
 
+const DassignInstruction *
+MIRPeephole::findLastAssignment(uint32_t VarIdx) const {
+  if (!CacheBlockAssignments) {
+    for (size_t I = CurStmtIndex; I > 0; --I) {
+      const auto *DA =
+          llvm::dyn_cast<DassignInstruction>(CurBB->begin()[I - 1]);
+      if (DA && DA->getVarIdx() == VarIdx) {
+        return DA;
+      }
+    }
+    return nullptr;
+  }
+  ZEN_ASSERT(VarIdx < LastAssignments.size());
+  return LastAssignments[VarIdx];
+}
+
+bool MIRPeephole::readsVarInBlock(const MInstruction *Inst,
+                                  uint32_t TargetVar) const {
+  const auto *Dr = llvm::dyn_cast_or_null<DreadInstruction>(Inst);
+  if (!Dr) {
+    return false;
+  }
+  if (Dr->getVarIdx() == TargetVar) {
+    return true;
+  }
+  const DassignInstruction *Last = findLastAssignment(Dr->getVarIdx());
+  if (!Last) {
+    return false;
+  }
+  const auto *SrcDr =
+      llvm::dyn_cast_or_null<DreadInstruction>(Last->getOperand<0>());
+  return SrcDr && SrcDr->getVarIdx() == TargetVar;
+}
+
+void MIRPeephole::commuteSelfAssignBinOp(DassignInstruction &DA) const {
+  MInstruction *Bin = DA.getOperand<0>();
+  if (!Bin || Bin->getKind() != MInstruction::BINARY ||
+      !Bin->getType()->isInteger()) {
+    return;
+  }
+  switch (Bin->getOpcode()) {
+  case OP_add:
+  case OP_mul:
+  case OP_and:
+  case OP_or:
+  case OP_xor:
+    break;
+  default:
+    return;
+  }
+  MInstruction *LHS = Bin->getOperand(0);
+  MInstruction *RHS = Bin->getOperand(1);
+  if (!LHS || !RHS || llvm::isa<ConstantInstruction>(LHS)) {
+    return;
+  }
+  const uint32_t TargetVar = DA.getVarIdx();
+  if (!readsVarInBlock(RHS, TargetVar) || readsVarInBlock(LHS, TargetVar)) {
+    return;
+  }
+  if (!isNontrappingPureExpr(LHS) || !isNontrappingPureExpr(RHS)) {
+    return;
+  }
+  Bin->setOperand(0, RHS);
+  Bin->setOperand(1, LHS);
+}
+
 void MIRPeephole::rewriteBlock(MBasicBlock &BB) {
   CurBB = &BB;
   for (uint32_t Var : AssignedVars) {
@@ -60,13 +126,15 @@ void MIRPeephole::rewriteBlock(MBasicBlock &BB) {
       }
     }
     // Update after rewriting operands: x = x + 1 must see the old x.
-    if (auto *DA = llvm::dyn_cast<DassignInstruction>(Inst);
-        CacheBlockAssignments && DA) {
-      const uint32_t Var = DA->getVarIdx();
-      if (LastAssignments[Var] == nullptr) {
-        AssignedVars.push_back(Var);
+    if (auto *DA = llvm::dyn_cast<DassignInstruction>(Inst)) {
+      commuteSelfAssignBinOp(*DA);
+      if (CacheBlockAssignments) {
+        const uint32_t Var = DA->getVarIdx();
+        if (LastAssignments[Var] == nullptr) {
+          AssignedVars.push_back(Var);
+        }
+        LastAssignments[Var] = DA;
       }
-      LastAssignments[Var] = DA;
     }
     if (auto *BrIf = llvm::dyn_cast<BrIfInstruction>(Inst);
         BrIf && foldConstBrIf(BB, *BrIf)) {
@@ -833,21 +901,7 @@ bool MIRPeephole::matchAssignedIntConst(const MInstruction *Inst,
   if (!Dr) {
     return false;
   }
-  const uint32_t VarIdx = Dr->getVarIdx();
-  if (!CacheBlockAssignments) {
-    // Find the most recent assignment before this statement. A dynamic
-    // assignment ends the search just like a constant one.
-    for (size_t I = CurStmtIndex; I > 0; --I) {
-      const auto *DA =
-          llvm::dyn_cast<DassignInstruction>(CurBB->begin()[I - 1]);
-      if (DA && DA->getVarIdx() == VarIdx) {
-        return matchIntConst(DA->getOperand<0>(), Val);
-      }
-    }
-    return false;
-  }
-  ZEN_ASSERT(VarIdx < LastAssignments.size());
-  const DassignInstruction *DA = LastAssignments[VarIdx];
+  const DassignInstruction *DA = findLastAssignment(Dr->getVarIdx());
   return DA && matchIntConst(DA->getOperand<0>(), Val);
 }
 

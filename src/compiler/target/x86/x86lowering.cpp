@@ -364,21 +364,31 @@ CgRegister X86CgLowering::lowerShiftExpr(const MInstruction &LHS,
     ZEN_ABORT();
   }
 
+  const bool Is32Bits = Type.isI32();
   if (const auto *ConstInst = dyn_cast<ConstantInstruction>(&RHS)) {
     if (auto *IntConst = dyn_cast<MConstantInt>(&ConstInst->getConstant())) {
+      const uint64_t RawImm = IntConst->getValue().getZExtValue();
+      if ((MOpc == OP_rotl || MOpc == OP_rotr) && Subtarget->hasBMI2() &&
+          (Is32Bits || Type.isI64())) {
+        const unsigned Bits = Is32Bits ? 32u : 64u;
+        const unsigned Masked = static_cast<unsigned>(RawImm & (Bits - 1));
+        if (Masked == 0) {
+          return LHSReg;
+        }
+        const unsigned RorAmt = (MOpc == OP_rotl) ? (Bits - Masked) : Masked;
+        return fastEmitInst_ri(Is32Bits ? X86::RORX32ri : X86::RORX64ri, RC,
+                               LHSReg, RorAmt);
+      }
       static unsigned ISDShiftOpcs[5] = {
           ISD::SHL, ISD::SRA, ISD::SRL, ISD::ROTL, ISD::ROTR,
       };
       unsigned ISDOpc = ISDShiftOpcs[MOpcIndex];
-      CgRegister ResultReg = fastEmit_ri_(
-          RetVT, ISDOpc, LHSReg, IntConst->getValue().getZExtValue(), RetVT);
+      CgRegister ResultReg = fastEmit_ri_(RetVT, ISDOpc, LHSReg, RawImm, RetVT);
       if (ResultReg) {
         return ResultReg;
       }
     }
   }
-
-  const bool Is32Bits = Type.isI32();
   CgRegister RHSReg = lowerExpr(RHS);
 
   // BMI2 shifts mask the count just like the legacy instructions. Their
@@ -571,9 +581,20 @@ CgRegister X86CgLowering::lowerUExtExpr(llvm::MVT VT, llvm::MVT RetVT,
     case MVT::i16:
       Opc = X86::MOVZX32rr16;
       break;
-    case MVT::i32:
+    case MVT::i32: {
+      if (OperandReg.isVirtual()) {
+        const auto &MRI = MF->getRegInfo();
+        if (llvm::hasSingleElement(MRI.def_instructions(OperandReg))) {
+          const unsigned DefOpc = MRI.def_instr_begin(OperandReg)->getOpcode();
+          if (DefOpc == X86::MOVZX32rr8 || DefOpc == X86::MOVZX32rr16) {
+            return fastEmitInst_subregtoreg(&X86::GR64RegClass, OperandReg,
+                                            X86::sub_32bit);
+          }
+        }
+      }
       Opc = X86::MOV32rr;
       break;
+    }
     default:
       llvm_unreachable("Unexpected zext to i64 source type");
     }

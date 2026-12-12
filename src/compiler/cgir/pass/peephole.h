@@ -15,13 +15,13 @@ template <typename T> class CgPeephole : public NonCopyable {
 public:
   CgPeephole(CgFunction &MF) : MF(MF) {
     for (auto *MBB : MF) {
-      SELF.peepholeOptimizeBB(*MBB);
       for (CgBasicBlock::iterator MII = MBB->begin(), MIE = MBB->end();
            MII != MIE;) {
         // may change MII
         SELF.peepholeOptimize(*MBB, MII);
         MII++;
       }
+      SELF.peepholeOptimizeBB(*MBB);
     }
   }
 

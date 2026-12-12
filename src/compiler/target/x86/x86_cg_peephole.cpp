@@ -237,8 +237,27 @@ void X86CgPeephole::optimizeBranchInBlockEnd(CgBasicBlock &MBB,
   CgOperand &MO = MI.getOperand(0);
   ZEN_ASSERT(MO.isMBB());
   CgBasicBlock *TargetMBB = MO.getMBB();
-  if (TargetMBB->getNumber() == MBB.getNumber() + 1) {
+  if (MBB.isLayoutSuccessor(TargetMBB)) {
     // remove the unconditional branch
     MI.eraseFromParent();
+    return;
   }
+
+  auto It = MI.getIterator();
+  if (It == MBB.begin()) {
+    return;
+  }
+  CgInstruction &PrevMI = *std::prev(It);
+  if (PrevMI.getOpcode() != X86::JCC_1 || PrevMI.getNumOperands() < 2 ||
+      !PrevMI.getOperand(0).isMBB() || !PrevMI.getOperand(1).isImm()) {
+    return;
+  }
+  CgBasicBlock *CondTarget = PrevMI.getOperand(0).getMBB();
+  const unsigned CC = static_cast<unsigned>(PrevMI.getOperand(1).getImm());
+  if (!MBB.isLayoutSuccessor(CondTarget) || CC > X86::LAST_VALID_COND) {
+    return;
+  }
+  PrevMI.getOperand(0).setMBB(TargetMBB);
+  PrevMI.getOperand(1).setImm(CC ^ 1u);
+  MI.eraseFromParent();
 }
