@@ -62,6 +62,12 @@ DTVM_MODE_FLAGS = {
 DEFAULT_DTVM_MODES = ["interp", "singlepass", "multipass-G-ST", "lazy-F-ST"]
 PAPER_DTVM_MODES = ["multipass-F-ST", "lazy-F-ST"]
 WASMTIME_MODE = "cranelift-nocache"
+WASMTIME_MODE_FLAGS = {
+    "cranelift-nocache": ["-C", "cache=n"],
+    "winch-nocache": ["-C", "cache=n", "-C", "compiler=winch"],
+}
+SUPPORTED_WASMTIME_VERSIONS = ("45.0.0", "49.0.7", "51.0.1")
+GIT_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
 
 # Older CSV/TTFI script profile names → canonical schema modes.
 MODE_ALIASES = {
@@ -82,6 +88,8 @@ MODE_ALIASES = {
     "cranelift": WASMTIME_MODE,
     "cranelift-nocache": WASMTIME_MODE,
     "nocache": WASMTIME_MODE,
+    "winch": "winch-nocache",
+    "winch-nocache": "winch-nocache",
 }
 
 TTFI_COMPILE_RE = re.compile(
@@ -139,11 +147,11 @@ def canonicalize_mode(name: str) -> str:
     mapped = MODE_ALIASES.get(key) or MODE_ALIASES.get(key.lower())
     if mapped:
         return mapped
-    if key in DTVM_MODE_FLAGS or key == WASMTIME_MODE:
+    if key in DTVM_MODE_FLAGS or key in WASMTIME_MODE_FLAGS:
         return key
     die(
         f"unknown mode {name!r}; canonical: "
-        f"{sorted(set(DTVM_MODE_FLAGS) | {WASMTIME_MODE})}"
+        f"{sorted(set(DTVM_MODE_FLAGS) | set(WASMTIME_MODE_FLAGS))}"
     )
     raise AssertionError("unreachable")
 
@@ -282,11 +290,78 @@ def find_executable(explicit: Optional[str], extra: Sequence[Path]) -> Optional[
     return None
 
 
-def find_wasmtime(explicit: Optional[str]) -> Optional[Path]:
-    # An explicit or env path that is not executable is a miss (skip, do not
-    # silently pick another binary or invent timings).
+_WASMTIME_VERSION_CACHE: Dict[str, Optional[Tuple[int, int, int]]] = {}
+_WASI_UNSTABLE_CACHE: Dict[str, bool] = {}
+VERSION_RE = re.compile(r"(?:wasmtime[\s-]+v?|v)?(\d+)\.(\d+)\.(\d+)")
+
+
+def parse_version_tuple(text: str) -> Optional[Tuple[int, int, int]]:
+    m = VERSION_RE.search(text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def detect_wasmtime_version(wt: Optional[Path]) -> Optional[Tuple[int, int, int]]:
+    if wt is None:
+        return None
+    key = str(wt)
+    if key in _WASMTIME_VERSION_CACHE:
+        return _WASMTIME_VERSION_CACHE[key]
+    ver: Optional[Tuple[int, int, int]] = None
+    if wt.is_file() and os.access(wt, os.X_OK):
+        try:
+            proc = subprocess.run(
+                [str(wt), "--version"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=5.0,
+            )
+            ver = parse_version_tuple((proc.stdout or "") + "\n" + (proc.stderr or ""))
+        except (OSError, subprocess.SubprocessError):
+            ver = None
+    if ver is None:
+        m = re.search(r"wasmtime-v?(\d+)\.(\d+)\.(\d+)", key)
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    _WASMTIME_VERSION_CACHE[key] = ver
+    return ver
+
+
+def _installed_wasmtime_candidates() -> List[Tuple[Tuple[int, int, int], Path]]:
+    runtimes_dir = PAPER_ROOT / "runtimes"
+    if not runtimes_dir.is_dir():
+        return []
+    found: List[Tuple[Tuple[int, int, int], Path]] = []
+    for entry in runtimes_dir.glob("wasmtime-*/out/wasmtime"):
+        if entry.is_file() and os.access(entry, os.X_OK):
+            ver = parse_version_tuple(entry.parent.parent.name) or (0, 0, 0)
+            found.append((ver, entry))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return found
+
+
+def find_wasmtime(
+    explicit: Optional[str], version: Optional[str] = None
+) -> Optional[Path]:
+    # An explicit, version-pinned, or env path that is not executable is a miss
+    # (skip, do not silently pick another binary or invent timings).
     if explicit:
         return find_executable(explicit, [])
+    if version:
+        req = version.strip().lstrip("v")
+        exact = PAPER_ROOT / "runtimes" / f"wasmtime-{req}" / "out" / "wasmtime"
+        if exact.is_file() and os.access(exact, os.X_OK):
+            return exact.resolve()
+        prefix = req + "."
+        matches = [
+            path
+            for _ver, path in _installed_wasmtime_candidates()
+            if path.parent.parent.name == f"wasmtime-{req}"
+            or path.parent.parent.name.startswith(f"wasmtime-{prefix}")
+        ]
+        return matches[0].resolve() if matches else None
     env = os.environ.get("WASMTIME")
     if env:
         return find_executable(env, [])
@@ -294,7 +369,11 @@ def find_wasmtime(explicit: Optional[str]) -> Optional[Path]:
     which = shutil.which("wasmtime")
     if which:
         extra.append(Path(which))
+    # Prefer the paper pin (45.0.0) first, then any newer installed version (e.g. 51.0.1, 49.0.7).
     extra.append(PAPER_ROOT / "runtimes" / "wasmtime-45.0.0" / "out" / "wasmtime")
+    for _ver, path in _installed_wasmtime_candidates():
+        if path not in extra:
+            extra.append(path)
     return find_executable(None, extra)
 
 
@@ -321,23 +400,118 @@ def paper_join(rel: str) -> Path:
     return PAPER_ROOT / rel
 
 
+def is_git_lfs_pointer(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(128)
+    except OSError:
+        return False
+    return head.startswith(GIT_LFS_POINTER_PREFIX)
+
+
 def wasm_looks_valid(path: Path) -> bool:
     if not path.is_file():
         return False
-    with path.open("rb") as fh:
-        magic = fh.read(4)
+    try:
+        with path.open("rb") as fh:
+            magic = fh.read(4)
+    except OSError:
+        return False
     return magic == b"\x00asm"
 
 
 def require_wasm(path: Path) -> None:
     if wasm_looks_valid(path):
         return
-    if path.is_file() and path.read_bytes()[:7] == b"version":
+    if is_git_lfs_pointer(path):
         die(
-            f"{path} is a Git LFS pointer, not a Wasm binary. "
+            f"{path} is a Git LFS pointer ({GIT_LFS_POINTER_PREFIX.decode()}), "
+            "not a Wasm binary. "
             "Run: git lfs pull --include 'benchmarks/paper/benchmarks/**'"
         )
     die(f"{path} is missing or not a Wasm module (expected \\0asm magic)")
+
+
+def _read_u32_leb128(data: bytes, pos: int) -> Tuple[int, int]:
+    result = 0
+    shift = 0
+    while pos < len(data):
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, pos
+        shift += 7
+        if shift > 35:
+            raise ValueError("invalid LEB128")
+    raise ValueError("truncated LEB128")
+
+
+def _skip_wasm_limits(data: bytes, pos: int) -> int:
+    flags = data[pos]
+    pos += 1
+    _min, pos = _read_u32_leb128(data, pos)
+    if flags & 0x01:
+        _max, pos = _read_u32_leb128(data, pos)
+    return pos
+
+
+def wasm_imports_wasi_unstable(path: Path) -> bool:
+    """Return True if the Wasm module's Import section imports from `wasi_unstable`."""
+    key = str(path)
+    if key in _WASI_UNSTABLE_CACHE:
+        return _WASI_UNSTABLE_CACHE[key]
+    found = False
+    if wasm_looks_valid(path):
+        try:
+            with path.open("rb") as fh:
+                data = fh.read()
+            if len(data) >= 8 and data[:4] == b"\x00asm":
+                pos = 8
+                while pos < len(data):
+                    sec_id = data[pos]
+                    pos += 1
+                    sec_size, pos = _read_u32_leb128(data, pos)
+                    sec_end = pos + sec_size
+                    if sec_end > len(data):
+                        break
+                    if sec_id == 2:
+                        count, ipos = _read_u32_leb128(data, pos)
+                        for _ in range(count):
+                            mod_len, ipos = _read_u32_leb128(data, ipos)
+                            mod_bytes = data[ipos : ipos + mod_len]
+                            ipos += mod_len
+                            if mod_bytes == b"wasi_unstable":
+                                found = True
+                                break
+                            name_len, ipos = _read_u32_leb128(data, ipos)
+                            ipos += name_len
+                            kind = data[ipos]
+                            ipos += 1
+                            if kind == 0x00:  # func typeidx
+                                _idx, ipos = _read_u32_leb128(data, ipos)
+                            elif kind == 0x01:  # table: reftype + limits
+                                ipos += 1
+                                ipos = _skip_wasm_limits(data, ipos)
+                            elif kind == 0x02:  # mem: limits
+                                ipos = _skip_wasm_limits(data, ipos)
+                            elif kind == 0x03:  # global: valtype + mut
+                                ipos += 2
+                            elif kind == 0x04:  # tag: attr + typeidx
+                                ipos += 1
+                                _idx, ipos = _read_u32_leb128(data, ipos)
+                            else:
+                                break
+                        break
+                    if sec_id > 2:
+                        break
+                    pos = sec_end
+        except (OSError, IndexError, ValueError):
+            found = False
+    _WASI_UNSTABLE_CACHE[key] = found
+    return found
 
 
 def expand_polybench(catalog: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -446,12 +620,31 @@ def dtvm_cmd(
     return cmd
 
 
-def wasmtime_cmd(wt: Path, case: Dict[str, Any]) -> List[str]:
-    wasm = str(paper_join(case["wasm"]))
-    cmd = [str(wt), "run", "-C", "cache=n"]
+def wasmtime_cmd(
+    wt: Path,
+    case: Dict[str, Any],
+    mode: str = WASMTIME_MODE,
+    wt_version: Optional[Tuple[int, int, int]] = None,
+) -> List[str]:
+    if mode not in WASMTIME_MODE_FLAGS:
+        die(f"unknown wasmtime mode {mode!r}; known: {sorted(WASMTIME_MODE_FLAGS)}")
+    wasm_path = paper_join(case["wasm"])
+    wasm = str(wasm_path)
+    cmd = [str(wt), "run"]
+    cmd.extend(WASMTIME_MODE_FLAGS[mode])
+    ver = wt_version if wt_version is not None else detect_wasmtime_version(wt)
+    needs_preview0 = (
+        bool(case["wasi_unstable"])
+        if "wasi_unstable" in case
+        else wasm_imports_wasi_unstable(wasm_path)
+    )
+    if needs_preview0 and ver is not None and ver >= (51, 0, 0):
+        cmd.extend(["-S", "preview0"])
     for d in case.get("dirs") or []:
         cmd.extend(["--dir", d])
     kind = case.get("kind", "wasi-main")
+    # Never insert "--" after <wasm>: Wasmtime forwards every trailing token
+    # after the module path directly to guest argv, so "--" would become argv[1].
     if kind == "reactor":
         cmd.extend(["--invoke", case["function"]])
         cmd.append(wasm)
@@ -480,13 +673,28 @@ def case_cwd(case: Dict[str, Any]) -> Path:
     return paper_join(rel) if rel else REPO_ROOT
 
 
+def runtime_family(runtime: str) -> str:
+    if runtime.startswith("wasmtime"):
+        return "wasmtime"
+    return runtime
+
+
 def allowed_runtime(case: Dict[str, Any], runtime: str) -> bool:
+    fam = runtime_family(runtime)
     allowed = case.get("runtimes")
     if allowed:
-        return runtime in allowed
-    if case.get("fairness") == "dtvm-hostapi-only" and runtime != "dtvm":
+        return runtime in allowed or fam in allowed
+    if case.get("fairness") == "dtvm-hostapi-only" and fam != "dtvm":
         return False
     return True
+
+
+def expected_exits_for_case(case: Dict[str, Any]) -> Tuple[int, ...]:
+    if "allowed_exits" in case and case["allowed_exits"] is not None:
+        return tuple(int(x) for x in case["allowed_exits"])
+    if "expected_exit" in case and case["expected_exit"] is not None:
+        return (int(case["expected_exit"]),)
+    return (0,)
 
 
 def time_once(
@@ -495,6 +703,7 @@ def time_once(
     stdin: Optional[str],
     timeout: float,
     env: Optional[Dict[str, str]] = None,
+    expected_exits: Sequence[int] = (0,),
 ) -> Dict[str, Any]:
     merged_env = os.environ.copy()
     if env:
@@ -512,95 +721,132 @@ def time_once(
             env=merged_env,
         )
         elapsed = time.perf_counter() - t0
-        combined = (proc.stdout or "") + (proc.stderr or "")
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        combined = stdout + stderr
         return {
-            "ok": proc.returncode == 0,
+            "ok": proc.returncode in expected_exits,
             "exit": proc.returncode,
             "wall_s": elapsed,
+            "stdout": stdout,
+            "stderr": stderr,
             "output": combined,
             "timeout": False,
         }
     except subprocess.TimeoutExpired as exc:
         elapsed = time.perf_counter() - t0
-        out = ""
+        stdout = ""
+        stderr = ""
         if exc.stdout:
-            out += exc.stdout if isinstance(exc.stdout, str) else exc.stdout.decode(
+            stdout = exc.stdout if isinstance(exc.stdout, str) else exc.stdout.decode(
                 "utf-8", "replace"
             )
         if exc.stderr:
-            out += exc.stderr if isinstance(exc.stderr, str) else exc.stderr.decode(
+            stderr = exc.stderr if isinstance(exc.stderr, str) else exc.stderr.decode(
                 "utf-8", "replace"
             )
         return {
             "ok": False,
             "exit": None,
             "wall_s": elapsed,
-            "output": out,
+            "stdout": stdout,
+            "stderr": stderr,
+            "output": stdout + stderr,
             "timeout": True,
         }
     except OSError as exc:
+        msg = f"{type(exc).__name__}: {exc}"
         return {
             "ok": False,
             "exit": None,
             "wall_s": time.perf_counter() - t0,
-            "output": f"{type(exc).__name__}: {exc}",
+            "stdout": "",
+            "stderr": msg,
+            "output": msg,
             "timeout": False,
         }
 
 
-def run_cell(
+def _invoke_time_once(
     cmd: Sequence[str],
     cwd: Path,
     stdin: Optional[str],
-    warmup: int,
-    repeats: int,
     timeout: float,
     env: Optional[Dict[str, str]],
-    keep_output: bool,
+    expected_exits: Tuple[int, ...],
 ) -> Dict[str, Any]:
-    samples: List[float] = []
-    exits: List[Optional[int]] = []
-    stats_samples: List[Dict[str, float]] = []
-    ttfi_samples: List[Dict[str, Any]] = []
-    timed_out_samples = 0
-    last_output = ""
-    last_failure_output = ""
-    for _ in range(warmup):
-        r = time_once(cmd, cwd, stdin, timeout, env)
-        last_output = r["output"]
-        if not r["ok"]:
-            break
-    else:
-        r = {"ok": True, "exit": 0, "timeout": False}
-    if warmup and not r["ok"]:
-        return {
-            "ok": False,
-            "exit": r.get("exit"),
-            "timeout": r.get("timeout", False),
-            "sample_exits": [],
-            "failed_samples": 0,
-            "timed_out_samples": 0,
-            "samples_s": [],
-            "median_s": None,
-            "min_s": None,
-            "max_s": None,
-            "statistics": None,
-            "ttfi": empty_ttfi("warmup-failed"),
-            "output_tail": last_output[-4000:],
-        }
-    for _ in range(repeats):
-        r = time_once(cmd, cwd, stdin, timeout, env)
-        last_output = r["output"]
-        exits.append(r["exit"])
-        timed_out_samples += int(r["timeout"])
-        if not r["ok"] and r["output"]:
-            last_failure_output = r["output"]
-        if r["ok"]:
-            samples.append(float(r["wall_s"]))
-            parsed = parse_dtvm_stats(r["output"])
-            if parsed:
-                stats_samples.append(parsed)
-            ttfi_samples.append(parse_ttfi(r["output"], parsed))
+    if expected_exits == (0,):
+        return time_once(cmd, cwd, stdin, timeout, env)
+    return time_once(cmd, cwd, stdin, timeout, env, expected_exits)
+
+
+def _sample_is_ok(r: Dict[str, Any], expected_exits: Tuple[int, ...]) -> bool:
+    if expected_exits == (0,):
+        return bool(r["ok"])
+    return (not r.get("timeout", False)) and (r.get("exit") in expected_exits)
+
+
+def _new_cell_accumulator() -> Dict[str, Any]:
+    return {
+        "samples": [],
+        "exits": [],
+        "stdouts": [],
+        "stats_samples": [],
+        "ttfi_samples": [],
+        "timed_out_samples": 0,
+        "last_output": "",
+        "last_failure_output": "",
+    }
+
+
+def _record_sample(
+    acc: Dict[str, Any], r: Dict[str, Any], expected_exits: Tuple[int, ...]
+) -> None:
+    ok = _sample_is_ok(r, expected_exits)
+    acc["last_output"] = r["output"]
+    acc["exits"].append(r["exit"])
+    acc["timed_out_samples"] += int(r["timeout"])
+    if not ok and r["output"]:
+        acc["last_failure_output"] = r["output"]
+    if ok:
+        acc["samples"].append(float(r["wall_s"]))
+        acc["stdouts"].append(r.get("stdout", r["output"]))
+        parsed = parse_dtvm_stats(r["output"])
+        if parsed:
+            acc["stats_samples"].append(parsed)
+        acc["ttfi_samples"].append(parse_ttfi(r["output"], parsed))
+
+
+def _warmup_failed_cell(r: Dict[str, Any], last_output: str) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "exit": r.get("exit"),
+        "timeout": r.get("timeout", False),
+        "sample_exits": [],
+        "failed_samples": 0,
+        "timed_out_samples": 0,
+        "samples_s": [],
+        "median_s": None,
+        "min_s": None,
+        "max_s": None,
+        "statistics": None,
+        "ttfi": empty_ttfi("warmup-failed"),
+        "output_tail": last_output[-4000:],
+        "_sample_stdouts": [],
+    }
+
+
+def _finalize_cell(
+    acc: Dict[str, Any], repeats: int, keep_output: bool
+) -> Dict[str, Any]:
+    samples = acc["samples"]
+    exits = acc["exits"]
+    stats_samples = acc["stats_samples"]
+    ttfi_samples = acc["ttfi_samples"]
+    timed_out_samples = acc["timed_out_samples"]
+    last_output = acc["last_output"]
+    last_failure_output = acc["last_failure_output"]
+
     stats_med: Optional[Dict[str, float]] = None
     if stats_samples:
         keys = sorted({k for s in stats_samples for k in s})
@@ -642,7 +888,194 @@ def run_cell(
             (last_failure_output or last_output)[-4000:]
             if keep_output or len(samples) != repeats else ""
         ),
+        "_sample_stdouts": acc["stdouts"],
     }
+
+
+def run_cell(
+    cmd: Sequence[str],
+    cwd: Path,
+    stdin: Optional[str],
+    warmup: int,
+    repeats: int,
+    timeout: float,
+    env: Optional[Dict[str, str]],
+    keep_output: bool,
+    expected_exits: Sequence[int] = (0,),
+) -> Dict[str, Any]:
+    exits_tuple = tuple(int(x) for x in expected_exits)
+    last_output = ""
+    r: Dict[str, Any] = {"ok": True, "exit": exits_tuple[0], "timeout": False}
+    for _ in range(warmup):
+        r = _invoke_time_once(cmd, cwd, stdin, timeout, env, exits_tuple)
+        last_output = r["output"]
+        if not _sample_is_ok(r, exits_tuple):
+            return _warmup_failed_cell(r, last_output)
+    acc = _new_cell_accumulator()
+    for _ in range(repeats):
+        r = _invoke_time_once(cmd, cwd, stdin, timeout, env, exits_tuple)
+        _record_sample(acc, r, exits_tuple)
+    return _finalize_cell(acc, repeats, keep_output)
+
+
+def build_round_order(
+    cell_count: int, repeats: int, schedule: str
+) -> List[Tuple[int, int]]:
+    if schedule == "blocked":
+        return [(c, r) for c in range(cell_count) for r in range(repeats)]
+    if schedule == "interleaved":
+        return [(c, r) for r in range(repeats) for c in range(cell_count)]
+    if schedule == "abba":
+        order: List[Tuple[int, int]] = []
+        for r in range(repeats):
+            indices = (
+                range(cell_count) if r % 2 == 0 else range(cell_count - 1, -1, -1)
+            )
+            for c in indices:
+                order.append((c, r))
+        return order
+    die(f"unknown schedule {schedule!r}; expected blocked, interleaved, or abba")
+    raise AssertionError("unreachable")
+
+
+REACTOR_TYPED_HEX_RE = re.compile(r"^(0x[0-9a-fA-F]+):(i32|i64|f32|f64)$")
+REACTOR_DEC_INT_RE = re.compile(r"^[+-]?\d+$")
+REACTOR_HEX_INT_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+
+
+def parse_reactor_line(line: str) -> Tuple[str, Any]:
+    s = line.strip()
+    m = REACTOR_TYPED_HEX_RE.match(s)
+    if m:
+        raw_hex, typ = m.group(1), m.group(2)
+        bits = int(raw_hex, 16)
+        if typ == "i32":
+            return ("i32", bits & 0xFFFFFFFF)
+        if typ == "i64":
+            return ("i64", bits & 0xFFFFFFFFFFFFFFFF)
+        return (typ, bits)
+    if REACTOR_DEC_INT_RE.match(s):
+        return ("int", int(s, 10))
+    if REACTOR_HEX_INT_RE.match(s):
+        return ("int", int(s, 16))
+    return ("raw", s)
+
+
+def reactor_tokens_equal(a: Tuple[str, Any], b: Tuple[str, Any]) -> bool:
+    if a == b:
+        return True
+    ka, va = a
+    kb, vb = b
+    if (ka, kb) == ("i32", "int"):
+        return -(1 << 31) <= vb < (1 << 32) and (vb & 0xFFFFFFFF) == va
+    if (ka, kb) == ("int", "i32"):
+        return -(1 << 31) <= va < (1 << 32) and (va & 0xFFFFFFFF) == vb
+    if (ka, kb) == ("i64", "int"):
+        return -(1 << 63) <= vb < (1 << 64) and (vb & 0xFFFFFFFFFFFFFFFF) == va
+    if (ka, kb) == ("int", "i64"):
+        return -(1 << 63) <= va < (1 << 64) and (va & 0xFFFFFFFFFFFFFFFF) == vb
+    return False
+
+
+def outputs_equivalent(stdout_a: str, stdout_b: str, kind: str) -> bool:
+    if kind == "reactor":
+        lines_a = [ln.strip() for ln in stdout_a.splitlines() if ln.strip()]
+        lines_b = [ln.strip() for ln in stdout_b.splitlines() if ln.strip()]
+        if len(lines_a) != len(lines_b):
+            return False
+        return all(
+            reactor_tokens_equal(parse_reactor_line(a), parse_reactor_line(b))
+            for a, b in zip(lines_a, lines_b)
+        )
+    return stdout_a == stdout_b
+
+
+def _preview(text: str, limit: int = 160) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"... ({len(text)} chars)"
+
+
+def verify_case_equivalence(
+    case: Dict[str, Any],
+    records: Sequence[Dict[str, Any]],
+    stdouts_by_idx: Sequence[List[str]],
+) -> Dict[str, Any]:
+    active = [
+        (rec, stdouts_by_idx[i])
+        for i, rec in enumerate(records)
+        if not rec.get("skipped")
+    ]
+    checked = [f"{rec['runtime']}/{rec['mode']}" for rec, _ in active]
+    fairness = case.get("fairness", "same-wasm")
+    if fairness != "same-wasm":
+        return {
+            "status": "not-same-wasm",
+            "match": True,
+            "exits_match": True,
+            "checked_cells": checked,
+        }
+    if len(active) < 2:
+        return {
+            "status": "single-cell",
+            "match": True,
+            "exits_match": True,
+            "checked_cells": checked,
+        }
+    if any(not rec["ok"] for rec, _ in active):
+        return {
+            "status": "cell-failed",
+            "match": False,
+            "exits_match": False,
+            "checked_cells": checked,
+        }
+
+    expected_exits = expected_exits_for_case(case)
+    ref_rec, ref_stdouts = active[0]
+    ref_label = f"{ref_rec['runtime']}/{ref_rec['mode']}"
+    ref_exit = ref_rec["sample_exits"][0] if ref_rec["sample_exits"] else ref_rec["exit"]
+    exits_match = (ref_exit in expected_exits) and all(
+        all(ex == ref_exit and ex in expected_exits for ex in rec["sample_exits"])
+        for rec, _ in active
+    )
+
+    if not case.get("deterministic_output", True):
+        return {
+            "status": "skipped-nondeterministic",
+            "match": exits_match,
+            "exits_match": exits_match,
+            "reference": ref_label,
+            "checked_cells": checked,
+        }
+
+    kind = case.get("kind", "wasi-main")
+    ref_out = ref_stdouts[0] if ref_stdouts else ""
+    mismatches: List[Dict[str, Any]] = []
+    for rec, cell_stdouts in active:
+        label = f"{rec['runtime']}/{rec['mode']}"
+        for sample_idx, out in enumerate(cell_stdouts):
+            if not outputs_equivalent(ref_out, out, kind):
+                mismatches.append(
+                    {
+                        "cell": label,
+                        "sample": sample_idx,
+                        "expected_preview": _preview(ref_out),
+                        "actual_preview": _preview(out),
+                    }
+                )
+                break
+
+    matched = exits_match and not mismatches
+    res: Dict[str, Any] = {
+        "status": "match" if matched else "mismatch",
+        "match": matched,
+        "exits_match": exits_match,
+        "reference": ref_label,
+        "checked_cells": checked,
+    }
+    if mismatches:
+        res["mismatches"] = mismatches
+    return res
 
 
 def skipped_cell(reason: str) -> Dict[str, Any]:
@@ -662,10 +1095,14 @@ def skipped_cell(reason: str) -> Dict[str, Any]:
         "statistics": None,
         "ttfi": empty_ttfi(reason),
         "output_tail": "",
+        "_sample_stdouts": [],
     }
 
 
-def markdown_table(runs: Sequence[Dict[str, Any]]) -> str:
+def markdown_table(
+    runs: Sequence[Dict[str, Any]],
+    equivalence: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> str:
     benches = []
     seen = set()
     for r in runs:
@@ -679,7 +1116,10 @@ def markdown_table(runs: Sequence[Dict[str, Any]]) -> str:
         if key not in col_seen:
             col_seen.add(key)
             cols.append(key)
+    show_equiv = bool(equivalence)
     header = ["bench", "fairness"] + [f"{rt}/{mode}" for rt, mode in cols]
+    if show_equiv:
+        header.append("equiv")
     lines = [
         "| " + " | ".join(header) + " |",
         "|" + "|".join(["---"] * len(header)) + "|",
@@ -704,6 +1144,16 @@ def markdown_table(runs: Sequence[Dict[str, Any]]) -> str:
                 row.append("fail")
             else:
                 row.append(f"{cell['median_s']:.4f}")
+        if show_equiv:
+            eq = (equivalence or {}).get(bench)
+            if not eq or eq.get("status") in ("single-cell", "not-same-wasm"):
+                row.append("—")
+            elif eq.get("status") == "skipped-nondeterministic":
+                row.append("nondet" if eq.get("match") else "EXIT-MISMATCH")
+            elif eq.get("match"):
+                row.append("ok")
+            else:
+                row.append("MISMATCH")
         lines.append("| " + " | ".join(row) + " |")
     lines.append("")
     lines.append("Values are median wall seconds of successful samples (warmup discarded).")
@@ -711,6 +1161,8 @@ def markdown_table(runs: Sequence[Dict[str, Any]]) -> str:
 
 
 def selftest() -> int:
+    import tempfile
+
     catalog = read_json(CATALOG_PATH)
     cases = load_cases(catalog)
     assert any(c["id"] == "atax" for c in cases), "polybench discovery failed"
@@ -726,6 +1178,13 @@ def selftest() -> int:
 
     dtvm = Path("/tmp/fake-dtvm")
     wt = Path("/tmp/fake-wasmtime")
+    wt45 = Path("/tmp/wasmtime-45.0.0/out/wasmtime")
+    wt49 = Path("/tmp/wasmtime-49.0.7/out/wasmtime")
+    wt51 = Path("/tmp/wasmtime-51.0.1/out/wasmtime")
+    assert detect_wasmtime_version(wt45) == (45, 0, 0)
+    assert detect_wasmtime_version(wt49) == (49, 0, 7)
+    assert detect_wasmtime_version(wt51) == (51, 0, 1)
+
     atax = next(c for c in cases if c["id"] == "atax")
     dcmd = dtvm_cmd(dtvm, atax, "multipass-G-ST", stats=True)
     assert dcmd[:1] == [str(dtvm)]
@@ -737,6 +1196,10 @@ def selftest() -> int:
     assert wcmd[1:4] == ["run", "-C", "cache=n"]
     assert "--invoke" not in wcmd
     assert "cache=y" not in wcmd
+    assert "-S" not in wcmd
+    wcmd_winch = wasmtime_cmd(wt51, atax, mode="winch-nocache")
+    assert wcmd_winch[1:6] == ["run", "-C", "cache=n", "-C", "compiler=winch"]
+    assert "-S" not in wcmd_winch
 
     fib = next(c for c in cases if c["id"] == "fib_iter_dev")
     fcmd = dtvm_cmd(dtvm, fib, "lazy-F-ST", stats=False)
@@ -746,13 +1209,47 @@ def selftest() -> int:
     assert "--invoke" in fw and "test_fib_iter" in fw
     assert "500000000" not in fw
 
+    # Verify fib_iter_unrolled export name fix (both dev and paper scales).
+    for cid in ("fib_iter_unrolled_dev", "fib_iter_unrolled_paper"):
+        unrolled = next(c for c in cases if c["id"] == cid)
+        assert unrolled["function"] == "test_fib_iter_unrolled"
+        assert "test_fib_iter_unrolled" in dtvm_cmd(dtvm, unrolled, "multipass-G-ST", False)
+        uwt = wasmtime_cmd(wt51, unrolled, mode="winch-nocache")
+        assert "--invoke" in uwt and "test_fib_iter_unrolled" in uwt
+        assert "--" not in uwt
+
+    # Verify automatic -S preview0 on wasi_unstable modules for Wasmtime 51+ only,
+    # and ensure "--" is never inserted into guest argv.
+    echo = next(c for c in cases if c["id"] == "echo")
+    echo_wt49 = wasmtime_cmd(wt49, echo)
+    echo_wt51 = wasmtime_cmd(wt51, echo)
+    assert "--" not in echo_wt51
+    assert echo_wt51[-1] == "1234567890"
+    if wasm_looks_valid(paper_join(echo["wasm"])):
+        assert wasm_imports_wasi_unstable(paper_join(echo["wasm"]))
+        assert "-S" not in echo_wt49
+        assert "-S" in echo_wt51 and "preview0" in echo_wt51
+
+    # Verify sam expected_exit and non-deterministic markers for fortune/uuid.
+    sam = next(c for c in cases if c["id"] == "sam")
+    assert expected_exits_for_case(sam) == (1,)
+    sam_wt51 = wasmtime_cmd(wt51, sam)
+    assert "--" not in sam_wt51
+    assert sam_wt51[-2:] == ["-debug", "sam.wav"]
+    fortune = next(c for c in cases if c["id"] == "fortune")
+    uuid_case = next(c for c in cases if c["id"] == "uuid")
+    assert fortune.get("deterministic_output") is False
+    assert uuid_case.get("deterministic_output") is False
+
     ov_dtvm = next(c for c in cases if c["id"] == "overflow_dtvm_dev")
     assert ov_dtvm["fairness"] == "dtvm-hostapi-only"
     assert not allowed_runtime(ov_dtvm, "wasmtime")
+    assert not allowed_runtime(ov_dtvm, "wasmtime-51.0.1")
     assert allowed_runtime(ov_dtvm, "dtvm")
     ov_wt = next(c for c in cases if c["id"] == "overflow_non_dtvm_dev")
     assert ov_wt["fairness"] == "different-wasm"
     assert allowed_runtime(ov_wt, "wasmtime")
+    assert allowed_runtime(ov_wt, "wasmtime-51.0.1")
     assert not allowed_runtime(ov_wt, "dtvm")
 
     fig = next(c for c in cases if c["id"] == "figlet")
@@ -764,6 +1261,7 @@ def selftest() -> int:
     assert "--args" in fdt and "hello" in fdt
     fwt = wasmtime_cmd(wt, fig)
     assert "--dir" in fwt and "fonts" in fwt and "hello" in fwt
+    assert "--" not in fwt
 
     sample = (
         "================  [Begin] ZetaEngine Statistics  ================\n"
@@ -783,6 +1281,57 @@ def selftest() -> int:
     assert canonicalize_mode("multipass") == "multipass-F-ST"
     assert canonicalize_mode("multipass_greedy_mt") == "multipass-G-MT"
     assert canonicalize_mode("default") == WASMTIME_MODE
+    assert canonicalize_mode("winch") == "winch-nocache"
+
+    # Interleaved & ABBA round scheduling.
+    assert build_round_order(2, 2, "blocked") == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert build_round_order(2, 2, "interleaved") == [(0, 0), (1, 0), (0, 1), (1, 1)]
+    assert build_round_order(2, 3, "abba") == [
+        (0, 0), (1, 0), (1, 1), (0, 1), (0, 2), (1, 2)
+    ]
+
+    # Output equivalence: reactor hex vs decimal (positive & two's-complement negative),
+    # exact WASI stdout, and deterministic_output=False exit-only checks.
+    assert outputs_equivalent("0xcb228:i64\n", "832040\n", "reactor")
+    assert outputs_equivalent("0xffffffff:i32\n", "-1\n", "reactor")
+    assert not outputs_equivalent("0xcb228:i64\n", "832041\n", "reactor")
+    assert outputs_equivalent("1234567890\n", "1234567890\n", "wasi-main")
+    assert not outputs_equivalent("1234567890\n", "-- 1234567890\n", "wasi-main")
+
+    eq_nondet = verify_case_equivalence(
+        fortune,
+        [
+            {"runtime": "dtvm", "mode": "singlepass", "ok": True, "exit": 0, "sample_exits": [0]},
+            {"runtime": "wasmtime", "mode": WASMTIME_MODE, "ok": True, "exit": 0, "sample_exits": [0]},
+        ],
+        [["quote A\n"], ["quote B\n"]],
+    )
+    assert eq_nondet["status"] == "skipped-nondeterministic"
+    assert eq_nondet["match"] is True
+
+    # Git LFS pointer detection.
+    import contextlib
+    import io
+
+    with tempfile.TemporaryDirectory() as tmp:
+        lfs_path = Path(tmp) / "fake.wasm"
+        lfs_path.write_text(
+            "version https://git-lfs.github.com/spec/v1\n"
+            "oid sha256:0000000000000000000000000000000000000000000000000000000000000000\n"
+            "size 1234\n",
+            encoding="utf-8",
+        )
+        assert is_git_lfs_pointer(lfs_path)
+        assert not wasm_looks_valid(lfs_path)
+        err_buf = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err_buf):
+                require_wasm(lfs_path)
+            raise AssertionError("require_wasm should have rejected LFS pointer")
+        except SystemExit as exc:
+            assert exc.code == 2
+        assert "git lfs pull" in err_buf.getvalue()
+        assert "git-lfs.github.com/spec/v1" in err_buf.getvalue()
 
     ttfi_line = "Total compilation time: 12 ms (12345 μs)\nExecution 0: 3.5 ms\n"
     ttfi = parse_ttfi(ttfi_line, None)
@@ -843,7 +1392,7 @@ def selftest() -> int:
         c["wasm"]
         for c in cases
         if paper_join(c["wasm"]).is_file()
-        and not wasm_looks_valid(paper_join(c["wasm"]))
+        and is_git_lfs_pointer(paper_join(c["wasm"]))
     ]
     if pointers:
         print(
@@ -905,12 +1454,40 @@ def build_argparser() -> argparse.ArgumentParser:
         help="comma-separated dtvm modes (aliases: lazy, multipass, multipass_greedy_mt)",
     )
     p.add_argument(
+        "--wasmtime-modes",
+        default=WASMTIME_MODE,
+        help="comma-separated wasmtime modes: cranelift-nocache, winch-nocache (aliases: cranelift, winch)",
+    )
+    p.add_argument(
+        "--wasmtime-version",
+        help="pin Wasmtime version(s) under runtimes/wasmtime-<ver>/out/wasmtime (e.g. 45, 49, 51 or 49.0.7,51.0.1)",
+    )
+    p.add_argument(
         "--paper-modes",
         action="store_true",
         help="use paper xlsx dtvm modes (multipass-F-ST, lazy-F-ST) instead of Phase 1.5",
     )
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument(
+        "--schedule",
+        default="blocked",
+        choices=["blocked", "interleaved", "abba"],
+        help="repetition schedule across runtime/mode cells per bench (default: blocked)",
+    )
+    p.add_argument(
+        "--verify-output",
+        dest="verify_output",
+        action="store_true",
+        default=True,
+        help="verify cross-runtime stdout / return-value equivalence on same-wasm cases (default: enabled)",
+    )
+    p.add_argument(
+        "--no-verify-output",
+        dest="verify_output",
+        action="store_false",
+        help="disable cross-runtime output equivalence verification",
+    )
     p.add_argument("--cpu", type=int, default=0, help="taskset CPU index; -1 disables")
     p.add_argument("--timeout", type=float, default=600.0)
     p.add_argument(
@@ -942,6 +1519,50 @@ def build_argparser() -> argparse.ArgumentParser:
         help="do not skip interp on catalog skip_interp cases (e.g. jacobi-2d)",
     )
     return p
+
+
+def _build_run_record(
+    case: Dict[str, Any],
+    rt: str,
+    mode: str,
+    cmd: List[str],
+    cell: Dict[str, Any],
+    instrumented: Optional[Dict[str, Any]],
+    keep_output: bool,
+) -> Dict[str, Any]:
+    if instrumented is not None:
+        instrumented = {k: v for k, v in instrumented.items() if k != "_sample_stdouts"}
+    rec: Dict[str, Any] = {
+        "bench": case["id"],
+        "suite": case["suite"],
+        "wasm": case["wasm"],
+        "fairness": case.get("fairness", "same-wasm"),
+        "runtime": rt,
+        "mode": mode,
+        "command": cmd or None,
+        "cwd": str(case_cwd(case)),
+        "exit": cell["exit"],
+        "timeout": cell["timeout"] or bool(instrumented and instrumented["timeout"]),
+        "sample_exits": cell["sample_exits"],
+        "failed_samples": cell["failed_samples"],
+        "timed_out_samples": cell["timed_out_samples"],
+        "ok": cell["ok"] and (instrumented is None or instrumented["ok"]),
+        "wall_ok": cell["ok"],
+        "skipped": bool(cell.get("skipped")),
+        "skip_reason": cell.get("skip_reason"),
+        "samples_s": cell["samples_s"],
+        "median_s": cell["median_s"],
+        "min_s": cell["min_s"],
+        "max_s": cell["max_s"],
+        "statistics": (instrumented or cell)["statistics"],
+        "ttfi": (instrumented or cell).get("ttfi"),
+        "instrumented": instrumented,
+    }
+    if cell.get("output_tail") and (keep_output or not cell["ok"]):
+        rec["output_tail"] = cell["output_tail"]
+    if instrumented and instrumented.get("output_tail"):
+        rec["output_tail"] = instrumented["output_tail"]
+    return rec
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -978,12 +1599,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if mode not in DTVM_MODE_FLAGS:
             die(f"unknown dtvm mode {mode!r}; known: {sorted(DTVM_MODE_FLAGS)}")
 
+    wasmtime_modes = [
+        canonicalize_mode(s.strip())
+        for s in args.wasmtime_modes.split(",")
+        if s.strip()
+    ]
+    for mode in wasmtime_modes:
+        if mode not in WASMTIME_MODE_FLAGS:
+            die(
+                f"unknown wasmtime mode {mode!r}; known: {sorted(WASMTIME_MODE_FLAGS)}"
+            )
+
     want_stats = bool(args.stats) or args.metric in ("ttfi", "both")
     cpu = None if args.cpu < 0 else args.cpu
     prefix = pin_prefix(cpu)
 
     dtvm_bin = None
-    wt_bin = None
+    # List of (rt_label, wt_path_or_None, wt_version_tuple_or_None)
+    wt_targets: List[Tuple[str, Optional[Path], Optional[Tuple[int, int, int]]]] = []
     skipped_runtimes: List[Dict[str, Any]] = []
     if "dtvm" in runtimes and not args.dry_run:
         dtvm_bin = resolve_dtvm(args.dtvm)
@@ -991,24 +1624,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif "dtvm" in runtimes:
         dtvm_bin = Path(args.dtvm) if args.dtvm else Path("${DTVM}")
     if "wasmtime" in runtimes:
-        if args.dry_run:
-            found = find_wasmtime(args.wasmtime)
-            wt_bin = found if found else (
-                Path(args.wasmtime) if args.wasmtime else Path("${WASMTIME}")
-            )
+        wt_versions = (
+            [s.strip() for s in args.wasmtime_version.split(",") if s.strip()]
+            if args.wasmtime_version
+            else []
+        )
+        if len(wt_versions) > 1 and args.wasmtime:
+            die("cannot combine multiple --wasmtime-version values with --wasmtime")
+        if not wt_versions:
+            specs: List[Tuple[str, Optional[str], Optional[str]]] = [
+                ("wasmtime", None, args.wasmtime)
+            ]
+        elif len(wt_versions) == 1:
+            specs = [("wasmtime", wt_versions[0], args.wasmtime)]
         else:
-            wt_bin = find_wasmtime(args.wasmtime)
-            if wt_bin is None:
-                reason = "wasmtime-not-found"
-                skipped_runtimes.append({"runtime": "wasmtime", "reason": reason})
-                print(
-                    "warning: Wasmtime binary not found; skipping Wasmtime cells "
-                    "(no invented numbers). Fetch with harness/fetch_wasmtime.sh "
-                    "or pass --wasmtime. Use --require-wasmtime to fail instead.",
-                    file=sys.stderr,
-                )
-                if args.require_wasmtime:
-                    die(reason)
+            specs = [(f"wasmtime-{v.lstrip('v')}", v, None) for v in wt_versions]
+
+        for label, ver_req, explicit_path in specs:
+            found = (
+                find_wasmtime(explicit_path)
+                if ver_req is None
+                else find_wasmtime(explicit_path, version=ver_req)
+            )
+            if args.dry_run:
+                if found:
+                    wt_path = found
+                elif explicit_path:
+                    wt_path = Path(explicit_path)
+                elif ver_req:
+                    wt_path = (
+                        PAPER_ROOT
+                        / "runtimes"
+                        / f"wasmtime-{ver_req.lstrip('v')}"
+                        / "out"
+                        / "wasmtime"
+                    )
+                else:
+                    wt_path = Path("${WASMTIME}")
+                wt_targets.append((label, wt_path, detect_wasmtime_version(wt_path)))
+            else:
+                if found is None:
+                    reason = "wasmtime-not-found"
+                    skipped_runtimes.append({"runtime": label, "reason": reason})
+                    ver_hint = f" {ver_req}" if ver_req else ""
+                    print(
+                        f"warning: Wasmtime{ver_hint} binary not found; skipping {label} cells "
+                        "(no invented numbers). Fetch with harness/fetch_wasmtime.sh"
+                        f"{ver_hint} or pass --wasmtime. Use --require-wasmtime to fail instead.",
+                        file=sys.stderr,
+                    )
+                    if args.require_wasmtime:
+                        die(reason)
+                    wt_targets.append((label, None, None))
+                else:
+                    wt_targets.append((label, found, detect_wasmtime_version(found)))
+
     if "wasmer" in runtimes:
         wm = find_wasmer(args.wasmer)
         if wm is None:
@@ -1034,13 +1704,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 file=sys.stderr,
             )
 
+    any_wt_present = any(
+        wt_path is not None and str(wt_path) != "${WASMTIME}"
+        for _lbl, wt_path, _ver in wt_targets
+    )
     will_execute = (not args.dry_run) and (
         ("dtvm" in runtimes and dtvm_bin is not None)
-        or ("wasmtime" in runtimes and wt_bin is not None)
+        or ("wasmtime" in runtimes and any_wt_present)
     )
     if will_execute:
         for case in selected:
             require_wasm(paper_join(case["wasm"]))
+    elif args.dry_run:
+        lfs_hits = [
+            case["wasm"]
+            for case in selected
+            if is_git_lfs_pointer(paper_join(case["wasm"]))
+        ]
+        if lfs_hits:
+            print(
+                f"warning: {len(lfs_hits)} selected wasm files are Git LFS pointers "
+                "(run: git lfs pull --include 'benchmarks/paper/benchmarks/**')",
+                file=sys.stderr,
+            )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = (
@@ -1055,30 +1741,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for rt in runtimes:
             if rt == "wasmer":
                 continue
-            if not allowed_runtime(case, rt):
-                continue
             if rt == "dtvm":
+                if not allowed_runtime(case, rt):
+                    continue
                 modes = list(dtvm_modes)
                 if case.get("skip_interp") and not args.include_interp_heavy:
                     modes = [m for m in modes if m != "interp"]
-            elif rt == "wasmtime":
-                modes = [WASMTIME_MODE]
-            else:
-                continue
-            for mode in modes:
-                skip_reason = None
-                env = None
-                if rt == "dtvm":
+                for mode in modes:
                     # Published wall samples must never include statistics overhead.
                     cmd = dtvm_cmd(dtvm_bin, case, mode, stats=False)
-                elif wt_bin is None and not args.dry_run:
-                    cmd = []
-                    skip_reason = "wasmtime-not-found"
-                else:
-                    cmd = wasmtime_cmd(wt_bin, case)
-                    env = {"WASMTIME_CACHE": "0"}
-                full = prefix + cmd if cmd else []
-                plan.append((case, rt, mode, full, env, skip_reason))
+                    full = prefix + cmd if cmd else []
+                    plan.append((case, "dtvm", mode, full, None, None))
+            elif rt == "wasmtime":
+                for wt_label, wt_path, wt_ver in wt_targets:
+                    if not allowed_runtime(case, wt_label):
+                        continue
+                    for mode in wasmtime_modes:
+                        if wt_path is None and not args.dry_run:
+                            plan.append(
+                                (case, wt_label, mode, [], None, "wasmtime-not-found")
+                            )
+                        else:
+                            cmd = wasmtime_cmd(
+                                wt_path, case, mode=mode, wt_version=wt_ver
+                            )
+                            full = prefix + cmd if cmd else []
+                            plan.append(
+                                (
+                                    case,
+                                    wt_label,
+                                    mode,
+                                    full,
+                                    {"WASMTIME_CACHE": "0"},
+                                    None,
+                                )
+                            )
 
     if args.dry_run:
         payload = {
@@ -1086,6 +1783,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "preset": args.preset,
             "scale": args.scale,
             "metric": args.metric,
+            "schedule": args.schedule,
+            "verify_output": args.verify_output,
             "commands": [
                 {
                     "bench": case["id"],
@@ -1110,87 +1809,200 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"wrote {out_dir / 'commands.json'}")
         return 0
 
-    runs = []
+    runs: List[Dict[str, Any]] = []
+    stdouts_by_bench: Dict[str, List[List[str]]] = {}
+    records_by_bench: Dict[str, List[Dict[str, Any]]] = {}
+    cases_by_id = {c["id"]: c for c in selected}
     total = len(plan)
-    for i, (case, rt, mode, cmd, env, skip_reason) in enumerate(plan, 1):
-        instrumented_cmd = (
-            prefix + dtvm_cmd(dtvm_bin, case, mode, stats=True)
-            if rt == "dtvm" and want_stats and not skip_reason else None
-        )
-        print(
-            f"[{i}/{total}] {rt}/{mode} {case['id']}",
-            flush=True,
-        )
-        if skip_reason:
-            cell = skipped_cell(skip_reason)
-        else:
-            cell = run_cell(
-                cmd,
-                case_cwd(case),
-                case.get("stdin"),
-                args.warmup,
-                args.repeats,
-                args.timeout,
-                env,
-                args.keep_output,
+
+    if args.schedule == "blocked":
+        for i, (case, rt, mode, cmd, env, skip_reason) in enumerate(plan, 1):
+            expected_exits = expected_exits_for_case(case)
+            instrumented_cmd = (
+                prefix + dtvm_cmd(dtvm_bin, case, mode, stats=True)
+                if rt == "dtvm" and want_stats and not skip_reason else None
             )
-        instrumented = None
-        if instrumented_cmd and cell["ok"]:
-            instrumented = run_cell(
-                instrumented_cmd,
-                case_cwd(case),
-                case.get("stdin"),
-                args.warmup,
-                args.repeats,
-                args.timeout,
-                env,
-                args.keep_output,
+            print(f"[{i}/{total}] {rt}/{mode} {case['id']}", flush=True)
+            if skip_reason:
+                cell = skipped_cell(skip_reason)
+            else:
+                cell = run_cell(
+                    cmd,
+                    case_cwd(case),
+                    case.get("stdin"),
+                    args.warmup,
+                    args.repeats,
+                    args.timeout,
+                    env,
+                    args.keep_output,
+                    expected_exits,
+                )
+            instrumented = None
+            if instrumented_cmd and cell["ok"]:
+                instrumented = run_cell(
+                    instrumented_cmd,
+                    case_cwd(case),
+                    case.get("stdin"),
+                    args.warmup,
+                    args.repeats,
+                    args.timeout,
+                    env,
+                    args.keep_output,
+                    expected_exits,
+                )
+                instrumented["command"] = instrumented_cmd
+            rec = _build_run_record(
+                case, rt, mode, cmd, cell, instrumented, args.keep_output
             )
-            instrumented["command"] = instrumented_cmd
-        rec = {
-            "bench": case["id"],
-            "suite": case["suite"],
-            "wasm": case["wasm"],
-            "fairness": case.get("fairness", "same-wasm"),
-            "runtime": rt,
-            "mode": mode,
-            "command": cmd or None,
-            "cwd": str(case_cwd(case)),
-            "exit": cell["exit"],
-            "timeout": cell["timeout"] or bool(instrumented and instrumented["timeout"]),
-            "sample_exits": cell["sample_exits"],
-            "failed_samples": cell["failed_samples"],
-            "timed_out_samples": cell["timed_out_samples"],
-            "ok": cell["ok"] and (instrumented is None or instrumented["ok"]),
-            "wall_ok": cell["ok"],
-            "skipped": bool(cell.get("skipped")),
-            "skip_reason": cell.get("skip_reason"),
-            "samples_s": cell["samples_s"],
-            "median_s": cell["median_s"],
-            "min_s": cell["min_s"],
-            "max_s": cell["max_s"],
-            "statistics": (instrumented or cell)["statistics"],
-            "ttfi": (instrumented or cell).get("ttfi"),
-            "instrumented": instrumented,
-        }
-        if cell.get("output_tail") and (args.keep_output or not cell["ok"]):
-            rec["output_tail"] = cell["output_tail"]
-        if instrumented and instrumented.get("output_tail"):
-            rec["output_tail"] = instrumented["output_tail"]
-        runs.append(rec)
-        if rec.get("skipped"):
+            runs.append(rec)
+            records_by_bench.setdefault(case["id"], []).append(rec)
+            stdouts_by_bench.setdefault(case["id"], []).append(
+                list(cell.get("_sample_stdouts") or [])
+            )
+            if rec.get("skipped"):
+                print(
+                    f"    skipped ({rec['skip_reason']}) fairness={rec['fairness']}",
+                    flush=True,
+                )
+            else:
+                med = rec["median_s"] if rec["ok"] else None
+                print(
+                    f"    median_s={med if med is not None else 'fail'} "
+                    f"n={len(rec['samples_s'])} fairness={rec['fairness']}",
+                    flush=True,
+                )
+    else:
+        # Interleaved or ABBA execution grouped per benchmark case.
+        plan_by_case: Dict[str, List[Tuple[Any, ...]]] = {}
+        case_order: List[str] = []
+        for item in plan:
+            cid = item[0]["id"]
+            if cid not in plan_by_case:
+                case_order.append(cid)
+                plan_by_case[cid] = []
+            plan_by_case[cid].append(item)
+
+        step = 0
+        for cid in case_order:
+            items = plan_by_case[cid]
+            case = cases_by_id[cid]
+            cwd = case_cwd(case)
+            stdin = case.get("stdin")
+            expected_exits = expected_exits_for_case(case)
             print(
-                f"    skipped ({rec['skip_reason']}) fairness={rec['fairness']}",
-                flush=True,
-            )
-        else:
-            med = rec["median_s"] if rec["ok"] else None
-            print(
-                f"    median_s={med if med is not None else 'fail'} "
-                f"n={len(rec['samples_s'])} fairness={rec['fairness']}",
+                f"[{args.schedule}] {cid} ({len(items)} cells x {args.repeats} rounds)",
                 flush=True,
             )
 
+            cells: List[Optional[Dict[str, Any]]] = [None] * len(items)
+            active_indices: List[int] = []
+            accs: Dict[int, Dict[str, Any]] = {}
+
+            # Warmup each runnable cell before timed rounds.
+            for idx, (_case, _rt, _mode, cmd, env, skip_reason) in enumerate(items):
+                if skip_reason:
+                    cells[idx] = skipped_cell(skip_reason)
+                    continue
+                last_output = ""
+                warm_ok = True
+                warm_res: Dict[str, Any] = {
+                    "ok": True,
+                    "exit": expected_exits[0],
+                    "timeout": False,
+                }
+                for _ in range(args.warmup):
+                    warm_res = _invoke_time_once(
+                        cmd, cwd, stdin, args.timeout, env, expected_exits
+                    )
+                    last_output = warm_res["output"]
+                    if not _sample_is_ok(warm_res, expected_exits):
+                        warm_ok = False
+                        break
+                if not warm_ok:
+                    cells[idx] = _warmup_failed_cell(warm_res, last_output)
+                else:
+                    active_indices.append(idx)
+                    accs[idx] = _new_cell_accumulator()
+
+            # Execute interleaved or ABBA timed rounds.
+            for pos, _rep in build_round_order(
+                len(active_indices), args.repeats, args.schedule
+            ):
+                idx = active_indices[pos]
+                _case, _rt, _mode, cmd, env, _skip = items[idx]
+                r = _invoke_time_once(
+                    cmd, cwd, stdin, args.timeout, env, expected_exits
+                )
+                _record_sample(accs[idx], r, expected_exits)
+
+            for idx in active_indices:
+                cells[idx] = _finalize_cell(accs[idx], args.repeats, args.keep_output)
+
+            # Finalize records & optional separate instrumented DTVM pass.
+            for idx, (_case, rt, mode, cmd, env, skip_reason) in enumerate(items):
+                step += 1
+                cell = cells[idx]
+                assert cell is not None
+                instrumented_cmd = (
+                    prefix + dtvm_cmd(dtvm_bin, case, mode, stats=True)
+                    if rt == "dtvm" and want_stats and not skip_reason else None
+                )
+                instrumented = None
+                if instrumented_cmd and cell["ok"]:
+                    instrumented = run_cell(
+                        instrumented_cmd,
+                        cwd,
+                        stdin,
+                        args.warmup,
+                        args.repeats,
+                        args.timeout,
+                        env,
+                        args.keep_output,
+                        expected_exits,
+                    )
+                    instrumented["command"] = instrumented_cmd
+                rec = _build_run_record(
+                    case, rt, mode, cmd, cell, instrumented, args.keep_output
+                )
+                runs.append(rec)
+                records_by_bench.setdefault(cid, []).append(rec)
+                stdouts_by_bench.setdefault(cid, []).append(
+                    list(cell.get("_sample_stdouts") or [])
+                )
+                if rec.get("skipped"):
+                    print(
+                        f"  [{step}/{total}] {rt}/{mode} skipped ({rec['skip_reason']})",
+                        flush=True,
+                    )
+                else:
+                    med = rec["median_s"] if rec["ok"] else None
+                    print(
+                        f"  [{step}/{total}] {rt}/{mode} "
+                        f"median_s={med if med is not None else 'fail'} "
+                        f"n={len(rec['samples_s'])}",
+                        flush=True,
+                    )
+
+    equivalence: Dict[str, Dict[str, Any]] = {}
+    if args.verify_output:
+        for cid, recs in records_by_bench.items():
+            eq = verify_case_equivalence(
+                cases_by_id[cid], recs, stdouts_by_bench.get(cid, [])
+            )
+            equivalence[cid] = eq
+            if eq["status"] == "mismatch":
+                print(
+                    f"error: output equivalence mismatch on {cid}: {eq.get('mismatches')}",
+                    file=sys.stderr,
+                )
+            elif eq["status"] == "skipped-nondeterministic" and not eq["match"]:
+                print(
+                    f"error: exit code mismatch on non-deterministic case {cid}",
+                    file=sys.stderr,
+                )
+
+    primary_wt = wt_targets[0][1] if wt_targets else None
+    primary_wt_ver = wt_targets[0][2] if wt_targets else None
     result = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": stamp,
@@ -1199,6 +2011,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "preset": args.preset,
             "scale": args.scale,
             "metric": args.metric,
+            "schedule": args.schedule,
+            "verify_output": args.verify_output,
             "cpu": cpu,
             "warmup": args.warmup,
             "repeats": args.repeats,
@@ -1206,28 +2020,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "stats": want_stats,
             "statistics_separate_pass": want_stats,
             "dtvm": str(dtvm_bin) if dtvm_bin else None,
-            "wasmtime": str(wt_bin) if wt_bin else None,
-            "wasmtime_present": bool(
-                wt_bin and str(wt_bin) != "${WASMTIME}"
+            "wasmtime": str(primary_wt) if primary_wt else None,
+            "wasmtime_version": (
+                ".".join(str(x) for x in primary_wt_ver) if primary_wt_ver else None
             ),
+            "wasmtime_binaries": {
+                lbl: {
+                    "path": str(path) if path else None,
+                    "version": ".".join(str(x) for x in ver) if ver else None,
+                }
+                for lbl, path, ver in wt_targets
+            },
+            "wasmtime_present": any_wt_present,
             "dtvm_modes": dtvm_modes,
+            "wasmtime_modes": wasmtime_modes,
             "runtimes": runtimes,
             "skipped_runtimes": skipped_runtimes,
             "mode_aliases": MODE_ALIASES,
             "repo": str(REPO_ROOT),
         },
         "fairness_notes": catalog.get("notes", {}),
+        "equivalence": equivalence,
         "runs": runs,
     }
     raw_path = out_dir / "results.json"
     md_path = out_dir / "median-table.md"
+    table_md = markdown_table(runs, equivalence=equivalence if args.verify_output else None)
     write_json(raw_path, result)
-    md_path.write_text(markdown_table(runs), encoding="utf-8")
+    md_path.write_text(table_md, encoding="utf-8")
     print(f"wrote {raw_path}")
     print(f"wrote {md_path}")
-    print(markdown_table(runs))
+    print(table_md)
     failed = [r for r in runs if not r["ok"] and not r.get("skipped")]
     skipped = [r for r in runs if r.get("skipped")]
+    eq_failed = [
+        cid
+        for cid, eq in equivalence.items()
+        if eq.get("status") in ("mismatch", "skipped-nondeterministic")
+        and not eq.get("match", True)
+    ]
     if skipped:
         print(
             f"note: {len(skipped)} skipped cells (missing runtime / not invented)",
@@ -1235,6 +2066,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     if failed:
         print(f"warning: {len(failed)} failed cells", file=sys.stderr)
+        return 1
+    if eq_failed:
+        print(
+            f"error: output equivalence check failed on: {', '.join(eq_failed)}",
+            file=sys.stderr,
+        )
         return 1
     if not any(r["ok"] for r in runs):
         print("error: no benchmark cells executed successfully", file=sys.stderr)
