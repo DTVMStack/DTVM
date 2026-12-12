@@ -46,6 +46,9 @@ public:
   unsigned isLoadFromStackSlot(const TargetInstrInfo &TII,
                                const CgInstruction &MI, int &FrameIndex,
                                unsigned &MemBytes) const override;
+  bool isExpensiveToRematIntoLoop(const CgInstruction &MI) const override {
+    return MI.getOpcode() == X86::MOV64ri;
+  }
   void reMaterialize(const TargetInstrInfo &TII, CgBasicBlock &MBB,
                      CgBasicBlock::iterator MI, Register DestReg,
                      unsigned SubIdx, const CgInstruction &Orig,

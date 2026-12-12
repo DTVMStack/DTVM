@@ -294,6 +294,18 @@ public:
 
   llvm::Optional<uint64_t> getIrrLoopHeaderWeight() const { return 0; }
 
+  void setAlignment(uint8_t AlignLog2, uint8_t MaxBytes = 0) {
+    AlignmentLog2 = AlignLog2;
+    MaxBytesForAlignment = MaxBytes;
+  }
+  uint8_t getAlignmentLog2() const { return AlignmentLog2; }
+  uint32_t getAlignmentBytes() const {
+    return AlignmentLog2 ? (1u << AlignmentLog2) : 0u;
+  }
+  uint8_t getMaxBytesForAlignment() const { return MaxBytesForAlignment; }
+  void setAlignBackedge(bool Enable) { AlignBackedge = Enable; }
+  bool shouldAlignBackedge() const { return AlignBackedge; }
+
 #if defined(ZEN_ENABLE_EVM) && defined(ZEN_ENABLE_LINUX_PERF)
   void setSourceOffset(uint64_t Offset) { SourceOffset = Offset; }
   uint64_t getSourceOffset() const { return SourceOffset; }
@@ -320,6 +332,9 @@ private:
   /// since getSymbol is a relatively heavy-weight operation, the symbol
   /// is only computed once and is cached.
   mutable MCSymbol *BlockSymbol = nullptr;
+  uint8_t AlignmentLog2 = 0;
+  uint8_t MaxBytesForAlignment = 0;
+  bool AlignBackedge = false;
 #if defined(ZEN_ENABLE_EVM) && defined(ZEN_ENABLE_LINUX_PERF)
   uint64_t SourceOffset = 0;
   std::string SourceName;

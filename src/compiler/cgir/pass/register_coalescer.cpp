@@ -972,6 +972,10 @@ bool CgRegisterCoalescer::reMaterializeTrivialDef(const CgCoalescerPair &CP,
     return false;
   if (!_llvm_workaround->isTriviallyReMaterializable(*TII, *DefMI))
     return false;
+  if (_llvm_workaround->isExpensiveToRematIntoLoop(*DefMI) && Loops &&
+      Loops->getLoopDepth(CopyMI->getParent()) >
+          Loops->getLoopDepth(DefMI->getParent()))
+    return false;
   if (!definesFullReg(*DefMI, SrcReg))
     return false;
   bool SawStore = false;

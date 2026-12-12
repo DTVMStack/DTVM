@@ -21,6 +21,7 @@
 #include "compiler/mir/pass/peephole.h"
 #include "compiler/mir/pass/verifier.h"
 #include "compiler/target/x86/scalar_avx_policy.h"
+#include "compiler/target/x86/x86_cg_loop_opt.h"
 #include "compiler/target/x86/x86_cg_peephole.h"
 #include "compiler/target/x86/x86_mc_lowering.h"
 #include "compiler/target/x86/x86lowering.h"
@@ -111,6 +112,7 @@ void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
     CgDeadCgInstructionElim DCE(MF);
     CgDominatorTree DomTree(MF);
     CgLoopInfo Loops(MF);
+    X86CgLoopOpt LoopOpt(MF);
     CgSlotIndexes Indexes(MF);
     CgLiveIntervals LIS(MF);
     CgLiveStacks LSS(MF);
@@ -168,8 +170,11 @@ void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
 
 static void copyObjectText(CompileContext &Ctx, llvm::ArrayRef<uint8_t> Text) {
   Ctx.CodeSize = Text.size();
-  const size_t Align = Ctx.Lazy ? common::CodeMemPool::PageSize
-                                : common::CodeMemPool::DefaultAlign;
+  constexpr size_t EagerCodeAlign = 32;
+  const size_t Align =
+      Ctx.Lazy
+          ? common::CodeMemPool::PageSize
+          : std::max<size_t>(common::CodeMemPool::DefaultAlign, EagerCodeAlign);
   Ctx.CodePtr = reinterpret_cast<uint8_t *>(
       Ctx.CodeMPool->allocate(TO_MPROTECT_CODE_SIZE(Ctx.CodeSize), Align));
   Ctx.CodeOffset = Ctx.CodePtr - Ctx.CodeMPool->getMemStart();

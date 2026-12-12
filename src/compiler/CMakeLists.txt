@@ -56,6 +56,7 @@ set(COMPILER_SRCS
     target/x86/x86_mc_inst_lower.cpp
     target/x86/x86_mc_lowering.cpp
     target/x86/x86_llvm_workaround.cpp
+    target/x86/x86_cg_loop_opt.cpp
     target/x86/x86_cg_peephole.cpp
     cgir/pass/fast_ra.cpp
     cgir/pass/cg_register_info.cpp
