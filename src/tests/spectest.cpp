@@ -291,10 +291,15 @@ bool SpecTest::stringContains(std::string_view Expected,
     Expected.remove_prefix(ExceptionPrefix.size());
   }
 #ifdef ZEN_ENABLE_DWASM
-  if (Expected == "out of bounds memory access"sv &&
-      Got == getError(ErrorCode::OutOfBoundsMemory).getFormattedMessage()) {
-    return true;
-  }
+  // The standard WAST trap spelling must identify the exact dWasm error.
+  if (Expected == "out of bounds memory access"sv)
+    return Got == "error_code: 90007\nerror_msg: OutOfBoundsMemory"sv;
+  if (Expected == "unreachable"sv)
+    return Got == "error_code: 90012\nerror_msg: Unreachable"sv;
+  if (Expected == "integer divide by zero"sv)
+    return Got == "error_code: 90003\nerror_msg: integer divide by zero"sv;
+  if (Expected == "integer overflow"sv)
+    return Got == "error_code: 90002\nerror_msg: integer overflow true"sv;
 #endif
   // one case in binary.wast
   if (Expected == "unexpected end of section or function"sv) {
@@ -340,6 +345,15 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
   rapidjson::Document Doc;
   auto &Allocator = Doc.GetAllocator();
   Doc.ParseStream(JSONISWrapper);
+  ASSERT_FALSE(Doc.HasParseError()) << UnitPath;
+  ASSERT_TRUE(Doc.IsObject() && Doc.HasMember("commands") &&
+              Doc["commands"].IsArray() && !Doc["commands"].Empty())
+      << UnitPath;
+#ifdef ZEN_ENABLE_DWASM
+  const bool Strict = CategoryName == "dwasm" || CategoryName == "core";
+#else
+  constexpr bool Strict = false;
+#endif
 
   std::map<std::string, std::string> Alias;
   std::string LastModName;
@@ -422,8 +436,8 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
       };
   };
   */
-  auto TrapInvoke = [&](const rapidjson::Value &Action, const std::string &Text,
-                        uint64_t LineNumber) {
+  auto TrapInvoke = [&](const rapidjson::Value &Action,
+                        const std::string &Text) {
     const auto ModName = GetModuleName(Action);
     const auto Field = Action["field"s].Get<std::string>();
     const auto Params = parseValueList(Action["args"s]);
@@ -432,20 +446,22 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
         GetMethodNameFromActionField(Field);
 
     auto Res = OnInvoke(ModName, MethodName, Params);
+    ASSERT_FALSE(std::get<1>(Res).empty())
+        << "Expected trap calling " << MethodName;
+    ASSERT_NE(std::get<1>(Res), "cannot find function " + MethodName);
     if (ExpectedIsGas) {
-      EXPECT_FALSE(std::get<1>(Res).empty())
-          << "Expected a trap while checking gas at line " << LineNumber;
       uint64_t GasLeft = std::get<2>(Res);
       const auto &ExpectedGasLeftText = Text;
       EXPECT_EQ(std::to_string(GasLeft), ExpectedGasLeftText);
     } else {
-      EXPECT_TRUE(stringContains(Text, std::get<1>(Res)));
+      EXPECT_TRUE(stringContains(Text, std::get<1>(Res))) << std::get<1>(Res);
     }
   };
   auto TrapInstantiate = [&](const std::string &Filename,
                              const std::string &Text) {
     const auto Res = OnTrapInstantiate(Filename);
-    EXPECT_TRUE(stringContains(Text, Res));
+    EXPECT_FALSE(Res.empty());
+    EXPECT_TRUE(stringContains(Text, Res)) << Res;
   };
 
   // Command processing. Return true for expected result.
@@ -497,8 +513,7 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
           return;
         }
         if (ActType == "get"sv) {
-          // now we just skip assert get
-          // get(Action, Expected, LineNumber);
+          ASSERT_FALSE(Strict) << "Unsupported global.get assertion";
           return;
         }
         ZEN_ASSERT_TODO();
@@ -509,17 +524,15 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
         const auto &Action = Cmd["action"s];
         // trap error message or expected gas text
         const auto &Text = Cmd["text"s].Get<std::string>();
-        const uint64_t LineNumber = Cmd["line"].Get<uint64_t>();
-        TrapInvoke(Action, Text, LineNumber);
+        TrapInvoke(Action, Text);
         return;
       }
       case CommandID::AssertExhaustion: {
         const auto &Action = Cmd["action"s];
         const auto &Text = Cmd["text"s].Get<std::string>();
         const auto ActType = Action["type"].Get<std::string>();
-        const uint64_t LineNumber = Cmd["line"].Get<uint64_t>();
         if (ActType == "invoke"sv) {
-          TrapInvoke(Action, Text, LineNumber);
+          TrapInvoke(Action, Text);
           return;
         }
         ZEN_ASSERT_TODO();
@@ -529,6 +542,7 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
       case CommandID::AssertMalformed: {
         const auto &ModType = Cmd["module_type"s].Get<std::string>();
         if (ModType == "text") {
+          ASSERT_FALSE(Strict) << "Unsupported text malformed assertion";
           // just skip text malformed
           return;
         }
@@ -557,19 +571,23 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
     EXPECT_TRUE(false);
   };
 
-  // Get command list.
-  if (auto Commands = Doc.FindMember("commands"s);
-      Commands != Doc.MemberEnd()) {
-    rapidjson::Value CmdArray;
-    CmdArray.CopyFrom(Commands->value, Allocator);
-
-    // Preprocessing register command.
-    resolveRegister(Alias, CmdArray, Allocator);
-
-    // Iterate commands.
-    for (const auto &Cmd : CmdArray.GetArray()) {
-      RunCommand(Cmd);
-    }
+  auto &Commands = Doc["commands"];
+  bool HasAssertion = false;
+  for (const auto &Cmd : Commands.GetArray()) {
+    ASSERT_TRUE(Cmd.IsObject() && Cmd.HasMember("type") &&
+                Cmd["type"].IsString() && Cmd.HasMember("line") &&
+                Cmd["line"].IsUint64())
+        << UnitPath;
+    HasAssertion |=
+        std::string_view(Cmd["type"].GetString()).find("assert_") == 0;
+  }
+  ASSERT_TRUE(!Strict || HasAssertion) << "No assertions in " << UnitPath;
+  resolveRegister(Alias, Commands, Allocator);
+  for (const auto &Cmd : Commands.GetArray()) {
+    SCOPED_TRACE(UnitName + ".wast:" + std::to_string(Cmd["line"].GetUint64()));
+    RunCommand(Cmd);
+    if (testing::Test::HasFailure())
+      return;
   }
 }
 

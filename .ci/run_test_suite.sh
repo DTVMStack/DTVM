@@ -74,6 +74,7 @@ case $RUN_MODE in
             EXTRA_EXE_OPTIONS="$EXTRA_EXE_OPTIONS --enable-profile-guided-jit"
         fi
         ;;
+    *) echo "Unknown RUN_MODE: $RUN_MODE" >&2; exit 2 ;;
 esac
 
 case $TestSuite in
@@ -91,7 +92,7 @@ case $TestSuite in
     "evmrealsuite")
         CMAKE_OPTIONS="$CMAKE_OPTIONS -DZEN_ENABLE_SPEC_TEST=ON -DZEN_ENABLE_CHECKED_ARITHMETIC=ON -DZEN_ENABLE_EVM=ON"
         ;;
-    "evmonestatetestsuite")
+    "evmonetestsuite"|"evmonestatetestsuite")
         CMAKE_OPTIONS="$CMAKE_OPTIONS -DZEN_ENABLE_EVM=ON -DZEN_ENABLE_LIBEVM=ON"
         ;;
     "evmpgjsuite")
@@ -103,6 +104,7 @@ case $TestSuite in
     "benchmarksuite")
         CMAKE_OPTIONS="$CMAKE_OPTIONS -DZEN_ENABLE_EVM=ON -DZEN_ENABLE_LIBEVM=ON"
         ;;
+    *) echo "Unknown TestSuite: $TestSuite" >&2; exit 2 ;;
 esac
 
 case $CPU_EXCEPTION_TYPE in
@@ -119,7 +121,7 @@ if [[ $RUN_MODE == "interpreter" ]]; then
     STACK_TYPES=("-DZEN_ENABLE_VIRTUAL_STACK=OFF")
 fi
 
-if [[ $TestSuite == "evmonestatetestsuite" ]]; then
+if [[ $TestSuite == "evmonestatetestsuite" || $TestSuite == "evmonetestsuite" ]]; then
     STACK_TYPES=("-DZEN_ENABLE_VIRTUAL_STACK=ON")
 fi
 if [[ $TestSuite == "evmpgjsuite" ]]; then
@@ -130,6 +132,16 @@ fi
 if [[ $TestSuite == "benchmarksuite" ]]; then
     STACK_TYPES=("-DZEN_ENABLE_VIRTUAL_STACK=ON")
 fi
+
+# One full pass per stack configuration. Explicit repeats stop on first failure.
+repeat=${DTVM_CTEST_REPEAT:-1}
+if [[ ! $repeat =~ ^[1-9][0-9]*$ ]]; then
+    echo "DTVM_CTEST_REPEAT must be a positive integer" >&2
+    exit 2
+fi
+run_ctest() {
+    ctest --verbose --no-tests=error --repeat "until-fail:$repeat"
+}
 
 export PATH=$PATH:$PWD/build
 CMAKE_OPTIONS_ORIGIN="$CMAKE_OPTIONS"
@@ -161,45 +173,23 @@ for STACK_TYPE in ${STACK_TYPES[@]}; do
     case $TestSuite in
         "microsuite")
             cd build
-            # run times to test cases that not happen every time
-            n=20
-            if [[ $CMAKE_BUILD_TARGET != "Release" ]]; then
-                n=2
-            fi
-            for i in {1..$n}; do
-                SPEC_TESTS_ARGS=$EXTRA_EXE_OPTIONS ctest --verbose
-            done
+            SPEC_TESTS_ARGS="$EXTRA_EXE_OPTIONS" run_ctest
             cd ..
-
-            # if [[ $RUN_MODE == "multipass" && !${ENABLE_MULTITHREAD} ]]; then
-            #     cd tests/mir
-            #     ./test_mir.sh
-            #     cd ..
-            # fi
             ;;
         "evmtestsuite")
             cd build
-            # run times to test cases that not happen every time
-            n=20
-            if [[ $CMAKE_BUILD_TARGET != "Release" ]]; then
-                n=2
+            if [[ $RUN_MODE == "interpreter" ]]; then
+                # Covered by the separate evmone interpreter job.
+                GTEST_FILTER="-*test_blob_gas_subtraction*" SPEC_TESTS_ARGS="$EXTRA_EXE_OPTIONS" run_ctest
+            else
+                SPEC_TESTS_ARGS="$EXTRA_EXE_OPTIONS --enable-profile-guided-jit --jit-trigger-calls 1 --jit-trigger-gas 1 --ring-buffer-capacity 1" run_ctest
             fi
-            for i in {1..$n}; do
-                if [[ $RUN_MODE == "interpreter" ]]; then
-                    # The test case 'test_blob_gas_subtraction' has already passed in evmone + dtvm interpreter environments.
-                    # The current failure is likely due to test framework configuration issues; will be handled separately in follow-up.
-                    SKIP_LIST="-*test_blob_gas_subtraction*"
-                    GTEST_FILTER=$SKIP_LIST SPEC_TESTS_ARGS=$EXTRA_EXE_OPTIONS ctest --verbose
-                else # evm multipass
-                    SPEC_TESTS_ARGS="$EXTRA_EXE_OPTIONS --enable-profile-guided-jit --jit-trigger-calls 1 --jit-trigger-gas 1 --ring-buffer-capacity 1" ctest --verbose
-                fi
-            done
             cd ..
             ;;
         "evmrealsuite")
             python3 tools/run_evm_tests.py -r build/dtvm $EXTRA_EXE_OPTIONS
             ;;
-        "evmonestatetestsuite")
+        "evmonetestsuite"|"evmonestatetestsuite")
             EVMONE_REPO=${EVMONE_REPO:-https://github.com/DTVMStack/evmone.git}
             EVMONE_BRANCH=${EVMONE_BRANCH:-for_test}
             EVMONE_COMMIT=${EVMONE_COMMIT:-a4a0e47aff903a47a6be133c67ad106c706fe566}
@@ -266,6 +256,16 @@ for STACK_TYPE in ${STACK_TYPES[@]}; do
             fi
             EVMONE_STATETEST_BIN="$PWD/build/bin/evmone-statetest"
             cd "$WORKSPACE_ROOT"
+
+            if [[ $TestSuite == "evmonetestsuite" ]]; then
+                UNIT_ARGS=()
+                if [[ ${ENABLE_ASAN:-false} == true ]]; then
+                    UNIT_ARGS+=(--preload "$(gcc -print-file-name=libasan.so)")
+                fi
+                python3 "$SCRIPT_DIR/run_evmone_units.py" \
+                    "$EVMONE_DIR/build/bin/evmone-unittests" "$DTVM_VM_SO" "${UNIT_ARGS[@]}"
+                continue
+            fi
 
             if [ -z "${EVMONE_STATETEST_PATH:-}" ]; then
                 case "$EVM_FIXTURES_ROOT" in

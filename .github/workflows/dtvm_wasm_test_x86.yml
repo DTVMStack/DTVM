@@ -235,4 +235,14 @@ jobs:
             -DZEN_ENABLE_BUILTIN_ENV=OFF
           python3 .ci/print_sccache_stats.py || true
       - name: Run dWasm conformance tests
-        run: ctest --test-dir build --output-on-failure --no-tests=error
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -j2 \
+            --output-junit "$GITHUB_WORKSPACE/build/dwasm.xml"
+          python3 .ci/check_dwasm.py build ${{ matrix.cpu_exception }} build/dwasm.xml
+      - name: Save per-case results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dwasm-cpu-${{ matrix.cpu_exception }}
+          path: build/dwasm.xml
+          retention-days: 7

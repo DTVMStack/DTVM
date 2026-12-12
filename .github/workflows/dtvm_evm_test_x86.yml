@@ -609,7 +609,7 @@ jobs:
           if [ "$OUTCOME" = "success" ]; then
             echo "✅ **Performance Check Passed (${MODE})**" >> $GITHUB_STEP_SUMMARY
           else
-            echo "⚠️ **Performance Regression Detected (${MODE})**" >> $GITHUB_STEP_SUMMARY
+            echo "⚠️ **Performance Check Failed (${MODE})**" >> $GITHUB_STEP_SUMMARY
           fi
           echo "" >> $GITHUB_STEP_SUMMARY
           if [ -f "$SUMMARY_FILE" ]; then
@@ -653,7 +653,7 @@ jobs:
             const icon = passed ? '✅' : '⚠️';
             const title = passed
               ? `Performance Check Passed (${mode})`
-              : `Performance Regression Detected (${mode})`;
+              : `Performance Check Failed (${mode})`;
             const body = `${icon} **${title}**\n\n${summary}`;
             try {
               await github.rest.issues.createComment({
@@ -666,8 +666,8 @@ jobs:
               core.warning(`Could not comment on PR (expected for fork PRs): ${error.message}. Results are available in the job summary above.`);
             }
 
-      - name: Fail on regression
+      - name: Propagate performance check failure
         if: steps.perf-check.outcome == 'failure'
         run: |
-          echo "::error::Performance regression detected in ${{ matrix.mode }} mode. See logs for details."
+          echo "::error::Performance check failed in ${{ matrix.mode }} mode. See logs for details."
           exit 1
