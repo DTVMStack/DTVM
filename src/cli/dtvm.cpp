@@ -12,6 +12,7 @@
 #include "utils/evm.h"
 #endif // ZEN_ENABLE_EVM
 #include <cstring>
+#include <map>
 #include <unistd.h>
 
 #ifdef ZEN_ENABLE_BUILTIN_WASI

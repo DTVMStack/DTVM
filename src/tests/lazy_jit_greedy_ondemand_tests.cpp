@@ -846,6 +846,46 @@ TEST(WasmGuardedMemory, DisabledMappingSelectsSoftwareBoundsChecks) {
   EXPECT_EQ(callI32(*RT, **Inst, "read", 65536), 0);
 }
 
+TEST(WasmGuardedMemory, WorkersShareImageButNotWritablePages) {
+  auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
+  auto RT = makeRuntime(false, false, true);
+  ASSERT_NE(RT, nullptr);
+  auto Loaded = RT->loadModule("shared_image", Bytes.data(), Bytes.size());
+  ASSERT_TRUE(Loaded);
+  auto *Mod = *Loaded;
+  if (Mod->checkUseSoftLinearMemoryCheck())
+    GTEST_SKIP() << "guarded mmap is unavailable on this platform";
+
+  // Exercise concurrent first use after an explicit, quiescent cache release.
+  Mod->releaseMemoryAllocatorCache();
+  constexpr size_t Count = 4;
+  zen::runtime::WasmMemoryAllocator *Allocators[Count] = {};
+  zen::runtime::WasmMemoryData Pages[Count] = {};
+  bool Filled[Count] = {};
+  std::vector<std::thread> Workers;
+  for (size_t I = 0; I < Count; ++I) {
+    Workers.emplace_back([&, I] {
+      Allocators[I] = Mod->getMemoryAllocator();
+      Pages[I] = Allocators[I]->allocInitWasmMemory(
+          zen::common::DefaultBytesNumPerPage, Filled[I]);
+    });
+  }
+  for (auto &Worker : Workers) {
+    Worker.join();
+  }
+  for (size_t I = 0; I < Count; ++I) {
+    EXPECT_EQ(Allocators[I], Mod->getMemoryAllocator());
+    ASSERT_NE(Pages[I].MemoryData, nullptr);
+    // A host without an image backing store falls back to anonymous pages.
+    EXPECT_EQ(Pages[I].MemoryData[0], Filled[I] ? 42 : 0);
+    Pages[I].MemoryData[0] = static_cast<uint8_t>(I + 1);
+  }
+  for (size_t I = 0; I < Count; ++I) {
+    EXPECT_EQ(Pages[I].MemoryData[0], I + 1);
+    Allocators[I]->freeWasmMemory(Pages[I]);
+  }
+}
+
 TEST(WasmGuardedMemory, ReleasedReservationsAndFreshImagesStayIndependent) {
   auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
   auto RT = makeRuntime(false, false, true);

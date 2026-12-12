@@ -1138,7 +1138,8 @@ public:
           bindLabel(UpdateFlagLabel);
           auto InHostAPIFlagAddr =
               asmjit::a64::ptr(ABI.getModuleInstReg(), InHostApiOffset);
-          movImm<A64::I8, ScopedTempReg0>(InHostAPIFlagAddr, 1);
+          // FuncIdx is still live in ScopedTempReg0 for the callee lookup.
+          movImm<A64::I8, ScopedTempReg1>(InHostAPIFlagAddr, 1);
           branch(EndUpdateFlagLabel);
 
           bindLabel(EndUpdateFlagLabel);

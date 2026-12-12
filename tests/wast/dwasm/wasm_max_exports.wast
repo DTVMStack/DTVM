@@ -1029,3 +1029,5 @@
 )
 
 (assert_return (invoke "func0") (i32.const 1))
+(assert_return (invoke "func511") (i32.const 1))
+(assert_return (invoke "func1023") (i32.const 1))

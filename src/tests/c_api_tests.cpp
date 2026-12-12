@@ -5,6 +5,7 @@
 #include "zetaengine.h"
 
 #include <gtest/gtest.h>
+#include <string>
 #include <vector>
 
 namespace zen::test {
@@ -172,6 +173,59 @@ TEST(C_API, Trap) {
   ZenDeleteRuntime(Runtime);
 }
 
+TEST(C_API, ExportLookupAcrossIndexThreshold) {
+  ZenRuntimeRef Runtime = ZenCreateRuntime(&RuntimeConfig);
+  ASSERT_NE(Runtime, nullptr);
+  for (uint8_t Count : {63, 64, 65}) {
+    SCOPED_TRACE(static_cast<unsigned>(Count));
+    // Two empty functions with alternating aliases and one memory export.
+    const unsigned Size = 1 + 4 * Count;
+    std::vector<uint8_t> Wasm{0, 'a', 's', 'm', 1, 0, 0, 0, 1, 4, 1, 0x60, 0,
+                              0, 3,   3,   2,   0, 0, 5, 3, 1, 0, 1, 7};
+    Wasm.push_back(static_cast<uint8_t>(Size | 0x80));
+    Wasm.push_back(static_cast<uint8_t>(Size >> 7));
+    Wasm.push_back(Count);
+    for (uint8_t I = 0; I < Count - 1; ++I) {
+      Wasm.insert(Wasm.end(), {1, static_cast<uint8_t>('!' + I), 0,
+                               static_cast<uint8_t>(I % 2)});
+    }
+    size_t Last = Wasm.size();
+    Wasm.insert(Wasm.end(), {1, 'z', 2, 0, 10, 7, 2, 2, 0, 11, 2, 0, 11});
+    char Error[256] = {};
+    auto Load = [&] {
+      return ZenLoadModuleFromBuffer(Runtime, "exports", Wasm.data(),
+                                     Wasm.size(), Error, sizeof(Error));
+    };
+    ZenModuleRef Module = Load();
+    ASSERT_NE(Module, nullptr) << Error;
+    uint32_t Index = 0;
+    for (uint8_t I = 0; I < Count - 1; ++I) {
+      char Name[] = {static_cast<char>('!' + I), 0};
+      ASSERT_TRUE(ZenGetExportFunc(Module, Name, &Index));
+      EXPECT_EQ(Index, I % 2u);
+    }
+    Index = UINT32_MAX;
+    EXPECT_FALSE(ZenGetExportFunc(Module, "z", &Index));
+    EXPECT_FALSE(ZenGetExportFunc(Module, "missing", &Index));
+    EXPECT_EQ(Index, UINT32_MAX);
+    ASSERT_TRUE(ZenDeleteModule(Runtime, Module));
+
+    // Duplicate names across kinds must win over an invalid memory index.
+    Wasm[Last + 1] = '!';
+    Wasm[Last + 3] = 1;
+    EXPECT_EQ(Load(), nullptr);
+#ifdef ZEN_ENABLE_DWASM
+    EXPECT_STREQ(Error,
+                 "error_code: 10097\nerror_msg: WasmModuleFormatInvalid");
+#else
+    EXPECT_NE(std::string(Error).find("duplicate export name"),
+              std::string::npos)
+        << Error;
+#endif
+  }
+  ZenDeleteRuntime(Runtime);
+}
+
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
 TEST(C_API, CallsAcrossSinglepassCodeGroups) {
   using Bytes = std::vector<uint8_t>;
@@ -219,6 +273,17 @@ TEST(C_API, CallsAcrossSinglepassCodeGroups) {
         Target = 128;
         break;
       }
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+      // Put the first patch beyond 16 MiB of native code. Each group is
+      // i64.const 10, i64.const 3, i64.rem_u, drop. dWasm limits body size.
+      if (I == 1) {
+        constexpr uint8_t Group[] = {0x42, 10, 0x42, 3, 0x82, 0x1a};
+        Body.reserve(500000 * sizeof(Group) + 16);
+        for (unsigned J = 0; J < 500000; ++J) {
+          Body.insert(Body.end(), Group, Group + sizeof(Group));
+        }
+      }
+#endif
       Body.push_back(0x10); // call
       AppendU32(Body, Target);
       Body.insert(Body.end(), {0x41, 3, 0x6a}); // i32.const 3; i32.add

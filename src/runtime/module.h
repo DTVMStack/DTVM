@@ -8,8 +8,9 @@
 #include "common/errors.h"
 #include "runtime/memory.h"
 #include "runtime/object.h"
-#include "utils/safe_map.h"
 #include <array>
+#include <memory>
+#include <unordered_map>
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
 namespace COMPILER {
@@ -348,6 +349,7 @@ public:
   static ModuleUniquePtr newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
                                    const std::string &EntryHint = "");
 
+  // Only after all users of this module have quiesced.
   void releaseMemoryAllocatorCache();
 
   // ==================== Metadata Methods ====================
@@ -621,6 +623,10 @@ private:
   }
 
   ExportEntry *initExportTable(uint32_t N) {
+    // Keep small modules allocation-free apart from the export table itself.
+    if (N >= 64) {
+      ExportIndex.resize(N);
+    }
     return initItemTable(ExportTable, NumExports, N);
   }
 
@@ -695,6 +701,16 @@ private:
   MemoryEntry *InternalMemoryTable = nullptr;
   GlobalEntry *InternalGlobalTable = nullptr;
   ExportEntry *ExportTable = nullptr;
+
+  // One bucket and one chain link per export. Both use one-based table
+  // positions so zero is empty. Never use hash order for enumeration.
+  struct ExportLink {
+    uint32_t Head = 0;
+    uint32_t Next = 0;
+  };
+  std::vector<ExportLink> ExportIndex;
+  const ExportEntry *findExport(WASMSymbol Name, uint32_t Count) const noexcept;
+  bool indexExport(uint32_t I);
   ElemEntry *ElementTable = nullptr;
   CodeEntry *CodeTable = nullptr;
   DataEntry *DataTable = nullptr;
@@ -719,10 +735,10 @@ private:
 
   bool UseWasmMemoryMap = false;
 
-  // thread_id => WasmMemoryAllocator*
-  // WasmMemoryAllocator will only run in one thread(needn't lock)
-  typedef utils::ThreadSafeMap<int64_t, WasmMemoryAllocator *> ThreadSafeMap;
-  ThreadSafeMap *ThreadLocalMemAllocatorMap = nullptr;
+  // Only the immutable initial image is shared. Each allocation owns its
+  // reservation and private writable pages.
+  common::Mutex AllocatorMutex;
+  std::unique_ptr<WasmMemoryAllocator> MemoryAllocator;
 
   // ==================== JIT Members ====================
 

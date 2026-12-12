@@ -763,11 +763,8 @@ void ModuleLoader::loadExportSection() {
   for (uint32_t I = 0; I < NumExports; ++I) {
     WASMSymbol Name = readName();
     Entry->Name = Name;
-    // Check if the name has already been used
-    for (uint32_t J = 0; J < I; ++J) {
-      if (Mod.ExportTable[J].Name == Name) {
-        throw getError(ErrorCode::DuplicateExportName);
-      }
+    if (!Mod.indexExport(I)) {
+      throw getError(ErrorCode::DuplicateExportName);
     }
 
     uint8_t ExportKind = to_underlying(readByte());

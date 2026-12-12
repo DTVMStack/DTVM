@@ -135,13 +135,10 @@ Module::Module(Runtime *RT) : BaseModule(RT, ModuleType::WASM), Layout(*this) {
 #if defined(ZEN_ENABLE_CPU_EXCEPTION) && !defined(ZEN_ENABLE_SGX)
   UseWasmMemoryMap = !RT->getConfig().DisableWasmMemoryMap;
 #endif
-  ThreadLocalMemAllocatorMap =
-      new utils::ThreadSafeMap<int64_t, WasmMemoryAllocator *>();
 }
 
 Module::~Module() {
   releaseMemoryAllocatorCache();
-  delete ThreadLocalMemAllocatorMap;
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
   if (LazyJITCompiler) {
@@ -166,13 +163,7 @@ Module::~Module() {
   destroyCodeTable();
 }
 
-void Module::releaseMemoryAllocatorCache() {
-  // clear cache resources
-  if (ThreadLocalMemAllocatorMap) {
-    ThreadLocalMemAllocatorMap->each([](auto K, auto V) { delete V; });
-    ThreadLocalMemAllocatorMap->clear();
-  }
-}
+void Module::releaseMemoryAllocatorCache() { MemoryAllocator.reset(); }
 
 ModuleUniquePtr Module::newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
                                   const std::string &EntryHint) {
@@ -250,17 +241,46 @@ CodeEntry *Module::getCodeEntry(uint32_t FuncIdx) const {
   return CodeTable + InternalFuncIdx;
 }
 
-bool Module::getExportFunc(WASMSymbol Name, uint32_t &FuncIdx) const noexcept {
-  // perhaps use a hashmap instead if there are too much export functions.
-  for (uint32_t I = 0; I < NumExports; ++I) {
-    if (ExportTable[I].Kind == ExportKind::EXPORT_FUNC &&
-        Name == ExportTable[I].Name) {
-      FuncIdx = ExportTable[I].ItemIdx;
-      return true;
+const ExportEntry *Module::findExport(WASMSymbol Name,
+                                      uint32_t Count) const noexcept {
+  if (ExportIndex.empty()) {
+    for (uint32_t I = 0; I < Count; ++I) {
+      if (ExportTable[I].Name == Name) {
+        return &ExportTable[I];
+      }
     }
+    return nullptr;
   }
 
-  return false;
+  for (uint32_t Pos = ExportIndex[Name % NumExports].Head; Pos;
+       Pos = ExportIndex[Pos - 1].Next) {
+    if (ExportTable[Pos - 1].Name == Name) {
+      return &ExportTable[Pos - 1];
+    }
+  }
+  return nullptr;
+}
+
+bool Module::indexExport(uint32_t I) {
+  WASMSymbol Name = ExportTable[I].Name;
+  if (findExport(Name, I)) {
+    return false;
+  }
+  if (!ExportIndex.empty()) {
+    auto &Head = ExportIndex[Name % NumExports].Head;
+    ExportIndex[I].Next = Head;
+    Head = I + 1;
+  }
+  return true;
+}
+
+bool Module::getExportFunc(WASMSymbol Name, uint32_t &FuncIdx) const noexcept {
+  const auto *Entry = findExport(Name, NumExports);
+  if (!Entry || Entry->Kind != ExportKind::EXPORT_FUNC) {
+    return false;
+  }
+  FuncIdx = Entry->ItemIdx;
+  return true;
 }
 
 bool Module::getExportFunc(const std::string &Name,
@@ -275,12 +295,12 @@ bool Module::getExportFunc(const std::string &Name,
 // ==================== Platform Feature Methods ====================
 
 WasmMemoryAllocator *Module::getMemoryAllocator() {
-  auto ThreadId = utils::getThreadLocalUniqueId();
-  if (!ThreadLocalMemAllocatorMap->containsKey(ThreadId)) {
-    ThreadLocalMemAllocatorMap->put(
-        ThreadId, new WasmMemoryAllocator(this, UseWasmMemoryMap));
+  common::LockGuard<common::Mutex> Lock(AllocatorMutex);
+  if (!MemoryAllocator) {
+    MemoryAllocator =
+        std::make_unique<WasmMemoryAllocator>(this, UseWasmMemoryMap);
   }
-  return ThreadLocalMemAllocatorMap->get(ThreadId);
+  return MemoryAllocator.get();
 }
 
 // ==================== Destroy Table Methods ====================

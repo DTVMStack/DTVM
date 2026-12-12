@@ -36,10 +36,11 @@ public:
   WasmMemoryAllocator &operator=(const WasmMemoryAllocator &) = delete;
   ~WasmMemoryAllocator();
 
-  WasmMemoryData allocInitWasmMemory(size_t MemorySize, bool &FilledInitData);
+  WasmMemoryData allocInitWasmMemory(size_t MemorySize,
+                                     bool &FilledInitData) const;
   WasmMemoryData enlargeWasmMemory(const WasmMemoryData &Data,
-                                   size_t NewMemorySize);
-  void freeWasmMemory(const WasmMemoryData &Data);
+                                   size_t NewMemorySize) const;
+  void freeWasmMemory(const WasmMemoryData &Data) const;
   static void refreshMemoryProtection(const WasmMemoryData &Data);
 
 private:
