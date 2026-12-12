@@ -35,6 +35,7 @@ env:
 jobs:
   build_test_interp_on_x86:
     name: Build and test DTVM interpreter on x86-64
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -56,7 +57,7 @@ jobs:
       - name: Test Git clone
         run: |
           git clone https://github.com/asmjit/asmjit.git
-      - name: Install llvm
+      - name: Configure LLVM and run Wasm build and tests
         run: |
           echo "current home is $HOME"
           export CUR_PROJECT=$(pwd)
@@ -84,6 +85,7 @@ jobs:
 
   build_test_singlepass_on_x86:
     name: Build and test DTVM singlepass on x86-64
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -105,7 +107,7 @@ jobs:
       - name: Test Git clone
         run: |
           git clone https://github.com/asmjit/asmjit.git
-      - name: Install llvm
+      - name: Configure LLVM and run Wasm build and tests
         run: |
           echo "current home is $HOME"
           export CUR_PROJECT=$(pwd)
@@ -133,6 +135,7 @@ jobs:
 
   build_test_multipass_on_x86:
     name: Build and test DTVM multipass on x86-64
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -154,7 +157,7 @@ jobs:
       - name: Test Git clone
         run: |
           git clone https://github.com/asmjit/asmjit.git
-      - name: Install llvm
+      - name: Configure LLVM and run Wasm build and tests
         run: |
           echo "current home is $HOME"
           export CUR_PROJECT=$(pwd)
@@ -186,6 +189,7 @@ jobs:
       fail-fast: false
       matrix:
         cpu_exception: ["ON", "OFF"]
+    timeout-minutes: 30
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -207,7 +211,7 @@ jobs:
       - name: Test Git clone
         run: |
           git clone https://github.com/asmjit/asmjit.git
-      - name: Install llvm
+      - name: Configure LLVM and build dWasm targets
         run: |
           echo "current home is $HOME"
           export CUR_PROJECT=$(pwd)
@@ -235,4 +239,14 @@ jobs:
             -DZEN_ENABLE_BUILTIN_ENV=OFF
           python3 .ci/print_sccache_stats.py || true
       - name: Run dWasm conformance tests
-        run: ctest --test-dir build --output-on-failure --no-tests=error
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -j2 \
+            --output-junit "$GITHUB_WORKSPACE/build/dwasm.xml"
+          python3 .ci/check_dwasm.py build ${{ matrix.cpu_exception }} build/dwasm.xml
+      - name: Save per-case results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dwasm-cpu-${{ matrix.cpu_exception }}
+          path: build/dwasm.xml
+          retention-days: 7

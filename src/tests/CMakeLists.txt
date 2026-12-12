@@ -4,7 +4,10 @@
 function(PROCESS_SPEC_FILES SPEC_CATEGORY_DIR)
   get_filename_component(CATEGORY ${SPEC_CATEGORY_DIR} NAME)
   if(ARGC GREATER 1)
-    set(SPEC_FILE_PATHS "${SPEC_CATEGORY_DIR}/${ARGV1}.wast")
+    set(SPEC_FILE_PATHS "")
+    foreach(UNIT IN LISTS ARGN)
+      list(APPEND SPEC_FILE_PATHS "${SPEC_CATEGORY_DIR}/${UNIT}.wast")
+    endforeach()
   else()
     file(GLOB SPEC_FILE_PATHS CONFIGURE_DEPENDS "${SPEC_CATEGORY_DIR}/*.wast")
   endif()
@@ -32,7 +35,19 @@ if(ZEN_ENABLE_SPEC_TEST)
   set(SPEC_DIR "${CMAKE_SOURCE_DIR}/tests/wast")
 
   if(ZEN_ENABLE_DWASM)
-    set(SPEC_CATEGORIES "dwasm")
+    set(CORE_LIST "${SPEC_DIR}/dwasm/core.txt")
+    set_property(
+      DIRECTORY
+      APPEND
+      PROPERTY CMAKE_CONFIGURE_DEPENDS "${CORE_LIST}"
+    )
+    file(STRINGS "${CORE_LIST}" DWASM_CORE)
+    if(NOT DWASM_CORE)
+      message(FATAL_ERROR "Missing dWasm core cases")
+    endif()
+    process_spec_files("${SPEC_DIR}/spec/test/core" ${DWASM_CORE})
+    process_spec_files("${SPEC_DIR}/dwasm")
+    set(DWASM_JSONS ${SPEC_JSONS})
   else()
     set(SPEC_CATEGORIES "spec/test/core" "proposals")
     if(ZEN_ENABLE_CHECKED_ARITHMETIC)
@@ -394,9 +409,24 @@ if(ZEN_ENABLE_SPEC_TEST)
     add_dependencies(specUnitTests spec_jsons)
 
     if(ZEN_ENABLE_DWASM)
-      add_test(NAME dwasm.interpreter COMMAND specUnitTests --category dwasm
-                                              --mode interpreter
-      )
+      # Each case has its own process, timeout and replayable CTest name.
+      function(add_dwasm_cases MODE)
+        foreach(JSON IN LISTS DWASM_JSONS)
+          get_filename_component(UNIT "${JSON}" NAME_WE)
+          get_filename_component(DIR "${JSON}" DIRECTORY)
+          get_filename_component(DIR "${DIR}" DIRECTORY)
+          get_filename_component(CATEGORY "${DIR}" NAME)
+          set(TEST_NAME "dwasm.${MODE}.${CATEGORY}.${UNIT}")
+          add_test(NAME ${TEST_NAME} COMMAND specUnitTests --category
+                                             ${CATEGORY} ${ARGN} ${UNIT}
+          )
+          set_tests_properties(
+            ${TEST_NAME} PROPERTIES LABELS "dwasm;${MODE};${CATEGORY}" TIMEOUT
+                                    180
+          )
+        endforeach()
+      endfunction()
+      add_dwasm_cases(interpreter --mode interpreter)
       if(ZEN_ENABLE_CPU_EXCEPTION
          AND ZEN_BUILD_PLATFORM_LINUX
          AND NOT ZEN_ENABLE_SGX
@@ -408,20 +438,20 @@ if(ZEN_ENABLE_SPEC_TEST)
                                                       interpreter
         )
         set_tests_properties(
-          dwasm.grow_host_failure PROPERTIES ENVIRONMENT
-                                             "GTEST_FILTER=DWasmMemory.*"
+          dwasm.grow_host_failure
+          PROPERTIES ENVIRONMENT
+                     "GTEST_FILTER=DWasmMemory.*"
+                     LABELS
+                     dwasm
+                     TIMEOUT
+                     30
         )
       endif()
       function(add_dwasm_jit_spec_tests NAME)
         if(ZEN_ENABLE_CPU_EXCEPTION AND NOT ZEN_ENABLE_SGX)
-          add_test(NAME dwasm.${NAME}.guarded COMMAND specUnitTests --category
-                                                      dwasm ${ARGN}
-          )
+          add_dwasm_cases(${NAME}.guarded ${ARGN})
         endif()
-        add_test(
-          NAME dwasm.${NAME}.software COMMAND specUnitTests --category dwasm
-                                              --disable-wasm-memory-map ${ARGN}
-        )
+        add_dwasm_cases(${NAME}.software --disable-wasm-memory-map ${ARGN})
       endfunction()
       if(ZEN_ENABLE_SINGLEPASS_JIT)
         add_dwasm_jit_spec_tests(singlepass --mode singlepass)
@@ -787,6 +817,9 @@ if(ZEN_ENABLE_SPEC_TEST)
       PRIVATE BUCKET_GROW_WASM_PATH="${BUCKET_GROW_WASM}"
     )
     add_test(NAME lazyJitGreedyOndemandTests COMMAND lazyJitGreedyOndemandTests)
+    # This suite waits for budgeted background compilation. Do not compete with
+    # concurrent compiler stress tests in the same CTest invocation.
+    set_tests_properties(lazyJitGreedyOndemandTests PROPERTIES RUN_SERIAL TRUE)
   endif()
 
   if(ZEN_ENABLE_EVM)

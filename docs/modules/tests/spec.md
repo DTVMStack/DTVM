@@ -26,6 +26,10 @@ This module does not include: EVM interpreter (evm), Host implementation (host),
 - **Directory**: `tests/wast/` (`spec/test/core`, `proposals`, `gas`, `exception`, `multipass`, `dwasm`, etc.)
 - **Dependencies**: `wast2json` converts `.wast` to JSON; `RunSpecTests.cmake` as CTest wrapper
 
+See the [CI coverage and replay guide](../../testing/README.md#dwasm-conformance).
+Each dWasm file and selected core file is registered separately as
+`dwasm.<policy>.<category>.<unit>`. The Linux x86 jobs compare the required
+source cases and engine arguments with CTest registration and JUnit passes.
 The dWasm CI jobs run all registered CTests, including the C API, compiler,
 and memory isolation suites. The `dwasm.*` groups cover every enabled execution
 mode, including eager and lazy multipass. Builds with CPU exceptions run each

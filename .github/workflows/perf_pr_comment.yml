@@ -54,7 +54,7 @@ jobs:
                 const icon = passed ? '✅' : '⚠️';
                 const title = passed
                   ? `Performance Check Passed (${mode})`
-                  : `Performance Regression Detected (${mode})`;
+                  : `Performance Check Failed (${mode})`;
                 body += `### ${icon} ${title}\n\n${summary}\n\n---\n\n`;
                 hasResults = true;
               } catch (e) {
