@@ -1025,4 +1025,431 @@ TEST(LazyJitGreedyOndemand, Tier0SinglepassWorksWithSoftwareBoundsChecks) {
   Inst->clearError();
   EXPECT_EQ(callI32(*RT, *Inst, "read", 0), 42);
 }
+
+TEST(LazyJitGreedyOndemand,
+     PrivateTieringUsesTier0ForColdHelpersAndPromotesHotLoops) {
+  {
+    auto Bytes = loadWasmFile(LAZY_ENTRY_SEEDS_WASM_PATH);
+    ASSERT_FALSE(Bytes.empty());
+    LoadedMod LM = loadModule(Bytes, "tier0_priv_seeds", /*Lazy=*/true,
+                              /*DisableGreedyRA=*/false, /*DisableMT=*/false,
+                              /*Instantiate=*/false, /*PrivateTiering=*/true);
+    ASSERT_TRUE(waitForBackgroundPublishes(*LM.Lazy, 2, 5000));
+    Isolation *Iso = LM.RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto InstRet = Iso->createInstance(*LM.Mod);
+    ASSERT_TRUE(InstRet) << InstRet.getError().getFormattedMessage();
+    LM.Inst = *InstRet;
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "entry", 7), 32);
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 4u);
+    EXPECT_EQ(LM.Lazy->getForegroundTier0CompileCount(), 4u);
+    EXPECT_EQ(LM.Lazy->getPrivateTieringStats().AdmittedFunctions, 0u);
+  }
+  {
+    auto Bytes = loadWasmFile(PRIVATE_TIER_WASM_PATH);
+    ASSERT_FALSE(Bytes.empty());
+    auto ExpectedVal = [](uint32_t Count, uint32_t Trips) -> double {
+      uint64_t X = 1, Sum = 0;
+      for (uint32_t I = 0; I < Trips; ++I) {
+        X = (X * 1664525 + 1013904223) & 1023;
+        Sum += X;
+      }
+      return Count * (double(Sum + 36) + 11.25);
+    };
+    for (auto Policy : {zen::runtime::LazyPrivateTierPolicy::Calls,
+                        zen::runtime::LazyPrivateTierPolicy::Loops,
+                        zen::runtime::LazyPrivateTierPolicy::Budgeted}) {
+      RuntimeConfig Cfg;
+      Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+      Cfg.DisableWASI = true;
 #endif
+      Cfg.EnableMultipassLazy = true;
+      Cfg.EnableLazyPrivateTiering = true;
+      Cfg.LazyTierPolicy = Policy;
+      Cfg.LazyTierCallThreshold = 4;
+      Cfg.LazyTierLoopThreshold = 64;
+      Cfg.LazyTierBudgetMs = 1000;
+      Cfg.NumMultipassThreads = 2;
+      auto RT = Runtime::newRuntime(Cfg);
+      ASSERT_NE(RT, nullptr);
+      auto ModRet =
+          RT->loadModule("tier0_priv_hot", Bytes.data(), Bytes.size());
+      ASSERT_TRUE(ModRet);
+      auto *Mod = *ModRet;
+      auto *Lazy = Mod->getLazyJITCompiler();
+      ASSERT_NE(Lazy, nullptr);
+      ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 2, 5000));
+      auto *Iso = RT->createManagedIsolation();
+      ASSERT_NE(Iso, nullptr);
+      auto InstRet = Iso->createInstance(*Mod);
+      ASSERT_TRUE(InstRet);
+      auto *Inst = *InstRet;
+
+      // Cold single invocation must compile $kernel with Tier-0 Singlepass and
+      // must not admit background promotion yet.
+      std::vector<TypedValue> Results;
+      ASSERT_TRUE(RT->callWasmFunction(*Inst, "repeat", {"1", "8"}, Results));
+      ASSERT_EQ(Results.size(), 1u);
+      EXPECT_DOUBLE_EQ(Results[0].Value.F64, ExpectedVal(1, 8));
+      EXPECT_EQ(Lazy->getForegroundTier0CompileCount(), 1u);
+      EXPECT_EQ(Lazy->getForegroundCompileCount(), 1u);
+      EXPECT_EQ(Lazy->getPrivateTieringStats().AdmittedFunctions, 0u);
+      EXPECT_EQ(Lazy->getGreedyRACodePtr(0), nullptr);
+
+      // Hot calls must trigger background GreedyRA promotion of $kernel.
+      const uint32_t Count =
+          Policy == zen::runtime::LazyPrivateTierPolicy::Budgeted ? 4096 : 128;
+      for (unsigned I = 0; I < 1000; ++I) {
+        Results.clear();
+        ASSERT_TRUE(RT->callWasmFunction(
+            *Inst, "repeat", {std::to_string(Count), "64"}, Results));
+        ASSERT_EQ(Results.size(), 1u);
+        EXPECT_DOUBLE_EQ(Results[0].Value.F64, ExpectedVal(Count, 64));
+        if (Lazy->getPrivateTieringStats().GreedyPublishes) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      const auto S = Lazy->getPrivateTieringStats();
+      EXPECT_EQ(S.AdmittedFunctions, 1u);
+      EXPECT_EQ(S.GreedyPublishes, 1u);
+      EXPECT_EQ(S.ProfilingPublishes,
+                Policy == zen::runtime::LazyPrivateTierPolicy::Calls ? 0u : 1u);
+      const uint8_t *GreedyPtr = Lazy->getGreedyRACodePtr(0);
+      ASSERT_NE(GreedyPtr, nullptr);
+      EXPECT_EQ(resolvedJitBody(Mod->getCodeEntry(0)->JITCodePtr), GreedyPtr);
+      Results.clear();
+      ASSERT_TRUE(RT->callWasmFunction(*Inst, "repeat", {"4", "64"}, Results));
+      EXPECT_DOUBLE_EQ(Results[0].Value.F64, ExpectedVal(4, 64));
+    }
+  }
+}
+#endif
+
+TEST(ValidationFunctionSummary,
+     ClassifiesLoopsMemoryCallsGasAndEliminatesImmediate0x03FalsePositives) {
+  auto AppendU32 = [](std::vector<uint8_t> &Out, uint32_t V) {
+    do {
+      uint8_t B = static_cast<uint8_t>(V & 0x7fu);
+      V >>= 7;
+      if (V) {
+        B |= 0x80u;
+      }
+      Out.push_back(B);
+    } while (V);
+  };
+  auto AppendSection = [&](std::vector<uint8_t> &Out, uint8_t Id,
+                           const std::vector<uint8_t> &Payload) {
+    Out.push_back(Id);
+    AppendU32(Out, static_cast<uint32_t>(Payload.size()));
+    Out.insert(Out.end(), Payload.begin(), Payload.end());
+  };
+  auto AppendStr = [&](std::vector<uint8_t> &Out, const char *S) {
+    const uint32_t Len = static_cast<uint32_t>(std::strlen(S));
+    AppendU32(Out, Len);
+    Out.insert(Out.end(), S, S + Len);
+  };
+
+  // Build a minimal valid Wasm module exercising every FunctionSummary fact:
+  // Types:
+  //   0: (i64) -> ()                (gas)
+  //   1: (i32, i32) -> (i32)        (checked_i32_add / indirect)
+  //   2: (i32) -> (i32)             (helpers)
+  //   3: () -> (f64)                (nested FP)
+  // Imports (when ZEN_ENABLE_CHECKED_ARITHMETIC):
+  //   func 0: env.checked_i32_add : type 1
+  // Internal functions (relative to NumImports):
+  //   +0: gas(i64) -> ()
+  //   +1: imm_0x03_no_loop(i32) -> i32  (locals: 4x i32; uses 0x03 in imms!)
+  //   +2: dead_code_loop_only(i32) -> i32 (unreachable loop after br 0)
+  //   +3: nested_fp_gas_checked() -> f64 (depth-2 FP loop + gas + checked add)
+  //   +4: mem_grow_and_calls(i32) -> i32 (memory.grow, load8_u, call,
+  //   call_indirect)
+  std::vector<uint8_t> Wasm = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 4);
+    // type 0: (i64) -> ()
+    Sec.insert(Sec.end(), {0x60, 1, 0x7e, 0});
+    // type 1: (i32, i32) -> (i32)
+    Sec.insert(Sec.end(), {0x60, 2, 0x7f, 0x7f, 1, 0x7f});
+    // type 2: (i32) -> (i32)
+    Sec.insert(Sec.end(), {0x60, 1, 0x7f, 1, 0x7f});
+    // type 3: () -> (f64)
+    Sec.insert(Sec.end(), {0x60, 0, 1, 0x7c});
+    AppendSection(Wasm, 1, Sec);
+  }
+
+  uint32_t NumImports = 0;
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+  {
+    NumImports = 1;
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 1);
+    AppendStr(Sec, "env");
+    AppendStr(Sec, "checked_i32_add");
+    Sec.push_back(0x00); // func import
+    AppendU32(Sec, 1);   // type 1
+    AppendSection(Wasm, 2, Sec);
+  }
+#endif
+
+  const uint32_t GasIdx = NumImports + 0;
+  const uint32_t Imm03Idx = NumImports + 1;
+  const uint32_t DeadLoopIdx = NumImports + 2;
+  const uint32_t NestedFPIdx = NumImports + 3;
+  const uint32_t MemCallsIdx = NumImports + 4;
+
+  // Function section: 5 internal functions
+  {
+    std::vector<uint8_t> Sec = {5, 0, 2, 2, 3, 2};
+    AppendSection(Wasm, 3, Sec);
+  }
+  // Table section: 1 funcref table of size 1
+  {
+    std::vector<uint8_t> Sec = {1, 0x70, 0x00, 1};
+    AppendSection(Wasm, 4, Sec);
+  }
+  // Memory section: 1 memory min 1 max 2
+  {
+    std::vector<uint8_t> Sec = {1, 0x01, 1, 2};
+    AppendSection(Wasm, 5, Sec);
+  }
+  // Export section: export "__instrumented_use_gas" -> GasIdx, "run" ->
+  // MemCallsIdx
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 2);
+    AppendStr(Sec, "__instrumented_use_gas");
+    Sec.push_back(0x00);
+    AppendU32(Sec, GasIdx);
+    AppendStr(Sec, "run");
+    Sec.push_back(0x00);
+    AppendU32(Sec, MemCallsIdx);
+    AppendSection(Wasm, 7, Sec);
+  }
+  // Element section: table[0] = Imm03Idx
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 1);
+    AppendU32(Sec, 0);
+    Sec.insert(Sec.end(), {0x41, 0x00, 0x0b});
+    AppendU32(Sec, 1);
+    AppendU32(Sec, Imm03Idx);
+    AppendSection(Wasm, 9, Sec);
+  }
+  // Code section
+  {
+    auto WrapBody = [&](const std::vector<uint8_t> &Body) {
+      std::vector<uint8_t> Out;
+      AppendU32(Out, static_cast<uint32_t>(Body.size()));
+      Out.insert(Out.end(), Body.begin(), Body.end());
+      return Out;
+    };
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 5);
+
+    // +0: gas(i64) -> () { end }
+    {
+      auto B = WrapBody({0x00, 0x0b});
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    // +1: imm_0x03_no_loop: 3 extra i32 locals (local 3 exists!),
+    // i32.const 3, local.set 3, local.get 3, i32.load align=2 offset=3,
+    // local.get 0, i32.add, local.tee 3, i32.const 0, local.get 3,
+    // i32.store align=2 offset=3, local.get 3, end
+    {
+      std::vector<uint8_t> Body = {
+          1,    3,    0x7f, // 3 x i32 locals
+          0x41, 0x03,       // i32.const 3
+          0x21, 0x03,       // local.set 3
+          0x20, 0x03,       // local.get 3
+          0x28, 0x02, 0x03, // i32.load align=2 offset=3
+          0x20, 0x00,       // local.get 0
+          0x6a,             // i32.add
+          0x22, 0x03,       // local.tee 3 (leaves return value on stack)
+          0x41, 0x00,       // i32.const 0
+          0x20, 0x03,       // local.get 3
+          0x36, 0x02, 0x03, // i32.store align=2 offset=3
+          0x0b              // end
+      };
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    // +2: dead_code_loop_only: block (br 0) (loop (f64.const 1) (f64.const 2)
+    //     (f64.add) (drop)) end, local.get 0, end
+    {
+      std::vector<uint8_t> Body = {
+          0,                                     // 0 locals
+          0x02, 0x40,                            // block void
+          0x0c, 0x00,                            // br 0
+          0x03, 0x40,                            // unreachable loop void
+          0x44, 0,    0, 0, 0, 0, 0, 0xf0, 0x3f, // f64.const 1.0
+          0x44, 0,    0, 0, 0, 0, 0, 0x00, 0x40, // f64.const 2.0
+          0xa0,                                  // f64.add
+          0x1a,                                  // drop
+          0x0b,                                  // end loop
+          0x0b,                                  // end block
+          0x20, 0x00,                            // local.get 0
+          0x0b                                   // end func
+      };
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    // +3: nested_fp_gas_checked: depth-2 loop with f64.add, gas call, and
+    // optional checked_i32_add call (no guest calls!)
+    {
+      std::vector<uint8_t> Body = {
+          0,          // 0 locals
+          0x03, 0x40, // loop 1
+          0x03, 0x40, // loop 2
+          0x42, 0x01, // i64.const 1
+          0x10,       // call GasIdx
+      };
+      AppendU32(Body, GasIdx);
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+      Body.insert(Body.end(), {0x41, 0x01, 0x41, 0x02, 0x10});
+      AppendU32(Body, 0);   // checked_i32_add
+      Body.push_back(0x1a); // drop
+#endif
+      Body.insert(Body.end(),
+                  {
+                      0x44, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, // f64.const 1.0
+                      0x44, 0, 0, 0, 0, 0, 0, 0x00, 0x40, // f64.const 2.0
+                      0xa0,                               // f64.add
+                      0x1a,                               // drop
+                      0x0b,                               // end loop 2
+                      0x0b,                               // end loop 1
+                      0x44, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, // f64.const 1.0
+                      0x0b                                // end func
+                  });
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    // +4: mem_grow_and_calls: memory.grow, i32.load8_u, call Imm03Idx,
+    // call_indirect type 2
+    {
+      std::vector<uint8_t> Body = {
+          0,                // 0 locals
+          0x41, 0x00,       // i32.const 0
+          0x40, 0x00,       // memory.grow 0
+          0x1a,             // drop
+          0x41, 0x00,       // i32.const 0
+          0x2d, 0x00, 0x00, // i32.load8_u align=0 offset=0
+          0x10,             // call Imm03Idx
+      };
+      AppendU32(Body, Imm03Idx);
+      Body.insert(Body.end(),
+                  {
+                      0x41, 0x00,       // table idx 0
+                      0x11, 0x02, 0x00, // call_indirect type=2 table=0
+                      0x0b              // end
+                  });
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    AppendSection(Wasm, 10, Sec);
+  }
+
+  LoadedMod LM = loadModule(Wasm, "summary_unit", /*Lazy=*/true,
+                            /*DisableGreedyRA=*/false, /*DisableMT=*/false,
+                            /*Instantiate=*/false);
+  ASSERT_NE(LM.Mod, nullptr);
+
+  // +1: imm_0x03_no_loop has 0x03 bytes in immediates, zero real loops!
+  {
+    const CodeEntry *CE = LM.Mod->getCodeEntry(Imm03Idx);
+    ASSERT_NE(CE, nullptr);
+    EXPECT_NE(std::memchr(CE->CodePtr, 0x03, CE->CodeSize), nullptr);
+    EXPECT_FALSE(CE->Summary.hasLoop());
+    EXPECT_EQ(CE->Summary.LoopCount, 0u);
+    EXPECT_EQ(CE->Summary.MaxLoopDepth, 0u);
+    EXPECT_TRUE(CE->Summary.hasMemoryAccess());
+    EXPECT_FALSE(CE->Summary.hasMemoryGrow());
+    EXPECT_FALSE(CE->Summary.hasCall());
+    EXPECT_FALSE(CE->Summary.hasIndirectCall());
+    EXPECT_FALSE(CE->Summary.hasGuestCall());
+    EXPECT_FALSE(CE->Summary.hasGasCharge());
+    EXPECT_FALSE(CE->Summary.hasCheckedArithmetic());
+    EXPECT_EQ(CE->Summary.WordLoadCount, 1u);
+    EXPECT_EQ(CE->Summary.WordStoreCount, 1u);
+    EXPECT_EQ(CE->Summary.OtherMemoryCount, 0u);
+    EXPECT_EQ(CE->Summary.IntArithCount, 1u);
+    EXPECT_EQ(CE->Summary.FloatOpCount, 0u);
+    EXPECT_FALSE(CE->Summary.initialGreedyQualifies());
+  }
+  // +2: dead_code_loop_only has 0x03 inside unreachable code, zero reachable
+  // loops!
+  {
+    const CodeEntry *CE = LM.Mod->getCodeEntry(DeadLoopIdx);
+    ASSERT_NE(CE, nullptr);
+    EXPECT_NE(std::memchr(CE->CodePtr, 0x03, CE->CodeSize), nullptr);
+    EXPECT_FALSE(CE->Summary.hasLoop());
+    EXPECT_EQ(CE->Summary.LoopCount, 0u);
+    EXPECT_EQ(CE->Summary.MaxLoopDepth, 0u);
+    EXPECT_EQ(CE->Summary.FloatOpCount, 0u);
+    EXPECT_FALSE(CE->Summary.initialGreedyQualifies());
+  }
+  // +3: nested_fp_gas_checked has depth-2 call-free FP loop + gas + checked
+  // arith
+  {
+    const CodeEntry *CE = LM.Mod->getCodeEntry(NestedFPIdx);
+    ASSERT_NE(CE, nullptr);
+    EXPECT_TRUE(CE->Summary.hasLoop());
+    EXPECT_EQ(CE->Summary.LoopCount, 2u);
+    EXPECT_EQ(CE->Summary.MaxLoopDepth, 2u);
+    EXPECT_TRUE(CE->Summary.hasGasCharge());
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+    EXPECT_TRUE(CE->Summary.hasCheckedArithmetic());
+#else
+    EXPECT_FALSE(CE->Summary.hasCheckedArithmetic());
+#endif
+    EXPECT_FALSE(CE->Summary.hasCall());
+    EXPECT_FALSE(CE->Summary.hasIndirectCall());
+    EXPECT_FALSE(CE->Summary.hasGuestCall());
+    EXPECT_EQ(CE->Summary.FloatOpCount, 1u);
+    EXPECT_TRUE(CE->Summary.initialGreedyNestedFP());
+    EXPECT_FALSE(CE->Summary.initialGreedyDeepWord());
+    EXPECT_TRUE(CE->Summary.initialGreedyQualifies());
+  }
+  // +4: mem_grow_and_calls has memory.grow, load8_u, call, call_indirect
+  {
+    const CodeEntry *CE = LM.Mod->getCodeEntry(MemCallsIdx);
+    ASSERT_NE(CE, nullptr);
+    EXPECT_FALSE(CE->Summary.hasLoop());
+    EXPECT_TRUE(CE->Summary.hasMemoryAccess());
+    EXPECT_TRUE(CE->Summary.hasMemoryGrow());
+    EXPECT_TRUE(CE->Summary.hasCall());
+    EXPECT_TRUE(CE->Summary.hasIndirectCall());
+    EXPECT_TRUE(CE->Summary.hasGuestCall());
+    EXPECT_EQ(CE->Summary.WordLoadCount, 0u);
+    EXPECT_EQ(CE->Summary.WordStoreCount, 0u);
+    EXPECT_EQ(CE->Summary.OtherMemoryCount, 1u);
+  }
+  // Verify exact InitialGreedy classification on fixture modules as well.
+  {
+    auto Carried = loadModule(loadWasmFile(CARRIED_LOOP_WASM_PATH),
+                              "summary_carried", true, false, false, false);
+    EXPECT_TRUE(
+        Carried.Mod->getCodeEntry(0)->Summary.initialGreedyLoopCarried());
+    EXPECT_FALSE(
+        Carried.Mod->getCodeEntry(1)->Summary.initialGreedyLoopCarried());
+    EXPECT_FALSE(
+        Carried.Mod->getCodeEntry(2)->Summary.initialGreedyLoopCarried());
+    EXPECT_TRUE(Carried.Mod->getCodeEntry(2)->Summary.hasMemoryAccess());
+    EXPECT_EQ(Carried.Mod->getCodeEntry(2)->Summary.WordStoreCount, 1u);
+  }
+  {
+    auto Priv = loadModule(loadWasmFile(PRIVATE_TIER_WASM_PATH), "summary_priv",
+                           true, false, false, false);
+    const auto &Kernel = Priv.Mod->getCodeEntry(0)->Summary;
+    EXPECT_TRUE(Kernel.hasLoop());
+    EXPECT_EQ(Kernel.LoopCount, 1u);
+    EXPECT_EQ(Kernel.MaxLoopDepth, 1u);
+    EXPECT_FALSE(Kernel.hasGuestCall());
+    EXPECT_FALSE(Kernel.hasMemoryAccess());
+    EXPECT_FALSE(Kernel.initialGreedyQualifies());
+  }
+}

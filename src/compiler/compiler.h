@@ -189,6 +189,7 @@ private:
     uint64_t FastCompileNs = 0;
     uint64_t ProfileCompileNs = 0;
     uint32_t SpillSlots = 0;
+    bool FromTier0 = false;
     uint8_t *OriginalFast = nullptr;
     uint8_t *ProfileFast = nullptr;
     uint8_t *ProfileEntryGate = nullptr;
@@ -197,6 +198,9 @@ private:
   };
   static void privateLoopCallback(void *Cookie) noexcept;
   void recordPrivateLoops(uint32_t FuncIdx) noexcept;
+  uint8_t *installPrivateEntryGate(uint32_t FuncIdx, uint8_t *FuncStubCodePtr,
+                                   uint8_t *FastCodePtr, uint32_t SpillSlots,
+                                   uint64_t FastCompileNs, bool FromTier0);
   uint8_t *handlePrivateEntry(uint32_t FuncIdx);
   void stopPrivateProfiling(uint32_t FuncIdx);
   void compilePrivateProfile(WasmFrontendContext &Ctx, uint32_t FuncIdx);
@@ -217,6 +221,7 @@ private:
   MModule *Mod;
 
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  std::once_flag Tier0InitOnce;
   std::unique_ptr<zen::singlepass::Tier0SinglepassCompiler> Tier0Compiler;
 #endif
 

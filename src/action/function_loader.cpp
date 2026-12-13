@@ -76,10 +76,12 @@ bool FunctionLoader::checkMemoryAlign(uint8_t Opcode, uint32_t Align) {
 }
 
 void FunctionLoader::pushBlock(common::LabelType LabelType,
-                               ControlBlockType BlockType,
-                               const Byte *StartPtr) {
+                               ControlBlockType BlockType, const Byte *StartPtr,
+                               uint8_t OuterUnreachableBit) {
   ControlBlocks.emplace_back(ControlBlock{
-      false,
+      OuterUnreachableBit,
+      0,
+      0,
       LabelType,
       BlockType,
       StartPtr,
@@ -101,7 +103,7 @@ WASMType FunctionLoader::popValueType(WASMType Type) {
 
   ZEN_ASSERT(ValueTypes.size() >= Block.InitNumValues);
   if (ValueTypes.size() == Block.InitNumValues) {
-    if (Block.StackPolymorphic) {
+    if (Block.UnreachableState & 1u) {
       return WASMType::ANY;
     }
     throw getError(ErrorCode::TypeMismatchStackSize);
@@ -146,7 +148,7 @@ void FunctionLoader::checkTopTypes(ControlBlock &Block, uint32_t NumTypes,
     throw getError(ErrorCode::TypeMismatchStackSize);
   }
 
-  if (Block.StackPolymorphic) {
+  if (Block.UnreachableState & 1u) {
     for (int32_t I = static_cast<int32_t>(NumTypes) - 1; I >= 0; --I) {
       popValueType(Types[I]);
     }
@@ -230,7 +232,7 @@ const FunctionLoader::ControlBlock &FunctionLoader::checkBranch() {
   }
 
   const ControlBlock &CurBlock = ControlBlocks.back();
-  if (CurBlock.StackPolymorphic) {
+  if (CurBlock.UnreachableState & 1u) {
     for (int32_t I = static_cast<int32_t>(NumTypes) - 1; I >= 0; --I) {
       popValueType(Types[I]);
     }
@@ -301,7 +303,224 @@ constexpr bool isInterpFusionOpcode(uint8_t Opcode) {
   return (Mask[Opcode >> 6] & (1ULL << (Opcode & 63))) != 0;
 }
 
+// Mirror LazyInitialRAPolicy structural thresholds for O(1) lazy selection.
+constexpr uint32_t SummaryFPLoopDepth = 2;
+constexpr uint32_t SummaryWordLoopDepth = 3;
+constexpr uint8_t SummaryWordLoadThreshold = 2;
+constexpr uint32_t SummaryMinLoopCarriedLocals = 4;
+constexpr uint32_t SummaryMaxLoopCarriedVars = 64;
+
+enum LoopRegionFlag : uint8_t {
+  LRF_FP = 1u << 0,
+  LRF_CALL = 1u << 1,
+  LRF_WORD_STORE = 1u << 2,
+  LRF_OTHER_MEM = 1u << 3,
+};
+
+// Indexed by (Opcode - I32_LOAD) for opcodes [I32_LOAD..I64_STORE32]:
+// 0 = WordLoad, 1 = WordStore, 2 = OtherMemory.
+constexpr std::array<uint8_t, 23> MemOpKindTable = {
+    0, // 0x28 I32_LOAD
+    0, // 0x29 I64_LOAD
+    2, // 0x2a F32_LOAD
+    2, // 0x2b F64_LOAD
+    2, // 0x2c I32_LOAD8_S
+    2, // 0x2d I32_LOAD8_U
+    2, // 0x2e I32_LOAD16_S
+    2, // 0x2f I32_LOAD16_U
+    2, // 0x30 I64_LOAD8_S
+    2, // 0x31 I64_LOAD8_U
+    2, // 0x32 I64_LOAD16_S
+    2, // 0x33 I64_LOAD16_U
+    0, // 0x34 I64_LOAD32_S
+    0, // 0x35 I64_LOAD32_U
+    1, // 0x36 I32_STORE
+    1, // 0x37 I64_STORE
+    2, // 0x38 F32_STORE
+    2, // 0x39 F64_STORE
+    2, // 0x3a I32_STORE8
+    2, // 0x3b I32_STORE16
+    2, // 0x3c I64_STORE8
+    2, // 0x3d I64_STORE16
+    1, // 0x3e I64_STORE32
+};
+
+inline uint16_t saturateU16(uint32_t V) {
+  return V > UINT16_MAX ? UINT16_MAX : static_cast<uint16_t>(V);
+}
+
+inline uint32_t popcount64(uint64_t X) {
+#if defined(__GNUC__) || defined(__clang__)
+  return static_cast<uint32_t>(__builtin_popcountll(X));
+#else
+  uint32_t Count = 0;
+  while (X) {
+    X &= X - 1;
+    ++Count;
+  }
+  return Count;
+#endif
+}
+
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+inline bool isCheckedArithmeticFunc(const Module &Mod, uint32_t CalleeIdx) {
+#define DEFINE_ARITH_FIELD(field)                                              \
+  if (CalleeIdx == Mod.field##_func) {                                         \
+    return true;                                                               \
+  }
+#include "common/arithmetic.def"
+#undef DEFINE_ARITH_FIELD
+  return false;
+}
+#endif
+
 } // namespace
+
+bool FunctionLoader::checkSingleLoopCarriedCandidate(
+    const Byte *LoopStart) const {
+  const uint8_t *P = reinterpret_cast<const uint8_t *>(LoopStart);
+  const uint8_t *const E = reinterpret_cast<const uint8_t *>(End);
+  const uint32_t NumParams = FuncTypeEntry.NumParams;
+  const WASMType *ParamTypes = FuncTypeEntry.getParamTypes();
+  const WASMType *LocalTypes = FuncCodeEntry.LocalTypes;
+  uint64_t ReadOnEntry = 0;
+  uint64_t Assigned = 0;
+  uint32_t InnerBlocks = 0;
+  auto ReadU32 = [&](uint32_t &Out) {
+    P = utils::readSafeLEBNumber(P, E, Out);
+  };
+  auto SkipLEB = [&]() {
+    while (P < E && (*P++ & 0x80u) != 0) {
+    }
+  };
+  while (P < E) {
+    const uint8_t Op = *P++;
+    switch (Op) {
+    case NOP:
+    case DROP:
+    case DROP_64:
+      break;
+    case BLOCK:
+      if (P >= E) {
+        return false;
+      }
+      ++P;
+      ++InnerBlocks;
+      break;
+    case GET_LOCAL:
+    case SET_LOCAL:
+    case TEE_LOCAL: {
+      uint32_t Idx = 0;
+      ReadU32(Idx);
+      const WASMType Type =
+          Idx < NumParams ? ParamTypes[Idx] : LocalTypes[Idx - NumParams];
+      if (Type == WASMType::F32 || Type == WASMType::F64) {
+        return false;
+      }
+      if (Idx < SummaryMaxLoopCarriedVars) {
+        const uint64_t Bit = uint64_t(1) << Idx;
+        if (Op == GET_LOCAL) {
+          ReadOnEntry |= Bit & ~Assigned;
+        } else {
+          Assigned |= Bit;
+        }
+      }
+      break;
+    }
+    case I32_CONST:
+    case I64_CONST:
+      SkipLEB();
+      break;
+    case I32_EQZ:
+    case I32_EQ:
+    case I32_NE:
+    case I32_LT_S:
+    case I32_LT_U:
+    case I32_GT_S:
+    case I32_GT_U:
+    case I32_LE_S:
+    case I32_LE_U:
+    case I32_GE_S:
+    case I32_GE_U:
+    case I64_EQZ:
+    case I64_EQ:
+    case I64_NE:
+    case I64_LT_S:
+    case I64_GT_S:
+    case I64_LT_U:
+    case I64_GT_U:
+    case I64_LE_S:
+    case I64_LE_U:
+    case I64_GE_S:
+    case I64_GE_U:
+    case I32_CLZ:
+    case I32_CTZ:
+    case I32_POPCNT:
+    case I32_ADD:
+    case I32_SUB:
+    case I32_MUL:
+    case I32_DIV_S:
+    case I32_DIV_U:
+    case I32_REM_S:
+    case I32_REM_U:
+    case I32_AND:
+    case I32_OR:
+    case I32_XOR:
+    case I32_SHL:
+    case I32_SHR_S:
+    case I32_SHR_U:
+    case I32_ROTL:
+    case I32_ROTR:
+    case I64_CLZ:
+    case I64_CTZ:
+    case I64_POPCNT:
+    case I64_ADD:
+    case I64_SUB:
+    case I64_MUL:
+    case I64_DIV_S:
+    case I64_DIV_U:
+    case I64_REM_S:
+    case I64_REM_U:
+    case I64_AND:
+    case I64_OR:
+    case I64_XOR:
+    case I64_SHL:
+    case I64_SHR_S:
+    case I64_SHR_U:
+    case I64_ROTL:
+    case I64_ROTR:
+    case I32_WRAP_I64:
+    case I64_EXTEND_S_I32:
+    case I64_EXTEND_U_I32:
+    case I32_EXTEND8_S:
+    case I32_EXTEND16_S:
+    case I64_EXTEND8_S:
+    case I64_EXTEND16_S:
+    case I64_EXTEND32_S:
+      break;
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+    case CALL: {
+      uint32_t CalleeIdx = 0;
+      ReadU32(CalleeIdx);
+      if (!Mod.hasCheckedArithmeticImports() ||
+          !isCheckedArithmeticFunc(Mod, CalleeIdx)) {
+        return false;
+      }
+      break;
+    }
+#endif
+    case BR_IF: {
+      uint32_t Depth = 0;
+      ReadU32(Depth);
+      return Depth == InnerBlocks &&
+             popcount64(ReadOnEntry & Assigned) >= SummaryMinLoopCarriedLocals;
+    }
+    default:
+      return false;
+    }
+  }
+  return false;
+}
 
 WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   const Byte *Immediate = Ptr;
@@ -326,7 +545,7 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   }
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   if (!IsParameter && LoopDepth != 0 &&
-      !ControlBlocks.back().StackPolymorphic) {
+      (ControlBlocks.back().UnreachableState & 1u) == 0) {
     const bool IsFloat = Type == WASMType::F32 || Type == WASMType::F64;
     if (!IsFloat && (!TrackIntLoopLocals || LoopDepth < MinIntLoopLocalDepth)) {
       return Type;
@@ -1153,13 +1372,25 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
   uint32_t InterpreterLoops = 0;
   bool ShouldCommitPrepared = false;
   InterpWindowLen = 0;
-  pushBlock(LABEL_FUNCTION, ControlBlockType(&FuncTypeEntry), Ptr);
+
+  uint32_t SummaryFlags = FunctionSummary::FS_none;
+  uint32_t SummaryLoopCount = 0;
+  uint32_t SummaryLoopDepth = 0;
+  uint32_t SummaryMaxLoopDepth = 0;
+  uint32_t SummaryMemCounters[3] = {};
+  uint32_t SummaryFloatOps = 0;
+  uint32_t SummaryIntArith = 0;
+  const Byte *SingleLoopStart = nullptr;
+
+  pushBlock(LABEL_FUNCTION, ControlBlockType(&FuncTypeEntry), Ptr, 0);
 #ifdef ZEN_ENABLE_DWASM
   uint32_t NumOpcodes = 0;
 #endif
   while (Ptr < End) {
     const Byte *OpcodePtr = Ptr;
-    const bool Reachable = !ControlBlocks.back().StackPolymorphic;
+    const uint8_t Unreach = ControlBlocks.back().UnreachableState;
+    const bool Reachable = (Unreach & 1u) == 0;
+    const bool SummaryReachable = Unreach == 0;
     int64_t ImmVal = 0;
     uint8_t BranchTargetIsLoop = 0;
     uint8_t Opcode = to_underlying(readByte());
@@ -1178,7 +1409,18 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       WASMType Type = readBlockType();
       ControlBlockType BlockType = Type;
       auto BlockLabelTy = static_cast<LabelType>(LABEL_BLOCK + Opcode - BLOCK);
-      pushBlock(BlockLabelTy, BlockType, Ptr);
+      pushBlock(BlockLabelTy, BlockType, Ptr,
+                Unreach ? uint8_t(2u) : uint8_t(0));
+      if (ZEN_UNLIKELY(Opcode == LOOP && SummaryReachable)) {
+        SummaryFlags |= FunctionSummary::FS_has_loop;
+        if (++SummaryLoopCount == 1) {
+          SingleLoopStart = Ptr;
+        }
+        ++SummaryLoopDepth;
+        if (SummaryLoopDepth > SummaryMaxLoopDepth) {
+          SummaryMaxLoopDepth = SummaryLoopDepth;
+        }
+      }
       if (EligibleForPreparation && Opcode == LOOP) {
         ++InterpreterLoops;
         PrepareInterpreter = true;
@@ -1282,9 +1524,37 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
           throw getError(ErrorCode::OpcodesRemainAfterEndOfFunction);
         }
       } else {
+        const bool TrackLoopEnd =
+            SummaryLoopDepth != 0 && (Block.UnreachableState & 2u) == 0;
+        const LabelType EndedLabel = Block.LabelType;
+        const uint8_t EndedRegionFlags = Block.LoopRegionFlags;
+        const uint8_t EndedWordLoads = Block.LoopWordLoads;
         Block.EndPtr = Ptr - 1;
         popBlock();
         ZEN_ASSERT(!ControlBlocks.empty());
+        if (ZEN_UNLIKELY(TrackLoopEnd)) {
+          if (EndedLabel == LABEL_LOOP) {
+            if (SummaryLoopDepth >= SummaryFPLoopDepth &&
+                (EndedRegionFlags & LRF_FP) != 0 &&
+                (EndedRegionFlags & LRF_CALL) == 0) {
+              SummaryFlags |= FunctionSummary::FS_initial_greedy_fp;
+            }
+            if (SummaryLoopDepth == SummaryWordLoopDepth &&
+                EndedWordLoads >= SummaryWordLoadThreshold &&
+                (EndedRegionFlags & LRF_WORD_STORE) != 0 &&
+                (EndedRegionFlags & (LRF_OTHER_MEM | LRF_CALL)) == 0) {
+              SummaryFlags |= FunctionSummary::FS_initial_greedy_word;
+            }
+            --SummaryLoopDepth;
+          }
+          ControlBlock &Parent = ControlBlocks.back();
+          Parent.LoopRegionFlags |= EndedRegionFlags;
+          const uint32_t MergedLoads =
+              uint32_t(Parent.LoopWordLoads) + EndedWordLoads;
+          Parent.LoopWordLoads = MergedLoads >= SummaryWordLoadThreshold
+                                     ? SummaryWordLoadThreshold
+                                     : static_cast<uint8_t>(MergedLoads);
+        }
         // Do not reset StackPolymorphic here. If the outer block is already
         // unreachable (e.g., after an unreachable instruction), it should
         // remain unreachable after an inner block ends. This matches the
@@ -1353,6 +1623,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       pushValueType(WASMType::I32);
 
       FuncCodeEntry.Stats |= Module::SF_memory;
+      if (SummaryReachable) {
+        SummaryFlags |= FunctionSummary::FS_has_memory_access;
+      }
 
       break;
     }
@@ -1369,6 +1642,10 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       popAndPushValueType(1, WASMType::I32, WASMType::I32);
 
       FuncCodeEntry.Stats |= Module::SF_memory;
+      if (SummaryReachable) {
+        SummaryFlags |= FunctionSummary::FS_has_memory_access |
+                        FunctionSummary::FS_has_memory_grow;
+      }
 
       break;
     }
@@ -1431,6 +1708,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     case F32_LE:
     case F32_GE:
       popAndPushValueType(2, WASMType::F32, WASMType::I32);
+      SummaryFloatOps += SummaryReachable;
       break;
     case F64_EQ:
     case F64_NE:
@@ -1439,11 +1717,13 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     case F64_LE:
     case F64_GE:
       popAndPushValueType(2, WASMType::F64, WASMType::I32);
+      SummaryFloatOps += SummaryReachable;
       break;
     case I32_CLZ:
     case I32_CTZ:
     case I32_POPCNT:
       popAndPushValueType(1, WASMType::I32, WASMType::I32);
+      SummaryIntArith += SummaryReachable;
       break;
     case I32_ADD:
     case I32_SUB:
@@ -1461,6 +1741,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     case I32_ROTL:
     case I32_ROTR:
       popAndPushValueType(2, WASMType::I32, WASMType::I32);
+      SummaryIntArith += SummaryReachable;
       break;
     case I64_ADD:
     case I64_SUB:
@@ -1478,11 +1759,13 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     case I64_ROTL:
     case I64_ROTR:
       popAndPushValueType(2, WASMType::I64, WASMType::I64);
+      SummaryIntArith += SummaryReachable;
       break;
     case I64_CLZ:
     case I64_CTZ:
     case I64_POPCNT:
       popAndPushValueType(1, WASMType::I64, WASMType::I64);
+      SummaryIntArith += SummaryReachable;
       break;
     case F32_ABS:
     case F32_NEG:
@@ -1492,15 +1775,22 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     case F32_NEAREST:
     case F32_SQRT:
       popAndPushValueType(1, WASMType::F32, WASMType::F32);
+      SummaryFloatOps += SummaryReachable;
       break;
     case F32_ADD:
     case F32_SUB:
     case F32_MUL:
     case F32_DIV:
+      if (ZEN_UNLIKELY(SummaryLoopDepth >= SummaryFPLoopDepth &&
+                       SummaryReachable)) {
+        ControlBlocks.back().LoopRegionFlags |= LRF_FP;
+      }
+      [[fallthrough]];
     case F32_MIN:
     case F32_MAX:
     case F32_COPYSIGN:
       popAndPushValueType(2, WASMType::F32, WASMType::F32);
+      SummaryFloatOps += SummaryReachable;
       break;
     case F64_ABS:
     case F64_NEG:
@@ -1510,15 +1800,22 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     case F64_NEAREST:
     case F64_SQRT:
       popAndPushValueType(1, WASMType::F64, WASMType::F64);
+      SummaryFloatOps += SummaryReachable;
       break;
     case F64_ADD:
     case F64_SUB:
     case F64_MUL:
     case F64_DIV:
+      if (ZEN_UNLIKELY(SummaryLoopDepth >= SummaryFPLoopDepth &&
+                       SummaryReachable)) {
+        ControlBlocks.back().LoopRegionFlags |= LRF_FP;
+      }
+      [[fallthrough]];
     case F64_MIN:
     case F64_MAX:
     case F64_COPYSIGN:
       popAndPushValueType(2, WASMType::F64, WASMType::F64);
+      SummaryFloatOps += SummaryReachable;
       break;
     case I32_WRAP_I64:
       popAndPushValueType(1, WASMType::I64, WASMType::I32);
@@ -1665,6 +1962,20 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         break;
       }
       FuncCodeEntry.Stats |= Module::SF_memory;
+      const uint8_t MemKind = MemOpKindTable[Opcode - I32_LOAD];
+      SummaryMemCounters[MemKind] += SummaryReachable;
+      if (ZEN_UNLIKELY(SummaryLoopDepth >= SummaryWordLoopDepth &&
+                       SummaryReachable)) {
+        if (MemKind == 0) {
+          if (ControlBlocks.back().LoopWordLoads < SummaryWordLoadThreshold) {
+            ++ControlBlocks.back().LoopWordLoads;
+          }
+        } else if (MemKind == 1) {
+          ControlBlocks.back().LoopRegionFlags |= LRF_WORD_STORE;
+        } else {
+          ControlBlocks.back().LoopRegionFlags |= LRF_OTHER_MEM;
+        }
+      }
       break;
     }
     case DROP: {
@@ -1721,6 +2032,21 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
         pushValueType(CalleeFuncType->ReturnTypes[I]);
       }
+      if (SummaryReachable) {
+        if (ZEN_UNLIKELY(CalleeIdx == Mod.getGasFuncIdx())) {
+          SummaryFlags |= FunctionSummary::FS_has_gas_charge;
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+        } else if (ZEN_UNLIKELY(Mod.hasCheckedArithmeticImports() &&
+                                isCheckedArithmeticFunc(Mod, CalleeIdx))) {
+          SummaryFlags |= FunctionSummary::FS_has_checked_arithmetic;
+#endif
+        } else {
+          SummaryFlags |= FunctionSummary::FS_has_call;
+          if (ZEN_UNLIKELY(SummaryLoopDepth != 0)) {
+            ControlBlocks.back().LoopRegionFlags |= LRF_CALL;
+          }
+        }
+      }
       break;
     }
     case CALL_INDIRECT: {
@@ -1751,6 +2077,12 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         pushValueType(CalleeFuncType->ReturnTypes[I]);
       }
       FuncCodeEntry.Stats |= Module::SF_table;
+      if (SummaryReachable) {
+        SummaryFlags |= FunctionSummary::FS_has_indirect_call;
+        if (ZEN_UNLIKELY(SummaryLoopDepth != 0)) {
+          ControlBlocks.back().LoopRegionFlags |= LRF_CALL;
+        }
+      }
       break;
     }
     default:
@@ -1804,6 +2136,34 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   selectLoopLocals();
 #endif
+
+  if ((SummaryMemCounters[0] | SummaryMemCounters[1] | SummaryMemCounters[2]) !=
+      0) {
+    SummaryFlags |= FunctionSummary::FS_has_memory_access;
+  }
+  const uint32_t NumWasmVars =
+      FuncTypeEntry.NumParams + FuncCodeEntry.NumLocals;
+  if (ZEN_UNLIKELY(SummaryLoopCount == 1 && SingleLoopStart != nullptr &&
+                   (SummaryFlags & (FunctionSummary::FS_has_call |
+                                    FunctionSummary::FS_has_indirect_call)) ==
+                       0 &&
+                   NumWasmVars >= SummaryMinLoopCarriedLocals &&
+                   NumWasmVars < SummaryMaxLoopCarriedVars)) {
+    if (checkSingleLoopCarriedCandidate(SingleLoopStart)) {
+      SummaryFlags |= FunctionSummary::FS_initial_greedy_loop_carried;
+    }
+  }
+
+  FunctionSummary &Summary = FuncCodeEntry.Summary;
+  Summary.FlagBits = SummaryFlags;
+  Summary.LoopCount = saturateU16(SummaryLoopCount);
+  Summary.MaxLoopDepth = saturateU16(SummaryMaxLoopDepth);
+  Summary.WordLoadCount = saturateU16(SummaryMemCounters[0]);
+  Summary.WordStoreCount = saturateU16(SummaryMemCounters[1]);
+  Summary.OtherMemoryCount = saturateU16(SummaryMemCounters[2]);
+  Summary.FloatOpCount = saturateU16(SummaryFloatOps);
+  Summary.IntArithCount = saturateU16(SummaryIntArith);
+  Summary.Reserved = 0;
 
   FuncCodeEntry.MaxStackSize = MaxStackSize;
   FuncCodeEntry.MaxBlockDepth = MaxBlockDepth;
