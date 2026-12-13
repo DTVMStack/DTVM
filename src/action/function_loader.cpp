@@ -252,6 +252,57 @@ const FunctionLoader::ControlBlock &FunctionLoader::checkBranch() {
 static constexpr uint32_t MinIntLoopLocalDepth = 3;
 #endif
 
+namespace {
+
+enum InterpTokenKind : uint8_t {
+  TOK_NONE = 0,
+  TOK_GET_LOCAL32,
+  TOK_GET_LOCAL64,
+  TOK_I32_CONST,
+  TOK_I64_CONST,
+  TOK_LOCAL_ADD_LOCAL_I32,
+  TOK_LOCAL_ADD_IMM8_I32,
+  TOK_LOCAL_ADD_LOCAL_I64,
+  TOK_LOCAL_ADD_IMM8_I64,
+  TOK_LOCAL_SUB_IMM8_I64,
+  TOK_LOCAL_AND_IMM8_I64,
+  TOK_LOCAL_ROTL_IMM8_I64,
+  TOK_ADD_LOCAL_I64,
+  TOK_AND_IMM8_I64,
+  TOK_I32_NE,
+  TOK_I32_EQ,
+  TOK_I32_LT_S,
+  TOK_I32_LT_U,
+  TOK_I64_NE,
+  TOK_I64_GE_U,
+  TOK_I64_LT_U,
+  TOK_F64_MUL,
+  TOK_F64_MUL_ADD,
+  TOK_TEE_LOCAL64,
+  TOK_LOCAL_ADD_IMM8_TEE_I32,
+};
+
+constexpr bool isInterpFusionOpcode(uint8_t Opcode) {
+  constexpr auto Mask = []() {
+    std::array<uint64_t, 4> Bits{};
+    constexpr uint8_t Ops[] = {
+        BR,        BR_IF,    GET_LOCAL, SET_LOCAL, TEE_LOCAL, I32_LOAD,
+        I64_LOAD,  F32_LOAD, F64_LOAD,  I64_STORE, F64_STORE, I32_CONST,
+        I64_CONST, I32_EQ,   I32_NE,    I32_LT_S,  I32_LT_U,  I64_EQ,
+        I64_NE,    I64_LT_U, I64_GE_U,  I32_ADD,   I32_SHL,   I64_ADD,
+        I64_SUB,   I64_AND,  I64_SHR_U, I64_ROTL,  F64_ADD,   F64_SUB,
+        F64_MUL,
+    };
+    for (uint8_t Op : Ops) {
+      Bits[Op >> 6] |= (1ULL << (Op & 63));
+    }
+    return Bits;
+  }();
+  return (Mask[Opcode >> 6] & (1ULL << (Opcode & 63))) != 0;
+}
+
+} // namespace
+
 WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   const Byte *Immediate = Ptr;
   uint32_t LocalIdx = readU32();
@@ -264,18 +315,13 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   const uint32_t Index = LocalIdx - NumParams;
   const WASMType Type = IsParameter ? FuncTypeEntry.getParamTypes()[LocalIdx]
                                     : FuncCodeEntry.LocalTypes[Index];
+  LastLocalDirect = false;
   if (PrepareInterpreter && Ptr == Immediate + 1) {
     const uint32_t LocalCell = FuncCodeEntry.LocalOffsets[LocalIdx];
-    if (LocalCell < 128) {
-      constexpr uint8_t Direct[] = {GET_LOCAL32_DIRECT, SET_LOCAL32_DIRECT,
-                                    TEE_LOCAL32_DIRECT};
-      const auto Offset = reinterpret_cast<const uint8_t *>(Immediate - 1) -
-                          FuncCodeEntry.CodePtr;
-      const bool Wide = getWASMTypeCellNum(Type) == 2;
-      InterpreterPatches.push_back(
-          {static_cast<uint32_t>(Offset),
-           static_cast<uint8_t>(Direct[Opcode - GET_LOCAL] + Wide),
-           static_cast<uint8_t>(LocalCell)});
+    if (LocalCell < 256) {
+      LastLocalDirect = true;
+      LastLocalCell = static_cast<uint8_t>(LocalCell);
+      LastLocalWide = getWASMTypeCellNum(Type) == 2 ? 1 : 0;
     }
   }
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
@@ -302,44 +348,714 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   return Type;
 }
 
-void FunctionLoader::fuseInterpreterInstruction(const Byte *OpcodePtr,
-                                                const Byte *PreviousOpcodePtr,
-                                                uint8_t Opcode) {
-  auto &Last = InterpreterPatches.back();
-  if (Last.Opcode != GET_LOCAL32_DIRECT) {
+void FunctionLoader::emitInterpreterPatch(uint32_t Offset, const uint8_t *Data,
+                                          uint8_t Length) {
+  ZEN_ASSERT(Length <= sizeof(InterpreterPatch::Data));
+  InterpreterPatch Patch;
+  Patch.Offset = Offset;
+  Patch.Length = Length;
+  std::memcpy(Patch.Data, Data, Length);
+  InterpreterPatches.push_back(Patch);
+}
+
+void FunctionLoader::pushInterpToken(const InterpToken &Tok) {
+  if (InterpWindowLen == 4) {
+    InterpWindow[0] = InterpWindow[1];
+    InterpWindow[1] = InterpWindow[2];
+    InterpWindow[2] = InterpWindow[3];
+    InterpWindow[3] = Tok;
+  } else {
+    InterpWindow[InterpWindowLen++] = Tok;
+  }
+}
+
+void FunctionLoader::recordInterpreterInstruction(
+    const Byte *OpcodePtr, const Byte *NextPtr, uint8_t Opcode, int64_t ImmVal,
+    uint8_t BranchTargetIsLoop, uint32_t PatchStart) {
+  const uint32_t Offset = static_cast<uint32_t>(
+      reinterpret_cast<const uint8_t *>(OpcodePtr) - FuncCodeEntry.CodePtr);
+  const uint32_t EndOffset = static_cast<uint32_t>(
+      reinterpret_cast<const uint8_t *>(NextPtr) - FuncCodeEntry.CodePtr);
+  const uint32_t InstLen = EndOffset - Offset;
+
+  auto HasPrev1 = [&]() {
+    return InterpWindowLen >= 1 &&
+           InterpWindow[InterpWindowLen - 1].EndOffset == Offset;
+  };
+  auto HasPrev2 = [&]() {
+    return InterpWindowLen >= 2 &&
+           InterpWindow[InterpWindowLen - 1].EndOffset == Offset &&
+           InterpWindow[InterpWindowLen - 2].EndOffset ==
+               InterpWindow[InterpWindowLen - 1].Offset;
+  };
+  auto HasPrev3 = [&]() {
+    return InterpWindowLen >= 3 &&
+           InterpWindow[InterpWindowLen - 1].EndOffset == Offset &&
+           InterpWindow[InterpWindowLen - 2].EndOffset ==
+               InterpWindow[InterpWindowLen - 1].Offset &&
+           InterpWindow[InterpWindowLen - 3].EndOffset ==
+               InterpWindow[InterpWindowLen - 2].Offset;
+  };
+
+  switch (Opcode) {
+  case GET_LOCAL: {
+    if (LastLocalDirect) {
+      uint8_t Bytes[2] = {
+          static_cast<uint8_t>(GET_LOCAL32_DIRECT + LastLocalWide),
+          LastLocalCell};
+      emitInterpreterPatch(Offset, Bytes, 2);
+      pushInterpToken({Offset, EndOffset, PatchStart,
+                       LastLocalWide ? TOK_GET_LOCAL64 : TOK_GET_LOCAL32,
+                       LastLocalCell, 0, 0});
+    } else {
+      InterpWindowLen = 0;
+    }
     return;
   }
-
-  const auto Offset =
-      reinterpret_cast<const uint8_t *>(OpcodePtr) - FuncCodeEntry.CodePtr;
-  if (Opcode == I32_ADD) {
-    if (*PreviousOpcodePtr == Byte(I32_CONST) &&
-        reinterpret_cast<const uint8_t *>(PreviousOpcodePtr) ==
-            FuncCodeEntry.CodePtr + Last.Offset + 2) {
-      Last.Opcode = LOCAL_ADD_CONST_I32;
-    } else if (Last.Offset + 2 == Offset && InterpreterPatches.size() >= 2) {
-      auto &First = InterpreterPatches[InterpreterPatches.size() - 2];
-      if (First.Opcode == GET_LOCAL32_DIRECT &&
-          First.Offset + 2 == Last.Offset) {
-        First.Opcode = LOCAL_ADD_LOCAL_I32;
+  case SET_LOCAL: {
+    if (!LastLocalDirect) {
+      InterpWindowLen = 0;
+      return;
+    }
+    if (HasPrev1()) {
+      const InterpToken &P = InterpWindow[InterpWindowLen - 1];
+      uint8_t Bytes[4];
+      if (!LastLocalWide) {
+        if (P.Kind == TOK_GET_LOCAL32) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_COPY32;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 3);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_I32_CONST && P.Aux0 == 2) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = CONST_SET_LOCAL32_I8;
+          Bytes[1] = static_cast<uint8_t>(static_cast<int8_t>(P.Imm));
+          Bytes[2] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 3);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_LOCAL_ADD_LOCAL_I32) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_ADD_LOCAL_SET_I32;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = P.Aux1;
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_LOCAL_ADD_IMM8_I32) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_ADD_IMM8_SET_I32;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = static_cast<uint8_t>(static_cast<int8_t>(P.Imm));
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+      } else {
+        if (P.Kind == TOK_GET_LOCAL64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_COPY64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 3);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_I64_CONST && P.Aux0 == 2) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = CONST_SET_LOCAL64_I8;
+          Bytes[1] = static_cast<uint8_t>(static_cast<int8_t>(P.Imm));
+          Bytes[2] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 3);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_LOCAL_ADD_LOCAL_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_ADD_LOCAL_SET_I64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = P.Aux1;
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_ADD_LOCAL_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = ADD_LOCAL_SET_I64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 3);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_LOCAL_ADD_IMM8_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_ADD_IMM8_SET_I64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = static_cast<uint8_t>(static_cast<int8_t>(P.Imm));
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_LOCAL_SUB_IMM8_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_SUB_IMM8_SET_I64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = static_cast<uint8_t>(static_cast<int8_t>(P.Imm));
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_LOCAL_AND_IMM8_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_AND_IMM8_SET_I64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = static_cast<uint8_t>(static_cast<int8_t>(P.Imm));
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_LOCAL_ROTL_IMM8_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_ROTL_IMM8_SET_I64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = static_cast<uint8_t>(P.Imm & 63);
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_AND_IMM8_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = AND_IMM8_SET_I64;
+          Bytes[1] = static_cast<uint8_t>(static_cast<int8_t>(P.Imm));
+          Bytes[2] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 3);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_F64_MUL_ADD) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = F64_MUL_ADD_SET_LOCAL64;
+          Bytes[1] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 2);
+          InterpWindowLen = 0;
+          return;
+        }
       }
     }
+    uint8_t Bytes[2] = {
+        static_cast<uint8_t>(SET_LOCAL32_DIRECT + LastLocalWide),
+        LastLocalCell};
+    emitInterpreterPatch(Offset, Bytes, 2);
+    InterpWindowLen = 0;
     return;
   }
-
-  if (Last.Offset + 2 == Offset) {
-    switch (Opcode) {
-    case I32_LOAD:
-    case F32_LOAD:
-      Last.Opcode = LOCAL_LOAD32;
-      break;
-    case I64_LOAD:
-    case F64_LOAD:
-      Last.Opcode = LOCAL_LOAD64;
-      break;
-    default:
-      break;
+  case TEE_LOCAL: {
+    if (!LastLocalDirect) {
+      InterpWindowLen = 0;
+      return;
     }
+    if (HasPrev1()) {
+      const InterpToken &P = InterpWindow[InterpWindowLen - 1];
+      uint8_t Bytes[4];
+      if (!LastLocalWide) {
+        if (P.Kind == TOK_LOCAL_ADD_LOCAL_I32) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_ADD_LOCAL_TEE_I32;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = P.Aux1;
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_LOCAL_ADD_IMM8_I32) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_ADD_IMM8_TEE_I32;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = static_cast<uint8_t>(static_cast<int8_t>(P.Imm));
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindow[InterpWindowLen - 1] = {
+              P.Offset, EndOffset,     P.PatchStart, TOK_LOCAL_ADD_IMM8_TEE_I32,
+              P.Aux0,   LastLocalCell, P.Imm};
+          return;
+        }
+      } else {
+        if (P.Kind == TOK_LOCAL_ADD_LOCAL_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = LOCAL_ADD_LOCAL_TEE_I64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = P.Aux1;
+          Bytes[3] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+        if (P.Kind == TOK_ADD_LOCAL_I64) {
+          InterpreterPatches.resize(P.PatchStart);
+          Bytes[0] = ADD_LOCAL_TEE_I64;
+          Bytes[1] = P.Aux0;
+          Bytes[2] = LastLocalCell;
+          emitInterpreterPatch(P.Offset, Bytes, 3);
+          InterpWindowLen = 0;
+          return;
+        }
+      }
+    }
+    uint8_t Bytes[2] = {
+        static_cast<uint8_t>(TEE_LOCAL32_DIRECT + LastLocalWide),
+        LastLocalCell};
+    emitInterpreterPatch(Offset, Bytes, 2);
+    if (LastLocalWide) {
+      pushInterpToken({Offset, EndOffset, PatchStart, TOK_TEE_LOCAL64,
+                       LastLocalCell, 0, 0});
+    } else {
+      InterpWindowLen = 0;
+    }
+    return;
+  }
+  case I32_CONST: {
+    int32_t V32 = static_cast<int32_t>(ImmVal);
+    if (InstLen == 3) {
+      int16_t Raw = static_cast<int16_t>(V32);
+      uint8_t Bytes[3];
+      Bytes[0] = I32_CONST_RAW2;
+      std::memcpy(&Bytes[1], &Raw, sizeof(Raw));
+      emitInterpreterPatch(Offset, Bytes, 3);
+    } else if (InstLen == 4) {
+      uint32_t U32 = static_cast<uint32_t>(V32);
+      uint8_t Bytes[4] = {I32_CONST_RAW3, static_cast<uint8_t>(U32 & 0xff),
+                          static_cast<uint8_t>((U32 >> 8) & 0xff),
+                          static_cast<uint8_t>((U32 >> 16) & 0xff)};
+      emitInterpreterPatch(Offset, Bytes, 4);
+    } else if (InstLen == 5) {
+      uint8_t Bytes[5];
+      Bytes[0] = I32_CONST_RAW4;
+      std::memcpy(&Bytes[1], &V32, sizeof(V32));
+      emitInterpreterPatch(Offset, Bytes, 5);
+    }
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I32_CONST,
+                     static_cast<uint8_t>(InstLen), 0, V32});
+    return;
+  }
+  case I64_CONST: {
+    if (InstLen == 9) {
+      uint8_t Bytes[9];
+      Bytes[0] = I64_CONST_RAW8;
+      std::memcpy(&Bytes[1], &ImmVal, sizeof(ImmVal));
+      emitInterpreterPatch(Offset, Bytes, 9);
+    } else if (InstLen == 10 || InstLen == 11) {
+      uint8_t Bytes[10];
+      Bytes[0] = I64_CONST_RAW_N;
+      Bytes[1] = static_cast<uint8_t>(InstLen - 1);
+      std::memcpy(&Bytes[2], &ImmVal, sizeof(ImmVal));
+      emitInterpreterPatch(Offset, Bytes, 10);
+    }
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I64_CONST,
+                     static_cast<uint8_t>(InstLen), 0, ImmVal});
+    return;
+  }
+  case I32_ADD: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL32 && T1.Kind == TOK_GET_LOCAL32) {
+        InterpreterPatches.resize(T0.PatchStart);
+        uint8_t Bytes[3] = {LOCAL_ADD_LOCAL_I32, T0.Aux0, T1.Aux0};
+        emitInterpreterPatch(T0.Offset, Bytes, 3);
+        InterpWindow[InterpWindowLen - 2] = {T0.Offset,
+                                             EndOffset,
+                                             T0.PatchStart,
+                                             TOK_LOCAL_ADD_LOCAL_I32,
+                                             T0.Aux0,
+                                             T1.Aux0,
+                                             0};
+        --InterpWindowLen;
+        return;
+      }
+      if (T0.Kind == TOK_GET_LOCAL32 && T1.Kind == TOK_I32_CONST) {
+        InterpreterPatches.resize(T0.PatchStart);
+        uint8_t Bytes[2] = {LOCAL_ADD_CONST_I32, T0.Aux0};
+        emitInterpreterPatch(T0.Offset, Bytes, 2);
+        if (T1.Aux0 == 2) {
+          InterpWindow[InterpWindowLen - 2] = {
+              T0.Offset, EndOffset, T0.PatchStart, TOK_LOCAL_ADD_IMM8_I32,
+              T0.Aux0,   0,         T1.Imm};
+          --InterpWindowLen;
+        } else {
+          InterpWindowLen = 0;
+        }
+        return;
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I32_SHL: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL32 && T1.Kind == TOK_I32_CONST &&
+          T1.Aux0 == 2) {
+        InterpreterPatches.resize(T0.PatchStart);
+        uint8_t Bytes[3] = {LOCAL_SHL_IMM8_I32, T0.Aux0,
+                            static_cast<uint8_t>(T1.Imm & 31)};
+        emitInterpreterPatch(T0.Offset, Bytes, 3);
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I64_ADD: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL64 && T1.Kind == TOK_GET_LOCAL64) {
+        InterpreterPatches.resize(T0.PatchStart);
+        uint8_t Bytes[3] = {LOCAL_ADD_LOCAL_I64, T0.Aux0, T1.Aux0};
+        emitInterpreterPatch(T0.Offset, Bytes, 3);
+        InterpWindow[InterpWindowLen - 2] = {T0.Offset,
+                                             EndOffset,
+                                             T0.PatchStart,
+                                             TOK_LOCAL_ADD_LOCAL_I64,
+                                             T0.Aux0,
+                                             T1.Aux0,
+                                             0};
+        --InterpWindowLen;
+        return;
+      }
+      if (T0.Kind == TOK_GET_LOCAL64 && T1.Kind == TOK_I64_CONST &&
+          T1.Aux0 == 2) {
+        InterpWindow[InterpWindowLen - 2] = {
+            T0.Offset, EndOffset, T0.PatchStart, TOK_LOCAL_ADD_IMM8_I64,
+            T0.Aux0,   0,         T1.Imm};
+        --InterpWindowLen;
+        return;
+      }
+    }
+    if (HasPrev1() &&
+        InterpWindow[InterpWindowLen - 1].Kind == TOK_GET_LOCAL64) {
+      InterpToken &P = InterpWindow[InterpWindowLen - 1];
+      P.EndOffset = EndOffset;
+      P.Kind = TOK_ADD_LOCAL_I64;
+      return;
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I64_SUB: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL64 && T1.Kind == TOK_I64_CONST &&
+          T1.Aux0 == 2) {
+        InterpreterPatches.resize(T0.PatchStart);
+        uint8_t Bytes[3] = {LOCAL_SUB_IMM8_I64, T0.Aux0,
+                            static_cast<uint8_t>(static_cast<int8_t>(T1.Imm))};
+        emitInterpreterPatch(T0.Offset, Bytes, 3);
+        InterpWindow[InterpWindowLen - 2] = {
+            T0.Offset, EndOffset, T0.PatchStart, TOK_LOCAL_SUB_IMM8_I64,
+            T0.Aux0,   0,         T1.Imm};
+        --InterpWindowLen;
+        return;
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I64_AND: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL64 && T1.Kind == TOK_I64_CONST &&
+          T1.Aux0 == 2) {
+        InterpWindow[InterpWindowLen - 2] = {
+            T0.Offset, EndOffset, T0.PatchStart, TOK_LOCAL_AND_IMM8_I64,
+            T0.Aux0,   0,         T1.Imm};
+        --InterpWindowLen;
+        return;
+      }
+    }
+    if (HasPrev1() && InterpWindow[InterpWindowLen - 1].Kind == TOK_I64_CONST &&
+        InterpWindow[InterpWindowLen - 1].Aux0 == 2) {
+      InterpToken &P = InterpWindow[InterpWindowLen - 1];
+      P.EndOffset = EndOffset;
+      P.Kind = TOK_AND_IMM8_I64;
+      return;
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I64_SHR_U: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL64 && T1.Kind == TOK_I64_CONST &&
+          T1.Aux0 == 2) {
+        InterpreterPatches.resize(T0.PatchStart);
+        uint8_t Bytes[3] = {LOCAL_SHR_U_IMM8_I64, T0.Aux0,
+                            static_cast<uint8_t>(T1.Imm & 63)};
+        emitInterpreterPatch(T0.Offset, Bytes, 3);
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I64_ROTL: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL64 && T1.Kind == TOK_I64_CONST &&
+          T1.Aux0 == 2) {
+        InterpWindow[InterpWindowLen - 2] = {
+            T0.Offset, EndOffset, T0.PatchStart, TOK_LOCAL_ROTL_IMM8_I64,
+            T0.Aux0,   0,         T1.Imm};
+        --InterpWindowLen;
+        return;
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I64_LT_U: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL64 && T1.Kind == TOK_GET_LOCAL64) {
+        InterpreterPatches.resize(T0.PatchStart);
+        uint8_t Bytes[3] = {LOCAL_LT_U_LOCAL_I64, T0.Aux0, T1.Aux0};
+        emitInterpreterPatch(T0.Offset, Bytes, 3);
+        InterpWindowLen = 0;
+        return;
+      }
+    }
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I64_LT_U, 0, 0, 0});
+    return;
+  }
+  case I64_EQ: {
+    if (HasPrev2()) {
+      const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+      const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+      if (T0.Kind == TOK_GET_LOCAL64 && T1.Kind == TOK_GET_LOCAL64) {
+        InterpreterPatches.resize(T0.PatchStart);
+        uint8_t Bytes[3] = {LOCAL_EQ_LOCAL_I64, T0.Aux0, T1.Aux0};
+        emitInterpreterPatch(T0.Offset, Bytes, 3);
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I32_NE:
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I32_NE, 0, 0, 0});
+    return;
+  case I32_EQ:
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I32_EQ, 0, 0, 0});
+    return;
+  case I32_LT_S:
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I32_LT_S, 0, 0, 0});
+    return;
+  case I32_LT_U:
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I32_LT_U, 0, 0, 0});
+    return;
+  case I64_NE:
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I64_NE, 0, 0, 0});
+    return;
+  case I64_GE_U:
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_I64_GE_U, 0, 0, 0});
+    return;
+  case F64_MUL:
+    pushInterpToken({Offset, EndOffset, PatchStart, TOK_F64_MUL, 0, 0, 0});
+    return;
+  case F64_ADD: {
+    if (HasPrev1() && InterpWindow[InterpWindowLen - 1].Kind == TOK_F64_MUL) {
+      InterpToken &P = InterpWindow[InterpWindowLen - 1];
+      InterpreterPatches.resize(P.PatchStart);
+      uint8_t Byte0 = F64_MUL_ADD;
+      emitInterpreterPatch(P.Offset, &Byte0, 1);
+      P.EndOffset = EndOffset;
+      P.Kind = TOK_F64_MUL_ADD;
+      return;
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case F64_SUB: {
+    if (HasPrev1() && InterpWindow[InterpWindowLen - 1].Kind == TOK_F64_MUL) {
+      InterpToken &P = InterpWindow[InterpWindowLen - 1];
+      InterpreterPatches.resize(P.PatchStart);
+      uint8_t Byte0 = F64_MUL_SUB;
+      emitInterpreterPatch(P.Offset, &Byte0, 1);
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I32_LOAD:
+  case F32_LOAD:
+  case I64_LOAD:
+  case F64_LOAD: {
+    const bool Wide = (Opcode == I64_LOAD || Opcode == F64_LOAD);
+    if (HasPrev1()) {
+      const InterpToken &P = InterpWindow[InterpWindowLen - 1];
+      if (P.Kind == TOK_LOCAL_ADD_LOCAL_I32) {
+        InterpreterPatches.resize(P.PatchStart);
+        uint8_t Bytes[3] = {static_cast<uint8_t>(Wide ? LOCAL_ADD_LOCAL_LOAD64
+                                                      : LOCAL_ADD_LOCAL_LOAD32),
+                            P.Aux0, P.Aux1};
+        emitInterpreterPatch(P.Offset, Bytes, 3);
+      } else if (P.Kind == TOK_GET_LOCAL32) {
+        InterpreterPatches.resize(P.PatchStart);
+        uint8_t Bytes[2] = {
+            static_cast<uint8_t>(Wide ? LOCAL_LOAD64 : LOCAL_LOAD32), P.Aux0};
+        emitInterpreterPatch(P.Offset, Bytes, 2);
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case I64_STORE:
+  case F64_STORE: {
+    if (HasPrev1()) {
+      const InterpToken &P = InterpWindow[InterpWindowLen - 1];
+      if (Opcode == F64_STORE && P.Kind == TOK_F64_MUL_ADD) {
+        InterpreterPatches.resize(P.PatchStart);
+        uint8_t Byte0 = F64_MUL_ADD_STORE;
+        emitInterpreterPatch(P.Offset, &Byte0, 1);
+      } else if (P.Kind == TOK_TEE_LOCAL64) {
+        InterpreterPatches.resize(P.PatchStart);
+        uint8_t Bytes[2] = {TEE_LOCAL64_STORE64, P.Aux0};
+        emitInterpreterPatch(P.Offset, Bytes, 2);
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case BR: {
+    if (InstLen == 2 && BranchTargetIsLoop &&
+        to_underlying(*(OpcodePtr + 1)) == 0) {
+      uint8_t Byte0 = BR_LOOP0;
+      emitInterpreterPatch(Offset, &Byte0, 1);
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  case BR_IF: {
+    if (InstLen == 2) {
+      uint8_t DepthByte = to_underlying(*(OpcodePtr + 1));
+      if (DepthByte == 0 && BranchTargetIsLoop) {
+        if (HasPrev3()) {
+          const InterpToken &T0 = InterpWindow[InterpWindowLen - 3];
+          const InterpToken &T1 = InterpWindow[InterpWindowLen - 2];
+          const InterpToken &T2 = InterpWindow[InterpWindowLen - 1];
+          if (T0.Kind == TOK_LOCAL_ADD_IMM8_TEE_I32 &&
+              T1.Kind == TOK_I32_CONST && T2.Kind == TOK_I32_NE) {
+            uint32_t TotalLen = EndOffset - T0.Offset;
+            if (TotalLen >= 12 && TotalLen <= 16) {
+              int32_t Limit = static_cast<int32_t>(T1.Imm);
+              InterpreterPatches.resize(T0.PatchStart);
+              uint8_t Bytes[9];
+              Bytes[0] = LOCAL_ADD_IMM8_TEE_NE_CONST_BR_LOOP;
+              Bytes[1] = static_cast<uint8_t>(TotalLen - 1);
+              Bytes[2] = T0.Aux0;
+              Bytes[3] = static_cast<uint8_t>(static_cast<int8_t>(T0.Imm));
+              Bytes[4] = T0.Aux1;
+              std::memcpy(&Bytes[5], &Limit, sizeof(Limit));
+              emitInterpreterPatch(T0.Offset, Bytes, 9);
+              InterpWindowLen = 0;
+              return;
+            }
+          }
+        }
+        if (HasPrev2()) {
+          const InterpToken &T0 = InterpWindow[InterpWindowLen - 2];
+          const InterpToken &T1 = InterpWindow[InterpWindowLen - 1];
+          if (T0.Kind == TOK_I32_CONST && T1.Kind == TOK_I32_NE) {
+            uint32_t TotalLen = EndOffset - T0.Offset;
+            int32_t V32 = static_cast<int32_t>(T0.Imm);
+            if (TotalLen >= 6 && TotalLen <= 9) {
+              InterpreterPatches.resize(T0.PatchStart);
+              uint8_t Bytes[6];
+              Bytes[0] = I32_CONST_NE_BR_LOOPN;
+              Bytes[1] = static_cast<uint8_t>(TotalLen - 1);
+              std::memcpy(&Bytes[2], &V32, sizeof(V32));
+              emitInterpreterPatch(T0.Offset, Bytes, 6);
+              InterpWindowLen = 0;
+              return;
+            }
+          }
+        }
+        if (HasPrev1() && InterpWindow[InterpWindowLen - 1].Kind ==
+                              TOK_LOCAL_ADD_IMM8_TEE_I32) {
+          const InterpToken &P = InterpWindow[InterpWindowLen - 1];
+          InterpreterPatches.resize(P.PatchStart);
+          uint8_t Bytes[4] = {LOCAL_ADD_IMM8_TEE_BR_LOOP, P.Aux0,
+                              static_cast<uint8_t>(static_cast<int8_t>(P.Imm)),
+                              P.Aux1};
+          emitInterpreterPatch(P.Offset, Bytes, 4);
+          InterpWindowLen = 0;
+          return;
+        }
+      }
+      if (HasPrev1()) {
+        const InterpToken &P = InterpWindow[InterpWindowLen - 1];
+        uint8_t FusedOp = 0;
+        switch (P.Kind) {
+        case TOK_I32_NE:
+          FusedOp = I32_NE_BR_IF;
+          break;
+        case TOK_I32_EQ:
+          FusedOp = I32_EQ_BR_IF;
+          break;
+        case TOK_I32_LT_S:
+          FusedOp = I32_LT_S_BR_IF;
+          break;
+        case TOK_I32_LT_U:
+          FusedOp = I32_LT_U_BR_IF;
+          break;
+        case TOK_I64_NE:
+          FusedOp = I64_NE_BR_IF;
+          break;
+        case TOK_I64_GE_U:
+          FusedOp = I64_GE_U_BR_IF;
+          break;
+        case TOK_I64_LT_U:
+          FusedOp = I64_LT_U_BR_IF;
+          break;
+        default:
+          break;
+        }
+        if (FusedOp != 0) {
+          InterpreterPatches.resize(P.PatchStart);
+          uint8_t Bytes[2] = {FusedOp, DepthByte};
+          emitInterpreterPatch(P.Offset, Bytes, 2);
+          InterpWindowLen = 0;
+          return;
+        }
+      }
+      if (DepthByte == 0 && BranchTargetIsLoop) {
+        uint8_t Byte0 = BR_IF_LOOP0;
+        emitInterpreterPatch(Offset, &Byte0, 1);
+      }
+    }
+    InterpWindowLen = 0;
+    return;
+  }
+  default:
+    InterpWindowLen = 0;
+    return;
   }
 }
 
@@ -429,15 +1145,23 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
   TrackIntLoopLocals = TrackLoopLocals && !Mod.checkUseSoftLinearMemoryCheck();
 #endif
   const bool EligibleForPreparation = PrepareInterpreter;
-  PrepareInterpreter = false;
+  const bool SmallLoopCallFunc =
+      EligibleForPreparation && FuncCodeEntry.CodeSize <= 64 &&
+      std::memchr(Ptr, LOOP, FuncCodeEntry.CodeSize) != nullptr &&
+      std::memchr(Ptr, CALL, FuncCodeEntry.CodeSize) != nullptr;
+  PrepareInterpreter = SmallLoopCallFunc;
   uint32_t InterpreterLoops = 0;
+  bool ShouldCommitPrepared = false;
+  InterpWindowLen = 0;
   pushBlock(LABEL_FUNCTION, ControlBlockType(&FuncTypeEntry), Ptr);
 #ifdef ZEN_ENABLE_DWASM
   uint32_t NumOpcodes = 0;
 #endif
-  const Byte *PreviousOpcodePtr = Ptr;
   while (Ptr < End) {
     const Byte *OpcodePtr = Ptr;
+    const bool Reachable = !ControlBlocks.back().StackPolymorphic;
+    int64_t ImmVal = 0;
+    uint8_t BranchTargetIsLoop = 0;
     uint8_t Opcode = to_underlying(readByte());
     switch (Opcode) {
     case UNREACHABLE:
@@ -458,6 +1182,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       if (EligibleForPreparation && Opcode == LOOP) {
         ++InterpreterLoops;
         PrepareInterpreter = true;
+        ShouldCommitPrepared = true;
       }
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
       if (BlockLabelTy == LABEL_LOOP && TrackLoopLocals) {
@@ -480,15 +1205,19 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       pushBlockParamTypes();
       break;
     }
-    case BR:
-      checkBranch();
+    case BR: {
+      const ControlBlock &Target = checkBranch();
+      BranchTargetIsLoop = Target.LabelType == LABEL_LOOP ? 1 : 0;
       resetStack();
       setStackPolymorphic(true);
       break;
-    case BR_IF:
+    }
+    case BR_IF: {
       popValueType(WASMType::I32);
-      checkBranch();
+      const ControlBlock &Target = checkBranch();
+      BranchTargetIsLoop = Target.LabelType == LABEL_LOOP ? 1 : 0;
       break;
+    }
     case BR_TABLE: {
       uint32_t NumTargets = readU32();
 
@@ -541,7 +1270,10 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
 
       if (EligibleForPreparation && Block.LabelType == LABEL_LOOP) {
-        PrepareInterpreter = --InterpreterLoops != 0;
+        if (--InterpreterLoops == 0 && !SmallLoopCallFunc) {
+          PrepareInterpreter = false;
+          InterpWindowLen = 0;
+        }
       }
       if (Block.LabelType == LABEL_FUNCTION) {
         ZEN_ASSERT(ControlBlocks.size() == 1);
@@ -641,12 +1373,14 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       break;
     }
     case I32_CONST: {
-      [[maybe_unused]] uint32_t I32 = readI32();
+      uint32_t I32 = readI32();
+      ImmVal = static_cast<int32_t>(I32);
       pushValueType(WASMType::I32);
       break;
     }
     case I64_CONST: {
-      [[maybe_unused]] uint64_t I64 = readI64();
+      uint64_t I64 = readI64();
+      ImmVal = static_cast<int64_t>(I64);
       pushValueType(WASMType::I64);
       break;
     }
@@ -975,6 +1709,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getErrorWithExtraMessage(ErrorCode::UnknownFunction,
                                        '#' + std::to_string(CalleeIdx));
       }
+      if (PrepareInterpreter && CalleeIdx == FuncIdx) {
+        ShouldCommitPrepared = true;
+      }
       const TypeEntry *CalleeFuncType = Mod.getFunctionType(CalleeIdx);
       int32_t NumParams = static_cast<int32_t>(CalleeFuncType->NumParams);
       for (int32_t I = NumParams; I > 0; --I) {
@@ -1022,10 +1759,13 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     }
 
     if (PrepareInterpreter) {
-      if (!InterpreterPatches.empty()) {
-        fuseInterpreterInstruction(OpcodePtr, PreviousOpcodePtr, Opcode);
+      if (Reachable && isInterpFusionOpcode(Opcode)) {
+        recordInterpreterInstruction(
+            OpcodePtr, Ptr, Opcode, ImmVal, BranchTargetIsLoop,
+            static_cast<uint32_t>(InterpreterPatches.size()));
+      } else {
+        InterpWindowLen = 0;
       }
-      PreviousOpcodePtr = OpcodePtr;
     }
 
 #ifdef ZEN_ENABLE_DWASM
@@ -1067,14 +1807,17 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
 
   FuncCodeEntry.MaxStackSize = MaxStackSize;
   FuncCodeEntry.MaxBlockDepth = MaxBlockDepth;
-  if (!InterpreterPatches.empty()) {
+  if (ShouldCommitPrepared && !InterpreterPatches.empty()) {
     // Keep the validated body available to the JIT and share the prepared
     // copy read-only across interpreter instances.
     uint8_t *Body =
         Mod.copyInterpreterBody(FuncIdx - Mod.getNumImportFunctions());
     for (const auto &Patch : InterpreterPatches) {
-      Body[Patch.Offset] = Patch.Opcode;
-      Body[Patch.Offset + 1] = Patch.LocalCell;
+      ZEN_ASSERT(Patch.Offset + Patch.Length <= FuncCodeEntry.CodeSize);
+      uint8_t *Dst = Body + Patch.Offset;
+      for (uint8_t I = 0; I < Patch.Length; ++I) {
+        Dst[I] = Patch.Data[I];
+      }
     }
     return FuncCodeEntry.CodeSize;
   }

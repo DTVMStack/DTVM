@@ -43,54 +43,68 @@ struct InterpFrame {
   uint32_t *LocalPtr;
   InterpFrame *PrevFrame;
 
-  template <typename T> inline T valuePeek(uint32_t *ValStackPtr) {
-    ZEN_ASSERT((sizeof(T) & 0x03) == 0);
-    ZEN_ASSERT(ValStackPtr >= (ValueBasePtr + (sizeof(T) >> 2)));
+#ifndef NDEBUG
+  static inline void interpAssert(bool Cond) { ZEN_ASSERT(Cond); }
+#else
+  static inline void interpAssert(bool) {}
+#endif
+
+  template <typename T>
+  [[gnu::always_inline]] inline T valuePeek(uint32_t *ValStackPtr) {
+    ZEN_STATIC_ASSERT((sizeof(T) & 0x03) == 0);
+    interpAssert(ValStackPtr >= (ValueBasePtr + (sizeof(T) >> 2)));
     uint32_t *Ptr = ValStackPtr - (sizeof(T) >> 2);
-    return *(T *)(Ptr);
-  }
-
-  template <typename T> inline void valuePush(uint32_t *&ValStackPtr, T V) {
-    // TODO: align for 64 bit read
-    ZEN_ASSERT((sizeof(T) & 0x03) == 0);
-    *(T *)(ValStackPtr) = V;
-    ValStackPtr += (sizeof(V) >> 2);
-    ZEN_ASSERT(ValStackPtr <= ValueBoundary);
+    T V;
+    std::memcpy(&V, Ptr, sizeof(T));
+    return V;
   }
 
   template <typename T>
-  inline T valueGet(uint32_t *ValStackPtr, uint32_t *Ptr) {
-    // TODO: align for 64 bit read
-    ZEN_ASSERT((sizeof(T) & 0x03) == 0);
-    ZEN_ASSERT(Ptr < ValStackPtr);
-    ZEN_ASSERT(ValStackPtr >= (Ptr + (sizeof(T) >> 2)));
-    ZEN_ASSERT(Ptr >= LocalPtr);
-    return *(T *)Ptr;
+  [[gnu::always_inline]] inline void valuePush(uint32_t *&ValStackPtr, T V) {
+    ZEN_STATIC_ASSERT((sizeof(T) & 0x03) == 0);
+    std::memcpy(ValStackPtr, &V, sizeof(T));
+    ValStackPtr += (sizeof(T) >> 2);
+    interpAssert(ValStackPtr <= ValueBoundary);
   }
 
   template <typename T>
-  inline void valueSet(uint32_t *ValStackPtr, uint32_t *Ptr, T V) {
-    // TODO: align for 64 bit read
-    ZEN_ASSERT((sizeof(T) & 0x03) == 0);
-    ZEN_ASSERT(Ptr < ValStackPtr);
-    *(T *)Ptr = V;
-    return;
+  [[gnu::always_inline]] inline T valueGet(uint32_t *ValStackPtr,
+                                           uint32_t *Ptr) {
+    ZEN_STATIC_ASSERT((sizeof(T) & 0x03) == 0);
+    interpAssert(Ptr < ValStackPtr);
+    interpAssert(ValStackPtr >= (Ptr + (sizeof(T) >> 2)));
+    interpAssert(Ptr >= LocalPtr);
+    T V;
+    std::memcpy(&V, Ptr, sizeof(T));
+    return V;
   }
 
-  template <typename T> inline T valuePop(uint32_t *&ValStackPtr) {
-    // TODO: align for 64 bit read
-    ZEN_ASSERT((sizeof(T) & 0x03) == 0);
-    ZEN_ASSERT(ValStackPtr >= (ValueBasePtr + (sizeof(T) >> 2)));
+  template <typename T>
+  [[gnu::always_inline]] inline void valueSet(uint32_t *ValStackPtr,
+                                              uint32_t *Ptr, T V) {
+    ZEN_STATIC_ASSERT((sizeof(T) & 0x03) == 0);
+    interpAssert(Ptr < ValStackPtr);
+    std::memcpy(Ptr, &V, sizeof(T));
+  }
+
+  template <typename T>
+  [[gnu::always_inline]] inline T valuePop(uint32_t *&ValStackPtr) {
+    ZEN_STATIC_ASSERT((sizeof(T) & 0x03) == 0);
+    interpAssert(ValStackPtr >= (ValueBasePtr + (sizeof(T) >> 2)));
     ValStackPtr -= (sizeof(T) >> 2);
-    return *(T *)(ValStackPtr);
+    T V;
+    std::memcpy(&V, ValStackPtr, sizeof(T));
+    return V;
   }
 
   uint32_t *getValueBp() { return ValueBasePtr; }
 
-  void blockPush(BlockInfo *&ControlStackPtr, const uint8_t *TargetAddr,
-                 uint32_t *ValStackPtr, uint32_t CellNum,
-                 common::LabelType LabelType) {
-    ZEN_ASSERT(ControlStackPtr <= CtrlBoundary);
+  [[gnu::always_inline]] inline void blockPush(BlockInfo *&ControlStackPtr,
+                                               const uint8_t *TargetAddr,
+                                               uint32_t *ValStackPtr,
+                                               uint32_t CellNum,
+                                               common::LabelType LabelType) {
+    interpAssert(ControlStackPtr <= CtrlBoundary);
     ControlStackPtr->TargetAddr = TargetAddr;
     ControlStackPtr->ValueStackPtr = ValStackPtr;
     ControlStackPtr->CellNum = CellNum;
@@ -98,11 +112,15 @@ struct InterpFrame {
     ControlStackPtr++;
   }
 
-  void blockPop(BlockInfo *&ControlStackPtr) { --ControlStackPtr; }
+  [[gnu::always_inline]] inline void blockPop(BlockInfo *&ControlStackPtr) {
+    --ControlStackPtr;
+  }
 
-  void blockPop(BlockInfo *&ControlStackPtr, uint32_t *&ValStackPtr,
-                const uint8_t *&Ip, int32_t Depth) {
-    ZEN_ASSERT(ControlStackPtr - (Depth + 1) >= CtrlBasePtr);
+  [[gnu::always_inline]] inline void blockPop(BlockInfo *&ControlStackPtr,
+                                              uint32_t *&ValStackPtr,
+                                              const uint8_t *&Ip,
+                                              int32_t Depth) {
+    interpAssert(ControlStackPtr - (Depth + 1) >= CtrlBasePtr);
 
     uint32_t *ValStackPtrOld = ValStackPtr;
 
@@ -114,10 +132,19 @@ struct InterpFrame {
     Ip = CurBlock->TargetAddr;
 
     if (CurBlock->LabelType != common::LABEL_LOOP) {
-      uint32_t CellNum = (ControlStackPtr - 1)->CellNum;
-
-      std::memcpy(ValStackPtr, ValStackPtrOld - CellNum, CellNum << 2);
-      ValStackPtr += CellNum;
+      uint32_t CellNum = CurBlock->CellNum;
+      if (CellNum == 1) {
+        *ValStackPtr = *(ValStackPtrOld - 1);
+        ValStackPtr += 1;
+      } else if (CellNum == 2) {
+        uint64_t Val;
+        std::memcpy(&Val, ValStackPtrOld - 2, sizeof(Val));
+        std::memcpy(ValStackPtr, &Val, sizeof(Val));
+        ValStackPtr += 2;
+      } else if (CellNum != 0) {
+        std::memmove(ValStackPtr, ValStackPtrOld - CellNum, CellNum << 2);
+        ValStackPtr += CellNum;
+      }
     }
   }
 };
