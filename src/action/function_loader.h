@@ -54,8 +54,18 @@ class FunctionLoader final : public LoaderCommon {
 
   struct InterpreterPatch {
     uint32_t Offset;
-    uint8_t Opcode;
-    uint8_t LocalCell;
+    uint8_t Length;
+    uint8_t Data[10];
+  };
+
+  struct InterpToken {
+    uint32_t Offset = 0;
+    uint32_t EndOffset = 0;
+    uint32_t PatchStart = 0;
+    uint8_t Kind = 0;
+    uint8_t Aux0 = 0;
+    uint8_t Aux1 = 0;
+    int64_t Imm = 0;
   };
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
@@ -156,9 +166,13 @@ private:
   const ControlBlock &checkBranch();
 
   WASMType readLocal(uint8_t Opcode);
-  void fuseInterpreterInstruction(const Byte *OpcodePtr,
-                                  const Byte *PreviousOpcodePtr,
-                                  uint8_t Opcode);
+  void emitInterpreterPatch(uint32_t Offset, const uint8_t *Data,
+                            uint8_t Length);
+  void pushInterpToken(const InterpToken &Tok);
+  void recordInterpreterInstruction(const Byte *OpcodePtr, const Byte *NextPtr,
+                                    uint8_t Opcode, int64_t ImmVal,
+                                    uint8_t BranchTargetIsLoop,
+                                    uint32_t PatchStart);
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
   void selectLoopLocals();
@@ -175,6 +189,11 @@ private:
 
   bool PrepareInterpreter = false;
   std::vector<InterpreterPatch> &InterpreterPatches;
+  InterpToken InterpWindow[4];
+  uint8_t InterpWindowLen = 0;
+  bool LastLocalDirect = false;
+  uint8_t LastLocalCell = 0;
+  uint8_t LastLocalWide = 0;
 
   uint32_t StackSize = 0;
   uint32_t MaxStackSize = 0;
