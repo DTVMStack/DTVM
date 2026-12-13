@@ -20,6 +20,12 @@ class LazyJITCompiler;
 
 namespace zen {
 
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+namespace singlepass {
+class LazySinglepassCompiler;
+} // namespace singlepass
+#endif
+
 namespace action {
 class HostModuleLoader;
 class ModuleLoader;
@@ -517,6 +523,15 @@ public:
   const auto &getSortedJITFuncPtrs() const { return SortedJITFuncPtrs; }
 #endif // ZEN_ENABLE_DUMP_CALL_STACK
 
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  singlepass::LazySinglepassCompiler *newLazySinglepassCompiler();
+
+  singlepass::LazySinglepassCompiler *getLazySinglepassCompiler() const {
+    ZEN_ASSERT(LazySPCompiler);
+    return LazySPCompiler.get();
+  }
+#endif // ZEN_ENABLE_SINGLEPASS_JIT
+
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
   COMPILER::LazyJITCompiler *newLazyJITCompiler();
 
@@ -752,6 +767,10 @@ private:
   // vector of (jited_code_ptr, func_index) ordered by jited_code desc
   std::vector<std::pair<void *, uint32_t>> SortedJITFuncPtrs;
 #endif // ZEN_ENABLE_DUMP_CALL_STACK
+
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  std::unique_ptr<singlepass::LazySinglepassCompiler> LazySPCompiler;
+#endif // ZEN_ENABLE_SINGLEPASS_JIT
 
 // All function indexes in the following macro are global function index
 #ifdef ZEN_ENABLE_MULTIPASS_JIT

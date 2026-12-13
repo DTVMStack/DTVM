@@ -27,7 +27,6 @@ public:
         TRI(cg_func.getRegisterInfo()), TII(cg_func.getTargetInstrInfo()),
         TLI(*cg_func.getContext().getSubtargetInfo().getTargetLowering()),
         MRI(cg_func.getRegInfo()),
-        _expr_reg_map(_mir_func.getNumInstructions()),
         VariableRegisters(_mir_func.getNumVariables(), _mpool),
         BBMap(_mir_func.getNumBasicBlocks(), nullptr, _mpool) {}
 
@@ -174,9 +173,8 @@ protected:
   }
 
   CgRegister lowerExpr(const MInstruction &Inst) {
-    auto it = _expr_reg_map.find(&Inst);
-    if (it != _expr_reg_map.end()) {
-      return it->second;
+    if (Inst.hasLoweredReg()) {
+      return CgRegister(Inst.getLoweredReg());
     }
     Opcode Opcode = Inst.getOpcode();
     CgRegister ResultReg;
@@ -236,9 +234,9 @@ protected:
       ResultReg = SELF.lowerSelectExpr(llvm::cast<SelectInstruction>(Inst));
       break;
     case MInstruction::PHI:
-      ZEN_ASSERT(_expr_reg_map.count(&Inst) &&
+      ZEN_ASSERT(Inst.hasLoweredReg() &&
                  "phi must be lowered before it is used");
-      ResultReg = _expr_reg_map[&Inst];
+      ResultReg = CgRegister(Inst.getLoweredReg());
       break;
     case MInstruction::DREAD:
       ResultReg = lowerDreadExpr(llvm::cast<DreadInstruction>(Inst));
@@ -252,7 +250,7 @@ protected:
     default:
       ZEN_ASSERT_TODO();
     }
-    _expr_reg_map[&Inst] = ResultReg;
+    Inst.setLoweredReg(ResultReg.id());
     return ResultReg;
   }
 
@@ -269,7 +267,7 @@ protected:
   void lowerPhiStmt(const PhiInstruction &Inst) {
     llvm::MVT VT = getMVT(*Inst.getType());
     CgRegister ResultReg = createReg(TLI.getRegClassFor(VT));
-    std::vector<CgOperand> Operands;
+    SmallVector<CgOperand, 8> Operands;
     Operands.reserve(1 + Inst.getNumIncoming() * 2);
     Operands.push_back(CgOperand::createRegOperand(ResultReg, true));
 
@@ -286,7 +284,7 @@ protected:
     llvm::MutableArrayRef<CgOperand> OperandRef(Operands);
     MF->createCgInstruction(*CurBB, TII.get(llvm::TargetOpcode::PHI),
                             OperandRef);
-    _expr_reg_map[&Inst] = ResultReg;
+    Inst.setLoweredReg(ResultReg.id());
   }
 
   CgRegister lowerDreadExpr(const DreadInstruction &Inst) {
@@ -299,7 +297,7 @@ protected:
     const MInstruction *Operand = inst.getOperand<0>();
 
     CgRegister OperandReg = lowerExpr(*Operand);
-    ZEN_ASSERT(_expr_reg_map.count(Operand));
+    ZEN_ASSERT(Operand->hasLoweredReg());
 
     const MType &Type = *Operand->getType();
     bool IsInteger = Type.isInteger();
@@ -440,7 +438,7 @@ protected:
       if (auto *IntConst = dyn_cast<MConstantInt>(&ConstInst->getConstant())) {
         if (Inst.isCommutative()) {
           CgRegister Op1 = lowerExpr(*RHS);
-          ZEN_ASSERT(_expr_reg_map.count(RHS));
+          ZEN_ASSERT(RHS->hasLoweredReg());
           CgRegister ResultReg = fastEmit_ri_(
               VT, ISDOpcode, Op1, IntConst->getValue().getZExtValue(), VT);
           if (ResultReg) {
@@ -451,7 +449,7 @@ protected:
     }
 
     CgRegister Op0 = lowerExpr(*LHS);
-    ZEN_ASSERT(_expr_reg_map.count(LHS));
+    ZEN_ASSERT(LHS->hasLoweredReg());
 
     if (auto *ConstInst = dyn_cast<ConstantInstruction>(RHS)) {
       if (auto *IntConst = dyn_cast<MConstantInt>(&ConstInst->getConstant())) {
@@ -464,7 +462,7 @@ protected:
     }
 
     CgRegister op1 = lowerExpr(*RHS);
-    ZEN_ASSERT(_expr_reg_map.count(RHS));
+    ZEN_ASSERT(RHS->hasLoweredReg());
 
     CgRegister ResultReg = SELF.fastEmit_rr(VT, VT, ISDOpcode, Op0, op1);
     if (!ResultReg) {
@@ -478,7 +476,7 @@ protected:
     const MInstruction *Operand = Inst.getOperand<0>();
 
     CgRegister OperandReg = lowerExpr(*Operand);
-    ZEN_ASSERT(_expr_reg_map.count(Operand));
+    ZEN_ASSERT(Operand->hasLoweredReg());
 
     llvm::MVT VT = getMVT(*Operand->getType());
     llvm::MVT RetVT = getMVT(*Inst.getType());
@@ -798,7 +796,6 @@ protected:
 
   CgRegisterInfo &MRI;
   CgBasicBlock *CurBB = nullptr;
-  llvm::DenseMap<const MInstruction *, CgRegister> _expr_reg_map;
   // MIR parameters and locals share one contiguous variable index space.
   CompileVector<CgRegister> VariableRegisters;
   // Map from MIR BB to CgIR BB; the key is the index of MIR BB

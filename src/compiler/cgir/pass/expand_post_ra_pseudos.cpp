@@ -8,6 +8,8 @@
 #include "compiler/cgir/pass/expand_post_ra_pseudos.h"
 #include "compiler/common/llvm_workaround.h"
 #include "compiler/context.h"
+#include "compiler/llvm-prebuild/Target/X86/X86InstrInfo.h"
+#include "compiler/llvm-prebuild/Target/X86/X86RegisterInfo.h"
 
 using namespace COMPILER;
 
@@ -18,11 +20,19 @@ public:
     this->MF = &MF;
     TRI = &(MF.getRegisterInfo());
     TII = &(MF.getTargetInstrInfo());
+    Mov32Desc = &TII->get(X86::MOV32rr);
+    Mov64Desc = &TII->get(X86::MOV64rr);
 
     for (CgBasicBlock *MBB : MF) {
       for (CgInstruction &MI : llvm::make_early_inc_range(*MBB)) {
         // Only expand pseudos.
         if (!MI.isPseudo()) {
+          continue;
+        }
+
+        // Fast-path standard COPY before target pseudo expansion.
+        if (MI.getOpcode() == TargetOpcode::COPY) {
+          lowerCopy(&MI);
           continue;
         }
 
@@ -35,9 +45,6 @@ public:
         switch (MI.getOpcode()) {
         case TargetOpcode::SUBREG_TO_REG:
           lowerSubregToReg(&MI);
-          break;
-        case TargetOpcode::COPY:
-          lowerCopy(&MI);
           break;
         case TargetOpcode::IMPLICIT_DEF:
         case TargetOpcode::KILL:
@@ -89,16 +96,25 @@ private:
     CgBasicBlock &MBB = *MI->getParent();
     CgOperand &DstMO = MI->getOperand(0);
     CgOperand &SrcMO = MI->getOperand(1);
+    MCRegister DstReg = DstMO.getReg();
+    MCRegister SrcReg = SrcMO.getReg();
 
-    bool IdentityCopy = (SrcMO.getReg() == DstMO.getReg());
-    if (IdentityCopy) {
-      // TODO: SrcMO.isUndef()?
+    if (SrcReg == DstReg) {
       MBB.erase(MI);
       return;
     }
+    if (MI->getNumOperands() == 2) {
+      if (X86::GR32RegClass.contains(DstReg, SrcReg)) {
+        MI->setDesc(*Mov32Desc);
+        return;
+      }
+      if (X86::GR64RegClass.contains(DstReg, SrcReg)) {
+        MI->setDesc(*Mov64Desc);
+        return;
+      }
+    }
     _llvm_workaround->copyPhysReg(*TII, MBB, CgBasicBlock::iterator(MI),
-                                  DebugLoc(), DstMO.getReg(), SrcMO.getReg(),
-                                  false);
+                                  DebugLoc(), DstReg, SrcReg, false);
     MBB.erase(MI);
   }
 
@@ -106,11 +122,14 @@ private:
   CgFunction *MF;
   const TargetRegisterInfo *TRI;
   const TargetInstrInfo *TII;
+  const MCInstrDesc *Mov32Desc = nullptr;
+  const MCInstrDesc *Mov64Desc = nullptr;
 };
 
-ExpandPostRAPseudos::ExpandPostRAPseudos() : _impl(new Impl()) {}
+ExpandPostRAPseudos::ExpandPostRAPseudos() = default;
 ExpandPostRAPseudos::~ExpandPostRAPseudos() = default;
 
 void ExpandPostRAPseudos::runOnCgFunction(CgFunction &MF) {
-  _impl->runOnCgFunction(MF);
+  Impl Runner;
+  Runner.runOnCgFunction(MF);
 }

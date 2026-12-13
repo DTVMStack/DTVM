@@ -475,10 +475,14 @@ void X86LLVMWorkaround::storeRegToStackSlot(
   //|| (RI.canRealignStack(MF) && !MFI.isFixedObjectIndex(FrameIdx));
   unsigned Opc = getLoadStoreRegOpcode(TII, SrcReg, RC, isAligned,
                                        MF.getSubtarget<X86Subtarget>(), false);
-  std::vector<CgOperand> opnds = {};
-  const auto &other_opnds = getFrameReferenceOpnds(FrameIdx);
-  opnds.insert(opnds.end(), other_opnds.begin(), other_opnds.end());
-  opnds.push_back(CgOperand::createRegOperand(SrcReg, false));
+  std::array<CgOperand, 6> opnds = {
+      CgOperand::createFI(FrameIdx),
+      CgOperand::createImmOperand(1),
+      CgOperand::createRegOperand(0, false),
+      CgOperand::createImmOperand(0),
+      CgOperand::createRegOperand(0, false),
+      CgOperand::createRegOperand(SrcReg, false),
+  };
   MBB.getParent()->createCgInstruction(MBB, MI, TII.get(Opc), opnds);
 }
 
@@ -500,9 +504,14 @@ void X86LLVMWorkaround::loadRegFromStackSlot(
 
   unsigned Opc = getLoadStoreRegOpcode(TII, DestReg, RC, isAligned,
                                        MF.getSubtarget<X86Subtarget>(), true);
-  std::vector<CgOperand> opnds = {CgOperand::createRegOperand(DestReg, true)};
-  const auto &other_opnds = getFrameReferenceOpnds(FrameIdx);
-  opnds.insert(opnds.end(), other_opnds.begin(), other_opnds.end());
+  std::array<CgOperand, 6> opnds = {
+      CgOperand::createRegOperand(DestReg, true),
+      CgOperand::createFI(FrameIdx),
+      CgOperand::createImmOperand(1),
+      CgOperand::createRegOperand(0, false),
+      CgOperand::createImmOperand(0),
+      CgOperand::createRegOperand(0, false),
+  };
   MBB.getParent()->createCgInstruction(MBB, MI, TII.get(Opc), opnds);
 }
 

@@ -1485,8 +1485,7 @@ CgRegister X86CgLowering::tryLowerWideCompare(const SelectInstruction &Inst) {
     return 0;
   // A comparison already materialized for another use can describe older
   // local values. Re-reading its operands would lose that boolean snapshot.
-  if (_expr_reg_map.count(Eq) || _expr_reg_map.count(Low) ||
-      _expr_reg_map.count(High))
+  if (Eq->hasLoweredReg() || Low->hasLoweredReg() || High->hasLoweredReg())
     return 0;
   const auto *BB = CurrentMIRBB;
   const auto End = CurrentMIRPosition;
@@ -1872,7 +1871,7 @@ void X86CgLowering::lowerBrIfStmt(const BrIfInstruction &Inst) {
   // been materialized (expression-cache miss). Skip FCMP_OEQ/UNE: those
   // need two flag tests and stay on the setcc path.
   if (const auto *CI = dyn_cast<CmpInstruction>(Operand);
-      CI && _expr_reg_map.find(CI) == _expr_reg_map.end()) {
+      CI && !CI->hasLoweredReg()) {
     const auto [CC, NeedSwap] = getX86ConditionCode(CI->getPredicate());
     if (CC <= X86::LAST_VALID_COND) {
       const MInstruction *CmpLHS = CI->getOperand<0>();

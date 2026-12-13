@@ -635,8 +635,23 @@ private:
   //                 bool no_implicit);
   CgInstruction(const llvm::MCInstrDesc &mcid,
                 llvm::ArrayRef<CgOperand> operands, bool no_implicit,
-                CompileContext &Context);
-  CgInstruction(CgFunction &, const CgInstruction &);
+                CompileContext &Context, CgOperand *InlineOperands = nullptr);
+  CgInstruction(CgFunction &, const CgInstruction &,
+                CgOperand *InlineOperands = nullptr);
+
+  CgOperand *inlineOperandsPtr() {
+    uintptr_t End = reinterpret_cast<uintptr_t>(this + 1);
+    uintptr_t Aligned = (End + alignof(CgOperand) - 1) &
+                        ~(static_cast<uintptr_t>(alignof(CgOperand) - 1));
+    return reinterpret_cast<CgOperand *>(Aligned);
+  }
+
+  static size_t allocSizeWithOperands(unsigned NumOperands) {
+    size_t Base = sizeof(CgInstruction);
+    size_t Aligned = (Base + alignof(CgOperand) - 1) &
+                     ~(static_cast<size_t>(alignof(CgOperand) - 1));
+    return Aligned + NumOperands * sizeof(CgOperand);
+  }
 
   void tieOperands(unsigned DefIdx, unsigned UseIdx);
 

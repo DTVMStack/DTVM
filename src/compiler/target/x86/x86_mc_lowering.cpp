@@ -76,13 +76,16 @@ void X86MCLowering::runOnCgFunction(CgFunction &Function,
   DirectText = false;
 #if defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_LINUX_PERF) &&    \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
-  if (LazyWasmFunctions && TextSections && !Streamer->getAllowAutoPadding())
+  if (LazyWasmFunctions && DirectEncoder &&
+      (!Streamer || !Streamer->getAllowAutoPadding()))
     DirectText = tryEmitDirectText(LazyWasmFunctions);
 #else
   (void)LazyWasmFunctions;
 #endif
-  if (!DirectText)
+  if (!DirectText) {
+    ensureStreamer();
     emitFunctionBody();
+  }
 }
 
 void X86MCLowering::emitBasicBlockInstructions(CgBasicBlock *MBB) {
@@ -280,21 +283,41 @@ void widenBranches(llvm::SmallVectorImpl<char> &Bytes,
   }
 }
 
+void emitX86NopData(llvm::SmallVectorImpl<char> &Out, uint32_t Count) {
+  static constexpr uint8_t Nop1[1] = {0x90};
+  static constexpr uint8_t Nop2[2] = {0x66, 0x90};
+  static constexpr uint8_t Nop3[3] = {0x0f, 0x1f, 0x00};
+  static constexpr uint8_t Nop4[4] = {0x0f, 0x1f, 0x40, 0x00};
+  static constexpr uint8_t Nop5[5] = {0x0f, 0x1f, 0x44, 0x00, 0x00};
+  static constexpr uint8_t Nop6[6] = {0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00};
+  static constexpr uint8_t Nop7[7] = {0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00};
+  static constexpr uint8_t Nop8[8] = {0x0f, 0x1f, 0x84, 0x00,
+                                      0x00, 0x00, 0x00, 0x00};
+  static constexpr uint8_t Nop9[9] = {0x66, 0x0f, 0x1f, 0x84, 0x00,
+                                      0x00, 0x00, 0x00, 0x00};
+  static constexpr const uint8_t *Nops[10] = {nullptr, Nop1, Nop2, Nop3, Nop4,
+                                              Nop5,    Nop6, Nop7, Nop8, Nop9};
+  while (Count > 0) {
+    const uint32_t Chunk = Count > 9 ? 9 : Count;
+    const auto *P = reinterpret_cast<const char *>(Nops[Chunk]);
+    Out.append(P, P + Chunk);
+    Count -= Chunk;
+  }
+}
+
 bool materializeAlignedLayout(llvm::SmallVectorImpl<char> &Bytes,
                               llvm::ArrayRef<TextFixup> Fixups,
                               llvm::ArrayRef<uint32_t> BlockOffsets,
                               llvm::ArrayRef<uint32_t> BlockPads,
                               llvm::ArrayRef<BackedgeBoundaryAlign> Backedges,
-                              uint32_t SpareBytes, llvm::MCAsmBackend &Backend,
-                              const llvm::MCSubtargetInfo *STI) {
+                              uint32_t SpareBytes) {
   llvm::SmallVector<char, 256> Out;
   Out.reserve(Bytes.size() + SpareBytes);
-  llvm::raw_svector_ostream OutOS(Out);
   size_t Pos = 0;
   size_t NextBlock = 0;
   size_t NextBackedge = 0;
 
-  auto FlushAlignedBlocksUpTo = [&](uint32_t Limit) -> bool {
+  auto FlushAlignedBlocksUpTo = [&](uint32_t Limit) {
     while (NextBlock < BlockOffsets.size() &&
            BlockOffsets[NextBlock] <= Limit) {
       const uint32_t Pad = BlockPads[NextBlock];
@@ -304,20 +327,15 @@ bool materializeAlignedLayout(llvm::SmallVectorImpl<char> &Bytes,
           Out.append(Bytes.data() + Pos, Bytes.data() + BO);
           Pos = BO;
         }
-        if (!Backend.writeNopData(OutOS, Pad, STI)) {
-          return false;
-        }
+        emitX86NopData(Out, Pad);
       }
       ++NextBlock;
     }
-    return true;
   };
 
   for (size_t FI = 0; FI < Fixups.size(); ++FI) {
     const auto &F = Fixups[FI];
-    if (!FlushAlignedBlocksUpTo(F.Offset)) {
-      return false;
-    }
+    FlushAlignedBlocksUpTo(F.Offset);
     if (NextBackedge < Backedges.size() &&
         Backedges[NextBackedge].FixupIdx == FI) {
       const auto &BA = Backedges[NextBackedge++];
@@ -326,9 +344,7 @@ bool materializeAlignedLayout(llvm::SmallVectorImpl<char> &Bytes,
           Out.append(Bytes.data() + Pos, Bytes.data() + BA.Offset);
           Pos = BA.Offset;
         }
-        if (!Backend.writeNopData(OutOS, BA.Pad, STI)) {
-          return false;
-        }
+        emitX86NopData(Out, BA.Pad);
       }
     }
     if (!F.Wide) {
@@ -339,23 +355,793 @@ bool materializeAlignedLayout(llvm::SmallVectorImpl<char> &Bytes,
     }
     const uint8_t OldOpcode = Bytes[F.Offset];
     if (F.Kind == FixupKind::Jump) {
-      OutOS << char(0xe9);
+      Out.push_back(char(0xe9));
       Out.append(4, 0);
     } else {
-      OutOS << char(0x0f) << char(0x80 | (OldOpcode & 0x0f));
+      Out.push_back(char(0x0f));
+      Out.push_back(char(0x80 | (OldOpcode & 0x0f)));
       Out.append(4, 0);
     }
     Pos = F.Offset + 2;
   }
-  if (!FlushAlignedBlocksUpTo(Bytes.size())) {
-    return false;
-  }
+  FlushAlignedBlocksUpTo(Bytes.size());
   if (Pos < Bytes.size()) {
     Out.append(Bytes.data() + Pos, Bytes.data() + Bytes.size());
   }
   ZEN_ASSERT(Out.size() == Bytes.size() + SpareBytes);
   Bytes.swap(Out);
   return true;
+}
+
+static inline uint8_t encodeGPR64(unsigned Reg) {
+  switch (Reg) {
+  case X86::RAX:
+    return 0;
+  case X86::RCX:
+    return 1;
+  case X86::RDX:
+    return 2;
+  case X86::RBX:
+    return 3;
+  case X86::RSP:
+    return 4;
+  case X86::RBP:
+    return 5;
+  case X86::RSI:
+    return 6;
+  case X86::RDI:
+    return 7;
+  case X86::R8:
+    return 8;
+  case X86::R9:
+    return 9;
+  case X86::R10:
+    return 10;
+  case X86::R11:
+    return 11;
+  case X86::R12:
+    return 12;
+  case X86::R13:
+    return 13;
+  case X86::R14:
+    return 14;
+  case X86::R15:
+    return 15;
+  default:
+    return 0xff;
+  }
+}
+
+static inline uint8_t encodeGPR32(unsigned Reg) {
+  switch (Reg) {
+  case X86::EAX:
+    return 0;
+  case X86::ECX:
+    return 1;
+  case X86::EDX:
+    return 2;
+  case X86::EBX:
+    return 3;
+  case X86::ESP:
+    return 4;
+  case X86::EBP:
+    return 5;
+  case X86::ESI:
+    return 6;
+  case X86::EDI:
+    return 7;
+  case X86::R8D:
+    return 8;
+  case X86::R9D:
+    return 9;
+  case X86::R10D:
+    return 10;
+  case X86::R11D:
+    return 11;
+  case X86::R12D:
+    return 12;
+  case X86::R13D:
+    return 13;
+  case X86::R14D:
+    return 14;
+  case X86::R15D:
+    return 15;
+  default:
+    return 0xff;
+  }
+}
+
+static inline uint8_t encodeGPR16(unsigned Reg) {
+  switch (Reg) {
+  case X86::AX:
+    return 0;
+  case X86::CX:
+    return 1;
+  case X86::DX:
+    return 2;
+  case X86::BX:
+    return 3;
+  case X86::SP:
+    return 4;
+  case X86::BP:
+    return 5;
+  case X86::SI:
+    return 6;
+  case X86::DI:
+    return 7;
+  case X86::R8W:
+    return 8;
+  case X86::R9W:
+    return 9;
+  case X86::R10W:
+    return 10;
+  case X86::R11W:
+    return 11;
+  case X86::R12W:
+    return 12;
+  case X86::R13W:
+    return 13;
+  case X86::R14W:
+    return 14;
+  case X86::R15W:
+    return 15;
+  default:
+    return 0xff;
+  }
+}
+
+static inline uint8_t encodeGPR8(unsigned Reg, bool &NeedRex) {
+  switch (Reg) {
+  case X86::AL:
+    return 0;
+  case X86::CL:
+    return 1;
+  case X86::DL:
+    return 2;
+  case X86::BL:
+    return 3;
+  case X86::SPL:
+    NeedRex = true;
+    return 4;
+  case X86::BPL:
+    NeedRex = true;
+    return 5;
+  case X86::SIL:
+    NeedRex = true;
+    return 6;
+  case X86::DIL:
+    NeedRex = true;
+    return 7;
+  case X86::R8B:
+    NeedRex = true;
+    return 8;
+  case X86::R9B:
+    NeedRex = true;
+    return 9;
+  case X86::R10B:
+    NeedRex = true;
+    return 10;
+  case X86::R11B:
+    NeedRex = true;
+    return 11;
+  case X86::R12B:
+    NeedRex = true;
+    return 12;
+  case X86::R13B:
+    NeedRex = true;
+    return 13;
+  case X86::R14B:
+    NeedRex = true;
+    return 14;
+  case X86::R15B:
+    NeedRex = true;
+    return 15;
+  default:
+    return 0xff;
+  }
+}
+
+static inline uint8_t encodeXMM(unsigned Reg) {
+  if (Reg >= X86::XMM0 && Reg <= X86::XMM15)
+    return uint8_t(Reg - X86::XMM0);
+  return 0xff;
+}
+
+static inline void appendU32LE(llvm::SmallVectorImpl<char> &Out, uint32_t V) {
+  char Buf[4];
+  std::memcpy(Buf, &V, 4);
+  Out.append(Buf, Buf + 4);
+}
+
+static inline void appendU64LE(llvm::SmallVectorImpl<char> &Out, uint64_t V) {
+  char Buf[8];
+  std::memcpy(Buf, &V, 8);
+  Out.append(Buf, Buf + 8);
+}
+
+static inline void emitRR(llvm::SmallVectorImpl<char> &Out, uint8_t Prefix,
+                          uint8_t Op0, uint8_t Op1, uint8_t Reg, uint8_t RM,
+                          bool RexW, bool NeedRex = false) {
+  if (Prefix)
+    Out.push_back(char(Prefix));
+  uint8_t Rex = (RexW ? 0x48 : 0) | ((Reg & 8) ? 0x44 : 0) |
+                ((RM & 8) ? 0x41 : 0) | (NeedRex ? 0x40 : 0);
+  if (Rex)
+    Out.push_back(char(Rex));
+  if (Op0)
+    Out.push_back(char(Op0));
+  Out.push_back(char(Op1));
+  Out.push_back(char(0xc0 | ((Reg & 7) << 3) | (RM & 7)));
+}
+
+static inline bool emitMemOp(llvm::SmallVectorImpl<char> &Out,
+                             const CgInstruction &MI, unsigned MemOpStart,
+                             uint8_t Prefix, uint8_t Op0, uint8_t Op1,
+                             uint8_t RegField, bool RexW,
+                             bool NeedRex = false) {
+  if (MI.getNumOperands() < MemOpStart + X86::AddrNumOperands)
+    return false;
+  const auto &BaseOp = MI.getOperand(MemOpStart + X86::AddrBaseReg);
+  const auto &ScaleOp = MI.getOperand(MemOpStart + X86::AddrScaleAmt);
+  const auto &IndexOp = MI.getOperand(MemOpStart + X86::AddrIndexReg);
+  const auto &DispOp = MI.getOperand(MemOpStart + X86::AddrDisp);
+  const auto &SegOp = MI.getOperand(MemOpStart + X86::AddrSegmentReg);
+
+  if (!BaseOp.isReg() || !ScaleOp.isImm() || !IndexOp.isReg() ||
+      !DispOp.isImm() || !SegOp.isReg() || SegOp.getReg() != X86::NoRegister)
+    return false;
+
+  const unsigned BaseReg = BaseOp.getReg();
+  const unsigned IndexReg = IndexOp.getReg();
+  if (BaseReg == X86::NoRegister)
+    return false;
+  const uint8_t B = encodeGPR64(BaseReg);
+  if (B == 0xff)
+    return false;
+
+  uint8_t X = 0;
+  uint8_t ScaleBits = 0;
+  const bool HasIndex = (IndexReg != X86::NoRegister);
+  if (HasIndex) {
+    if (IndexReg == X86::RSP)
+      return false;
+    X = encodeGPR64(IndexReg);
+    if (X == 0xff)
+      return false;
+    switch (ScaleOp.getImm()) {
+    case 1:
+      ScaleBits = 0;
+      break;
+    case 2:
+      ScaleBits = 1;
+      break;
+    case 4:
+      ScaleBits = 2;
+      break;
+    case 8:
+      ScaleBits = 3;
+      break;
+    default:
+      return false;
+    }
+  } else if (ScaleOp.getImm() != 1) {
+    return false;
+  }
+
+  const int64_t Disp = DispOp.getImm();
+  if (Disp < INT32_MIN || Disp > INT32_MAX)
+    return false;
+
+  uint8_t Mod;
+  if (Disp == 0 && (B & 7) != 5) {
+    Mod = 0;
+  } else if (Disp >= -128 && Disp <= 127) {
+    Mod = 1;
+  } else {
+    Mod = 2;
+  }
+
+  if (Prefix)
+    Out.push_back(char(Prefix));
+  uint8_t Rex = (RexW ? 0x48 : 0) | ((RegField & 8) ? 0x44 : 0) |
+                ((HasIndex && (X & 8)) ? 0x42 : 0) | ((B & 8) ? 0x41 : 0) |
+                (NeedRex ? 0x40 : 0);
+  if (Rex)
+    Out.push_back(char(Rex));
+  if (Op0)
+    Out.push_back(char(Op0));
+  Out.push_back(char(Op1));
+
+  const bool NeedSIB = HasIndex || ((B & 7) == 4);
+  const uint8_t RM = NeedSIB ? 4 : (B & 7);
+  Out.push_back(char((Mod << 6) | ((RegField & 7) << 3) | RM));
+  if (NeedSIB) {
+    const uint8_t SIB =
+        HasIndex ? uint8_t((ScaleBits << 6) | ((X & 7) << 3) | (B & 7))
+                 : uint8_t(0x24);
+    Out.push_back(char(SIB));
+  }
+  if (Mod == 1) {
+    Out.push_back(char(int8_t(Disp)));
+  } else if (Mod == 2) {
+    appendU32LE(Out, uint32_t(int32_t(Disp)));
+  }
+  return true;
+}
+
+static bool tryFastEncodeInstruction(const CgInstruction &MI,
+                                     llvm::SmallVectorImpl<char> &Out) {
+  switch (MI.getOpcode()) {
+  case X86::MOV32rm: {
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 1, 0, 0, 0x8b, Dst, false);
+  }
+  case X86::MOV64rm: {
+    const uint8_t Dst = encodeGPR64(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 1, 0, 0, 0x8b, Dst, true);
+  }
+  case X86::MOV32mr: {
+    const auto &SrcOp = MI.getOperand(X86::AddrNumOperands);
+    if (!SrcOp.isReg())
+      return false;
+    const uint8_t Src = encodeGPR32(SrcOp.getReg());
+    if (Src == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 0, 0, 0, 0x89, Src, false);
+  }
+  case X86::MOV64mr: {
+    const auto &SrcOp = MI.getOperand(X86::AddrNumOperands);
+    if (!SrcOp.isReg())
+      return false;
+    const uint8_t Src = encodeGPR64(SrcOp.getReg());
+    if (Src == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 0, 0, 0, 0x89, Src, true);
+  }
+  case X86::MOV8mr: {
+    const auto &SrcOp = MI.getOperand(X86::AddrNumOperands);
+    if (!SrcOp.isReg())
+      return false;
+    bool NeedRex = false;
+    const uint8_t Src = encodeGPR8(SrcOp.getReg(), NeedRex);
+    if (Src == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 0, 0, 0, 0x88, Src, false, NeedRex);
+  }
+  case X86::MOV32rr: {
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    const uint8_t Src = encodeGPR32(MI.getOperand(1).getReg());
+    if (Dst == 0xff || Src == 0xff)
+      return false;
+    emitRR(Out, 0, 0, 0x89, Src, Dst, false);
+    return true;
+  }
+  case X86::MOV64rr: {
+    const uint8_t Dst = encodeGPR64(MI.getOperand(0).getReg());
+    const uint8_t Src = encodeGPR64(MI.getOperand(1).getReg());
+    if (Dst == 0xff || Src == 0xff)
+      return false;
+    emitRR(Out, 0, 0, 0x89, Src, Dst, true);
+    return true;
+  }
+  case X86::LEA64_32r: {
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 1, 0, 0, 0x8d, Dst, false);
+  }
+  case X86::LEA64r: {
+    const uint8_t Dst = encodeGPR64(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 1, 0, 0, 0x8d, Dst, true);
+  }
+  case X86::MOV32ri: {
+    if (!MI.getOperand(1).isImm())
+      return false;
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    if (Dst & 8)
+      Out.push_back(char(0x41));
+    Out.push_back(char(0xb8 | (Dst & 7)));
+    appendU32LE(Out, uint32_t(MI.getOperand(1).getImm()));
+    return true;
+  }
+  case X86::MOV64ri: {
+    if (!MI.getOperand(1).isImm())
+      return false;
+    const uint8_t Dst = encodeGPR64(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    Out.push_back(char(0x48 | ((Dst & 8) ? 1 : 0)));
+    Out.push_back(char(0xb8 | (Dst & 7)));
+    appendU64LE(Out, uint64_t(MI.getOperand(1).getImm()));
+    return true;
+  }
+  case X86::MOV64ri32: {
+    if (!MI.getOperand(1).isImm())
+      return false;
+    const uint8_t Dst = encodeGPR64(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    emitRR(Out, 0, 0, 0xc7, 0, Dst, true);
+    appendU32LE(Out, uint32_t(MI.getOperand(1).getImm()));
+    return true;
+  }
+  case X86::TEST32rr:
+  case X86::CMP32rr: {
+    const uint8_t Op0 = encodeGPR32(MI.getOperand(0).getReg());
+    const uint8_t Op1 = encodeGPR32(MI.getOperand(1).getReg());
+    if (Op0 == 0xff || Op1 == 0xff)
+      return false;
+    emitRR(Out, 0, 0, MI.getOpcode() == X86::TEST32rr ? 0x85 : 0x39, Op1, Op0,
+           false);
+    return true;
+  }
+  case X86::TEST64rr:
+  case X86::CMP64rr: {
+    const uint8_t Op0 = encodeGPR64(MI.getOperand(0).getReg());
+    const uint8_t Op1 = encodeGPR64(MI.getOperand(1).getReg());
+    if (Op0 == 0xff || Op1 == 0xff)
+      return false;
+    emitRR(Out, 0, 0, MI.getOpcode() == X86::TEST64rr ? 0x85 : 0x39, Op1, Op0,
+           true);
+    return true;
+  }
+  case X86::ADD32rr:
+  case X86::OR32rr:
+  case X86::AND32rr:
+  case X86::SUB32rr:
+  case X86::XOR32rr: {
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    const uint8_t Src2 = encodeGPR32(MI.getOperand(2).getReg());
+    if (Dst == 0xff || Src2 == 0xff)
+      return false;
+    uint8_t Op;
+    switch (MI.getOpcode()) {
+    case X86::ADD32rr:
+      Op = 0x01;
+      break;
+    case X86::OR32rr:
+      Op = 0x09;
+      break;
+    case X86::AND32rr:
+      Op = 0x21;
+      break;
+    case X86::SUB32rr:
+      Op = 0x29;
+      break;
+    default:
+      Op = 0x31;
+      break;
+    }
+    emitRR(Out, 0, 0, Op, Src2, Dst, false);
+    return true;
+  }
+  case X86::ADD64rr:
+  case X86::OR64rr:
+  case X86::AND64rr:
+  case X86::SUB64rr:
+  case X86::XOR64rr: {
+    const uint8_t Dst = encodeGPR64(MI.getOperand(0).getReg());
+    const uint8_t Src2 = encodeGPR64(MI.getOperand(2).getReg());
+    if (Dst == 0xff || Src2 == 0xff)
+      return false;
+    uint8_t Op;
+    switch (MI.getOpcode()) {
+    case X86::ADD64rr:
+      Op = 0x01;
+      break;
+    case X86::OR64rr:
+      Op = 0x09;
+      break;
+    case X86::AND64rr:
+      Op = 0x21;
+      break;
+    case X86::SUB64rr:
+      Op = 0x29;
+      break;
+    default:
+      Op = 0x31;
+      break;
+    }
+    emitRR(Out, 0, 0, Op, Src2, Dst, true);
+    return true;
+  }
+  case X86::CMP32ri8:
+  case X86::CMP64ri8: {
+    if (!MI.getOperand(1).isImm())
+      return false;
+    const bool Is64 = MI.getOpcode() == X86::CMP64ri8;
+    const uint8_t Op0 = Is64 ? encodeGPR64(MI.getOperand(0).getReg())
+                             : encodeGPR32(MI.getOperand(0).getReg());
+    if (Op0 == 0xff)
+      return false;
+    emitRR(Out, 0, 0, 0x83, 7, Op0, Is64);
+    Out.push_back(char(int8_t(MI.getOperand(1).getImm())));
+    return true;
+  }
+  case X86::CMP32ri:
+  case X86::CMP64ri32: {
+    if (!MI.getOperand(1).isImm())
+      return false;
+    const bool Is64 = MI.getOpcode() == X86::CMP64ri32;
+    const uint8_t Op0 = Is64 ? encodeGPR64(MI.getOperand(0).getReg())
+                             : encodeGPR32(MI.getOperand(0).getReg());
+    if (Op0 == 0xff)
+      return false;
+    if (Op0 == 0) {
+      if (Is64)
+        Out.push_back(char(0x48));
+      Out.push_back(char(0x3d));
+    } else {
+      emitRR(Out, 0, 0, 0x81, 7, Op0, Is64);
+    }
+    appendU32LE(Out, uint32_t(MI.getOperand(1).getImm()));
+    return true;
+  }
+  case X86::ADD32ri8:
+  case X86::OR32ri8:
+  case X86::AND32ri8:
+  case X86::SUB32ri8:
+  case X86::XOR32ri8:
+  case X86::ADD64ri8:
+  case X86::OR64ri8:
+  case X86::AND64ri8:
+  case X86::SUB64ri8:
+  case X86::XOR64ri8: {
+    if (!MI.getOperand(2).isImm())
+      return false;
+    const unsigned Opc = MI.getOpcode();
+    const bool Is64 =
+        (Opc == X86::ADD64ri8 || Opc == X86::OR64ri8 || Opc == X86::AND64ri8 ||
+         Opc == X86::SUB64ri8 || Opc == X86::XOR64ri8);
+    const uint8_t Dst = Is64 ? encodeGPR64(MI.getOperand(0).getReg())
+                             : encodeGPR32(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    uint8_t Ext;
+    switch (Opc) {
+    case X86::ADD32ri8:
+    case X86::ADD64ri8:
+      Ext = 0;
+      break;
+    case X86::OR32ri8:
+    case X86::OR64ri8:
+      Ext = 1;
+      break;
+    case X86::AND32ri8:
+    case X86::AND64ri8:
+      Ext = 4;
+      break;
+    case X86::SUB32ri8:
+    case X86::SUB64ri8:
+      Ext = 5;
+      break;
+    default:
+      Ext = 6;
+      break;
+    }
+    emitRR(Out, 0, 0, 0x83, Ext, Dst, Is64);
+    Out.push_back(char(int8_t(MI.getOperand(2).getImm())));
+    return true;
+  }
+  case X86::ADD32ri:
+  case X86::OR32ri:
+  case X86::AND32ri:
+  case X86::SUB32ri:
+  case X86::XOR32ri:
+  case X86::ADD64ri32:
+  case X86::OR64ri32:
+  case X86::AND64ri32:
+  case X86::SUB64ri32:
+  case X86::XOR64ri32: {
+    if (!MI.getOperand(2).isImm())
+      return false;
+    const unsigned Opc = MI.getOpcode();
+    const bool Is64 = (Opc == X86::ADD64ri32 || Opc == X86::OR64ri32 ||
+                       Opc == X86::AND64ri32 || Opc == X86::SUB64ri32 ||
+                       Opc == X86::XOR64ri32);
+    const uint8_t Dst = Is64 ? encodeGPR64(MI.getOperand(0).getReg())
+                             : encodeGPR32(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    uint8_t Ext;
+    switch (Opc) {
+    case X86::ADD32ri:
+    case X86::ADD64ri32:
+      Ext = 0;
+      break;
+    case X86::OR32ri:
+    case X86::OR64ri32:
+      Ext = 1;
+      break;
+    case X86::AND32ri:
+    case X86::AND64ri32:
+      Ext = 4;
+      break;
+    case X86::SUB32ri:
+    case X86::SUB64ri32:
+      Ext = 5;
+      break;
+    default:
+      Ext = 6;
+      break;
+    }
+    if (Dst == 0) {
+      if (Is64)
+        Out.push_back(char(0x48));
+      Out.push_back(char((Ext << 3) | 0x05));
+    } else {
+      emitRR(Out, 0, 0, 0x81, Ext, Dst, Is64);
+    }
+    appendU32LE(Out, uint32_t(MI.getOperand(2).getImm()));
+    return true;
+  }
+  case X86::SHL32ri:
+  case X86::SHR32ri:
+  case X86::SAR32ri:
+  case X86::SHL64ri:
+  case X86::SHR64ri:
+  case X86::SAR64ri: {
+    if (!MI.getOperand(2).isImm())
+      return false;
+    const unsigned Opc = MI.getOpcode();
+    const bool Is64 =
+        (Opc == X86::SHL64ri || Opc == X86::SHR64ri || Opc == X86::SAR64ri);
+    const uint8_t Dst = Is64 ? encodeGPR64(MI.getOperand(0).getReg())
+                             : encodeGPR32(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    uint8_t Ext = (Opc == X86::SHL32ri || Opc == X86::SHL64ri)
+                      ? 4
+                      : ((Opc == X86::SHR32ri || Opc == X86::SHR64ri) ? 5 : 7);
+    emitRR(Out, 0, 0, 0xc1, Ext, Dst, Is64);
+    Out.push_back(char(uint8_t(MI.getOperand(2).getImm())));
+    return true;
+  }
+  case X86::PUSH64r: {
+    const uint8_t Reg = encodeGPR64(MI.getOperand(0).getReg());
+    if (Reg == 0xff)
+      return false;
+    if (Reg & 8)
+      Out.push_back(char(0x41));
+    Out.push_back(char(0x50 | (Reg & 7)));
+    return true;
+  }
+  case X86::POP64r: {
+    const uint8_t Reg = encodeGPR64(MI.getOperand(0).getReg());
+    if (Reg == 0xff)
+      return false;
+    if (Reg & 8)
+      Out.push_back(char(0x41));
+    Out.push_back(char(0x58 | (Reg & 7)));
+    return true;
+  }
+  case X86::RET64: {
+    if (MI.getNumExplicitOperands() != 0)
+      return false;
+    Out.push_back(char(0xc3));
+    return true;
+  }
+  case X86::CALL64r: {
+    const uint8_t Reg = encodeGPR64(MI.getOperand(0).getReg());
+    if (Reg == 0xff)
+      return false;
+    if (Reg & 8)
+      Out.push_back(char(0x41));
+    Out.push_back(char(0xff));
+    Out.push_back(char(0xd0 | (Reg & 7)));
+    return true;
+  }
+  case X86::MOVZX32rr8: {
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    bool NeedRex = false;
+    const uint8_t Src = encodeGPR8(MI.getOperand(1).getReg(), NeedRex);
+    if (Dst == 0xff || Src == 0xff)
+      return false;
+    emitRR(Out, 0, 0x0f, 0xb6, Dst, Src, false, NeedRex);
+    return true;
+  }
+  case X86::MOVZX32rm8: {
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 1, 0, 0x0f, 0xb6, Dst, false);
+  }
+  case X86::MOVZX32rr16: {
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    const uint8_t Src = encodeGPR16(MI.getOperand(1).getReg());
+    if (Dst == 0xff || Src == 0xff)
+      return false;
+    emitRR(Out, 0, 0x0f, 0xb7, Dst, Src, false);
+    return true;
+  }
+  case X86::MOVZX32rm16: {
+    const uint8_t Dst = encodeGPR32(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 1, 0, 0x0f, 0xb7, Dst, false);
+  }
+  case X86::MOVSX64rr32: {
+    const uint8_t Dst = encodeGPR64(MI.getOperand(0).getReg());
+    const uint8_t Src = encodeGPR32(MI.getOperand(1).getReg());
+    if (Dst == 0xff || Src == 0xff)
+      return false;
+    if (Dst == 0 && Src == 0) {
+      Out.push_back(char(0x48));
+      Out.push_back(char(0x98));
+      return true;
+    }
+    emitRR(Out, 0, 0, 0x63, Dst, Src, true);
+    return true;
+  }
+  case X86::SETCCr: {
+    if (!MI.getOperand(1).isImm() || uint64_t(MI.getOperand(1).getImm()) >= 16)
+      return false;
+    bool NeedRex = false;
+    const uint8_t Dst = encodeGPR8(MI.getOperand(0).getReg(), NeedRex);
+    if (Dst == 0xff)
+      return false;
+    emitRR(Out, 0, 0x0f, uint8_t(0x90 | MI.getOperand(1).getImm()), 0, Dst,
+           false, NeedRex);
+    return true;
+  }
+  case X86::CMOV32rr:
+  case X86::CMOV64rr: {
+    if (!MI.getOperand(3).isImm() || uint64_t(MI.getOperand(3).getImm()) >= 16)
+      return false;
+    const bool Is64 = MI.getOpcode() == X86::CMOV64rr;
+    const uint8_t Dst = Is64 ? encodeGPR64(MI.getOperand(0).getReg())
+                             : encodeGPR32(MI.getOperand(0).getReg());
+    const uint8_t Src = Is64 ? encodeGPR64(MI.getOperand(2).getReg())
+                             : encodeGPR32(MI.getOperand(2).getReg());
+    if (Dst == 0xff || Src == 0xff)
+      return false;
+    emitRR(Out, 0, 0x0f, uint8_t(0x40 | MI.getOperand(3).getImm()), Dst, Src,
+           Is64);
+    return true;
+  }
+  case X86::MOVSDrm:
+  case X86::MOVSDrm_alt: {
+    const uint8_t Dst = encodeXMM(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 1, 0xf2, 0x0f, 0x10, Dst, false);
+  }
+  case X86::MOVSDmr: {
+    const auto &SrcOp = MI.getOperand(X86::AddrNumOperands);
+    if (!SrcOp.isReg())
+      return false;
+    const uint8_t Src = encodeXMM(SrcOp.getReg());
+    if (Src == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 0, 0xf2, 0x0f, 0x11, Src, false);
+  }
+  case X86::MOVSSrm:
+  case X86::MOVSSrm_alt: {
+    const uint8_t Dst = encodeXMM(MI.getOperand(0).getReg());
+    if (Dst == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 1, 0xf3, 0x0f, 0x10, Dst, false);
+  }
+  case X86::MOVSSmr: {
+    const auto &SrcOp = MI.getOperand(X86::AddrNumOperands);
+    if (!SrcOp.isReg())
+      return false;
+    const uint8_t Src = encodeXMM(SrcOp.getReg());
+    if (Src == 0xff)
+      return false;
+    return emitMemOp(Out, MI, 0, 0xf3, 0x0f, 0x11, Src, false);
+  }
+  default:
+    return false;
+  }
 }
 
 } // namespace
@@ -375,10 +1161,9 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     Relocs.clear();
   });
 
-  auto &Assembler = static_cast<MCObjectStreamer &>(*Streamer).getAssembler();
-  if (Assembler.getRelaxAll())
+  if (TM.Options.MCOptions.MCRelaxAll)
     return false;
-  auto &Encoder = Assembler.getEmitter();
+  auto &Encoder = *DirectEncoder;
   const auto &JumpTables = MF->getJumpTables();
   const uint32_t Self = MF->getFunction().getFuncIdx();
   SmallVector<uint32_t, 64> BlockOffsets;
@@ -442,7 +1227,8 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
           HasLayoutPadding = true;
           TrackingBoundary = false;
         }
-        OS << char(Opcode) << char(0);
+        Bytes.push_back(char(Opcode));
+        Bytes.push_back(0);
         break;
       }
       case X86::CALL64pcrel32: {
@@ -450,7 +1236,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
             MI.getOperand(0).getFunc() >= NumFunctions)
           return false;
         const uint32_t Target = MI.getOperand(0).getFunc();
-        OS << char(0xe8);
+        Bytes.push_back(char(0xe8));
         Fixups.push_back(
             {uint32_t(Bytes.size()), Target,
              Target == Self ? FixupKind::Self : FixupKind::GuestCall});
@@ -479,27 +1265,34 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
               JTI >= JumpTables.size() || JumpTables[JTI].empty())
             return false;
 
-          // Encode the RIP-relative LEA with a placeholder disp32. The
-          // direct layout owns the table offset and needs no LLVM expression.
-          MCInst Inst;
-          Inst.setOpcode(X86::LEA64r);
-          Inst.addOperand(MCOperand::createReg(Dest.getReg()));
-          Inst.addOperand(MCOperand::createReg(X86::RIP));
-          Inst.addOperand(MCOperand::createImm(0));
-          Inst.addOperand(MCOperand::createReg(X86::NoRegister));
-          Inst.addOperand(MCOperand::createImm(0));
-          Inst.addOperand(MCOperand::createReg(X86::NoRegister));
-          const auto Start = Bytes.size();
-          Encoder.encodeInstruction(Inst, OS, InstrFixups, *STI);
-          // REX, opcode, ModR/M, and the four-byte displacement.
-          if (!InstrFixups.empty() || Bytes.size() - Start != 7)
+          const uint8_t DstEnc = encodeGPR64(Dest.getReg());
+          if (DstEnc == 0xff)
             return false;
-          Fixups.push_back(
-              {uint32_t(Bytes.size() - 4), JTI, FixupKind::JumpTable});
+          // Encode RIP-relative `lea disp32(%rip), %dst` directly (7 bytes).
+          Bytes.push_back(char(0x48 | ((DstEnc & 8) ? 4 : 0)));
+          Bytes.push_back(char(0x8d));
+          Bytes.push_back(char(((DstEnc & 7) << 3) | 5));
+          Fixups.push_back({uint32_t(Bytes.size()), JTI, FixupKind::JumpTable});
+          Bytes.append(4, 0);
           break;
         }
         [[fallthrough]];
       default:
+        if (tryFastEncodeInstruction(MI, Bytes)) {
+#ifndef NDEBUG
+          SmallVector<char, 16> RefBytes;
+          raw_svector_ostream RefOS(RefBytes);
+          SmallVector<MCFixup, 2> RefFixups;
+          emitInstructions(&MI, [&](const MCInst &Inst) {
+            Encoder.encodeInstruction(Inst, RefOS, RefFixups, *STI);
+          });
+          ZEN_ASSERT(RefFixups.empty() && Bytes.size() >= RefBytes.size() &&
+                     std::memcmp(Bytes.end() - RefBytes.size(), RefBytes.data(),
+                                 RefBytes.size()) == 0 &&
+                     "fast x86 encoder mismatch with LLVM MCCodeEmitter");
+#endif
+          break;
+        }
         emitInstructions(&MI, [&](const MCInst &Inst) {
           Encoder.encodeInstruction(Inst, OS, InstrFixups, *STI);
         });
@@ -524,8 +1317,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   if (SpareBytes) {
     if (HasLayoutPadding) {
       if (!materializeAlignedLayout(Bytes, Fixups, BlockOffsets, BlockPads,
-                                    Backedges, SpareBytes,
-                                    Assembler.getBackend(), STI))
+                                    Backedges, SpareBytes))
         return false;
     } else {
       widenBranches(Bytes, Fixups, SpareBytes);
@@ -535,8 +1327,13 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   SmallVector<uint32_t, 4> TableOffsets(JumpTables.size());
   if (!JumpTables.empty()) {
     const unsigned Padding = (0u - Bytes.size()) & 3;
-    if (Padding && !Assembler.getBackend().writeNopData(OS, Padding, STI))
-      return false;
+    if (Padding) {
+      static constexpr char Nop1[] = {char(0x90)};
+      static constexpr char Nop2[] = {char(0x66), char(0x90)};
+      static constexpr char Nop3[] = {char(0x0f), char(0x1f), char(0x00)};
+      const char *Nop = Padding == 1 ? Nop1 : (Padding == 2 ? Nop2 : Nop3);
+      Bytes.append(Nop, Nop + Padding);
+    }
     for (uint32_t I = 0; I < JumpTables.size(); ++I) {
       const auto &Entries = JumpTables[I];
       if (Entries.size() > (MaxTextBytes - Bytes.size()) / 4)

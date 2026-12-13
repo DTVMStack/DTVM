@@ -11,10 +11,13 @@
 using namespace COMPILER;
 
 CgFunction::~CgFunction() {
+#if !defined(NDEBUG) ||                                                        \
+    (defined(ZEN_ENABLE_EVM) && defined(ZEN_ENABLE_LINUX_PERF))
   for (CgBasicBlock *BB : _cg_basic_blocks) {
     BB->destroyInstructions();
     deleteCgBasicBlock(BB);
   }
+#endif
   Ctx.MemPool.deleteObject(_cg_register_info);
   Ctx.MemPool.deleteObject(FrameInfo);
 }
@@ -50,24 +53,41 @@ CgInstruction *CgFunction::createCgInstruction(
     const llvm::MCInstrDesc &mcid, llvm::MutableArrayRef<CgOperand> operands,
     bool no_implicit) {
   // TIED_TO, two address
-  for (OperandNum opnd_id = 0; opnd_id < operands.size(); ++opnd_id) {
-    auto &opnd = operands[opnd_id];
-    if (opnd.isReg() && opnd.isUse() && !opnd.isImplicit()) {
-      int def_idx = mcid.getOperandConstraint(opnd_id, llvm::MCOI::TIED_TO);
-      if (def_idx != -1) {
-        auto tie_reg = operands[def_idx].getReg();
-        if (tie_reg != opnd.getReg()) {
-          createCgInstruction(
-              bb, getTargetInstrInfo().get(llvm::TargetOpcode::COPY),
-              opnd.getReg(), tie_reg);
+  const llvm::MCOperandInfo *OpInfo = mcid.OpInfo;
+  const unsigned DescNumOps = mcid.NumOperands;
+  if (OpInfo) {
+    const unsigned CheckOps = std::min<unsigned>(operands.size(), DescNumOps);
+    for (OperandNum opnd_id = 0; opnd_id < CheckOps; ++opnd_id) {
+      if (OpInfo[opnd_id].Constraints == 0) {
+        continue;
+      }
+      auto &opnd = operands[opnd_id];
+      if (opnd.isReg() && opnd.isUse() && !opnd.isImplicit()) {
+        int def_idx = mcid.getOperandConstraint(opnd_id, llvm::MCOI::TIED_TO);
+        if (def_idx != -1) {
+          auto tie_reg = operands[def_idx].getReg();
+          if (tie_reg != opnd.getReg()) {
+            createCgInstruction(
+                bb, getTargetInstrInfo().get(llvm::TargetOpcode::COPY),
+                opnd.getReg(), tie_reg);
+          }
+          opnd.setReg(tie_reg);
         }
-        opnd.setReg(tie_reg);
       }
     }
   }
 
-  auto *inst = new (Ctx.MemPool.allocate(sizeof(CgInstruction)))
-      CgInstruction(mcid, operands, no_implicit, getContext());
+  unsigned TotalOperands =
+      operands.size() +
+      (no_implicit ? 0 : mcid.getNumImplicitDefs() + mcid.getNumImplicitUses());
+  constexpr size_t InstAlign =
+      std::max(alignof(CgInstruction), alignof(CgOperand));
+  void *Mem = Ctx.MemPool.allocate(
+      CgInstruction::allocSizeWithOperands(TotalOperands), InstAlign);
+  auto *RawInst = reinterpret_cast<CgInstruction *>(Mem);
+  CgOperand *InlineOps = TotalOperands ? RawInst->inlineOperandsPtr() : nullptr;
+  auto *inst = new (Mem)
+      CgInstruction(mcid, operands, no_implicit, getContext(), InlineOps);
   bb.insert(insert_before, inst);
 
   return inst;
@@ -84,8 +104,14 @@ CgInstruction *CgFunction::replaceCgInstruction(
 /// Create a new CgInstruction which is a copy of the 'Orig' instruction,
 /// identical in all ways except the instruction has no parent, prev, or next.
 CgInstruction *CgFunction::CloneMachineInstr(const CgInstruction *Orig) {
-  return new (Ctx.MemPool.allocate(sizeof(CgInstruction)))
-      CgInstruction(*this, *Orig);
+  unsigned TotalOperands = Orig->getNumOperands();
+  constexpr size_t InstAlign =
+      std::max(alignof(CgInstruction), alignof(CgOperand));
+  void *Mem = Ctx.MemPool.allocate(
+      CgInstruction::allocSizeWithOperands(TotalOperands), InstAlign);
+  auto *RawInst = reinterpret_cast<CgInstruction *>(Mem);
+  CgOperand *InlineOps = TotalOperands ? RawInst->inlineOperandsPtr() : nullptr;
+  return new (Mem) CgInstruction(*this, *Orig, InlineOps);
 }
 
 void CgFunction::insertCgBasicBlockAfter(CgBasicBlock *After,

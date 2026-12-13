@@ -7,7 +7,22 @@
 #include "runtime/instance.h"
 #include "runtime/module.h"
 
+#include <memory>
+
 namespace zen::singlepass {
+
+class LazySinglepassCompiler {
+public:
+  explicit LazySinglepassCompiler(runtime::Module *Mod);
+  ~LazySinglepassCompiler();
+
+  void precompileStubs();
+  uint8_t *compileFunctionOnRequest(uint8_t *NextStubPtr);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> State;
+};
 
 class JITCompiler {
   ZEN_STATIC_ASSERT(offsetof(runtime::Instance, GlobalVarData) == 0x40);

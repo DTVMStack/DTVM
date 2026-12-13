@@ -124,6 +124,11 @@ public:
   void print(llvm::raw_ostream &OS) const;
   void dump() const;
 
+  static constexpr uint32_t kUnloweredReg = ~0u;
+  bool hasLoweredReg() const { return _lowered_reg != kUnloweredReg; }
+  uint32_t getLoweredReg() const { return _lowered_reg; }
+  void setLoweredReg(uint32_t Reg) const { _lowered_reg = Reg; }
+
 protected:
   template <typename T>
   static void *allocMem(CompileMemPool &MemPool, OperandNum NumOperands) {
@@ -155,6 +160,7 @@ protected:
   Opcode _opcode;
   OperandNum _operand_num;
   OperandNum _operand_cap;
+  mutable uint32_t _lowered_reg = kUnloweredReg;
   MType *_type;
   zen::common::Variant<MBasicBlock *, MInstruction *> _parent;
 };

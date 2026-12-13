@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "compiler/context.h"
+#include "compiler/cgir/cg_function.h"
 #include "compiler/cgir/pass/cg_register_class_info.h"
+#include "compiler/cgir/pass/fast_ra.h"
 #include "compiler/mir/function.h"
 #include "compiler/mir/pointer.h"
 #include "compiler/target/x86/x86_llvm_workaround.h"
@@ -101,6 +103,47 @@ static LLVMTargetMachine *createTargetMachine() {
       Triple, CPUStr, FeaturesStr, Options, llvm::None));
 }
 
+#if defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
+    !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+namespace {
+struct SharedX86TargetState {
+  CompileMemPool MemPool;
+  X86LLVMWorkaround *Workaround = nullptr;
+  std::unique_ptr<llvm::LLVMTargetMachine> TM;
+  llvm::TargetSubtargetInfo *STI = nullptr;
+
+  SharedX86TargetState() {
+    Workaround = MemPool.newObject<X86LLVMWorkaround>();
+    TM.reset(createTargetMachine());
+    STI = Workaround->getSubtargetImpl(*TM, MemPool);
+    if (!STI) {
+      throw getError(ErrorCode::UnexpectedSubtarget);
+    }
+    const llvm::X86Subtarget *X86STI =
+        static_cast<const llvm::X86Subtarget *>(STI);
+    if (!X86STI->hasSSE41()) {
+      throw getError(ErrorCode::UnexpectedSubtarget);
+    }
+  }
+
+  ~SharedX86TargetState() {
+    if (STI) {
+      MemPool.deleteObject(STI);
+    }
+    if (Workaround) {
+      MemPool.deleteObject(Workaround);
+    }
+  }
+};
+
+SharedX86TargetState &getSharedX86TargetState() {
+  static SharedX86TargetState State;
+  return State;
+}
+} // namespace
+#endif
+
 CompileContext::CompileContext() {
   // Ensure LLVM is initialized only once in the current process
   [[maybe_unused]] static bool _ = []() {
@@ -121,10 +164,12 @@ CompileContext::~CompileContext() {
     ThreadMemPool.deleteObject(MCL);
     ZEN_ASSERT(MCCtx);
     ThreadMemPool.deleteObject(MCCtx);
-    ZEN_ASSERT(STI);
-    ThreadMemPool.deleteObject(STI);
-    ZEN_ASSERT(Workaround);
-    ThreadMemPool.deleteObject(Workaround);
+    if (OwnsTarget) {
+      ZEN_ASSERT(STI);
+      ThreadMemPool.deleteObject(STI);
+      ZEN_ASSERT(Workaround);
+      ThreadMemPool.deleteObject(Workaround);
+    }
   }
 
   /* Only need to delete the following objects when on debug mode or using a
@@ -171,6 +216,32 @@ CgRegisterClassInfo &CompileContext::getFastRAClassInfo() {
   return *FastRAClassInfo;
 }
 
+FastRA &CompileContext::getFastRA() {
+  if (!CachedFastRA) {
+    CachedFastRA = std::make_unique<FastRA>();
+  }
+  return *CachedFastRA;
+}
+
+const llvm::BitVector &
+CompileContext::getCachedReservedRegs(const CgFunction &MF) {
+  const auto *TFI = MF.getSubtarget().getFrameLowering();
+  const bool HasFP = Workaround->hasFP(*TFI, MF);
+  if (HasFP) {
+    if (!HasCachedReservedWithFP) {
+      CachedReservedWithFP =
+          Workaround->getReservedRegs(MF.getRegisterInfo(), MF);
+      HasCachedReservedWithFP = true;
+    }
+    return CachedReservedWithFP;
+  }
+  if (!HasCachedReservedNoFP) {
+    CachedReservedNoFP = Workaround->getReservedRegs(MF.getRegisterInfo(), MF);
+    HasCachedReservedNoFP = true;
+  }
+  return CachedReservedNoFP;
+}
+
 /// \warning only used for lazy compilation
 void CompileContext::reinitialize() {
   ZEN_ASSERT(MCL);
@@ -187,13 +258,27 @@ void CompileContext::reinitialize() {
 }
 
 void CompileContext::initializeTargetMachine() {
+#if defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
+    !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+  if (Lazy) {
+    auto &Shared = getSharedX86TargetState();
+    Workaround = Shared.Workaround;
+    TM = Shared.TM.get();
+    STI = Shared.STI;
+    OwnsTarget = false;
+    return;
+  }
+#endif
+  OwnsTarget = true;
 #ifdef ZEN_BUILD_TARGET_X86_64
   Workaround = ThreadMemPool.newObject<X86LLVMWorkaround>();
 #else
 #error "Unsupported target"
 #endif
 
-  TM.reset(createTargetMachine());
+  OwnedTM.reset(createTargetMachine());
+  TM = OwnedTM.get();
 
   STI = Workaround->getSubtargetImpl(*TM, ThreadMemPool);
   if (!STI) {
@@ -216,7 +301,15 @@ void CompileContext::initializeMC() {
       TM->getTargetTriple(), TM->getMCAsmInfo(), TM->getMCRegisterInfo(),
       TM->getMCSubtargetInfo(), nullptr, &TM->Options.MCOptions, false);
 
+#if defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
+    !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+  if (!Lazy) {
+    MCCtx->setObjectFileInfo(TM->getObjFileLowering());
+  }
+#else
   MCCtx->setObjectFileInfo(TM->getObjFileLowering());
+#endif
 
 #ifdef ZEN_BUILD_TARGET_X86_64
   MCL = ThreadMemPool.newObject<X86MCLowering>(*TM, *MCCtx, ObjBuffer);

@@ -13,6 +13,7 @@ namespace COMPILER {
 
 class FastRA : public NonCopyable {
 public:
+  FastRA();
   FastRA(CgFunction &MF);
   ~FastRA();
 

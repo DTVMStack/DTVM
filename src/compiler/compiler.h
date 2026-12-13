@@ -27,7 +27,8 @@ protected:
 
   static void compileMIRToCgIR(MModule &Mod, MFunction &MFunc,
                                CgFunction &CgFunc, bool DisableGreedyRA,
-                               bool KeepFirstParamInRegister = false);
+                               bool KeepFirstParamInRegister = false,
+                               bool VerifyMIR = true);
   static void emitObjectBuffer(CompileContext *Ctx);
 };
 
