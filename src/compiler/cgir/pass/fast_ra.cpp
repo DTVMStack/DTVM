@@ -34,6 +34,7 @@ public:
     regFree,
     regPreAssigned,
     regLiveIn,
+    regPinned,
   };
 
   struct LiveReg {
@@ -136,10 +137,13 @@ public:
   unsigned LiveVirtRegsUniverse = 0;
 
   BitVector MayLiveAcrossBlocks;
+  BitVector ReadBeforeDefInSomeBB;
 
   // These sets use membership queries only. Register units have dense IDs.
   SmallUnitBitSet UsedInInstr;
   SmallUnitBitSet PhysRegUses;
+  SmallUnitBitSet UsedOrClobberedPhysUnits;
+  SmallUnitBitSet PinnedPhysUnits;
   SmallVector<unsigned, 8> DefOperandIndexes;
   SmallVector<CgOperand *, 8> VirtUseOperands;
   // Register masks attached to the current instruction.
@@ -152,7 +156,17 @@ public:
   std::vector<Register> VRegCopySrc;
   std::vector<uint8_t> VRegDefCount;
   std::vector<uint32_t> VRegSelfLoopDefGen;
+  std::vector<uint32_t> VRegPinScore;
+  std::vector<uint8_t> VRegPinDisqualified;
+  std::vector<MCPhysReg> VRegPinnedPhys;
+  std::vector<MCPhysReg> VRegPinnedSuper;
+  std::vector<Register> VRegPinnedRoot;
+  std::vector<uint32_t> VRegBBGen;
+  std::vector<uint32_t> VRegFirstPos;
+  std::vector<uint32_t> VRegLastPos;
+  SmallVector<MCPhysReg, 16> PinnedCSRs;
   uint32_t CurSelfLoopGen = 0;
+  uint32_t CurFoldBBGen = 0;
   SmallVector<unsigned, 64> CopyHintWorklist;
 
   Impl() = default;
@@ -175,6 +189,38 @@ public:
     }
     UsedInInstr.init(NumRegUnits);
     PhysRegUses.init(NumRegUnits);
+    UsedOrClobberedPhysUnits.init(NumRegUnits);
+    PinnedPhysUnits.init(NumRegUnits);
+  }
+
+  void markPhysUnitsInBitSet(SmallUnitBitSet &Set, MCPhysReg Reg) {
+    const auto &E = PhysRegUnits[Reg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      Set.set(E.Units[0]);
+      return;
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      Set.set(E.Units[0]);
+      Set.set(E.Units[1]);
+      return;
+    }
+    for (MCRegUnitIterator UI(Reg, TRI); UI.isValid(); ++UI)
+      Set.set(*UI);
+  }
+
+  bool anyPhysUnitInBitSet(const SmallUnitBitSet &Set, MCPhysReg Reg) const {
+    const auto &E = PhysRegUnits[Reg];
+    if (ZEN_LIKELY(E.Count == 1)) {
+      return Set.test(E.Units[0]);
+    }
+    if (ZEN_LIKELY(E.Count == 2)) {
+      return Set.test(E.Units[0]) || Set.test(E.Units[1]);
+    }
+    for (MCRegUnitIterator UI(Reg, TRI); UI.isValid(); ++UI) {
+      if (Set.test(*UI))
+        return true;
+    }
+    return false;
   }
 
   void precomputeVRegInfo(CgFunction &cg_func, unsigned NumVirtRegs) {
@@ -185,42 +231,77 @@ public:
       std::vector<Register>().swap(VRegCopySrc);
       std::vector<uint8_t>().swap(VRegDefCount);
       std::vector<uint32_t>().swap(VRegSelfLoopDefGen);
+      std::vector<uint32_t>().swap(VRegPinScore);
+      std::vector<uint8_t>().swap(VRegPinDisqualified);
+      std::vector<MCPhysReg>().swap(VRegPinnedPhys);
+      std::vector<MCPhysReg>().swap(VRegPinnedSuper);
+      std::vector<Register>().swap(VRegPinnedRoot);
+      std::vector<uint32_t>().swap(VRegBBGen);
+      std::vector<uint32_t>().swap(VRegFirstPos);
+      std::vector<uint32_t>().swap(VRegLastPos);
       CurSelfLoopGen = 0;
+      CurFoldBBGen = 0;
     }
     VRegBlock.assign(NumVirtRegs, nullptr);
     VRegCopyHint.assign(NumVirtRegs, 0);
     VRegCopySrc.assign(NumVirtRegs, Register());
     VRegDefCount.assign(NumVirtRegs, 0);
+    VRegPinScore.assign(NumVirtRegs, 0);
+    VRegPinDisqualified.assign(NumVirtRegs, 0);
+    if (VRegSelfLoopDefGen.size() < NumVirtRegs) {
+      VRegSelfLoopDefGen.resize(NumVirtRegs, 0);
+    }
+    PinnedCSRs.clear();
+    UsedOrClobberedPhysUnits.reset();
+    PinnedPhysUnits.reset();
     CopyHintWorklist.clear();
+
+    // Collect allocatable non-reserved callee-saved registers once.
+    // Prefer registers whose x86 ModRM encoding does not force a disp8=0 byte
+    // when used as a memory base (R13 has low-3-bit encoding 5, like RBP).
+    SmallVector<MCPhysReg, 8> CandidateCSRs;
+    SmallVector<MCPhysReg, 4> DeferredCSRs;
+    if (const MCPhysReg *CSRs = MRI->getCalleeSavedRegs()) {
+      for (const MCPhysReg *P = CSRs; *P; ++P) {
+        if (MRI->isAllocatable(*P) && !MRI->isReserved(*P)) {
+          if ((TRI->getEncodingValue(*P) & 7u) == 5u) {
+            DeferredCSRs.push_back(*P);
+          } else {
+            CandidateCSRs.push_back(*P);
+          }
+        }
+      }
+      CandidateCSRs.append(DeferredCSRs.begin(), DeferredCSRs.end());
+    }
+
+    bool HasAnyRegMask = false;
+    bool HasAnyLoop = false;
 
     for (const CgBasicBlock *BB : cg_func) {
       const bool IsSelfLoop = BB->isSuccessor(BB);
-      if (IsSelfLoop) {
-        if (VRegSelfLoopDefGen.size() < NumVirtRegs) {
-          VRegSelfLoopDefGen.resize(NumVirtRegs, 0);
+      bool HasBackedge = IsSelfLoop;
+      if (!HasBackedge) {
+        const uint32_t BBNum = BB->getNumber();
+        for (const CgBasicBlock *Succ : BB->successors()) {
+          if (Succ->getNumber() <= BBNum) {
+            HasBackedge = true;
+            break;
+          }
         }
-        ++CurSelfLoopGen;
-        if (CurSelfLoopGen == 0) {
-          std::fill(VRegSelfLoopDefGen.begin(), VRegSelfLoopDefGen.end(), 0);
-          CurSelfLoopGen = 1;
-        }
+      }
+      if (HasBackedge) {
+        HasAnyLoop = true;
+      }
+      const uint32_t OpWeight = IsSelfLoop ? 8u : (HasBackedge ? 4u : 1u);
+
+      ++CurSelfLoopGen;
+      if (CurSelfLoopGen == 0) {
+        std::fill(VRegSelfLoopDefGen.begin(), VRegSelfLoopDefGen.end(), 0);
+        CurSelfLoopGen = 1;
       }
 
       for (const CgInstruction &MI : *BB) {
-        if (IsSelfLoop) {
-          for (const CgOperand &MO : MI) {
-            if (!MO.isReg())
-              continue;
-            Register Reg = MO.getReg();
-            if (!Reg.isVirtual())
-              continue;
-            unsigned Idx = Register::virtReg2Index(Reg);
-            if (MO.readsReg() && VRegSelfLoopDefGen[Idx] != CurSelfLoopGen) {
-              MayLiveAcrossBlocks.set(Idx);
-            }
-          }
-        }
-
+        // Check reads BEFORE defs so `v = op v, ...` marks ReadBeforeDef.
         for (const CgOperand &MO : MI) {
           if (!MO.isReg())
             continue;
@@ -228,6 +309,41 @@ public:
           if (!Reg.isVirtual())
             continue;
           unsigned Idx = Register::virtReg2Index(Reg);
+          if (MO.readsReg() && VRegSelfLoopDefGen[Idx] != CurSelfLoopGen) {
+            ReadBeforeDefInSomeBB.set(Idx);
+            if (IsSelfLoop) {
+              MayLiveAcrossBlocks.set(Idx);
+            }
+          }
+        }
+
+        for (const CgOperand &MO : MI) {
+          if (MO.isRegMask()) {
+            HasAnyRegMask = true;
+            const uint32_t *Mask = MO.getRegMask();
+            for (MCPhysReg CSR : CandidateCSRs) {
+              if (CgOperand::clobbersPhysReg(Mask, CSR)) {
+                markPhysUnitsInBitSet(UsedOrClobberedPhysUnits, CSR);
+              }
+            }
+            continue;
+          }
+          if (!MO.isReg())
+            continue;
+          Register Reg = MO.getReg();
+          if (Reg.isPhysical()) {
+            if (!MRI->isReserved(Reg)) {
+              markPhysUnitsInBitSet(UsedOrClobberedPhysUnits, Reg);
+            }
+            continue;
+          }
+          if (!Reg.isVirtual())
+            continue;
+          unsigned Idx = Register::virtReg2Index(Reg);
+          VRegPinScore[Idx] += OpWeight;
+          if (MO.getSubReg() != 0 || MO.isEarlyClobber()) {
+            VRegPinDisqualified[Idx] = 1;
+          }
           const CgBasicBlock *PrevBB = VRegBlock[Idx];
           if (PrevBB == nullptr) {
             VRegBlock[Idx] = BB;
@@ -237,7 +353,7 @@ public:
           if (MO.isDef()) {
             if (VRegDefCount[Idx] < 2)
               ++VRegDefCount[Idx];
-            if (IsSelfLoop)
+            if (MO.getSubReg() == 0)
               VRegSelfLoopDefGen[Idx] = CurSelfLoopGen;
           }
         }
@@ -260,6 +376,10 @@ public:
       }
     }
 
+    // A virtual register that is always fully defined before any read in every
+    // basic block where it appears can never carry a live value across blocks.
+    MayLiveAcrossBlocks &= ReadBeforeDefInSomeBB;
+
     for (unsigned DstIdx : CopyHintWorklist) {
       if (VRegCopyHint[DstIdx] != 0)
         continue;
@@ -274,6 +394,420 @@ public:
         }
         Cur = VRegCopySrc[CurIdx];
       }
+    }
+
+    // Only pin global registers in functions with at least one loop so cold
+    // straight-line functions (e.g. WAPM CLI startup) incur zero compile-time
+    // or prologue/epilogue overhead.
+    if (!HasAnyLoop) {
+      return;
+    }
+
+    // Pin hot cross-block virtual registers into free physical registers for
+    // the entire function, eliminating stack reloads/spills at BB boundaries.
+    // For functions with calls, only callee-saved registers are eligible.
+    // For call-free functions, unused caller-saved GPRs and XMMs are also
+    // eligible (leaving ample registers free for local FastRA allocation).
+    constexpr unsigned MaxPinnedCSRs = 5;
+    constexpr unsigned MaxPinnedCallerFree = 8;
+    constexpr uint32_t MinPinScore = 6;
+    SmallVector<MCPhysReg, 8> FreeCSRs;
+    for (MCPhysReg CSR : CandidateCSRs) {
+      if (!anyPhysUnitInBitSet(UsedOrClobberedPhysUnits, CSR)) {
+        FreeCSRs.push_back(CSR);
+      }
+    }
+
+    SmallVector<std::pair<uint32_t, unsigned>, 16> TopVRegs;
+    for (int Idx = MayLiveAcrossBlocks.find_first(); Idx >= 0;
+         Idx = MayLiveAcrossBlocks.find_next(Idx)) {
+      const unsigned UIdx = static_cast<unsigned>(Idx);
+      if (VRegPinDisqualified[UIdx] || VRegPinScore[UIdx] < MinPinScore) {
+        continue;
+      }
+      const Register VReg = Register::index2VirtReg(UIdx);
+      const TargetRegisterClass *RC = MRI->getRegClass(VReg);
+      if (!RC || TRI->getSpillSize(*RC) < 4) {
+        continue;
+      }
+      TopVRegs.emplace_back(VRegPinScore[UIdx], UIdx);
+    }
+    if (TopVRegs.empty()) {
+      return;
+    }
+    VRegPinnedPhys.assign(NumVirtRegs, 0);
+    VRegPinnedSuper.assign(NumVirtRegs, 0);
+    VRegPinnedRoot.assign(NumVirtRegs, Register());
+    // Deterministic sort: highest score first, lowest vreg index tie-break.
+    llvm::sort(TopVRegs, [](const auto &A, const auto &B) {
+      if (A.first != B.first)
+        return A.first > B.first;
+      return A.second < B.second;
+    });
+
+    SmallVector<bool, 8> CSRTaken(FreeCSRs.size(), false);
+    unsigned PinnedCSRCount = 0;
+    unsigned PinnedExtraCount = 0;
+    for (const auto &[Score, UIdx] : TopVRegs) {
+      const Register VReg = Register::index2VirtReg(UIdx);
+      const TargetRegisterClass *RC = MRI->getRegClass(VReg);
+
+      // First try free callee-saved registers.
+      bool Assigned = false;
+      if (PinnedCSRCount < MaxPinnedCSRs) {
+        for (size_t CI = 0; CI < FreeCSRs.size(); ++CI) {
+          if (CSRTaken[CI]) {
+            continue;
+          }
+          const MCPhysReg CSR = FreeCSRs[CI];
+          MCPhysReg Mapped = 0;
+          if (RC->contains(CSR)) {
+            Mapped = CSR;
+          } else {
+            for (MCSubRegIterator Sub(CSR, TRI); Sub.isValid(); ++Sub) {
+              if (RC->contains(*Sub) && MRI->isAllocatable(*Sub)) {
+                Mapped = *Sub;
+                break;
+              }
+            }
+          }
+          if (Mapped != 0) {
+            CSRTaken[CI] = true;
+            VRegPinnedPhys[UIdx] = Mapped;
+            VRegPinnedSuper[UIdx] = CSR;
+            VRegPinnedRoot[UIdx] = VReg;
+            PinnedCSRs.push_back(CSR);
+            markPhysUnitsInBitSet(PinnedPhysUnits, CSR);
+            MRI->markPhysRegDef(CSR);
+            ++PinnedCSRCount;
+            Assigned = true;
+            break;
+          }
+        }
+      }
+
+      // In call-free functions, also allow pinning into unused caller-saved
+      // registers (e.g. R8..R11, XMM8..XMM15), leaving at least 5 registers in
+      // the class unpinned for local allocation.
+      if (!Assigned && !HasAnyRegMask &&
+          PinnedExtraCount < MaxPinnedCallerFree) {
+        ArrayRef<MCPhysReg> Order = RegClassInfo->getOrder(RC);
+        unsigned UnpinnedInClass = 0;
+        MCPhysReg Chosen = 0;
+        for (MCPhysReg Reg : Order) {
+          if (MRI->isReserved(Reg) ||
+              anyPhysUnitInBitSet(PinnedPhysUnits, Reg)) {
+            continue;
+          }
+          ++UnpinnedInClass;
+          if (!anyPhysUnitInBitSet(UsedOrClobberedPhysUnits, Reg)) {
+            // Prefer high-numbered caller-saved regs (less likely to collide).
+            Chosen = Reg;
+          }
+        }
+        if (Chosen != 0 && UnpinnedInClass > 5) {
+          // Find 64-bit super-reg if Chosen is a 32-bit GPR so SUBREG_TO_REG
+          // folding works seamlessly on pinned caller-saved 32-bit GPRs too.
+          MCPhysReg Super = Chosen;
+          if (TRI->getSpillSize(*RC) == 4) {
+            for (MCSuperRegIterator Sup(Chosen, TRI); Sup.isValid(); ++Sup) {
+              const TargetRegisterClass *SupRC =
+                  TRI->getMinimalPhysRegClass(*Sup);
+              if (SupRC && TRI->getSpillSize(*SupRC) == 8 &&
+                  MRI->isAllocatable(*Sup) && !MRI->isReserved(*Sup) &&
+                  !anyPhysUnitInBitSet(UsedOrClobberedPhysUnits, *Sup) &&
+                  !anyPhysUnitInBitSet(PinnedPhysUnits, *Sup)) {
+                Super = *Sup;
+                break;
+              }
+            }
+          }
+          VRegPinnedPhys[UIdx] = Chosen;
+          VRegPinnedSuper[UIdx] = Super;
+          VRegPinnedRoot[UIdx] = VReg;
+          PinnedCSRs.push_back(Super);
+          markPhysUnitsInBitSet(PinnedPhysUnits, Super);
+          MRI->markPhysRegDef(Super);
+          ++PinnedExtraCount;
+        }
+      }
+    }
+  }
+
+  void computeBBPositions(const CgBasicBlock &bb) {
+    const unsigned NumVirtRegs = MRI->getNumVirtRegs();
+    if (VRegBBGen.size() < NumVirtRegs) {
+      VRegBBGen.resize(NumVirtRegs, 0);
+      VRegFirstPos.resize(NumVirtRegs, 0);
+      VRegLastPos.resize(NumVirtRegs, 0);
+    }
+    ++CurFoldBBGen;
+    if (CurFoldBBGen == 0) {
+      std::fill(VRegBBGen.begin(), VRegBBGen.end(), 0);
+      CurFoldBBGen = 1;
+    }
+    uint32_t Pos = 0;
+    for (const CgInstruction &MI : bb) {
+      for (const CgOperand &MO : MI) {
+        if (!MO.isReg()) {
+          continue;
+        }
+        const Register Reg = MO.getReg();
+        if (!Reg.isVirtual()) {
+          continue;
+        }
+        const unsigned Idx = Register::virtReg2Index(Reg);
+        if (VRegBBGen[Idx] != CurFoldBBGen) {
+          VRegBBGen[Idx] = CurFoldBBGen;
+          VRegFirstPos[Idx] = Pos;
+          VRegLastPos[Idx] = Pos;
+        } else {
+          VRegLastPos[Idx] = Pos;
+        }
+      }
+      ++Pos;
+    }
+  }
+
+  void foldPinnedSubregToReg(CgBasicBlock &bb) {
+    if (PinnedCSRs.empty() || bb.empty()) {
+      return;
+    }
+
+    constexpr uint32_t MaxSafeScanWindow = 64;
+
+    auto usesAfterCopyAreSafe = [&](CgBasicBlock::iterator AfterCopy,
+                                    uint32_t AfterPos, Register TmpReg,
+                                    Register SrcReg, Register PinReg) -> bool {
+      const unsigned TmpIdx = Register::virtReg2Index(TmpReg);
+      if (VRegBBGen[TmpIdx] != CurFoldBBGen || VRegLastPos[TmpIdx] < AfterPos) {
+        return true;
+      }
+      const uint32_t LastPos = VRegLastPos[TmpIdx];
+      if (LastPos - AfterPos > MaxSafeScanWindow) {
+        return false;
+      }
+      bool PinRedefined = false;
+      uint32_t ScanPos = AfterPos;
+      for (auto ScanIt = AfterCopy; ScanIt != bb.end() && ScanPos <= LastPos;
+           ++ScanIt, ++ScanPos) {
+        for (const CgOperand &MO : *ScanIt) {
+          if (!MO.isReg()) {
+            continue;
+          }
+          if (MO.getReg() == TmpReg) {
+            if (PinRedefined || MO.isDef() || MO.getSubReg() != 0) {
+              return false;
+            }
+          }
+        }
+        for (const CgOperand &MO : *ScanIt) {
+          if (MO.isReg() && MO.isDef() &&
+              (MO.getReg() == PinReg ||
+               (SrcReg.isValid() && MO.getReg() == SrcReg))) {
+            PinRedefined = true;
+          }
+        }
+      }
+      return true;
+    };
+
+    auto usedBeforePos = [&](uint32_t LimitPos, Register TmpReg) -> bool {
+      const unsigned TmpIdx = Register::virtReg2Index(TmpReg);
+      return VRegBBGen[TmpIdx] == CurFoldBBGen &&
+             VRegFirstPos[TmpIdx] < LimitPos;
+    };
+
+    // Pass 1: Fold single-block COPY and SUBREG_TO_REG chains reading pinned
+    // virtual registers so uses consume the pinned register (or its 64-bit
+    // super-register) directly without intermediate MOVs.
+    computeBBPositions(bb);
+    uint32_t CurPos = 0;
+    for (auto It = bb.begin(); It != bb.end();) {
+      CgInstruction &MI = *It;
+      auto NextIt = std::next(It);
+      const uint32_t ThisPos = CurPos++;
+
+      bool IsCopy = MI.isFullCopy() && MI.getNumOperands() >= 2 &&
+                    MI.getOperand(0).isReg() && MI.getOperand(0).isDef() &&
+                    MI.getOperand(1).isReg() && !MI.getOperand(0).getSubReg() &&
+                    !MI.getOperand(1).getSubReg();
+      bool IsSubreg = !IsCopy &&
+                      MI.getOpcode() == TargetOpcode::SUBREG_TO_REG &&
+                      MI.getNumOperands() >= 4 && MI.getOperand(0).isReg() &&
+                      MI.getOperand(0).isDef() && MI.getOperand(1).isImm() &&
+                      MI.getOperand(1).getImm() == 0 &&
+                      MI.getOperand(2).isReg() && MI.getOperand(3).isImm();
+      if (!IsCopy && !IsSubreg) {
+        It = NextIt;
+        continue;
+      }
+
+      const Register DstReg = MI.getOperand(0).getReg();
+      const Register SrcReg = MI.getOperand(IsCopy ? 1 : 2).getReg();
+      if (!DstReg.isVirtual() || !SrcReg.isVirtual()) {
+        It = NextIt;
+        continue;
+      }
+      const unsigned DstIdx = Register::virtReg2Index(DstReg);
+      const unsigned SrcIdx = Register::virtReg2Index(SrcReg);
+      const MCPhysReg SrcPinned = VRegPinnedPhys[SrcIdx];
+      const MCPhysReg SuperCSR = VRegPinnedSuper[SrcIdx];
+      const Register RootReg = VRegPinnedRoot[SrcIdx];
+      if (!SrcPinned || !RootReg.isValid() || VRegPinnedPhys[DstIdx] != 0 ||
+          MayLiveAcrossBlocks.test(DstIdx) || VRegDefCount[DstIdx] != 1 ||
+          VRegPinDisqualified[DstIdx]) {
+        It = NextIt;
+        continue;
+      }
+
+      MCPhysReg TargetPhys = 0;
+      MCPhysReg TargetSuper = 0;
+      if (IsCopy) {
+        TargetPhys = SrcPinned;
+        TargetSuper = SuperCSR;
+      } else {
+        if (!SuperCSR || SrcPinned == SuperCSR) {
+          It = NextIt;
+          continue;
+        }
+        const unsigned SubIdx =
+            static_cast<unsigned>(MI.getOperand(3).getImm());
+        if (TRI->getSubReg(SuperCSR, SubIdx) != SrcPinned) {
+          It = NextIt;
+          continue;
+        }
+        TargetPhys = SuperCSR;
+        TargetSuper = SuperCSR;
+      }
+
+      const TargetRegisterClass *DstRC = MRI->getRegClass(DstReg);
+      if (!DstRC || !DstRC->contains(TargetPhys)) {
+        It = NextIt;
+        continue;
+      }
+
+      if (!usedBeforePos(ThisPos, DstReg) &&
+          usesAfterCopyAreSafe(NextIt, ThisPos + 1, DstReg, SrcReg, RootReg)) {
+        VRegPinnedPhys[DstIdx] = TargetPhys;
+        VRegPinnedSuper[DstIdx] = TargetSuper;
+        VRegPinnedRoot[DstIdx] = RootReg;
+        bb.erase(It);
+      }
+      It = NextIt;
+    }
+
+    // Pass 2: Coalesce writes into root pinned registers:
+    //  (1) 2-address self-update:
+    //        %t = COPY %p; %t = OP %t, ...; %p = COPY %t  -> %p = OP %p, ...
+    //  (2) Direct non-tied def (e.g. LEA64_32r, MOV32ri, MOV64rm):
+    //        %t = OP ...; %p = COPY %t                    -> %p = OP ...
+    computeBBPositions(bb);
+    CurPos = 0;
+    for (auto It = bb.begin(); It != bb.end();) {
+      auto NextIt = std::next(It);
+      CgInstruction &MI = *It;
+      const uint32_t ThisPos = CurPos;
+
+      // Pattern 1: 3-instruction 2-address self-update on a root pinned vreg.
+      if (MI.isFullCopy() && MI.getNumOperands() >= 2 &&
+          MI.getOperand(0).isReg() && MI.getOperand(0).isDef() &&
+          MI.getOperand(1).isReg() && !MI.getOperand(0).getSubReg() &&
+          !MI.getOperand(1).getSubReg() && NextIt != bb.end()) {
+        auto ThirdIt = std::next(NextIt);
+        if (ThirdIt != bb.end()) {
+          CgInstruction &OpMI = *NextIt;
+          CgInstruction &BackMI = *ThirdIt;
+          const Register TmpReg = MI.getOperand(0).getReg();
+          const Register SrcReg = MI.getOperand(1).getReg();
+          if (TmpReg.isVirtual() && SrcReg.isVirtual() && TmpReg != SrcReg &&
+              BackMI.isFullCopy() && BackMI.getNumOperands() >= 2 &&
+              BackMI.getOperand(0).isReg() && BackMI.getOperand(0).isDef() &&
+              BackMI.getOperand(0).getReg().isVirtual() &&
+              BackMI.getOperand(1).isReg() &&
+              BackMI.getOperand(1).getReg() == TmpReg &&
+              !BackMI.getOperand(0).getSubReg() &&
+              !BackMI.getOperand(1).getSubReg() && !OpMI.isCall() &&
+              !OpMI.isTerminator() && !OpMI.isPHI() &&
+              OpMI.getNumOperands() >= 2 && OpMI.getOperand(0).isReg() &&
+              OpMI.getOperand(0).isDef() &&
+              OpMI.getOperand(0).getReg() == TmpReg &&
+              OpMI.getOperand(0).isTied() && !OpMI.getOperand(0).getSubReg() &&
+              OpMI.getOperand(1).isReg() && OpMI.getOperand(1).isUse() &&
+              OpMI.getOperand(1).getReg() == TmpReg &&
+              !OpMI.getOperand(1).getSubReg()) {
+            const Register PinReg = BackMI.getOperand(0).getReg();
+            const unsigned TmpIdx = Register::virtReg2Index(TmpReg);
+            const unsigned SrcIdx = Register::virtReg2Index(SrcReg);
+            const unsigned PinIdx = Register::virtReg2Index(PinReg);
+            const MCPhysReg PinPhys = VRegPinnedPhys[PinIdx];
+            if (PinReg != TmpReg && PinPhys != 0 &&
+                VRegPinnedRoot[PinIdx] == PinReg &&
+                VRegPinnedPhys[SrcIdx] == PinPhys &&
+                VRegPinnedRoot[SrcIdx] == PinReg &&
+                VRegPinnedPhys[TmpIdx] == 0 &&
+                !MayLiveAcrossBlocks.test(TmpIdx) &&
+                !VRegPinDisqualified[TmpIdx] &&
+                MRI->getRegClass(TmpReg)->contains(PinPhys) &&
+                !usedBeforePos(ThisPos, TmpReg) &&
+                usesAfterCopyAreSafe(std::next(ThirdIt), ThisPos + 3, TmpReg,
+                                     Register(), PinReg)) {
+              VRegPinnedPhys[TmpIdx] = PinPhys;
+              VRegPinnedSuper[TmpIdx] = VRegPinnedSuper[PinIdx];
+              VRegPinnedRoot[TmpIdx] = PinReg;
+              auto ResumeIt = std::next(ThirdIt);
+              bb.erase(ThirdIt);
+              bb.erase(It);
+              It = ResumeIt;
+              CurPos += 3;
+              continue;
+            }
+          }
+        }
+      }
+
+      // Pattern 2: Non-tied single-def producer immediately copied to root pin.
+      if (!MI.isCopy() && !MI.isCall() && !MI.isTerminator() && !MI.isPHI() &&
+          !MI.isImplicitDef() && MI.getNumOperands() >= 1 &&
+          MI.getOperand(0).isReg() && MI.getOperand(0).isDef() &&
+          !MI.getOperand(0).isTied() && !MI.getOperand(0).getSubReg() &&
+          NextIt != bb.end()) {
+        CgInstruction &BackMI = *NextIt;
+        const Register TmpReg = MI.getOperand(0).getReg();
+        if (TmpReg.isVirtual() && BackMI.isFullCopy() &&
+            BackMI.getNumOperands() >= 2 && BackMI.getOperand(0).isReg() &&
+            BackMI.getOperand(0).isDef() && BackMI.getOperand(1).isReg() &&
+            BackMI.getOperand(1).getReg() == TmpReg &&
+            !BackMI.getOperand(0).getSubReg() &&
+            !BackMI.getOperand(1).getSubReg()) {
+          const Register PinReg = BackMI.getOperand(0).getReg();
+          if (PinReg.isVirtual() && PinReg != TmpReg) {
+            const unsigned TmpIdx = Register::virtReg2Index(TmpReg);
+            const unsigned PinIdx = Register::virtReg2Index(PinReg);
+            const MCPhysReg PinPhys = VRegPinnedPhys[PinIdx];
+            if (PinPhys != 0 && VRegPinnedRoot[PinIdx] == PinReg &&
+                VRegPinnedPhys[TmpIdx] == 0 &&
+                !MayLiveAcrossBlocks.test(TmpIdx) &&
+                VRegDefCount[TmpIdx] == 1 && !VRegPinDisqualified[TmpIdx] &&
+                MRI->getRegClass(TmpReg)->contains(PinPhys) &&
+                !usedBeforePos(ThisPos, TmpReg) &&
+                usesAfterCopyAreSafe(std::next(NextIt), ThisPos + 2, TmpReg,
+                                     Register(), PinReg)) {
+              VRegPinnedPhys[TmpIdx] = PinPhys;
+              VRegPinnedSuper[TmpIdx] = VRegPinnedSuper[PinIdx];
+              VRegPinnedRoot[TmpIdx] = PinReg;
+              auto ResumeIt = std::next(NextIt);
+              bb.erase(NextIt);
+              It = ResumeIt;
+              CurPos += 2;
+              continue;
+            }
+          }
+        }
+      }
+
+      It = NextIt;
+      ++CurPos;
     }
   }
 
@@ -311,6 +845,8 @@ public:
 
     MayLiveAcrossBlocks.resize(NumVirtRegs);
     MayLiveAcrossBlocks.reset();
+    ReadBeforeDefInSomeBB.resize(NumVirtRegs);
+    ReadBeforeDefInSomeBB.reset();
 
     precomputeVRegInfo(cg_func, NumVirtRegs);
     // No pass after FastRA's pre-scan queries virtual or physical use-def
@@ -328,7 +864,11 @@ public:
 
   void allocateCgBasicBlock(CgBasicBlock &bb) {
     MBB = &bb;
+    foldPinnedSubregToReg(bb);
     RegUnitStates.assign(NumRegUnits, regFree);
+    for (MCPhysReg CSR : PinnedCSRs) {
+      setPhysRegState(CSR, regPinned);
+    }
     coalesced.clear();
 
     for (auto &inst : reverse(bb)) {
@@ -354,6 +894,7 @@ public:
     case regFree:
       return 0;
     case regPreAssigned:
+    case regPinned:
       return spillImpossible;
     default: {
       bool SureSpill =
@@ -640,6 +1181,7 @@ public:
     case regPreAssigned:
       RegUnitStates[Unit] = regFree;
       return true;
+    case regPinned:
     case regFree:
       return false;
     }
@@ -675,6 +1217,7 @@ public:
     unsigned state = RegUnitStates[first_unit];
     switch (state) {
     case regFree:
+    case regPinned:
       break;
     case regPreAssigned:
       setPhysRegState(preg, regFree);
@@ -696,8 +1239,7 @@ void FastRA::Impl::allocVirtReg(CgInstruction &MI, LiveReg &LR,
   const TargetRegisterClass &RC = *(MRI->getRegClass(VirtReg));
 
   if (Hint0.isPhysical() && MRI->isAllocatable(Hint0) && RC.contains(Hint0) &&
-      !isRegUsedInInstr(Hint0, LookAtPhysRegUses)) {
-    ZEN_ASSERT(isPhysRegFree(Hint0));
+      !isRegUsedInInstr(Hint0, LookAtPhysRegUses) && isPhysRegFree(Hint0)) {
     assignVirtToPhysReg(MI, LR, Hint0);
     return;
   } else {
@@ -879,6 +1421,16 @@ void FastRA::Impl::allocateCgInstruction(CgInstruction &MI) {
     }
 
     Register Reg = MO.getReg();
+    if (Reg.isVirtual() && !PinnedCSRs.empty()) {
+      const MCPhysReg Pinned = VRegPinnedPhys[Register::virtReg2Index(Reg)];
+      if (Pinned != 0) {
+        MRI->setOperandReg(MO, Pinned);
+        if (MO.isUse()) {
+          MO.setIsKill(false);
+        }
+        continue;
+      }
+    }
     if (MO.isDef()) {
       DefOperandIndexes.push_back(I);
       if (Reg.isVirtual()) {
@@ -1006,7 +1558,7 @@ void FastRA::Impl::allocateCgInstruction(CgInstruction &MI) {
       if (!Reg.isPhysical()) {
         continue;
       }
-      if (MRI->isReserved(Reg)) {
+      if (MRI->isReserved(Reg) || anyPhysUnitInBitSet(PinnedPhysUnits, Reg)) {
         continue;
       }
       usePhysReg(MI, Reg);
