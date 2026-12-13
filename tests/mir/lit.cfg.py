@@ -2,6 +2,7 @@
 
 # Configuration file for the 'lit' test runner.
 
+import os
 import platform
 
 import lit.formats
@@ -17,7 +18,8 @@ config.name = 'LIT_TEST'
 # As per shtest.py (my formatting):
 #   ShTest is a format with one file per test. This is the primary format for
 #   regression tests (...)
-config.test_format = lit.formats.ShTest('0')
+# Pass False (internal shell); '0' is truthy in Python and fails on lit>=23.
+config.test_format = lit.formats.ShTest(False)
 
 # suffixes: A list of file extensions to treat as test files. This is overriden
 # by individual lit.local.cfg files in the test subdirectories.

@@ -87,7 +87,7 @@
       "scale": "dev",
       "wasm": "benchmarks/overflow/perf_test_fib_iter_unrolled.wasm",
       "kind": "reactor",
-      "function": "test_fib_iter",
+      "function": "test_fib_iter_unrolled",
       "args": ["1000000", "30"],
       "fairness": "same-wasm"
     },
@@ -97,7 +97,7 @@
       "scale": "paper",
       "wasm": "benchmarks/overflow/perf_test_fib_iter_unrolled.wasm",
       "kind": "reactor",
-      "function": "test_fib_iter",
+      "function": "test_fib_iter_unrolled",
       "args": ["500000000", "30"],
       "fairness": "same-wasm"
     },
@@ -233,6 +233,7 @@
       "kind": "wasi-main",
       "cwd": "benchmarks/wapm",
       "fairness": "same-wasm",
+      "deterministic_output": false,
       "paper_row": "zuk"
     },
     {
@@ -286,6 +287,8 @@
       "kind": "wasi-main",
       "cwd": "benchmarks/wapm",
       "args": ["-debug", "sam.wav"],
+      "expected_exit": 1,
+      "note": "sam.wasm is compiled without SDL support; it treats 'sam.wav' as input text, prints deterministic phoneme/debug output matching sam.wasm.expected, and exits 1 (see benchmarks/wapm/WAPM_REPRODUCE.md).",
       "fairness": "same-wasm"
     },
     {
@@ -312,6 +315,7 @@
       "wasm": "benchmarks/wapm/uuid.wasm",
       "kind": "wasi-main",
       "cwd": "benchmarks/wapm",
+      "deterministic_output": false,
       "fairness": "same-wasm"
     },
     {

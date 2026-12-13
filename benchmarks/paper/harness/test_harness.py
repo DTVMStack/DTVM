@@ -352,6 +352,207 @@ class HarnessTests(unittest.TestCase):
             args = json.loads((tmp / "cmake.jsonl").read_text().splitlines()[0])
             self.assertEqual(args[args.index("-S") + 1], str(harness.REPO_ROOT))
 
+    def test_wasmtime_winch_preview0_and_no_double_dash(self):
+        wt45 = Path("/tmp/wasmtime-45.0.0/out/wasmtime")
+        wt49 = Path("/tmp/wasmtime-49.0.7/out/wasmtime")
+        wt51 = Path("/tmp/wasmtime-51.0.1/out/wasmtime")
+        echo = next(c for c in self.cases if c["id"] == "echo")
+        sam = next(c for c in self.cases if c["id"] == "sam")
+        unrolled = next(c for c in self.cases if c["id"] == "fib_iter_unrolled_dev")
+
+        self.assertEqual(unrolled["function"], "test_fib_iter_unrolled")
+        for case in (echo, sam, unrolled):
+            for mode in ("cranelift-nocache", "winch-nocache"):
+                cmd = harness.wasmtime_cmd(wt51, case, mode=mode)
+                self.assertEqual(cmd[1:4], ["run", "-C", "cache=n"])
+                if mode == "winch-nocache":
+                    self.assertEqual(cmd[4:6], ["-C", "compiler=winch"])
+                self.assertNotIn("--", cmd)
+
+        # Synthetic wasi_unstable override works regardless of LFS state.
+        echo_unstable = dict(echo, wasi_unstable=True)
+        self.assertNotIn("-S", harness.wasmtime_cmd(wt45, echo_unstable))
+        self.assertNotIn("-S", harness.wasmtime_cmd(wt49, echo_unstable))
+        cmd51 = harness.wasmtime_cmd(wt51, echo_unstable)
+        self.assertIn("-S", cmd51)
+        self.assertEqual(cmd51[cmd51.index("-S") + 1], "preview0")
+
+    def test_multiple_wasmtime_versions_dry_run(self):
+        with tempfile.TemporaryDirectory() as out:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(harness, "find_wasmtime", return_value=None):
+                    code = harness.main([
+                        "--cases", "echo",
+                        "--runtimes", "dtvm,wasmtime",
+                        "--dtvm-modes", "singlepass",
+                        "--wasmtime-version", "49.0.7,51.0.1",
+                        "--wasmtime-modes", "cranelift,winch",
+                        "--schedule", "abba",
+                        "--dry-run", "--out", out,
+                    ])
+            self.assertEqual(code, 0)
+            payload = json.loads((Path(out) / "commands.json").read_text())
+            self.assertEqual(payload["schedule"], "abba")
+            rts = [(c["runtime"], c["mode"]) for c in payload["commands"]]
+            self.assertEqual(rts, [
+                ("dtvm", "singlepass"),
+                ("wasmtime-49.0.7", "cranelift-nocache"),
+                ("wasmtime-49.0.7", "winch-nocache"),
+                ("wasmtime-51.0.1", "cranelift-nocache"),
+                ("wasmtime-51.0.1", "winch-nocache"),
+            ])
+            for entry in payload["commands"]:
+                if entry["runtime"].startswith("wasmtime"):
+                    self.assertNotIn("--", entry["command"])
+                    if harness.wasm_looks_valid(harness.paper_join("benchmarks/wapm/echo.wasm")):
+                        if entry["runtime"] == "wasmtime-51.0.1":
+                            self.assertIn("preview0", entry["command"])
+                        else:
+                            self.assertNotIn("preview0", entry["command"])
+
+    def test_interleaved_and_abba_execution_order(self):
+        for schedule, expected_order in (
+            ("interleaved", ["D", "C", "W", "D", "C", "W", "D", "C", "W"]),
+            ("abba", ["D", "C", "W", "W", "C", "D", "D", "C", "W"]),
+        ):
+            seen = []
+
+            def fake_time(cmd, *args):
+                if cmd[0] == "/fake/dtvm":
+                    tag = "D"
+                    out = "0xcb228:i64\n"
+                elif "compiler=winch" in cmd:
+                    tag = "W"
+                    out = "832040\n"
+                else:
+                    tag = "C"
+                    out = "832040\n"
+                seen.append(tag)
+                return {
+                    "ok": True,
+                    "exit": 0,
+                    "timeout": False,
+                    "wall_s": 0.05,
+                    "stdout": out,
+                    "stderr": "",
+                    "output": out,
+                }
+
+            with self.subTest(schedule=schedule):
+                with tempfile.TemporaryDirectory() as out:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        with patch.object(harness, "time_once", side_effect=fake_time), \
+                                patch.object(harness, "require_wasm"), \
+                                patch.object(harness, "find_wasmtime", return_value=Path("/fake/wasmtime-51.0.1/out/wasmtime")), \
+                                patch.object(harness, "resolve_dtvm", return_value=Path("/fake/dtvm")):
+                            code = harness.main([
+                                "--cases", "fib_iter_unrolled_dev",
+                                "--runtimes", "dtvm,wasmtime",
+                                "--dtvm-modes", "multipass-G-ST",
+                                "--wasmtime-modes", "cranelift,winch",
+                                "--schedule", schedule,
+                                "--cpu", "-1", "--warmup", "1", "--repeats", "3",
+                                "--out", out,
+                            ])
+                    self.assertEqual(code, 0)
+                    result = json.loads((Path(out) / "results.json").read_text())
+                    # First 3 calls are warmup (D, C, W), followed by scheduled rounds.
+                    self.assertEqual(seen[:3], ["D", "C", "W"])
+                    self.assertEqual(seen[3:], expected_order)
+                    self.assertEqual(result["config"]["schedule"], schedule)
+                    eq = result["equivalence"]["fib_iter_unrolled_dev"]
+                    self.assertEqual(eq["status"], "match")
+                    self.assertTrue(eq["match"])
+
+    def test_output_equivalence_mismatch_and_nondeterministic_cases(self):
+        def mismatch_sample(cmd, *args):
+            out = "1234567890\n" if cmd[0] == "/fake/dtvm" else "-- 1234567890\n"
+            return {
+                "ok": True, "exit": 0, "timeout": False, "wall_s": 0.01,
+                "stdout": out, "stderr": "", "output": out,
+            }
+
+        with tempfile.TemporaryDirectory() as out:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(harness, "time_once", side_effect=mismatch_sample), \
+                        patch.object(harness, "require_wasm"), \
+                        patch.object(harness, "find_wasmtime", return_value=Path("/fake/wasmtime")), \
+                        patch.object(harness, "resolve_dtvm", return_value=Path("/fake/dtvm")):
+                    code = harness.main([
+                        "--cases", "echo", "--runtimes", "dtvm,wasmtime",
+                        "--dtvm-modes", "singlepass", "--cpu", "-1",
+                        "--warmup", "0", "--repeats", "1", "--out", out,
+                    ])
+            self.assertEqual(code, 1)
+            result = json.loads((Path(out) / "results.json").read_text())
+            self.assertEqual(result["equivalence"]["echo"]["status"], "mismatch")
+            self.assertFalse(result["equivalence"]["echo"]["match"])
+
+        # fortune has deterministic_output=False: differing stdout still passes when exit codes match.
+        counter = {"n": 0}
+
+        def random_fortune(cmd, *args):
+            counter["n"] += 1
+            out = f"fortune #{counter['n']}\n"
+            return {
+                "ok": True, "exit": 0, "timeout": False, "wall_s": 0.01,
+                "stdout": out, "stderr": "", "output": out,
+            }
+
+        with tempfile.TemporaryDirectory() as out:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(harness, "time_once", side_effect=random_fortune), \
+                        patch.object(harness, "require_wasm"), \
+                        patch.object(harness, "find_wasmtime", return_value=Path("/fake/wasmtime")), \
+                        patch.object(harness, "resolve_dtvm", return_value=Path("/fake/dtvm")):
+                    code = harness.main([
+                        "--cases", "fortune", "--runtimes", "dtvm,wasmtime",
+                        "--dtvm-modes", "singlepass", "--cpu", "-1",
+                        "--warmup", "0", "--repeats", "2", "--out", out,
+                    ])
+            self.assertEqual(code, 0)
+            result = json.loads((Path(out) / "results.json").read_text())
+            self.assertEqual(
+                result["equivalence"]["fortune"]["status"],
+                "skipped-nondeterministic",
+            )
+            self.assertTrue(result["equivalence"]["fortune"]["match"])
+
+    def test_sam_expected_exit_one(self):
+        def sam_sample(cmd, cwd, stdin, timeout, env=None, expected_exits=(0,)):
+            self.assertEqual(tuple(expected_exits), (1,))
+            out = "Compiled without SDL support, provide -wav parameter!\n"
+            return {
+                "ok": 1 in expected_exits, "exit": 1, "timeout": False,
+                "wall_s": 0.02, "stdout": out, "stderr": "", "output": out,
+            }
+
+        with tempfile.TemporaryDirectory() as out:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(harness, "time_once", side_effect=sam_sample), \
+                        patch.object(harness, "require_wasm"), \
+                        patch.object(harness, "find_wasmtime", return_value=Path("/fake/wasmtime")), \
+                        patch.object(harness, "resolve_dtvm", return_value=Path("/fake/dtvm")):
+                    code = harness.main([
+                        "--cases", "sam", "--runtimes", "dtvm,wasmtime",
+                        "--dtvm-modes", "singlepass", "--cpu", "-1",
+                        "--warmup", "0", "--repeats", "1", "--out", out,
+                    ])
+            self.assertEqual(code, 0)
+            result = json.loads((Path(out) / "results.json").read_text())
+            self.assertTrue(all(r["ok"] and r["exit"] == 1 for r in result["runs"]))
+            self.assertTrue(result["equivalence"]["sam"]["match"])
+
+    def test_fetch_wasmtime_script_help_and_version_arg(self):
+        script = harness.HARNESS_DIR / "fetch_wasmtime.sh"
+        proc = subprocess.run(
+            ["bash", str(script), "--help"], capture_output=True, text=True
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("45.0.0", proc.stdout)
+        self.assertIn("51.0.1", proc.stdout)
+        syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
 
 if __name__ == "__main__":
