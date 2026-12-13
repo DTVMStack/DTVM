@@ -1938,6 +1938,52 @@ CgRegister X86CgLowering::tryLowerAddSubImmAsLEA(const MInstruction &Inst) {
     return 0;
   }
 
+  auto matchScaledShift = [](const MInstruction *Expr, const MInstruction *&Idx,
+                             uint32_t &Scale) -> bool {
+    if (!Expr || Expr->hasLoweredReg() || Expr->getOpcode() != OP_shl ||
+        !Expr->getType()->isI32()) {
+      return false;
+    }
+    const auto *CI = dyn_cast<ConstantInstruction>(Expr->getOperand<1>());
+    const auto *IntC =
+        CI ? dyn_cast<MConstantInt>(&CI->getConstant()) : nullptr;
+    if (!IntC) {
+      return false;
+    }
+    const uint64_t ShAmt = IntC->getValue().getZExtValue() & 31u;
+    if (ShAmt < 1u || ShAmt > 3u) {
+      return false;
+    }
+    Idx = Expr->getOperand<0>();
+    Scale = 1u << ShAmt;
+    return true;
+  };
+
+  auto emitLEA32 = [&](CgRegister Base32, CgRegister Index32, uint32_t Scale,
+                       int64_t Disp) -> CgRegister {
+    // Zero-extend i32 inputs into GR64 so LEA64_32r computes
+    // trunc32(zext32(base) + zext32(index)*scale + disp) == wrap32(...).
+    CgRegister Base64 = Base32.isValid()
+                            ? fastEmitInst_subregtoreg(&X86::GR64RegClass,
+                                                       Base32, X86::sub_32bit)
+                            : CgRegister(X86::NoRegister);
+    CgRegister Index64 = Index32.isValid()
+                             ? fastEmitInst_subregtoreg(&X86::GR64_NOSPRegClass,
+                                                        Index32, X86::sub_32bit)
+                             : CgRegister(X86::NoRegister);
+    CgRegister ResultReg = createReg(TLI.getRegClassFor(getMVT(*Ty)));
+    SmallVector<CgOperand, 6> LEAOperands{
+        CgOperand::createRegOperand(ResultReg, true),
+        CgOperand::createRegOperand(Base64, false),
+        CgOperand::createImmOperand(Scale),
+        CgOperand::createRegOperand(Index64, false),
+        CgOperand::createImmOperand(Disp),
+        CgOperand::createRegOperand(X86::NoRegister, false),
+    };
+    MF->createCgInstruction(*CurBB, TII.get(X86::LEA64_32r), LEAOperands);
+    return ResultReg;
+  };
+
   const MInstruction *LHS = Inst.getOperand<0>();
   const MInstruction *RHS = Inst.getOperand<1>();
   const MInstruction *Dyn = LHS;
@@ -1951,36 +1997,69 @@ CgRegister X86CgLowering::tryLowerAddSubImmAsLEA(const MInstruction &Inst) {
       Dyn = RHS;
     }
   }
-  if (!IntC) {
+
+  if (IntC) {
+    llvm::APInt DispAP = IntC->getValue();
+    if (Opc == OP_sub) {
+      DispAP = -DispAP;
+    }
+    if (!DispAP.isSignedIntN(32) || DispAP.isZero()) {
+      return 0;
+    }
+    const int64_t Imm = DispAP.getSExtValue();
+
+    // Keep 2-component LEA forms ([base + disp] and [0 + idx*scale + disp]);
+    // avoid 3-component [base + idx*scale + disp] which is a 3-cycle Port-1
+    // slow LEA on Intel Haswell/Skylake and contends with scalar FP adds.
+    const MInstruction *Idx = nullptr;
+    uint32_t Scale = 1;
+    if (matchScaledShift(Dyn, Idx, Scale)) {
+      CgRegister Idx32 = lowerExpr(*Idx);
+      return emitLEA32(X86::NoRegister, Idx32, Scale, Imm);
+    }
+
+    CgRegister SrcReg = lowerExpr(*Dyn);
+    return emitLEA32(SrcReg, X86::NoRegister, 1, Imm);
+  }
+
+  if (Opc != OP_add) {
     return 0;
   }
 
-  llvm::APInt DispAP = IntC->getValue();
-  if (Opc == OP_sub) {
-    DispAP = -DispAP;
+  // Scaled i32 add: base + (idx << 1|2|3) -> LEA64_32r [base + idx*scale].
+  const MInstruction *Idx = nullptr;
+  uint32_t Scale = 1;
+  if (matchScaledShift(RHS, Idx, Scale)) {
+    CgRegister Base32 = lowerExpr(*LHS);
+    CgRegister Idx32 = lowerExpr(*Idx);
+    return emitLEA32(Base32, Idx32, Scale, 0);
   }
-  if (!DispAP.isSignedIntN(32) || DispAP.isZero()) {
-    return 0;
+  if (matchScaledShift(LHS, Idx, Scale)) {
+    CgRegister Idx32 = lowerExpr(*Idx);
+    CgRegister Base32 = lowerExpr(*RHS);
+    return emitLEA32(Base32, Idx32, Scale, 0);
   }
-  const int64_t Imm = DispAP.getSExtValue();
 
-  CgRegister SrcReg = lowerExpr(*Dyn);
-  // Zero-extend the i32 into a GR64 so LEA64_32r computes
-  // trunc32(zext32(x) + disp) == wrap32(x + disp).
-  CgRegister BaseReg =
-      fastEmitInst_subregtoreg(&X86::GR64RegClass, SrcReg, X86::sub_32bit);
+  // Keep self-assign `x = x + y` on compact 2-address ADD32rr (4 ALU ports).
+  // Lower non-self-assign i32 `a + b` as three-address LEA64_32r to avoid
+  // inserting a MOV before ADD when both operands remain live (e.g. row+col).
+  if (CurrentMIRPosition) {
+    if (const auto *DA = dyn_cast<DassignInstruction>(*CurrentMIRPosition);
+        DA && DA->getOperand<0>() == &Inst) {
+      const uint32_t TargetVar = DA->getVarIdx();
+      auto readsTarget = [&](const MInstruction *Op) {
+        const auto *Dr = dyn_cast<DreadInstruction>(Op);
+        return Dr && Dr->getVarIdx() == TargetVar;
+      };
+      if (readsTarget(LHS) || readsTarget(RHS)) {
+        return 0;
+      }
+    }
+  }
 
-  CgRegister ResultReg = createReg(TLI.getRegClassFor(getMVT(*Ty)));
-  SmallVector<CgOperand, 6> LEAOperands{
-      CgOperand::createRegOperand(ResultReg, true),
-      CgOperand::createRegOperand(BaseReg, false),
-      CgOperand::createImmOperand(1),
-      CgOperand::createRegOperand(X86::NoRegister, false),
-      CgOperand::createImmOperand(Imm),
-      CgOperand::createRegOperand(X86::NoRegister, false),
-  };
-  MF->createCgInstruction(*CurBB, TII.get(X86::LEA64_32r), LEAOperands);
-  return ResultReg;
+  CgRegister Base32 = lowerExpr(*LHS);
+  CgRegister Idx32 = lowerExpr(*RHS);
+  return emitLEA32(Base32, Idx32, 1, 0);
 }
 
 static unsigned getADDriOpcode(bool IsLP64, int64_t Imm) {

@@ -18,20 +18,16 @@ using namespace llvm;
 
 namespace COMPILER {
 
+class CgLoopInfo;
+
 class CgBranchProbabilityInfo : public NonCopyable {
   virtual void anchor();
 
-  // Default weight value. Used when we don't have information about the edge.
-  // TODO: DEFAULT_WEIGHT makes sense during static predication, when none of
-  // the successors have a weight yet. But it doesn't make sense when
-  // providing weight to an edge that may have siblings with non-zero weights.
-  // This can be handled various ways, but it's probably fine for an edge with
-  // unknown weight to just "inherit" the non-zero weight of an adjacent
-  // successor.
   static const uint32_t DEFAULT_WEIGHT = 16;
+  const CgLoopInfo *Loops = nullptr;
 
 public:
-  CgBranchProbabilityInfo();
+  explicit CgBranchProbabilityInfo(const CgLoopInfo *Loops = nullptr);
 
   // Return edge probability.
   BranchProbability getEdgeProbability(const CgBasicBlock *Src,

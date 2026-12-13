@@ -31,8 +31,8 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 
 1. **Frontend→dMIR**: `WasmMirBuilder` / `EVMMirBuilder` translate source/bytecode to `MModule` + `MFunction` (dMIR)
 2. **dMIR optimization**: `MVerifier`, `MIRPeephole` (ctz/clz-eq-0, select+icmp, local algebra, unsigned pow2 `udiv`/`urem`, u32 magic `udiv`/`urem`, signed positive-pow2 `sdiv`, add-imm reassoc, self-assigning pure integer binary-op commutation, constant `br_if`, entry-wide FP-const hoist), `DeadMBasicBlockElim`, re-`MVerifier`
-3. **dMIR→CgIR**: `X86CgLowering` (i32 add/sub-imm → wrap-safe three-address `LEA64_32r`; constant integer rotates → BMI2 `RORX` when available; skip redundant `MOV32rr` when zero-extending `MOVZX32rr8`/`MOVZX32rr16` to i64; cmp+`br_if` → cmp+jcc when the compare result has not already been materialized), `X86CgPeephole` (including fallthrough `JCC` inversion)
-4. **Register allocation**: `FastRA` or `X86CgLoopOpt` (gas-safe CgIR LICM + loop header/backedge alignment) + `CgRAGreedy` + `CgRegisterCoalescer`, `CgVirtRegMap`, `CgLiveIntervals`, etc.
+3. **dMIR→CgIR**: `X86CgLowering` (i32 add/sub-imm, non-self-assign i32 add, and scaled `base + (idx << 1|2|3)` → wrap-safe two-component/scaled three-address `LEA64_32r`, avoiding three-component slow LEA; constant integer rotates → BMI2 `RORX` when available; skip redundant `MOV32rr` when zero-extending `MOVZX32rr8`/`MOVZX32rr16` to i64; cmp+`br_if` → cmp+jcc when the compare result has not already been materialized), `X86CgPeephole` (including fallthrough `JCC` inversion)
+4. **Register allocation**: `FastRA` (with dead-liveout pruning, loop-gated global CSR and call-free caller-saved pinning, and O(N) pinned `COPY`/`SUBREG_TO_REG`/self-update/direct-def coalescing) or `X86CgLoopOpt` (gas-safe CgIR LICM + loop header/backedge alignment) + loop-aware `CgBranchProbabilityInfo` / `CgBlockFrequencyInfo` + `CgVirtRegAuxInfo` (via `isTriviallyReMaterializable`) + `CgRAGreedy` + `CgRegisterCoalescer`, `CgVirtRegMap`, `CgLiveIntervals`, etc.
 5. **Post-RA processing**: `PrologEpilogInserter`, `ExpandPostRAPseudos`
 6. **Machine code emission**: `X86MCLowering` (16B loop header alignment + 32B backedge branch-boundary guard in both ELF and Lazy DirectText) → ELF `.text` section
 7. **Linking and memory protection**: `emitObjectBuffer`, `mprotect`
@@ -115,6 +115,25 @@ FastRA indexes the original instruction order of self-loop basic blocks
 with more than 32 instructions. Its within-block liveness queries use
 this order while allocating the block. Instructions inserted during
 allocation can be compared with the original list walk.
+
+FastRA prunes dead cross-block live-outs in one linear pass (`MayLiveAcrossBlocks`
+is intersected with virtual registers read before their first full definition in
+at least one basic block). For functions containing at least one loop backedge,
+FastRA pins up to five hot cross-block 32/64-bit virtual registers into free,
+non-clobbered callee-saved registers (preferring encodings that do not force a
+`disp8=0` base byte), plus up to eight unused caller-saved GPR/XMM registers in
+call-free functions while keeping at least five unpinned registers per class.
+Before per-block reverse allocation, an O(N) pass folds single-block `COPY` and
+`SUBREG_TO_REG` chains reading pinned registers, 3-instruction 2-address
+self-updates, and non-tied single-def writes into root pinned registers.
+Loop-free functions skip pinning and incur zero pinned-table overhead.
+
+In Greedy RA, `CgBlockFrequencyInfo` passes `CgLoopInfo` into
+`CgBranchProbabilityInfo`, which applies the static loop-branch heuristic
+(124/128 stay vs 4/128 exit on 2-successor loop exiting blocks) when explicit
+successor probabilities are absent. `CgVirtRegAuxInfo::isRematerializable`
+checks `LLVMWorkaround::isTriviallyReMaterializable` instead of halving spill
+weights for all non-PHI intervals.
 
 ### Lexicographic two-limb comparisons
 

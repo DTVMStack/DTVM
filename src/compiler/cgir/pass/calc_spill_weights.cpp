@@ -16,6 +16,8 @@
 #include "compiler/cgir/pass/live_interval.h"
 #include "compiler/cgir/pass/live_intervals.h"
 #include "compiler/cgir/pass/virt_reg_map.h"
+#include "compiler/common/llvm_workaround.h"
+#include "compiler/context.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
@@ -122,8 +124,12 @@ bool CgVirtRegAuxInfo::isRematerializable(const CgLiveInterval &LI,
       assert(MI && "Dead valno in interval");
     }
 
-    // if (!TII.isTriviallyReMaterializable(*MI))
-    //  return false;
+    if (!MI->getParent()
+             ->getParent()
+             ->getContext()
+             .getLLVMWorkaround()
+             .isTriviallyReMaterializable(TII, *MI))
+      return false;
   }
   return true;
 }

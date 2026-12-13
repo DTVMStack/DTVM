@@ -128,9 +128,9 @@ void CgBlockFrequencyInfo::calculate(const CgFunction &F,
 }
 
 bool CgBlockFrequencyInfo::runOnCgFunction(CgFunction &F) {
-  CgBranchProbabilityInfo MBPI;
   ZEN_ASSERT(F.Loops != nullptr);
   CgLoopInfo &MLI = *F.Loops;
+  CgBranchProbabilityInfo MBPI(&MLI);
   calculate(F, MBPI, MLI);
   return false;
 }
