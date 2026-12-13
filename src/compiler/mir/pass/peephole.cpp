@@ -8,6 +8,7 @@
 #include "compiler/mir/instruction.h"
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/opcode.h"
+#include "compiler/mir/pass/loop_idiom.h"
 #include "compiler/mir/variable.h"
 #include "compiler/utils/magic_div.h"
 #include "llvm/ADT/DenseMap.h"
@@ -25,6 +26,8 @@ void MIRPeephole::runOnMFunction(MFunction &Func) {
   for (MBasicBlock *BB : Func) {
     rewriteBlock(*BB);
   }
+  MIRLoopIdiom LoopIdiom;
+  LoopIdiom.runOnMFunction(Func);
   hoistNonEntryFPConsts(Func);
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT_LOGGING
