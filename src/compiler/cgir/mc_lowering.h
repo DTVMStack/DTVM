@@ -126,6 +126,10 @@ protected:
   }
 
   void emitBasicBlock(CgBasicBlock *MBB) {
+    if (const uint32_t AlignBytes = MBB->getAlignmentBytes()) {
+      Streamer->emitCodeAlignment(AlignBytes, STI,
+                                  MBB->getMaxBytesForAlignment());
+    }
     bool Emitted = false;
 #if defined(ZEN_ENABLE_LINUX_PERF) && defined(ZEN_ENABLE_EVM)
     if (!MBB->getSourceName().empty()) {
@@ -158,16 +162,7 @@ protected:
         !Emitted) {
       Streamer->emitLabel(MBB->getSymbol());
     }
-    for (CgInstruction &MI : *MBB) {
-      switch (MI.getOpcode()) {
-      case TargetOpcode::KILL:
-      case TargetOpcode::IMPLICIT_DEF:
-        break;
-      default:
-        SELF.emitInstruction(&MI);
-        break;
-      }
-    }
+    SELF.emitBasicBlockInstructions(MBB);
   }
 
   bool isBlockOnlyReachableByFallthrough(const CgBasicBlock *MBB) const {

@@ -32,9 +32,9 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 1. **Frontend→dMIR**: `WasmMirBuilder` / `EVMMirBuilder` translate source/bytecode to `MModule` + `MFunction` (dMIR)
 2. **dMIR optimization**: `MVerifier`, `MIRPeephole` (ctz/clz-eq-0, select+icmp, local algebra, unsigned pow2 `udiv`/`urem`, u32 magic `udiv`/`urem`, signed positive-pow2 `sdiv`, add-imm reassoc, self-assigning pure integer binary-op commutation, constant `br_if`, entry-wide FP-const hoist), `DeadMBasicBlockElim`, re-`MVerifier`
 3. **dMIR→CgIR**: `X86CgLowering` (i32 add/sub-imm → wrap-safe three-address `LEA64_32r`; constant integer rotates → BMI2 `RORX` when available; skip redundant `MOV32rr` when zero-extending `MOVZX32rr8`/`MOVZX32rr16` to i64; cmp+`br_if` → cmp+jcc when the compare result has not already been materialized), `X86CgPeephole` (including fallthrough `JCC` inversion)
-4. **Register allocation**: `FastRA` or `CgRAGreedy` + `CgRegisterCoalescer`, `CgVirtRegMap`, `CgLiveIntervals`, etc.
+4. **Register allocation**: `FastRA` or `X86CgLoopOpt` (gas-safe CgIR LICM + loop header/backedge alignment) + `CgRAGreedy` + `CgRegisterCoalescer`, `CgVirtRegMap`, `CgLiveIntervals`, etc.
 5. **Post-RA processing**: `PrologEpilogInserter`, `ExpandPostRAPseudos`
-6. **Machine code emission**: `X86MCLowering` → ELF `.text` section
+6. **Machine code emission**: `X86MCLowering` (16B loop header alignment + 32B backedge branch-boundary guard in both ELF and Lazy DirectText) → ELF `.text` section
 7. **Linking and memory protection**: `emitObjectBuffer`, `mprotect`
 
 ### Frontend Context
@@ -445,6 +445,37 @@ these scalar definitions. Vector-preserving `_Int`, memory and AVX forms are
 excluded. No AVX requirement, FP reassociation or FMA is introduced. Added
 instructions pass through normal MC label layout and relocation; this affects
 both FastRA and GreedyRA, not Singlepass.
+
+### x86 GreedyRA loop-invariant hoisting and loop alignment
+
+In the GreedyRA pipeline, `X86CgLoopOpt` runs deterministically right after
+`CgLoopInfo` and before `CgSlotIndexes`/`CgLiveIntervals` (FastRA is untouched
+so cold-start compile time and code size do not grow):
+
+- **Gas/trap-safe CgIR LICM**: Walks natural loops bottom-up (innermost first)
+  and loop blocks in dominator-tree pre-order. Skips loops containing calls or
+  inline assembly, caps hoisted non-pseudo instructions at 6 per loop, and
+  hoists only pure, non-trapping, non-memory, non-EFLAGS-modifying instructions
+  (`MOV64ri`, `MOV32rr`, `SUBREG_TO_REG`, register-only `MOVSX`/`MOVZX`,
+  register+immediate `LEA64r`/`LEA64_32r`, and BMI2 non-flag shifts/rotates)
+  that define a single-def virtual register into a dominating loop preheader or
+  unique outside predecessor (preserving preheader `cmp`/`test` + `jcc`
+  macro-fusion). Operand resolution looks through bounded single-def same-class
+  in-loop `COPY` chains (such as Wasm `local.get` protection copies of
+  unmodified locals) and deletes copies that become dead. `CgRegisterCoalescer`
+  does not rematerialize hoisted `MOV64ri` back into a deeper loop. Trapping
+  ops, memory accesses, calls, physical-register ops, and dWasm gas checks are
+  never hoisted.
+- **16B loop header alignment & 32B backedge branch-boundary guard**: Non-entry
+  top-level (depth-1) natural loop headers are aligned to 16 bytes (avoiding
+  alignment NOP sleds inside enclosing loops), and Eager `.text` allocations
+  in `copyObjectText` are aligned to at least 32 bytes. Loop latch backward
+  branches (`JMP_1` or `JCC_1` together with an immediately preceding
+  macro-fusible compare) across all loop depths are guarded against crossing or
+  ending on a 32-byte boundary via `MCBoundaryAlignFragment(Align(32))` in the
+  ELF streamer path (without enabling global `AllowAutoPadding` or breaking
+  Lazy MC reuse) and equivalent relaxation padding in
+  `X86MCLowering::tryEmitDirectText`.
 
 ### EVM JIT Invariants
 

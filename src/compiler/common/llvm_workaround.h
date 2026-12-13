@@ -109,6 +109,9 @@ public:
                                 const CgInstruction &MI) const {
     return MI.isAsCheapAsAMove();
   }
+  virtual bool isExpensiveToRematIntoLoop(const CgInstruction &MI) const {
+    return false;
+  }
   virtual void reMaterialize(const TargetInstrInfo &TII, CgBasicBlock &MBB,
                              CgBasicBlock::iterator MI, Register DestReg,
                              unsigned SubIdx, const CgInstruction &Orig,

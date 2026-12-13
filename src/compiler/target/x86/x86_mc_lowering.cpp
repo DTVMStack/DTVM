@@ -12,9 +12,63 @@
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCCodeEmitter.h"
+#include "llvm/MC/MCFragment.h"
 #include "llvm/MC/MCObjectStreamer.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Support/Endian.h"
 using namespace COMPILER;
+
+namespace {
+
+bool isMetaInstruction(const CgInstruction &MI) {
+  const unsigned Opc = MI.getOpcode();
+  return Opc == llvm::TargetOpcode::KILL ||
+         Opc == llvm::TargetOpcode::IMPLICIT_DEF;
+}
+
+// Find the trailing backward branch (JMP_1/JCC_1) and optional immediately
+// preceding macro-fusible compare (for JCC_1) so a 32-byte boundary alignment
+// guard keeps the branch (or fused cmp/test+jcc pair) from crossing or ending
+// on a 32-byte boundary (Intel JCC erratum / DSB line split mitigation).
+void findBackedgeBoundaryPair(CgBasicBlock &MBB,
+                              const CgInstruction *&BoundaryStart,
+                              const CgInstruction *&BackedgeBranch) {
+  BoundaryStart = nullptr;
+  BackedgeBranch = nullptr;
+  if (!MBB.shouldAlignBackedge()) {
+    return;
+  }
+  auto It = MBB.rbegin();
+  const auto End = MBB.rend();
+  while (It != End && isMetaInstruction(*It)) {
+    ++It;
+  }
+  if (It == End) {
+    return;
+  }
+  const unsigned Opc = It->getOpcode();
+  if ((Opc != llvm::X86::JMP_1 && Opc != llvm::X86::JCC_1) ||
+      It->getNumOperands() == 0 || !It->getOperand(0).isMBB()) {
+    return;
+  }
+  const CgBasicBlock *Target = It->getOperand(0).getMBB();
+  if (!Target || Target->getNumber() > MBB.getNumber()) {
+    return;
+  }
+  BackedgeBranch = &*It;
+  BoundaryStart = BackedgeBranch;
+  if (Opc == llvm::X86::JCC_1) {
+    ++It;
+    while (It != End && isMetaInstruction(*It)) {
+      ++It;
+    }
+    if (It != End && It->isCompare()) {
+      BoundaryStart = &*It;
+    }
+  }
+}
+
+} // namespace
 
 void X86MCLowering::runOnCgFunction(CgFunction &Function,
                                     uint32_t LazyWasmFunctions) {
@@ -29,6 +83,39 @@ void X86MCLowering::runOnCgFunction(CgFunction &Function,
 #endif
   if (!DirectText)
     emitFunctionBody();
+}
+
+void X86MCLowering::emitBasicBlockInstructions(CgBasicBlock *MBB) {
+  const CgInstruction *BoundaryStart = nullptr;
+  const CgInstruction *BackedgeBranch = nullptr;
+  findBackedgeBoundaryPair(*MBB, BoundaryStart, BackedgeBranch);
+
+  llvm::MCBoundaryAlignFragment *BoundaryFrag = nullptr;
+  auto &ObjStreamer = static_cast<llvm::MCObjectStreamer &>(*Streamer);
+
+  for (CgInstruction &MI : *MBB) {
+    if (isMetaInstruction(MI)) {
+      continue;
+    }
+    if (&MI == BoundaryStart) {
+      if (llvm::MCSection *CurSec = ObjStreamer.getCurrentSectionOnly()) {
+        if (CurSec->getAlignment() < 32) {
+          CurSec->setAlignment(llvm::Align(32));
+        }
+      }
+      BoundaryFrag = new llvm::MCBoundaryAlignFragment(llvm::Align(32), *STI);
+      ObjStreamer.insert(BoundaryFrag);
+    }
+    emitInstruction(&MI);
+    if (BoundaryFrag && &MI == BackedgeBranch) {
+      llvm::MCFragment *LastFrag = ObjStreamer.getCurrentFragment();
+      if (LastFrag && LastFrag != BoundaryFrag &&
+          llvm::isa<llvm::MCRelaxableFragment>(LastFrag)) {
+        BoundaryFrag->setLastFragment(LastFrag);
+      }
+      BoundaryFrag = nullptr;
+    }
+  }
 }
 
 void X86MCLowering::emitInstruction(CgInstruction *MI) {
@@ -94,8 +181,18 @@ struct TextFixup {
   }
 };
 
+struct BackedgeBoundaryAlign {
+  uint32_t Offset;
+  uint32_t FixupIdx;
+  uint32_t Pad = 0;
+};
+
 bool layoutBranches(llvm::SmallVectorImpl<TextFixup> &Fixups,
                     llvm::ArrayRef<uint32_t> BlockOffsets,
+                    llvm::ArrayRef<uint32_t> BlockAlignBytes,
+                    llvm::ArrayRef<uint8_t> BlockMaxPads,
+                    llvm::MutableArrayRef<uint32_t> BlockPads,
+                    llvm::MutableArrayRef<BackedgeBoundaryAlign> Backedges,
                     llvm::MutableArrayRef<uint32_t> FinalBlocks,
                     uint32_t &SpareBytes) {
   // Like MC relaxation, only widen. Leave unusually long relaxation chains
@@ -103,18 +200,44 @@ bool layoutBranches(llvm::SmallVectorImpl<TextFixup> &Fixups,
   for (unsigned Pass = 0; Pass < 8; ++Pass) {
     SpareBytes = 0;
     size_t NextBlock = 0;
-    for (auto &F : Fixups) {
+    size_t NextBackedge = 0;
+    auto AdvanceBlock = [&](size_t B) {
+      const uint32_t Raw = BlockOffsets[B] + SpareBytes;
+      uint32_t Pad = 0;
+      if (const uint32_t Align = BlockAlignBytes[B]) {
+        Pad = (Align - (Raw & (Align - 1))) & (Align - 1);
+        if (BlockMaxPads[B] && Pad > BlockMaxPads[B]) {
+          Pad = 0;
+        }
+      }
+      BlockPads[B] = Pad;
+      SpareBytes += Pad;
+      FinalBlocks[B] = Raw + Pad;
+    };
+    for (size_t FI = 0; FI < Fixups.size(); ++FI) {
+      auto &F = Fixups[FI];
       while (NextBlock < BlockOffsets.size() &&
              BlockOffsets[NextBlock] <= F.Offset) {
-        FinalBlocks[NextBlock] = BlockOffsets[NextBlock] + SpareBytes;
-        ++NextBlock;
+        AdvanceBlock(NextBlock++);
+      }
+      if (NextBackedge < Backedges.size() &&
+          Backedges[NextBackedge].FixupIdx == FI) {
+        auto &BA = Backedges[NextBackedge++];
+        const uint32_t RawStart = BA.Offset + SpareBytes;
+        const uint32_t Len = (F.Offset - BA.Offset) + 2 + F.growth();
+        const uint32_t RawEnd = RawStart + Len;
+        uint32_t Pad = 0;
+        if (Len < 32 && (RawStart >> 5) != (RawEnd >> 5)) {
+          Pad = 32u - (RawStart & 31u);
+        }
+        BA.Pad = Pad;
+        SpareBytes += Pad;
       }
       F.FinalOffset = F.Offset + SpareBytes;
       SpareBytes += F.growth();
     }
     while (NextBlock < BlockOffsets.size()) {
-      FinalBlocks[NextBlock] = BlockOffsets[NextBlock] + SpareBytes;
-      ++NextBlock;
+      AdvanceBlock(NextBlock++);
     }
     bool Changed = false;
     for (auto &F : Fixups) {
@@ -157,6 +280,84 @@ void widenBranches(llvm::SmallVectorImpl<char> &Bytes,
   }
 }
 
+bool materializeAlignedLayout(llvm::SmallVectorImpl<char> &Bytes,
+                              llvm::ArrayRef<TextFixup> Fixups,
+                              llvm::ArrayRef<uint32_t> BlockOffsets,
+                              llvm::ArrayRef<uint32_t> BlockPads,
+                              llvm::ArrayRef<BackedgeBoundaryAlign> Backedges,
+                              uint32_t SpareBytes, llvm::MCAsmBackend &Backend,
+                              const llvm::MCSubtargetInfo *STI) {
+  llvm::SmallVector<char, 256> Out;
+  Out.reserve(Bytes.size() + SpareBytes);
+  llvm::raw_svector_ostream OutOS(Out);
+  size_t Pos = 0;
+  size_t NextBlock = 0;
+  size_t NextBackedge = 0;
+
+  auto FlushAlignedBlocksUpTo = [&](uint32_t Limit) -> bool {
+    while (NextBlock < BlockOffsets.size() &&
+           BlockOffsets[NextBlock] <= Limit) {
+      const uint32_t Pad = BlockPads[NextBlock];
+      if (Pad) {
+        const uint32_t BO = BlockOffsets[NextBlock];
+        if (BO > Pos) {
+          Out.append(Bytes.data() + Pos, Bytes.data() + BO);
+          Pos = BO;
+        }
+        if (!Backend.writeNopData(OutOS, Pad, STI)) {
+          return false;
+        }
+      }
+      ++NextBlock;
+    }
+    return true;
+  };
+
+  for (size_t FI = 0; FI < Fixups.size(); ++FI) {
+    const auto &F = Fixups[FI];
+    if (!FlushAlignedBlocksUpTo(F.Offset)) {
+      return false;
+    }
+    if (NextBackedge < Backedges.size() &&
+        Backedges[NextBackedge].FixupIdx == FI) {
+      const auto &BA = Backedges[NextBackedge++];
+      if (BA.Pad) {
+        if (BA.Offset > Pos) {
+          Out.append(Bytes.data() + Pos, Bytes.data() + BA.Offset);
+          Pos = BA.Offset;
+        }
+        if (!Backend.writeNopData(OutOS, BA.Pad, STI)) {
+          return false;
+        }
+      }
+    }
+    if (!F.Wide) {
+      continue;
+    }
+    if (F.Offset > Pos) {
+      Out.append(Bytes.data() + Pos, Bytes.data() + F.Offset);
+    }
+    const uint8_t OldOpcode = Bytes[F.Offset];
+    if (F.Kind == FixupKind::Jump) {
+      OutOS << char(0xe9);
+      Out.append(4, 0);
+    } else {
+      OutOS << char(0x0f) << char(0x80 | (OldOpcode & 0x0f));
+      Out.append(4, 0);
+    }
+    Pos = F.Offset + 2;
+  }
+  if (!FlushAlignedBlocksUpTo(Bytes.size())) {
+    return false;
+  }
+  if (Pos < Bytes.size()) {
+    Out.append(Bytes.data() + Pos, Bytes.data() + Bytes.size());
+  }
+  ZEN_ASSERT(Out.size() == Bytes.size() + SpareBytes);
+  Bytes.swap(Out);
+  return true;
+}
+
 } // namespace
 
 bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
@@ -182,6 +383,12 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   const uint32_t Self = MF->getFunction().getFuncIdx();
   SmallVector<uint32_t, 64> BlockOffsets;
   BlockOffsets.reserve(MF->size());
+  SmallVector<uint32_t, 64> BlockAlignBytes;
+  BlockAlignBytes.reserve(MF->size());
+  SmallVector<uint8_t, 64> BlockMaxPads;
+  BlockMaxPads.reserve(MF->size());
+  SmallVector<BackedgeBoundaryAlign, 8> Backedges;
+  bool HasLayoutPadding = false;
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
   constexpr unsigned TableDisplacement = 1 + X86::AddrDisp;
@@ -194,7 +401,22 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     if (BB->getNumber() != BlockOffsets.size())
       return false;
     BlockOffsets.push_back(Bytes.size());
+    const uint32_t AlignBytes = BB->getAlignmentBytes();
+    BlockAlignBytes.push_back(AlignBytes);
+    BlockMaxPads.push_back(BB->getMaxBytesForAlignment());
+    HasLayoutPadding |= AlignBytes != 0;
+
+    const CgInstruction *BoundaryStart = nullptr;
+    const CgInstruction *BackedgeBranch = nullptr;
+    findBackedgeBoundaryPair(*BB, BoundaryStart, BackedgeBranch);
+    uint32_t BoundaryStartOffset = 0;
+    bool TrackingBoundary = false;
+
     for (auto &MI : *BB) {
+      if (&MI == BoundaryStart) {
+        BoundaryStartOffset = uint32_t(Bytes.size());
+        TrackingBoundary = true;
+      }
       switch (MI.getOpcode()) {
       case TargetOpcode::KILL:
       case TargetOpcode::IMPLICIT_DEF:
@@ -214,6 +436,12 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
         }
         Fixups.push_back({uint32_t(Bytes.size()),
                           MI.getOperand(0).getMBB()->getNumber(), Kind});
+        if (TrackingBoundary && &MI == BackedgeBranch) {
+          Backedges.push_back(
+              {BoundaryStartOffset, uint32_t(Fixups.size() - 1), 0});
+          HasLayoutPadding = true;
+          TrackingBoundary = false;
+        }
         OS << char(Opcode) << char(0);
         break;
       }
@@ -286,13 +514,23 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   if (Bytes.empty())
     return false;
 
+  SmallVector<uint32_t, 64> BlockPads(BlockOffsets.size(), 0);
   SmallVector<uint32_t, 64> FinalBlocks(BlockOffsets.size());
   uint32_t SpareBytes = 0;
-  if (!layoutBranches(Fixups, BlockOffsets, FinalBlocks, SpareBytes) ||
+  if (!layoutBranches(Fixups, BlockOffsets, BlockAlignBytes, BlockMaxPads,
+                      BlockPads, Backedges, FinalBlocks, SpareBytes) ||
       Bytes.size() + SpareBytes > MaxTextBytes)
     return false;
-  if (SpareBytes)
-    widenBranches(Bytes, Fixups, SpareBytes);
+  if (SpareBytes) {
+    if (HasLayoutPadding) {
+      if (!materializeAlignedLayout(Bytes, Fixups, BlockOffsets, BlockPads,
+                                    Backedges, SpareBytes,
+                                    Assembler.getBackend(), STI))
+        return false;
+    } else {
+      widenBranches(Bytes, Fixups, SpareBytes);
+    }
+  }
 
   SmallVector<uint32_t, 4> TableOffsets(JumpTables.size());
   if (!JumpTables.empty()) {

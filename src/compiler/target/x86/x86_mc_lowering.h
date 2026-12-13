@@ -16,6 +16,7 @@ public:
   void runOnCgFunction(CgFunction &Function, uint32_t LazyWasmFunctions = 0);
   void finalize() { MCLowering::finalize(!DirectText); }
   bool hasDirectText() const { return DirectText; }
+  void emitBasicBlockInstructions(CgBasicBlock *MBB);
   void emitInstruction(CgInstruction *MI);
 
 private:
