@@ -78,6 +78,7 @@ public:
   bool hasCallFreeNestedFPLoop() const { return HasCallFreeNestedFPLoop; }
   bool hasCallFreeDeepWordLoop() const { return HasCallFreeDeepWordLoop; }
   bool hasIntegerLoopCarriedLocals() const;
+  uint32_t getNumBatchedGasLoops() const { return NumBatchedGasLoops; }
 
   class Operand {
   public:
@@ -938,6 +939,7 @@ private:
 
   VariableIdx MemoryBaseIdx = (VariableIdx)-1;
   VariableIdx MemorySizeIdx = (VariableIdx)-1;
+  uint32_t NumBatchedGasLoops = 0;
 };
 
 } // namespace COMPILER
