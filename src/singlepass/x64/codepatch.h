@@ -135,6 +135,35 @@ public:
     PatchInfos.clear();
   }
 
+  void finalizeFunctionToStubs(uint8_t *BodyPtr) {
+    if (PatchInfos.empty()) {
+      return;
+    }
+    ZEN_ASSERT(PatchInfos.size() == 1);
+    const auto &Info = PatchInfos.back();
+    for (auto P = Info.begin(), EE = Info.end(); P != EE; ++P) {
+      ZEN_ASSERT(P->getSize() == 6);
+      ZEN_ASSERT(P->getArg() < Mod->getNumInternalFunctions());
+      ZEN_ASSERT(P->getKind() == PatchInfo::PKCall);
+      uint8_t *Target =
+          reinterpret_cast<uint8_t *>(getFunctionAddress(P->getArg()));
+      ZEN_ASSERT(Target);
+      int64_t Diff =
+          (int64_t)Target - (int64_t)(BodyPtr + P->getOffset() + P->getSize());
+      ZEN_ASSERT(INT_MIN <= Diff && Diff <= INT_MAX);
+      uint8_t *Patch = BodyPtr + P->getOffset();
+      Patch[0] = 0x40; // rex
+      Patch[1] = 0xe8; // call rel32
+      Patch[2] = (Diff & 0xff);
+      Patch[3] = ((Diff >> 8) & 0xff);
+      Patch[4] = ((Diff >> 16) & 0xff);
+      Patch[5] = ((Diff >> 24) & 0xff);
+    }
+    PatchInfos.clear();
+  }
+
+  void clearPatchInfos() { PatchInfos.clear(); }
+
   void finalizeModule() {
     for (auto It = PatchInfos.begin(), E = PatchInfos.end(); It != E; ++It) {
       uint8_t *Base = (uint8_t *)It->getFunctionAddress();

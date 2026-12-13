@@ -359,12 +359,110 @@ uint8_t *
 LazySinglepassCompiler::compileFunctionOnRequest(uint8_t *NextStubPtr) {
   return State->compileFunctionOnRequest(NextStubPtr);
 }
+
+struct Tier0SinglepassCompiler::Impl {
+  Module *Mod = nullptr;
+  uint8_t *CodeSlabCursor = nullptr;
+  uint8_t *CodeSlabEnd = nullptr;
+  std::vector<uint8_t *> CompiledBodies;
+  std::mutex CompileMtx;
+  OnePassCompiler<X86OnePassCompiler> Compiler;
+  JITCompilerContext Ctx = {};
+  asmjit::Environment Env = asmjit::Environment::host();
+  asmjit::CodeHolder Holder;
+  OnePassErrorHandler ErrHandler;
+
+  explicit Impl(Module *M)
+      : Mod(M), CompiledBodies(M->getNumInternalFunctions(), nullptr) {
+    Ctx.Mod = M;
+    Ctx.UseSoftMemCheck = M->checkUseSoftLinearMemoryCheck();
+    Ctx.SelfContainedABI = true;
+    Compiler.initModule(&Ctx);
+  }
+
+  uint8_t *allocateCodeBytes(size_t CodeSize) {
+    constexpr size_t FuncAlign = 16;
+    constexpr size_t SlabGranularity = 64 * 1024;
+    const size_t AllocBytes =
+        ZEN_ALIGN(std::max<size_t>(CodeSize, 1), FuncAlign);
+    if (!CodeSlabCursor ||
+        static_cast<size_t>(CodeSlabEnd - CodeSlabCursor) < AllocBytes) {
+      const size_t SlabSize = ZEN_ALIGN(std::max(AllocBytes, SlabGranularity),
+                                        CodeMemPool::PageSize);
+      auto &CodeMemPool = Mod->getJITCodeMemPool();
+      uint8_t *Slab = static_cast<uint8_t *>(
+          CodeMemPool.allocate(SlabSize, CodeMemPool::PageSize));
+      if (!Slab) {
+        throw getErrorWithPhase(ErrorCode::MmapFailed, ErrorPhase::Compilation);
+      }
+      platform::mprotect(Slab, SlabSize, PROT_READ | PROT_WRITE | PROT_EXEC);
+      CodeSlabCursor = Slab;
+      CodeSlabEnd = Slab + SlabSize;
+    }
+    uint8_t *Ptr = CodeSlabCursor;
+    CodeSlabCursor += AllocBytes;
+    return Ptr;
+  }
+
+  uint8_t *compileFunction(uint32_t FuncIdx) {
+    ZEN_ASSERT(FuncIdx < Mod->getNumInternalFunctions());
+    std::lock_guard<std::mutex> Lock(CompileMtx);
+    if (CompiledBodies[FuncIdx]) {
+      return CompiledBodies[FuncIdx];
+    }
+
+    const uint32_t RealFuncIdx = FuncIdx + Mod->getNumImportFunctions();
+    Ctx.FuncType = Mod->getFunctionType(RealFuncIdx);
+    Ctx.Func = Mod->getCodeEntry(RealFuncIdx);
+    ZEN_ASSERT(Ctx.FuncType && Ctx.Func);
+    Ctx.InternalFuncIdx = FuncIdx;
+
+    try {
+      Holder.reset(asmjit::ResetPolicy::kSoft);
+      checkAsmJit(Holder.init(Env));
+      Holder.setErrorHandler(&ErrHandler);
+      Compiler.compile(&Holder);
+      checkAsmJit(Holder.flatten());
+      checkAsmJit(Holder.resolveUnresolvedLinks());
+
+      const size_t CodeSize = Holder.codeSize();
+      uint8_t *BodyPtr = allocateCodeBytes(CodeSize);
+
+      checkAsmJit(Holder.relocateToBase(reinterpret_cast<uint64_t>(BodyPtr)));
+      checkAsmJit(Holder.copyFlattenedData(
+          BodyPtr, CodeSize, asmjit::CopySectionFlags::kPadSectionBuffer));
+      Compiler.finalizeFunctionToStubs(BodyPtr);
+
+      CompiledBodies[FuncIdx] = BodyPtr;
+      return BodyPtr;
+    } catch (...) {
+      Compiler.clearPatchInfos();
+      throw;
+    }
+  }
+};
+
+Tier0SinglepassCompiler::Tier0SinglepassCompiler(Module *Mod)
+    : State(std::make_unique<Impl>(Mod)) {}
+Tier0SinglepassCompiler::~Tier0SinglepassCompiler() = default;
+bool Tier0SinglepassCompiler::isSupported() { return true; }
+uint8_t *Tier0SinglepassCompiler::compileFunction(uint32_t FuncIdx) {
+  return State->compileFunction(FuncIdx);
+}
 #else
 struct LazySinglepassCompiler::Impl {};
 LazySinglepassCompiler::LazySinglepassCompiler(Module *) {}
 LazySinglepassCompiler::~LazySinglepassCompiler() = default;
 void LazySinglepassCompiler::precompileStubs() {}
 uint8_t *LazySinglepassCompiler::compileFunctionOnRequest(uint8_t *) {
+  ZEN_UNREACHABLE();
+}
+
+struct Tier0SinglepassCompiler::Impl {};
+Tier0SinglepassCompiler::Tier0SinglepassCompiler(Module *) {}
+Tier0SinglepassCompiler::~Tier0SinglepassCompiler() = default;
+bool Tier0SinglepassCompiler::isSupported() { return false; }
+uint8_t *Tier0SinglepassCompiler::compileFunction(uint32_t) {
   ZEN_UNREACHABLE();
 }
 #endif

@@ -1280,6 +1280,8 @@ public:
     _ str(ABI.getGasReg(), GasPtr);
   }
 
+  void clearGasVal() { movImm<A64::I64>(ABI.getGasRegNum(), 0); }
+
   template <A64::Type Ty, BinaryOperator Opr>
   void handleBinaryOpWithOverflowFlags(const A64::RegNum ResRegNum,
                                        const A64::RegNum LHSRegNum,

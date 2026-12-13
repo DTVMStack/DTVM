@@ -133,6 +133,31 @@ private:
     CurFuncState.FrameSizePatchOffset = _ offset();
     _ long_().sub(ABI.getStackPointerReg(), 0); // to be patched later
 
+    if (Ctx->SelfContainedABI) {
+      // Save callee-saved GPRs before initializing fixed registers or running
+      // stack-overflow checks, so software-exception unwinding via emitEpilog
+      // always restores the caller's registers.
+      for (uint32_t I = 0; I < Layout.getIntPresSavedCount(); ++I) {
+        const X64::GP Reg = ABI.getPresRegNum<X64::I64>(I);
+        _ mov(
+            asmjit::x86::Mem(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth),
+            X64Reg::getRegRef<X64::I64>(Reg));
+      }
+      _ mov(ABI.getModuleInstReg(), asmjit::x86::rdi);
+      _ mov(ABI.getGlobalDataBaseReg(),
+            asmjit::x86::ptr(ABI.getModuleInstReg(), GlobalBaseOffset));
+      if (Ctx->Mod->getNumTotalMemories() > 0) {
+        _ mov(ABI.getMemoryBaseReg(),
+              asmjit::x86::ptr(ABI.getModuleInstReg(), MemoriesOffset));
+        if (Ctx->UseSoftMemCheck) {
+          _ mov(ABI.getMemorySizeReg(),
+                asmjit::x86::ptr(ABI.getMemoryBaseReg(), MemorySizeOffset));
+        }
+        _ mov(ABI.getMemoryBaseReg(),
+              asmjit::x86::ptr(ABI.getMemoryBaseReg(), MemoryBaseOffset));
+      }
+    }
+
 #ifdef ZEN_ENABLE_DWASM
     // update stack cost
     auto StackCostAddr = asmjit::x86::ptr(ABI.getModuleInstReg(),
@@ -159,17 +184,21 @@ private:
 #endif
 
     // save preserved registers
-    uint32_t PresSaveSize = 0;
-    uint32_t IntPresMask = 0;
-    for (uint32_t I = 0; I < Layout.getIntPresSavedCount(); ++I) {
-      const X64::GP Reg = ABI.getPresRegNum<X64::I64>(I);
-      _ mov(asmjit::x86::Mem(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth),
+    if (!Ctx->SelfContainedABI) {
+      uint32_t PresSaveSize = 0;
+      uint32_t IntPresMask = 0;
+      for (uint32_t I = 0; I < Layout.getIntPresSavedCount(); ++I) {
+        const X64::GP Reg = ABI.getPresRegNum<X64::I64>(I);
+        _ mov(
+            asmjit::x86::Mem(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth),
             X64Reg::getRegRef<X64::I64>(Reg));
-      PresSaveSize += ABI.GpRegWidth;
-      IntPresMask |= (1 << Reg);
+        PresSaveSize += ABI.GpRegWidth;
+        IntPresMask |= (1 << Reg);
+      }
+      Layout.markAvailRegMask<X64::I64>(IntPresMask);
+      ZEN_ASSERT(PresSaveSize ==
+                 Layout.getIntPresSavedCount() * ABI.GpRegWidth);
     }
-    Layout.markAvailRegMask<X64::I64>(IntPresMask);
-    ZEN_ASSERT(PresSaveSize == Layout.getIntPresSavedCount() * ABI.GpRegWidth);
 
     if (Layout.hasIntLoopLocal()) {
       _ mov(asmjit::x86::ptr(ABI.getFrameBaseReg(),
@@ -328,11 +357,21 @@ public:
 
   void callAbsolute(uintptr_t Addr) { _ call(Addr); }
 
-  void setException() { _ or_(ABI.getGlobalDataBaseReg(), 1); }
+  void setException() {
+    if (!Ctx->SelfContainedABI) {
+      _ or_(ABI.getGlobalDataBaseReg(), 1);
+    }
+  }
 
   void checkCallException(bool IsImport) {
 #ifdef ZEN_ENABLE_CPU_EXCEPTION
-    if (IsImport) {
+    bool NeedCheck = IsImport;
+#ifdef ZEN_ENABLE_DWASM
+    if (Ctx->SelfContainedABI) {
+      NeedCheck = true;
+    }
+#endif
+    if (NeedCheck) {
       if (CurFuncState.ExceptionExitLabel == InvalidLabelId) {
         CurFuncState.ExceptionExitLabel = createLabel();
       }
@@ -346,7 +385,7 @@ public:
       CurFuncState.ExceptionExitLabel = createLabel();
     }
 
-    if (!IsImport) {
+    if (!IsImport && !Ctx->SelfContainedABI) {
       // has exception, reuse r14
       _ test(ABI.getGlobalDataBaseReg(), 1);
       jne(CurFuncState.ExceptionExitLabel);
@@ -1389,6 +1428,16 @@ public:
         [this, IsImport]() {
           loadGasVal();
           checkCallException(IsImport);
+          if (Ctx->SelfContainedABI && Ctx->Mod->getNumTotalMemories() > 0) {
+            _ mov(ABI.getMemoryBaseReg(),
+                  asmjit::x86::ptr(ABI.getModuleInstReg(), MemoriesOffset));
+            if (Ctx->UseSoftMemCheck) {
+              _ mov(ABI.getMemorySizeReg(),
+                    asmjit::x86::ptr(ABI.getMemoryBaseReg(), MemorySizeOffset));
+            }
+            _ mov(ABI.getMemoryBaseReg(),
+                  asmjit::x86::ptr(ABI.getMemoryBaseReg(), MemoryBaseOffset));
+          }
 
 #ifdef ZEN_ENABLE_DWASM
           // if is_import, update WasmInstance::is_host_api
@@ -1464,6 +1513,16 @@ public:
         [this]() {
           loadGasVal();
           checkCallIndirectException();
+          if (Ctx->SelfContainedABI && Ctx->Mod->getNumTotalMemories() > 0) {
+            _ mov(ABI.getMemoryBaseReg(),
+                  asmjit::x86::ptr(ABI.getModuleInstReg(), MemoriesOffset));
+            if (Ctx->UseSoftMemCheck) {
+              _ mov(ABI.getMemorySizeReg(),
+                    asmjit::x86::ptr(ABI.getMemoryBaseReg(), MemorySizeOffset));
+            }
+            _ mov(ABI.getMemoryBaseReg(),
+                  asmjit::x86::ptr(ABI.getMemoryBaseReg(), MemoryBaseOffset));
+          }
 
 #ifdef ZEN_ENABLE_DWASM
           // because func_idx reg not available in post_call
@@ -2026,6 +2085,9 @@ private:
 
   // load gas value from 'module_inst' to register
   void loadGasVal() {
+    if (Ctx->SelfContainedABI) {
+      return;
+    }
     auto InstReg = ABI.getModuleInstReg();
     auto GasAddr = asmjit::x86::ptr(InstReg, GasLeftOffset);
     _ mov(ABI.getGasReg(), GasAddr);
@@ -2033,13 +2095,45 @@ private:
 
   // save gas value from register to 'module_inst'
   void saveGasVal() {
+    if (Ctx->SelfContainedABI) {
+      return;
+    }
     auto InstReg = ABI.getModuleInstReg();
     auto GasAddr = asmjit::x86::ptr(InstReg, GasLeftOffset);
     _ mov(GasAddr, ABI.getGasReg());
   }
 
 public:
+  void clearGasVal() {
+    if (Ctx->SelfContainedABI) {
+      auto GasAddr =
+          asmjit::x86::qword_ptr(ABI.getModuleInstReg(), GasLeftOffset);
+      _ mov(GasAddr, 0);
+      return;
+    }
+    movImm<X64::I64>(ABI.getGasRegNum(), 0);
+  }
+
   void subGasVal(Operand Delta) {
+    if (Ctx->SelfContainedABI) {
+      auto GasAddr =
+          asmjit::x86::qword_ptr(ABI.getModuleInstReg(), GasLeftOffset);
+      auto TmpRegNum = Layout.getScopedTemp<X64::I64, ScopedTempReg0>();
+      auto TmpReg = X64Reg::getRegRef<X64::I64>(TmpRegNum);
+      Operand DeltaOp = Delta;
+      if (DeltaOp.isReg() && DeltaOp.getReg() == TmpRegNum) {
+        auto Tmp2Num = Layout.getScopedTemp<X64::I64, ScopedTempReg1>();
+        mov<X64::I64>(Tmp2Num, DeltaOp);
+        DeltaOp = Operand(WASMType::I64, Tmp2Num, Operand::FLAG_NONE);
+      }
+      _ mov(TmpReg, GasAddr);
+      Operand GasOp(WASMType::I64, TmpRegNum, Operand::FLAG_NONE);
+      BinaryOperatorImpl<X64::I64, BinaryOperator::BO_SUB>::emit(ASM, GasOp,
+                                                                 DeltaOp);
+      // MOV preserves EFLAGS (CF) for the subsequent branchLTU check.
+      _ mov(GasAddr, TmpReg);
+      return;
+    }
     Operand GasReg(WASMType::I64, ABI.getGasRegNum(), Operand::FLAG_NONE);
     BinaryOperatorImpl<X64::I64, BinaryOperator::BO_SUB>::emit(ASM, GasReg,
                                                                Delta);

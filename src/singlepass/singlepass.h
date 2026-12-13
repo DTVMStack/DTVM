@@ -24,6 +24,19 @@ private:
   std::unique_ptr<Impl> State;
 };
 
+class Tier0SinglepassCompiler {
+public:
+  explicit Tier0SinglepassCompiler(runtime::Module *Mod);
+  ~Tier0SinglepassCompiler();
+
+  static bool isSupported();
+  uint8_t *compileFunction(uint32_t FuncIdx);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> State;
+};
+
 class JITCompiler {
   ZEN_STATIC_ASSERT(offsetof(runtime::Instance, GlobalVarData) == 0x40);
   ZEN_STATIC_ASSERT(offsetof(runtime::Instance, Memories) == 0x50);

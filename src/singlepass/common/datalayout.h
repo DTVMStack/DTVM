@@ -158,10 +158,11 @@ public:
 public:
   void initFunction(JITCompilerContext *JITCtx) {
     Ctx = JITCtx;
-    // save %rbx, %r12, %r13, %r14, %r15
-    // TODO: need to define callee-saved register convention
-    GpPresSavedArea = 0; // ABI::GpRegWidth * ABI::NumGpPresRegs;
-    FpPresSavedArea = 0; // ABI::FpRegWidth * ABI::NumFpPresRegs;
+    // Save callee-saved GPRs (%rbx, %r12-%r15 on x64) when emitting a
+    // SysV-self-contained Tier-0 body callable directly from Multipass code.
+    GpPresSavedArea =
+        Ctx->SelfContainedABI ? ABI::GpRegWidth * ABI::NumGpPresRegs : 0;
+    FpPresSavedArea = 0;
   }
 
   void finalizeFunction() {

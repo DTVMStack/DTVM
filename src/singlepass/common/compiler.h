@@ -49,6 +49,12 @@ public:
     Patcher.finalizeFunction(BodyPtr, CompiledBodies);
   }
 
+  void finalizeFunctionToStubs(uint8_t *BodyPtr) {
+    Patcher.finalizeFunctionToStubs(BodyPtr);
+  }
+
+  void clearPatchInfos() { Patcher.clearPatchInfos(); }
+
   bool compile(asmjit::CodeHolder *Code) {
     ZEN_ASSERT(Code != nullptr);
     CodeGenImpl CodeGen(Layout, Patcher, Code, Ctx);

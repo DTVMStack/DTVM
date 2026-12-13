@@ -32,8 +32,23 @@
 #include "llvm/Support/Host.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <limits>
+
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+#include "singlepass/singlepass.h"
+#endif
+
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64) &&  \
+    defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_SGX) &&           \
+    !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
+    !defined(ZEN_ENABLE_SINGLEPASS_JIT_LOGGING) &&                             \
+    !defined(ZEN_ENABLE_DUMP_CALL_STACK)
+#define ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+#include "common/enums.h"
+#endif
 
 #if defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) || defined(ZEN_ENABLE_LINUX_PERF)
 #include "utils/asm_dump.h"
@@ -764,8 +779,17 @@ LazyJITCompiler::LazyJITCompiler(Module *WasmMod)
   const bool UseBackgroundGreedy =
       !Config.DisableMultipassMultithread && NumInternalFunctions > 1;
   if (UseBackgroundGreedy) {
+    uint32_t MaxPoolThreads =
+        std::min(Config.NumMultipassThreads, NumInternalFunctions);
+    if (!Config.EnableLazyPrivateTiering) {
+      const uint32_t SeedTasks =
+          static_cast<uint32_t>(WasmMod->getExportedFuncIdxs().size()) +
+          (WasmMod->getStartFuncIdx() != -1u ? 1u : 0u);
+      MaxPoolThreads =
+          std::min(MaxPoolThreads, std::max<uint32_t>(1u, SeedTasks));
+    }
     ThreadPool = std::make_unique<common::ThreadPool<WasmFrontendContext>>(
-        std::min(Config.NumMultipassThreads, NumInternalFunctions));
+        MaxPoolThreads);
     uint32_t NumThreads = ThreadPool->getThreadCount();
     ZEN_LOG_DEBUG("using %u threads for multipass JIT background compilation",
                   NumThreads);
@@ -965,6 +989,379 @@ void LazyJITCompiler::compileFunctionInBackgroud(WasmFrontendContext &Ctx,
   Stats.stopRecord(Timer);
 }
 
+#ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+namespace {
+
+inline const uint8_t *skipULEB(const uint8_t *Ip, const uint8_t *End) {
+  while (Ip < End) {
+    if ((*Ip++ & 0x80u) == 0) {
+      break;
+    }
+  }
+  return Ip;
+}
+
+inline const uint8_t *readU32LEB(const uint8_t *Ip, const uint8_t *End,
+                                 uint32_t &Out) {
+  uint32_t Val = 0;
+  uint32_t Shift = 0;
+  while (Ip < End) {
+    uint8_t Byte = *Ip++;
+    Val |= static_cast<uint32_t>(Byte & 0x7fu) << Shift;
+    if ((Byte & 0x80u) == 0) {
+      break;
+    }
+    Shift += 7;
+  }
+  Out = Val;
+  return Ip;
+}
+
+inline const uint8_t *skipDeadOpcodes(const uint8_t *Ip, const uint8_t *End) {
+  using zen::common::Opcode;
+  uint32_t Depth = 0;
+  while (Ip < End) {
+    const uint8_t Op = *Ip;
+    if (Depth == 0 && (Op == Opcode::ELSE || Op == Opcode::END)) {
+      return Ip;
+    }
+    ++Ip;
+    switch (Op) {
+    case Opcode::BLOCK:
+    case Opcode::LOOP:
+    case Opcode::IF:
+      if (Ip < End) {
+        ++Ip; // block type
+      }
+      ++Depth;
+      break;
+    case Opcode::END:
+      ZEN_ASSERT(Depth > 0);
+      --Depth;
+      break;
+    case Opcode::BR:
+    case Opcode::BR_IF:
+    case Opcode::CALL:
+    case Opcode::GET_LOCAL:
+    case Opcode::SET_LOCAL:
+    case Opcode::TEE_LOCAL:
+    case Opcode::GET_GLOBAL:
+    case Opcode::SET_GLOBAL:
+    case Opcode::MEMORY_SIZE:
+    case Opcode::MEMORY_GROW:
+    case Opcode::I32_CONST:
+    case Opcode::I64_CONST:
+      Ip = skipULEB(Ip, End);
+      break;
+    case Opcode::BR_TABLE: {
+      uint32_t Count = 0;
+      Ip = readU32LEB(Ip, End, Count);
+      for (uint32_t I = 0; I <= Count && Ip < End; ++I) {
+        Ip = skipULEB(Ip, End);
+      }
+      break;
+    }
+    case Opcode::CALL_INDIRECT:
+      Ip = skipULEB(Ip, End);
+      if (Ip < End) {
+        ++Ip; // table index
+      }
+      break;
+    case Opcode::I32_LOAD:
+    case Opcode::I64_LOAD:
+    case Opcode::F32_LOAD:
+    case Opcode::F64_LOAD:
+    case Opcode::I32_LOAD8_S:
+    case Opcode::I32_LOAD8_U:
+    case Opcode::I32_LOAD16_S:
+    case Opcode::I32_LOAD16_U:
+    case Opcode::I64_LOAD8_S:
+    case Opcode::I64_LOAD8_U:
+    case Opcode::I64_LOAD16_S:
+    case Opcode::I64_LOAD16_U:
+    case Opcode::I64_LOAD32_S:
+    case Opcode::I64_LOAD32_U:
+    case Opcode::I32_STORE:
+    case Opcode::I64_STORE:
+    case Opcode::F32_STORE:
+    case Opcode::F64_STORE:
+    case Opcode::I32_STORE8:
+    case Opcode::I32_STORE16:
+    case Opcode::I64_STORE8:
+    case Opcode::I64_STORE16:
+    case Opcode::I64_STORE32:
+      Ip = skipULEB(Ip, End);
+      Ip = skipULEB(Ip, End);
+      break;
+    case Opcode::F32_CONST:
+      Ip = (End - Ip >= 4) ? Ip + 4 : End;
+      break;
+    case Opcode::F64_CONST:
+      Ip = (End - Ip >= 8) ? Ip + 8 : End;
+      break;
+    default:
+      break;
+    }
+  }
+  return End;
+}
+
+inline bool isIntrinsicCall(const runtime::Module &Mod, uint32_t CalleeIdx) {
+  if (CalleeIdx == Mod.getGasFuncIdx()) {
+    return true;
+  }
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+#define DEFINE_ARITH_FIELD(field)                                              \
+  if (CalleeIdx == Mod.field##_func) {                                         \
+    return true;                                                               \
+  }
+#include "common/arithmetic.def"
+#undef DEFINE_ARITH_FIELD
+#endif
+  return false;
+}
+
+// Fast conservative prescan mirroring LazyInitialRAPolicy's three rules
+// (nested call-free FP loop, depth-3 call-free word loop, or single
+// register-only call-free loop). Returning false guarantees the function
+// cannot be selected for initial GreedyRA, so Tier-0 Singlepass is safe.
+bool mayQualifyForInitialGreedy(const runtime::Module &Mod,
+                                uint32_t RealFuncIdx) {
+  using zen::common::Opcode;
+  const runtime::CodeEntry *Code = Mod.getCodeEntry(RealFuncIdx);
+  const runtime::TypeEntry *Type = Mod.getFunctionType(RealFuncIdx);
+  ZEN_ASSERT(Code && Type);
+  if (!Code->CodePtr || Code->CodeSize == 0 ||
+      !std::memchr(Code->CodePtr, Opcode::LOOP, Code->CodeSize)) {
+    return false;
+  }
+
+  struct RegionState {
+    LazyInitialRAPolicy::Region Region;
+    bool IsLoop;
+  };
+  llvm::SmallVector<RegionState, 16> Stack;
+  Stack.push_back({{0, false, false, 0, false, false}, false});
+
+  const uint8_t *Ip = Code->CodePtr;
+  const uint8_t *const End = Ip + Code->CodeSize;
+  uint32_t LoopDepth = 0;
+  uint32_t TotalLoops = 0;
+  bool HasAnyGuestCall = false;
+  bool HasAnyMem = false;
+
+  while (Ip < End) {
+    const uint8_t Op = *Ip++;
+    switch (Op) {
+    case Opcode::UNREACHABLE:
+    case Opcode::RETURN:
+      Ip = skipDeadOpcodes(Ip, End);
+      break;
+    case Opcode::BLOCK:
+    case Opcode::IF:
+      if (Ip < End) {
+        ++Ip;
+      }
+      Stack.push_back({{LoopDepth, false, false, 0, false, false}, false});
+      break;
+    case Opcode::LOOP:
+      if (Ip < End) {
+        ++Ip;
+      }
+      ++LoopDepth;
+      ++TotalLoops;
+      Stack.push_back({{LoopDepth, false, false, 0, false, false}, true});
+      break;
+    case Opcode::ELSE:
+      break;
+    case Opcode::END: {
+      if (Stack.empty()) {
+        break;
+      }
+      const RegionState Done = Stack.pop_back_val();
+      if (Done.IsLoop) {
+        if (LazyInitialRAPolicy::matchesFP(Done.Region) ||
+            LazyInitialRAPolicy::matchesWord(Done.Region)) {
+          return true;
+        }
+        ZEN_ASSERT(LoopDepth > 0);
+        --LoopDepth;
+      }
+      if (!Stack.empty()) {
+        auto &Parent = Stack.back().Region;
+        Parent.FP |= Done.Region.FP;
+        Parent.Call |= Done.Region.Call;
+        Parent.WordLoads = LazyInitialRAPolicy::addWordLoads(
+            Parent.WordLoads, Done.Region.WordLoads);
+        Parent.WordStore |= Done.Region.WordStore;
+        Parent.OtherMemory |= Done.Region.OtherMemory;
+      }
+      break;
+    }
+    case Opcode::BR:
+      Ip = skipULEB(Ip, End);
+      Ip = skipDeadOpcodes(Ip, End);
+      break;
+    case Opcode::BR_IF:
+    case Opcode::GET_LOCAL:
+    case Opcode::SET_LOCAL:
+    case Opcode::TEE_LOCAL:
+    case Opcode::GET_GLOBAL:
+    case Opcode::SET_GLOBAL:
+    case Opcode::I32_CONST:
+    case Opcode::I64_CONST:
+      Ip = skipULEB(Ip, End);
+      break;
+    case Opcode::MEMORY_SIZE:
+    case Opcode::MEMORY_GROW:
+      HasAnyMem = true;
+      Ip = skipULEB(Ip, End);
+      break;
+    case Opcode::BR_TABLE: {
+      uint32_t Count = 0;
+      Ip = readU32LEB(Ip, End, Count);
+      for (uint32_t I = 0; I <= Count && Ip < End; ++I) {
+        Ip = skipULEB(Ip, End);
+      }
+      Ip = skipDeadOpcodes(Ip, End);
+      break;
+    }
+    case Opcode::CALL: {
+      uint32_t CalleeIdx = 0;
+      Ip = readU32LEB(Ip, End, CalleeIdx);
+      if (!isIntrinsicCall(Mod, CalleeIdx)) {
+        HasAnyGuestCall = true;
+        if (!Stack.empty()) {
+          Stack.back().Region.Call = true;
+        }
+      }
+      break;
+    }
+    case Opcode::CALL_INDIRECT:
+      Ip = skipULEB(Ip, End);
+      if (Ip < End) {
+        ++Ip;
+      }
+      HasAnyGuestCall = true;
+      if (!Stack.empty()) {
+        Stack.back().Region.Call = true;
+      }
+      break;
+    case Opcode::I32_LOAD:
+    case Opcode::I64_LOAD:
+    case Opcode::I64_LOAD32_S:
+    case Opcode::I64_LOAD32_U:
+      HasAnyMem = true;
+      if (LazyInitialRAPolicy::trackWord(LoopDepth) && !Stack.empty()) {
+        Stack.back().Region.WordLoads =
+            LazyInitialRAPolicy::addWordLoads(Stack.back().Region.WordLoads, 1);
+      }
+      Ip = skipULEB(Ip, End);
+      Ip = skipULEB(Ip, End);
+      break;
+    case Opcode::I32_STORE:
+    case Opcode::I64_STORE:
+    case Opcode::I64_STORE32:
+      HasAnyMem = true;
+      if (LazyInitialRAPolicy::trackWord(LoopDepth) && !Stack.empty()) {
+        Stack.back().Region.WordStore = true;
+      }
+      Ip = skipULEB(Ip, End);
+      Ip = skipULEB(Ip, End);
+      break;
+    case Opcode::F32_LOAD:
+    case Opcode::F64_LOAD:
+    case Opcode::I32_LOAD8_S:
+    case Opcode::I32_LOAD8_U:
+    case Opcode::I32_LOAD16_S:
+    case Opcode::I32_LOAD16_U:
+    case Opcode::I64_LOAD8_S:
+    case Opcode::I64_LOAD8_U:
+    case Opcode::I64_LOAD16_S:
+    case Opcode::I64_LOAD16_U:
+    case Opcode::F32_STORE:
+    case Opcode::F64_STORE:
+    case Opcode::I32_STORE8:
+    case Opcode::I32_STORE16:
+    case Opcode::I64_STORE8:
+    case Opcode::I64_STORE16:
+      HasAnyMem = true;
+      if (LazyInitialRAPolicy::trackWord(LoopDepth) && !Stack.empty()) {
+        Stack.back().Region.OtherMemory = true;
+      }
+      Ip = skipULEB(Ip, End);
+      Ip = skipULEB(Ip, End);
+      break;
+    case Opcode::F32_CONST:
+      Ip = (End - Ip >= 4) ? Ip + 4 : End;
+      break;
+    case Opcode::F64_CONST:
+      Ip = (End - Ip >= 8) ? Ip + 8 : End;
+      break;
+    case Opcode::F32_ADD:
+    case Opcode::F32_SUB:
+    case Opcode::F32_MUL:
+    case Opcode::F32_DIV:
+    case Opcode::F64_ADD:
+    case Opcode::F64_SUB:
+    case Opcode::F64_MUL:
+    case Opcode::F64_DIV:
+      if (LazyInitialRAPolicy::trackFP(LoopDepth) && !Stack.empty()) {
+        Stack.back().Region.FP = true;
+      }
+      break;
+    default:
+      break;
+    }
+  }
+
+  const uint32_t NumWasmVars = Type->NumParams + Code->NumLocals;
+  return TotalLoops == 1 && !HasAnyGuestCall && !HasAnyMem &&
+         NumWasmVars >= 4 && NumWasmVars < 64;
+}
+
+} // namespace
+#endif // ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+
+bool LazyJITCompiler::isExportedOrStartFunc(uint32_t RealFuncIdx) const {
+  if (RealFuncIdx == WasmMod->getStartFuncIdx()) {
+    return true;
+  }
+  for (uint32_t Export : WasmMod->getExportedFuncIdxs()) {
+    if (Export == RealFuncIdx) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool LazyJITCompiler::canUseTier0Singlepass() const {
+#ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+  return ThreadPool && !PrivateFunctions &&
+         zen::singlepass::Tier0SinglepassCompiler::isSupported();
+#else
+  return false;
+#endif
+}
+
+uint8_t *LazyJITCompiler::compileTier0Function(uint32_t FuncIdx) {
+#ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+  LazyInitialRAPolicy::Timer BudgetTimer(InitialRAPolicy, true);
+  std::unique_lock<std::mutex> Guard(ForegroundMutex);
+  if (!Tier0Compiler) {
+    Tier0Compiler =
+        std::make_unique<zen::singlepass::Tier0SinglepassCompiler>(WasmMod);
+  }
+  Guard.unlock();
+  uint8_t *BodyPtr = Tier0Compiler->compileFunction(FuncIdx);
+  ForegroundTier0CompileCount.fetch_add(1, std::memory_order_release);
+  return BodyPtr;
+#else
+  (void)FuncIdx;
+  ZEN_UNREACHABLE();
+#endif
+}
+
 uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr) {
   uint32_t FuncIdx = StubBuilder.getFuncIdxByStubCodePtr(FuncStubCodePtr);
   std::unique_lock<std::mutex> ForegroundGuard;
@@ -973,18 +1370,35 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr) {
   if (PrivateFunctions && PrivateFunctions[FuncIdx].OriginalFast)
     return handlePrivateEntry(FuncIdx);
   if (!ThreadPool || FuncIdx == DeferredWasiEntry) {
-    // A deferred entry has no background compiler. Use the configured
-    // allocator on demand and publish directly, as in serial lazy.
+    // A deferred entry has no background compiler. Use Tier-0 Singlepass when
+    // available and the small _start wrapper has no loop; otherwise use the
+    // configured Multipass allocator directly, as in serial lazy.
     // Attempt/start count: entered the no-pool on-request compile path.
     ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);
     auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
-    uint8_t *JITFuncCodePtr =
-        compileFunction(*MainContext, FuncIdx, Config.DisableMultipassGreedyRA);
+    uint8_t *JITFuncCodePtr = nullptr;
+#ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+    if (FuncIdx == DeferredWasiEntry && canUseTier0Singlepass()) {
+      const uint32_t RealFuncIdx = FuncIdx + WasmMod->getNumImportFunctions();
+      const auto *FuncCode = WasmMod->getCodeEntry(RealFuncIdx);
+      const bool HasLoop =
+          FuncCode->CodePtr && FuncCode->CodeSize > 0 &&
+          std::memchr(FuncCode->CodePtr, zen::common::Opcode::LOOP,
+                      FuncCode->CodeSize) != nullptr;
+      if (!HasLoop) {
+        JITFuncCodePtr = compileTier0Function(FuncIdx);
+      }
+    }
+#endif
+    if (!JITFuncCodePtr) {
+      JITFuncCodePtr = compileFunction(*MainContext, FuncIdx,
+                                       Config.DisableMultipassGreedyRA);
+    }
     JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, JITFuncCodePtr);
     Stats.stopRecord(Timer);
     return JITFuncCodePtr;
   }
-  // After background GreedyRA is Done, never FastRA-patch the stub.
+  // After background GreedyRA is Done, never downgrade the stub.
   if (CompileStatuses[FuncIdx] == CompileStatus::Done) {
     return GreedyRACodePtrs[FuncIdx];
   }
@@ -993,6 +1407,36 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr) {
   // re-check / CAS.
   ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
+#ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+  if (canUseTier0Singlepass()) {
+    const uint32_t RealFuncIdx = FuncIdx + WasmMod->getNumImportFunctions();
+    const auto *FuncCode = WasmMod->getCodeEntry(RealFuncIdx);
+    const bool HasLoop =
+        FuncCode->CodePtr && FuncCode->CodeSize > 0 &&
+        std::memchr(FuncCode->CodePtr, zen::common::Opcode::LOOP,
+                    FuncCode->CodeSize) != nullptr;
+    const bool ExportedLoop = HasLoop && isExportedOrStartFunc(RealFuncIdx);
+    const bool AllowLoopGreedy = !Config.DisableMultipassGreedyRA;
+    const bool MaybeGreedy =
+        HasLoop &&
+        InitialRAPolicy.eligibility(AllowLoopGreedy, FuncCode->CodeSize, 0) ==
+            LazyInitialRAPolicy::Decision::Eligible &&
+        mayQualifyForInitialGreedy(*WasmMod, RealFuncIdx);
+    if (!ExportedLoop && !MaybeGreedy) {
+      uint8_t *JITFuncCodePtr = compileTier0Function(FuncIdx);
+      Stats.stopRecord(Timer);
+      if (CompileStatuses[FuncIdx] == CompileStatus::Done) {
+        return GreedyRACodePtrs[FuncIdx];
+      }
+      JITStubBuilder::tryUpdateStubJmpTargetIfTrampoline(FuncStubCodePtr,
+                                                         JITFuncCodePtr);
+      if (CompileStatuses[FuncIdx] == CompileStatus::Done) {
+        return GreedyRACodePtrs[FuncIdx];
+      }
+      return JITFuncCodePtr;
+    }
+  }
+#endif
   // Prefer FastRA for startup, allowing bounded numeric loop nests to use
   // Greedy immediately. Parallel foreground requests may each produce a body;
   // at least this caller gets a runnable pointer even if stub CAS loses.

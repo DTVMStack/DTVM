@@ -180,8 +180,9 @@ Update these assertions when changing `Instance` layout.
 
 ### Relation to Multipass
 
-- singlepass and multipass (LLVM) are mutually exclusive; at most one used per module
-- Chosen by build and runtime config; module interface (`JITCodePtr`, calling convention) stays consistent
+- Eager/lazy Singlepass mode and Multipass mode remain separately selectable runtime modes
+- On Linux x64 (without SGX, Linux perf, JIT logging, call-stack dumping, or opt-in private tiering), multithreaded Lazy Multipass may use `Tier0SinglepassCompiler` as an on-demand Tier-0 backend for cold demanded functions that do not qualify for initial Multipass GreedyRA or looping export compilation
+- `Tier0SinglepassCompiler` compiles with `SelfContainedABI = true`: it saves and restores SysV callee-saved GPRs (`rbx`, `r12`–`r15`), initializes pinned base registers from `rdi` (`Instance*`), updates `Instance::Gas` in memory, propagates traps via `Instance::Err.ErrCode`, reloads linear-memory base/size after calls, allocates bodies from `Module::getJITCodeMemPool()` in 64 KiB slabs, and patches direct internal calls to the Multipass lazy stubs so monotonic stub upgrades to background GreedyRA apply transparently
 
 ## Cross-References
 

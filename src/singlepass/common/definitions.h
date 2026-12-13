@@ -42,6 +42,7 @@ using runtime::TypeEntry;
 struct JITCompilerContext {
   Module *Mod = nullptr;
   bool UseSoftMemCheck = true;
+  bool SelfContainedABI = false;
   CodeEntry *Func = nullptr;
   TypeEntry *FuncType = nullptr;
   uint32_t InternalFuncIdx = -1; // exclude imported functions
