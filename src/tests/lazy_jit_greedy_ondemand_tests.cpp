@@ -947,3 +947,82 @@ TEST(WasmGuardedMemory, ReleasedReservationsAndFreshImagesStayIndependent) {
   EXPECT_EQ(Call(Inst, "read", {"65536"}), 0u);
   EXPECT_EQ(Call(Inst, "read", {"33619967"}), 0u);
 }
+
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64) &&  \
+    defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_SGX) &&           \
+    !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
+    !defined(ZEN_ENABLE_SINGLEPASS_JIT_LOGGING) &&                             \
+    !defined(ZEN_ENABLE_DUMP_CALL_STACK)
+TEST(LazyJitGreedyOndemand,
+     Tier0SinglepassCompilesColdPrivateHelpersAndPreservesInitialGreedy) {
+  {
+    auto Bytes = loadWasmFile(LAZY_ENTRY_SEEDS_WASM_PATH);
+    ASSERT_FALSE(Bytes.empty());
+    LoadedMod LM = loadModule(Bytes, "tier0_seeds", /*Lazy=*/true,
+                              /*DisableGreedyRA=*/false, /*DisableMT=*/false,
+                              /*Instantiate=*/false);
+    ASSERT_TRUE(waitForBackgroundPublishes(*LM.Lazy, 2, 5000));
+    Isolation *Iso = LM.RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto InstRet = Iso->createInstance(*LM.Mod);
+    ASSERT_TRUE(InstRet) << InstRet.getError().getFormattedMessage();
+    LM.Inst = *InstRet;
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "entry", 7), 32);
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 4u);
+    EXPECT_EQ(LM.Lazy->getForegroundTier0CompileCount(), 4u);
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "entry_alias", 9), 38);
+    EXPECT_EQ(LM.Lazy->getForegroundTier0CompileCount(), 4u);
+  }
+  {
+    auto Bytes = loadWasmFile(NUMERIC_LOOP_WASM_PATH);
+    ASSERT_FALSE(Bytes.empty());
+    LoadedMod LM = loadModule(Bytes, "tier0_numeric", /*Lazy=*/true,
+                              /*DisableGreedyRA=*/false, /*DisableMT=*/false);
+    ASSERT_TRUE(waitForBackgroundPublishes(*LM.Lazy, 1, 5000));
+    for (uint32_t I = 0; I < 8; ++I) {
+      std::vector<TypedValue> Results;
+      ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "entry",
+                                          {std::to_string(I), "3"}, Results));
+      ASSERT_EQ(Results.size(), 1u);
+    }
+    EXPECT_EQ(LM.Lazy->getForegroundLoopGreedyCount(), 2u);
+    EXPECT_GT(LM.Lazy->getForegroundTier0CompileCount(), 0u);
+    EXPECT_EQ(LM.Lazy->getForegroundLoopGreedyCount() +
+                  LM.Lazy->getForegroundTier0CompileCount(),
+              LM.Lazy->getForegroundCompileCount());
+  }
+}
+
+TEST(LazyJitGreedyOndemand, Tier0SinglepassWorksWithSoftwareBoundsChecks) {
+  auto Bytes = loadWasmFile(BUCKET_GROW_WASM_PATH);
+  ASSERT_FALSE(Bytes.empty());
+  RuntimeConfig Cfg;
+  Cfg.Mode = RunMode::MultipassMode;
+  Cfg.EnableMultipassLazy = true;
+  Cfg.DisableMultipassMultithread = false;
+  Cfg.DisableWasmMemoryMap = true;
+  Cfg.NumMultipassThreads = 2;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Cfg.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Cfg);
+  ASSERT_NE(RT, nullptr);
+  auto ModRet = RT->loadModule("tier0_softmem", Bytes.data(), Bytes.size());
+  ASSERT_TRUE(ModRet);
+  auto *Mod = *ModRet;
+  EXPECT_TRUE(Mod->checkUseSoftLinearMemoryCheck());
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto InstRet = Iso->createInstance(*Mod);
+  ASSERT_TRUE(InstRet);
+  auto *Inst = *InstRet;
+  EXPECT_EQ(callI32(*RT, *Inst, "read", 0), 42);
+  EXPECT_EQ(callI32(*RT, *Inst, "grow", 1), 1);
+  EXPECT_EQ(callI32(*RT, *Inst, "read", 65536), 0);
+  std::vector<TypedValue> Results;
+  EXPECT_FALSE(RT->callWasmFunction(*Inst, "read", {"131072"}, Results));
+  Inst->clearError();
+  EXPECT_EQ(callI32(*RT, *Inst, "read", 0), 42);
+}
+#endif

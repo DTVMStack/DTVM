@@ -115,6 +115,9 @@ set_property(
 
 add_library(compiler STATIC ${COMPILER_SRCS} $<TARGET_OBJECTS:utils>)
 target_link_libraries(compiler PRIVATE ${llvm_libs})
+if(ZEN_ENABLE_SINGLEPASS_JIT)
+  target_link_libraries(compiler PRIVATE singlepass)
+endif()
 if(ZEN_ENABLE_EVM)
   target_link_libraries(compiler PUBLIC evmc::instructions)
 endif()

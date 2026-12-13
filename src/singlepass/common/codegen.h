@@ -300,7 +300,7 @@ public:
       movImm<I32>(ABI.template getParamRegNum<I32, 1>(),
                   static_cast<uint32_t>(P.first));
       if (P.first == ErrorCode::GasLimitExceeded) {
-        movImm<I64>(ABI.getGasRegNum(), 0); // clear remaining gas
+        self().clearGasVal(); // clear remaining gas
       }
 
       if (GotExcept == InvalidLabelId) {

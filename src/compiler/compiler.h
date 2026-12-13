@@ -10,7 +10,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+namespace zen::singlepass {
+class Tier0SinglepassCompiler;
+} // namespace zen::singlepass
+#endif
 
 namespace COMPILER {
 
@@ -109,6 +116,9 @@ public:
   uint32_t getForegroundLoopGreedyCount() const {
     return ForegroundLoopGreedyCount.load(std::memory_order_acquire);
   }
+  uint32_t getForegroundTier0CompileCount() const {
+    return ForegroundTier0CompileCount.load(std::memory_order_acquire);
+  }
   uint32_t getBackgroundCompileCount() const {
     return BackgroundCompileCount.load(std::memory_order_acquire);
   }
@@ -141,6 +151,9 @@ public:
 
 private:
   uint32_t findDeferredWasiEntry() const;
+  bool isExportedOrStartFunc(uint32_t RealFuncIdx) const;
+  bool canUseTier0Singlepass() const;
+  uint8_t *compileTier0Function(uint32_t FuncIdx);
 
   enum class CompileStatus : uint8_t {
     None,
@@ -203,6 +216,10 @@ private:
   WasmFrontendContext *MainContext;
   MModule *Mod;
 
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  std::unique_ptr<zen::singlepass::Tier0SinglepassCompiler> Tier0Compiler;
+#endif
+
   // Background pool fields: only when multithread lazy is on and the module
   // has more than one internal function. One-internal-function modules skip
   // the FastRA FG / Greedy BG split as a measured policy for fib-like
@@ -217,6 +234,7 @@ private:
   std::unique_ptr<common::ThreadPool<WasmFrontendContext>> ThreadPool;
   std::atomic<uint32_t> ForegroundCompileCount{0};
   std::atomic<uint32_t> ForegroundLoopGreedyCount{0};
+  std::atomic<uint32_t> ForegroundTier0CompileCount{0};
   std::atomic<uint32_t> BackgroundCompileCount{0};
   std::atomic<uint32_t> BackgroundPublishCount{0};
 };

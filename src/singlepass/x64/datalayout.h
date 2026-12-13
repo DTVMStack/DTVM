@@ -105,8 +105,9 @@ public:
 
     // Hardware bounds checks leave the callee-saved size register available.
     const auto &LoopLocals = Ctx->Mod->getLoopLocals(Ctx->InternalFuncIdx);
-    const auto IntLoopLocal =
-        Ctx->UseSoftMemCheck ? Module::NoLoopLocal : LoopLocals.Int;
+    const auto IntLoopLocal = (Ctx->UseSoftMemCheck || Ctx->SelfContainedABI)
+                                  ? Module::NoLoopLocal
+                                  : LoopLocals.Int;
     HasIntLoopLocal = IntLoopLocal != Module::NoLoopLocal;
 
     ZEN_ASSERT(Locals.empty());
