@@ -37,7 +37,10 @@ class FunctionLoader final : public LoaderCommon {
   };
 
   struct ControlBlock {
-    bool StackPolymorphic = false;
+    // Bit 0: StackPolymorphic; Bit 1: OuterUnreachable.
+    uint8_t UnreachableState = 0;
+    uint8_t LoopRegionFlags = 0;
+    uint8_t LoopWordLoads = 0;
     common::LabelType LabelType;
     ControlBlockType BlockType;
     const Byte *StartPtr;
@@ -117,7 +120,7 @@ private:
   bool hasMemory() { return Mod.getNumTotalMemories() != 0; }
 
   void pushBlock(common::LabelType LabelType, ControlBlockType BlockType,
-                 const Byte *StartPtr);
+                 const Byte *StartPtr, uint8_t OuterUnreachableBit = 0);
 
   void popBlock() {
     ZEN_ASSERT(!ControlBlocks.empty());
@@ -134,7 +137,11 @@ private:
   void setStackPolymorphic(bool Polymorphic) {
     ZEN_ASSERT(!ControlBlocks.empty());
     ControlBlock &Block = ControlBlocks.back();
-    Block.StackPolymorphic = Polymorphic;
+    if (Polymorphic) {
+      Block.UnreachableState |= 1u;
+    } else {
+      Block.UnreachableState &= ~uint8_t(1u);
+    }
   }
 
   WASMType popValueType(WASMType Type);
@@ -166,6 +173,8 @@ private:
   const ControlBlock &checkBranch();
 
   WASMType readLocal(uint8_t Opcode);
+  [[gnu::noinline]] bool
+  checkSingleLoopCarriedCandidate(const Byte *LoopStart) const;
   void emitInterpreterPatch(uint32_t Offset, const uint8_t *Data,
                             uint8_t Length);
   void pushInterpToken(const InterpToken &Tok);

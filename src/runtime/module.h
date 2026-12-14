@@ -250,6 +250,62 @@ struct ElemEntry {
   uint32_t *FuncIdxs;
 };
 
+struct FunctionSummary {
+  enum Flags : uint32_t {
+    FS_none = 0,
+    FS_has_loop = 1u << 0,
+    FS_has_memory_access = 1u << 1,
+    FS_has_memory_grow = 1u << 2,
+    FS_has_call = 1u << 3,
+    FS_has_indirect_call = 1u << 4,
+    FS_has_gas_charge = 1u << 5,
+    FS_has_checked_arithmetic = 1u << 6,
+    FS_initial_greedy_fp = 1u << 7,
+    FS_initial_greedy_word = 1u << 8,
+    FS_initial_greedy_loop_carried = 1u << 9,
+  };
+
+  uint32_t FlagBits = FS_none;
+  uint16_t LoopCount = 0;        // saturates at UINT16_MAX
+  uint16_t MaxLoopDepth = 0;     // saturates at UINT16_MAX
+  uint16_t WordLoadCount = 0;    // saturates at UINT16_MAX
+  uint16_t WordStoreCount = 0;   // saturates at UINT16_MAX
+  uint16_t OtherMemoryCount = 0; // saturates at UINT16_MAX
+  uint16_t FloatOpCount = 0;     // saturates at UINT16_MAX
+  uint16_t IntArithCount = 0;    // saturates at UINT16_MAX
+  uint16_t Reserved = 0;         // future OSR / gas batching / budgeting
+
+  bool hasLoop() const { return (FlagBits & FS_has_loop) != 0; }
+  bool hasMemoryAccess() const {
+    return (FlagBits & FS_has_memory_access) != 0;
+  }
+  bool hasMemoryGrow() const { return (FlagBits & FS_has_memory_grow) != 0; }
+  bool hasCall() const { return (FlagBits & FS_has_call) != 0; }
+  bool hasIndirectCall() const {
+    return (FlagBits & FS_has_indirect_call) != 0;
+  }
+  bool hasGuestCall() const {
+    return (FlagBits & (FS_has_call | FS_has_indirect_call)) != 0;
+  }
+  bool hasGasCharge() const { return (FlagBits & FS_has_gas_charge) != 0; }
+  bool hasCheckedArithmetic() const {
+    return (FlagBits & FS_has_checked_arithmetic) != 0;
+  }
+  bool initialGreedyNestedFP() const {
+    return (FlagBits & FS_initial_greedy_fp) != 0;
+  }
+  bool initialGreedyDeepWord() const {
+    return (FlagBits & FS_initial_greedy_word) != 0;
+  }
+  bool initialGreedyLoopCarried() const {
+    return (FlagBits & FS_initial_greedy_loop_carried) != 0;
+  }
+  bool initialGreedyQualifies() const {
+    return (FlagBits & (FS_initial_greedy_fp | FS_initial_greedy_word |
+                        FS_initial_greedy_loop_carried)) != 0;
+  }
+};
+
 struct CodeEntry {
   const uint8_t *CodePtr;
 #ifdef ZEN_ENABLE_JIT
@@ -268,6 +324,7 @@ struct CodeEntry {
 #if defined(ZEN_ENABLE_DWASM) && defined(ZEN_ENABLE_JIT)
   uint32_t JITStackCost;
 #endif
+  FunctionSummary Summary;
 };
 
 struct DataEntry {
@@ -562,6 +619,10 @@ public:
 #endif
 
 #ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+  bool hasCheckedArithmeticImports() const {
+    return HasCheckedArithmeticImports;
+  }
+  bool HasCheckedArithmeticImports = false;
 #define DEFINE_ARITH_FIELD(field) uint32_t field##_func = -1u;
 #include "common/arithmetic.def"
 #undef DEFINE_ARITH_FIELD

@@ -181,7 +181,8 @@ Update these assertions when changing `Instance` layout.
 ### Relation to Multipass
 
 - Eager/lazy Singlepass mode and Multipass mode remain separately selectable runtime modes
-- On Linux x64 (without SGX, Linux perf, JIT logging, call-stack dumping, or opt-in private tiering), multithreaded Lazy Multipass may use `Tier0SinglepassCompiler` as an on-demand Tier-0 backend for cold demanded functions that do not qualify for initial Multipass GreedyRA or looping export compilation
+- On Linux x64 (without SGX, Linux perf, JIT logging, or call-stack dumping), multithreaded Lazy Multipass may use `Tier0SinglepassCompiler` as an on-demand Tier-0 backend for cold demanded functions that do not qualify for initial Multipass GreedyRA or looping export compilation, decided in O(1) from validation-stage `CodeEntry::Summary`
+- Opt-in private tiering (`--enable-lazy-private-tiering`) cooperates with `Tier0SinglepassCompiler`: non-candidate cold helpers compile directly to Tier-0 without entry gates, while eligible private looping helpers start on Tier-0 behind an entry counter gate and promote to background Multipass profiling/GreedyRA when hot
 - `Tier0SinglepassCompiler` compiles with `SelfContainedABI = true`: it saves and restores SysV callee-saved GPRs (`rbx`, `r12`–`r15`), initializes pinned base registers from `rdi` (`Instance*`), updates `Instance::Gas` in memory, propagates traps via `Instance::Err.ErrCode`, reloads linear-memory base/size after calls, allocates bodies from `Module::getJITCodeMemPool()` in 64 KiB slabs, and patches direct internal calls to the Multipass lazy stubs so monotonic stub upgrades to background GreedyRA apply transparently
 
 ## Cross-References

@@ -550,9 +550,11 @@ void ModuleLoader::loadImportSection() {
 
         const void *FuncPtr = nullptr;
 #ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
-        if (!resolveCheckedArithmeticFunction(
+        if (resolveCheckedArithmeticFunction(
                 &Mod, ModuleName, FieldName,
                 static_cast<uint32_t>(ImportFunctionTable.size()))) {
+          Mod.HasCheckedArithmeticImports = true;
+        } else {
 #endif // ZEN_ENABLE_CHECKED_ARITHMETIC
           FuncPtr = resolveImportFunction(ModuleName, FieldName, *Type);
 #ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
@@ -995,6 +997,7 @@ void ModuleLoader::loadCodeSection() {
     Entry->CodeSize = ActualCodeSize;
     Entry->CodeOffset = CodeOffset;
     Entry->Stats = Module::SF_none;
+    Entry->Summary = {};
 
     const Byte *CodePtrEnd;
     if (addOverflow(Ptr, ActualCodeSize, CodePtrEnd) || CodePtrEnd > End) {
