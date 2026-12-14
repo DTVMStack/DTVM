@@ -3,6 +3,7 @@
 #include "compiler/wasm_frontend/wasm_mir_compiler.h"
 #include "action/bytecode_visitor.h"
 #include "compiler/mir/module.h"
+#include "compiler/mir/pass/dwasm_gas_batch.h"
 #include "compiler/mir/pointer.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -94,7 +95,24 @@ FunctionMirBuilder::FunctionMirBuilder(CompilerContext &Context,
 
 bool FunctionMirBuilder::compile([[maybe_unused]] CompilerContext *Context) {
   zen::action::WASMByteCodeVisitor<FunctionMirBuilder> Visitor(*this, &Ctx);
-  return Visitor.compile();
+  const bool Ok = Visitor.compile();
+  if (ZEN_UNLIKELY(Ok && Ctx.getWasmMod().getGasFuncIdx() != -1u &&
+                   Ctx.NumWasmLoops > 0 && Ctx.LoopTick == nullptr)) {
+    const auto &Layout = Ctx.getWasmMod().getLayout();
+    DwasmGasBatch::Config BatchCfg;
+    BatchCfg.GasOffset = Layout.GasOffset;
+    BatchCfg.GlobalVarBaseOffset = Layout.GlobalVarBaseOffset;
+    BatchCfg.GlobalVarSize = Layout.GlobalVarSize;
+    BatchCfg.MemorySizeOffset = Layout.MemorySizeOffset;
+    BatchCfg.MemoryPagesOffset = Layout.MemoryPagesOffset;
+    BatchCfg.NumWasmVars =
+        Ctx.getWasmFuncType().NumParams + Ctx.getWasmFuncCode().NumLocals;
+    BatchCfg.MemoryBaseIdx = MemoryBaseIdx;
+    BatchCfg.MemorySizeIdx = MemorySizeIdx;
+    DwasmGasBatch Batcher(BatchCfg);
+    NumBatchedGasLoops = Batcher.runOnMFunction(*CurFunc);
+  }
+  return Ok;
 }
 
 bool FunctionMirBuilder::hasIntegerLoopCarriedLocals() const {

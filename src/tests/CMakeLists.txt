@@ -820,6 +820,40 @@ if(ZEN_ENABLE_SPEC_TEST)
     # This suite waits for budgeted background compilation. Do not compete with
     # concurrent compiler stress tests in the same CTest invocation.
     set_tests_properties(lazyJitGreedyOndemandTests PROPERTIES RUN_SERIAL TRUE)
+
+    add_executable(dwasmGasBatchTests dwasm_gas_batch_tests.cpp)
+    target_include_directories(
+      dwasmGasBatchTests PRIVATE ${googletest_SOURCE_DIR}/googletest/include
+    )
+    if(ZEN_TEST_ENABLE_ASAN)
+      target_compile_options(dwasmGasBatchTests PRIVATE -fsanitize=address)
+      if(ZEN_BUILD_PLATFORM_DARWIN)
+        target_link_libraries(
+          dwasmGasBatchTests
+          PRIVATE compiler dtvmcore gtest_main Threads::Threads
+                  -fsanitize=address
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      else()
+        target_link_libraries(
+          dwasmGasBatchTests
+          PRIVATE compiler
+                  dtvmcore
+                  gtest_main
+                  Threads::Threads
+                  -fsanitize=address
+                  -static-libasan
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      endif()
+    else()
+      target_link_libraries(
+        dwasmGasBatchTests
+        PRIVATE compiler dtvmcore gtest_main Threads::Threads
+        PUBLIC ${GTEST_BOTH_LIBRARIES}
+      )
+    endif()
+    add_test(NAME dwasmGasBatchTests COMMAND dwasmGasBatchTests)
   endif()
 
   if(ZEN_ENABLE_EVM)
