@@ -30,7 +30,7 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 ### Multi-pass Compilation Pipeline
 
 1. **Frontend→dMIR**: `WasmMirBuilder` / `EVMMirBuilder` translate source/bytecode to `MModule` + `MFunction` (dMIR)
-2. **dMIR optimization**: `MVerifier`, `MIRPeephole` (ctz/clz-eq-0, select+icmp, local algebra, unsigned pow2 `udiv`/`urem`, u32 magic `udiv`/`urem`, signed positive-pow2 `sdiv`, add-imm reassoc, self-assigning pure integer binary-op commutation, constant `br_if`, entry-wide FP-const hoist), `DeadMBasicBlockElim`, re-`MVerifier`
+2. **dMIR optimization**: `MVerifier`, `MIRPeephole` (ctz/clz-eq-0, select+icmp, local algebra, unsigned pow2 `udiv`/`urem`, u32 magic `udiv`/`urem`, signed positive-pow2 `sdiv`, add-imm reassoc, self-assigning pure integer binary-op commutation, constant `br_if`, `MIRLoopIdiom` Wasm loop memory idiom recognition, entry-wide FP-const hoist), `DeadMBasicBlockElim`, re-`MVerifier`
 3. **dMIR→CgIR**: `X86CgLowering` (i32 add/sub-imm, non-self-assign i32 add, and scaled `base + (idx << 1|2|3)` → wrap-safe two-component/scaled three-address `LEA64_32r`, avoiding three-component slow LEA; constant integer rotates → BMI2 `RORX` when available; skip redundant `MOV32rr` when zero-extending `MOVZX32rr8`/`MOVZX32rr16` to i64; cmp+`br_if` → cmp+jcc when the compare result has not already been materialized), `X86CgPeephole` (including fallthrough `JCC` inversion)
 4. **Register allocation**: `FastRA` (with dead-liveout pruning, loop-gated global CSR and call-free caller-saved pinning, and O(N) pinned `COPY`/`SUBREG_TO_REG`/self-update/direct-def coalescing) or `X86CgLoopOpt` (gas-safe CgIR LICM + loop header/backedge alignment) + loop-aware `CgBranchProbabilityInfo` / `CgBlockFrequencyInfo` + `CgVirtRegAuxInfo` (via `isTriviallyReMaterializable`) + `CgRAGreedy` + `CgRegisterCoalescer`, `CgVirtRegMap`, `CgLiveIntervals`, etc.
 5. **Post-RA processing**: `PrologEpilogInserter`, `ExpandPostRAPseudos`
@@ -134,6 +134,16 @@ In Greedy RA, `CgBlockFrequencyInfo` passes `CgLoopInfo` into
 successor probabilities are absent. `CgVirtRegAuxInfo::isRematerializable`
 checks `LLVMWorkaround::isTriviallyReMaterializable` instead of halving spill
 weights for all non-PHI intervals.
+
+### Wasm Loop Memory Idiom Recognition (`MIRLoopIdiom`)
+
+`MIRLoopIdiom` runs inside `MIRPeephole::runOnMFunction` on Wasm functions that access linear memory (identified RTTI-free from the Wasm stack-check entry prologue followed by the `MemoryBase` load from `$0`, leaving EVM and text MIR untouched). For call-free, trap-free, gas-free 1-, 2-, and 3-block Wasm loops whose loop-carried modified variables are strictly linear `i32` induction variables and whose memory accesses are strictly linear-memory loads/stores (with exact `WasmCheckMemoryAccess` parity when software bounds checks are enabled), it recognizes:
+
+- **Contiguous copy** (1/2/4/8-byte scalar or 2x/4x/8x-unrolled forward, and 1/2/4/8-byte backward): emits an entry guard checking minimum byte/iteration threshold, exact `uint64` linear-memory bounds and non-wraparound, and exact direction/overlap equivalence (`(Dst - Src - 1) <u (N - 1)` for forward; `(Src - Dst - 1) <u (N - 1)` for backward), dispatching to `std::memmove` and updating exit-reachable live-out variables on success.
+- **Contiguous fill** (1/2/4/8-byte scalar or unrolled loop-invariant store): emits threshold and `uint64` bounds/non-wraparound guards, dispatching to `std::memset` (1-byte) or `Instance::memSetI{16,32,64}OnJIT` (fast-pathing uniform-byte patterns to `std::memset`).
+- **Forward byte scan** (`memchr` 2/3-block bounded and `strlen`/rawmemchr unbounded): validates target byte range (`[0, 255]` for `load8_u`, `[-128, 127]` for `load8_s`), emits bounds/non-wraparound guards, and dispatches to `Instance::memScanByteOnJIT` (`std::memchr`).
+
+Every failed guard falls back to the unmodified original scalar loop before any loop variable is mutated, preserving exact overlap-repeat semantics, partial writes before OOB traps, 32-bit wraparound behavior, dWasm gas accounting, and deterministic function-local dMIR.
 
 ### Lexicographic two-limb comparisons
 

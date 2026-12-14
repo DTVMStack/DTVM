@@ -10,6 +10,7 @@
 #include "entrypoint/entrypoint.h"
 #include "runtime/config.h"
 #include <algorithm>
+#include <cstring>
 
 namespace zen::runtime {
 
@@ -325,6 +326,50 @@ void Instance::triggerInstanceExceptionOnJIT(Instance *Inst,
                           common::traphandler::TrapState{});
 
   throwInstanceExceptionOnJIT(Inst);
+}
+
+void Instance::memSetI16OnJIT(uint8_t *Dst, uint32_t Val, uint64_t Count) {
+  const uint16_t V = static_cast<uint16_t>(Val);
+  const uint8_t Lo = static_cast<uint8_t>(V);
+  if (V == static_cast<uint16_t>((static_cast<uint16_t>(Lo) << 8) | Lo)) {
+    std::memset(Dst, Lo, static_cast<size_t>(Count) * sizeof(uint16_t));
+    return;
+  }
+  for (uint64_t I = 0; I < Count; ++I) {
+    std::memcpy(Dst + I * sizeof(uint16_t), &V, sizeof(uint16_t));
+  }
+}
+
+void Instance::memSetI32OnJIT(uint8_t *Dst, uint32_t Val, uint64_t Count) {
+  const uint8_t Lo = static_cast<uint8_t>(Val);
+  if (Val == static_cast<uint32_t>(Lo) * 0x01010101u) {
+    std::memset(Dst, Lo, static_cast<size_t>(Count) * sizeof(uint32_t));
+    return;
+  }
+  for (uint64_t I = 0; I < Count; ++I) {
+    std::memcpy(Dst + I * sizeof(uint32_t), &Val, sizeof(uint32_t));
+  }
+}
+
+void Instance::memSetI64OnJIT(uint8_t *Dst, uint64_t Val, uint64_t Count) {
+  const uint8_t Lo = static_cast<uint8_t>(Val);
+  if (Val == static_cast<uint64_t>(Lo) * 0x0101010101010101ULL) {
+    std::memset(Dst, Lo, static_cast<size_t>(Count) * sizeof(uint64_t));
+    return;
+  }
+  for (uint64_t I = 0; I < Count; ++I) {
+    std::memcpy(Dst + I * sizeof(uint64_t), &Val, sizeof(uint64_t));
+  }
+}
+
+uint64_t Instance::memScanByteOnJIT(const uint8_t *Base, uint64_t MaxLen,
+                                    uint32_t TargetByte) {
+  const void *Found = std::memchr(Base, static_cast<int>(TargetByte & 0xffu),
+                                  static_cast<size_t>(MaxLen));
+  if (!Found) {
+    return MaxLen;
+  }
+  return static_cast<uint64_t>(static_cast<const uint8_t *>(Found) - Base);
 }
 
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK

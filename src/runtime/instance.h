@@ -234,6 +234,12 @@ public:
   static void __attribute__((noinline))
   triggerInstanceExceptionOnJIT(Instance *Inst, ErrorCode ErrCode);
 
+  static void memSetI16OnJIT(uint8_t *Dst, uint32_t Val, uint64_t Count);
+  static void memSetI32OnJIT(uint8_t *Dst, uint32_t Val, uint64_t Count);
+  static void memSetI64OnJIT(uint8_t *Dst, uint64_t Val, uint64_t Count);
+  static uint64_t memScanByteOnJIT(const uint8_t *Base, uint64_t MaxLen,
+                                   uint32_t TargetByte);
+
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
   void createCallStackOnJIT(uint32_t IgnoredDepth,
                             common::traphandler::TrapState TS = {});
