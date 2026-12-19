@@ -11,7 +11,7 @@ fields and how the interpreter/JIT read them, see `evm/spec.md` §2 and
 ## Boundaries and Responsibilities
 
 - **In scope**: bytecode walk, CFG construction, dominator/loop/SCC
-  analysis, SPP (Structured Precharging Pass) gas-chunk scheduling,
+  analysis, SPP (safe per-path placement) gas-chunk scheduling,
   and the cache-build phase ordering that produces a populated
   `EVMBytecodeCache` for downstream consumers.
 - **Out of scope**: opcode dispatch (in `evm/spec.md`), JIT lowering
@@ -271,3 +271,7 @@ Treat per-phase columns as approximate share, not exact decomposition.
   perf deltas (R2 PASS)
 - `docs/changes/2026-05-16-evm-spp-overhaul/` — PR A foundation (CHK
   dominator, dom-CHK + Tarjan E/E, `ZEN_EVM_CACHE_PROFILE` instrumentation)
+- George Mitenkov, *Metering the Meter, or How to Efficiently and
+  Deterministically Charge the Execution of Smart Contracts*, Master's
+  thesis, ETH Zurich, 2023. https://doi.org/10.3929/ethz-b-000638680
+  — origin of SPP and the Lemma 6.14 update applied in `lemma614Schedule`

@@ -25,7 +25,7 @@ This module does not include: module loading (runtime), JIT compilation (compile
 - `buildBytecodeCache()` called before first interpretation or JIT execution (`EVMModule::getBytecodeCache()` lazy init)
 - **JumpDestMap**: PC-indexed; marks valid JUMPDEST (excludes PUSH data region)
 - **PushValueMap**: PC-indexed; stores PUSHn immediates (big-endian, zero-padded)
-- **GasChunkEnd / GasChunkCost**: SPP (Structured Precharging Pass) chunked Gas metering; pre-charge straight-line Gas; block boundaries at JUMPDEST, control-flow terminators, SSTORE, CALL/CREATE, etc.
+- **GasChunkEnd / GasChunkCost**: SPP (safe per-path placement; Mitenkov, ETH Zurich MSc thesis, 2023, Section 6.5, https://doi.org/10.3929/ethz-b-000638680) chunked Gas metering; pre-charge straight-line Gas; block boundaries at JUMPDEST, control-flow terminators, SSTORE, CALL/CREATE, etc.
 
 ### 3. Interpretation Context and Stack Safety
 

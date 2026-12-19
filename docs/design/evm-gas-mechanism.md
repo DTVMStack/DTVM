@@ -1,10 +1,10 @@
 # EVM Gas Mechanism (Interpreter and JIT)
 
 This document describes how DTVM accounts for EVM gas in both the
-interpreter and the multipass JIT, and how the SPP (Structured
-Precharging Pass) shifts charges along the control-flow graph for the
-JIT consumer while keeping the interpreter's per-block totals
-unchanged.
+interpreter and the multipass JIT, and how SPP (safe per-path
+placement, from Section 6.5 of Mitenkov's thesis; see References) shifts
+charges along the control-flow graph for the JIT consumer while keeping
+the interpreter's per-block totals unchanged.
 
 ## Goals
 
@@ -189,8 +189,10 @@ return / `RETURN` / `REVERT` / `STOP` /
 
 ## SPP cost shifting
 
-The Structured Precharging Pass — implemented as `lemma614Update` in
-`src/evm/evm_cache.cpp:919` — moves gas costs **backwards** along the
+SPP (safe per-path placement) is the algorithm from Section 6.5 of
+Mitenkov's thesis (see References); the update rule is the thesis's
+Lemma 6.14. Implemented as `lemma614Update` in
+`src/evm/evm_cache.cpp:919`, it moves gas costs **backwards** along the
 CFG. For each non-cycle node, it charges the minimum successor cost
 upfront, so the consumer only pays the residual at runtime:
 
@@ -326,6 +328,12 @@ unshifted array and remains correct.
 
 ## References
 
+- George Mitenkov, *Metering the Meter, or How to Efficiently and
+  Deterministically Charge the Execution of Smart Contracts*, Master's
+  thesis, ETH Zurich, 2023. https://doi.org/10.3929/ethz-b-000638680
+  — origin of the SPP algorithm, the Lemma 6.14 update rule, and the
+  linear-time loop fast-forwarding schedule (Sections 6.5.1–6.5.4)
+  used by `buildGasChunksSPP`.
 - `src/evm/evm_cache.{h,cpp}` — bytecode cache, CFG construction,
   `buildGasChunksSPP`, `lemma614Update`.
 - `src/evm/interpreter.cpp` — chunk fast path (line 395), per-opcode
