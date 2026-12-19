@@ -48,11 +48,16 @@ internal and do not correspond to bytecode PCs.
 
 #### SPP-based charging
 
-SPP refers to an algorithm that satisfies the three properties: safety,
-precision, and polynomial-time complexity. In this context, SPP performs static
-analysis on the CFG to reorder where base gas is charged, reducing per-opcode
-metering into a smaller set of key charge points while preserving safety on
-every execution path.
+SPP (safe per-path placement) is the metering-placement algorithm from Section
+6.5 of Mitenkov's thesis [1]. It computes a metering function that is valid
+(every path is charged exactly its base cost) and safe (cost is charged no later
+than the block that incurs it), while minimizing the number of charge points
+along every path. The algorithm and the Lemma 6.14 update rule referenced below
+are taken from [1]; lemma numbers in this document and in `evm_cache.cpp` refer
+to that thesis. Our implementation follows the linear-time variant in Section
+6.5.4 of [1] and adapts it to EVM bytecode (dynamic jumps, gas-sensitive
+boundaries such as `GAS` and `SSTORE`, and an SCC fallback for CFGs on which the
+dominance-based loop checks fail), as described below.
 
 We build a CFG of gas blocks and compute a *shifted* metering function `m`
 using a linear-time SPP pass:
@@ -159,3 +164,9 @@ retain the local update preconditions; the SCC fallback skips cycle nodes and
 applies per-node updates without fast-forward. Dynamic and extra gas remain
 charged inside opcode handlers as before (memory expansion, cold access,
 keccak word cost, and related charges).
+
+## References
+
+[1] George Mitenkov. *Metering the Meter, or How to Efficiently and
+Deterministically Charge the Execution of Smart Contracts.* Master's thesis,
+ETH Zurich, 2023. https://doi.org/10.3929/ethz-b-000638680

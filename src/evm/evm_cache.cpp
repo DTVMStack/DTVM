@@ -50,6 +50,15 @@ namespace zen::evm {
 //   In SPP mode, the cost can be shifted to earlier blocks to reduce metering
 //   points. Blocks stop at JUMPDEST boundaries and control/host opcodes;
 //   dynamic/extra gas remains charged inside opcode handlers.
+//
+// SPP (safe per-path placement) and the Lemma 6.14 cost-shifting rule used by
+// `buildGasChunksSPP` / `lemma614Update` follow Section 6.5 of:
+//   George Mitenkov. "Metering the Meter, or How to Efficiently and
+//   Deterministically Charge the Execution of Smart Contracts." Master's
+//   thesis, ETH Zurich, 2023. https://doi.org/10.3929/ethz-b-000638680
+// Lemma numbers in this file refer to that thesis. See `evm_cache.md` for the
+// EVM-specific adaptations (dynamic jumps, gas-sensitive boundaries, SCC
+// fallback for non-structured CFGs).
 
 namespace {
 
@@ -1222,7 +1231,8 @@ static size_t effectivePredCount(uint32_t NodeId,
   return Count;
 }
 
-// Lemma 6.14 Update: move minimum successor cost to current node
+// Lemma 6.14 update (Mitenkov 2023, Section 6.5.1; see file header): move the
+// minimum successor cost to the current node.
 static bool lemma614Update(uint32_t NodeId, const std::vector<GasBlock> &Blocks,
                            const CSRGraph &SuccsCSR, const CSRGraph &PredsCSR,
                            const std::vector<std::vector<uint32_t>> *BackEdges,
@@ -1483,6 +1493,9 @@ static void resolveJumpTargetsByAbstractStack(
   }
 }
 
+// SPP pass (Mitenkov 2023, Sections 6.5.2 and 6.5.4): split critical edges,
+// identify loops via dominance, then apply Lemma 6.14 updates in reverse
+// topological order, fast-forwarding each loop once all its exits are seen.
 static bool buildGasChunksSPP(
     const zen::common::Byte *Code, size_t CodeSize,
     const evmc_instruction_metrics *MetricsTable,
