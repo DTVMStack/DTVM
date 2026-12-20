@@ -1,0 +1,1053 @@
+#!/usr/bin/env python3
+# Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Deterministic Optimuzz-style Wasm differential fuzzer & Wasm-R3 trace replay CLI.
+
+Generates seeded WebAssembly 1.0 MVP modules targeting DTVM optimization
+families (MIRPeephole, MIRLoopIdiom, X86CgLoopOpt, X86MCLowering,
+Tier0Singlepass, LazyPrivateTiering, PreparedInterpreter) and executes them
+differentially across DTVM modes (interp, singlepass, multipass, lazy, lazy-priv)
+and optionally Wasmtime (cranelift, winch).
+
+Supports Wasm-R3-style JSON trace recording (--record) and replay (--replay),
+plus automatic mismatch reporting/minimization with reproducing .wasm/.wat artifacts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+I32 = 0x7F
+I64 = 0x7E
+F64 = 0x7C
+VOID = 0x40
+
+DTVM_MODES: Dict[str, List[str]] = {
+    "interp": ["-m", "interpreter"],
+    "singlepass": ["-m", "singlepass"],
+    "multipass": ["-m", "multipass"],
+    "lazy": ["-m", "multipass", "--enable-multipass-lazy"],
+    "lazy-priv": [
+        "-m",
+        "multipass",
+        "--enable-multipass-lazy",
+        "--enable-lazy-private-tiering",
+        "--lazy-tier-policy",
+        "calls",
+        "--lazy-tier-call-threshold",
+        "2",
+    ],
+}
+
+WASMTIME_MODES: Dict[str, List[str]] = {
+    "wasmtime-cranelift": ["run", "-C", "cache=n"],
+    "wasmtime-winch": ["run", "-C", "cache=n", "-C", "compiler=winch"],
+}
+
+TYPED_HEX_RE = re.compile(r"^(0x[0-9a-fA-F]+):(i32|i64|f32|f64)$")
+DEC_INT_RE = re.compile(r"^[+-]?\d+$")
+HEX_INT_RE = re.compile(r"^0x[0-9a-fA-F]+$")
+
+
+def _u32_leb(v: int) -> bytes:
+    out = bytearray()
+    v &= 0xFFFFFFFF
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            b |= 0x80
+        out.append(b)
+        if not v:
+            return bytes(out)
+
+
+def _s32_leb(v: int) -> bytes:
+    # Sign-extend from 32-bit
+    v = ((v + (1 << 31)) % (1 << 32)) - (1 << 31)
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0):
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+
+
+def _s64_leb(v: int) -> bytes:
+    v = ((v + (1 << 63)) % (1 << 64)) - (1 << 63)
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0):
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+
+
+def _str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return _u32_leb(len(b)) + b
+
+
+def _section(sec_id: int, payload: bytes) -> bytes:
+    return bytes([sec_id]) + _u32_leb(len(payload)) + payload
+
+
+@dataclass
+class WasmFunc:
+    name: Optional[str]
+    params: List[int]
+    results: List[int]
+    locals_spec: List[Tuple[int, int]]
+    body: bytearray
+
+
+class WasmModuleBuilder:
+    def __init__(self) -> None:
+        self.funcs: List[WasmFunc] = []
+        self.globals: List[Tuple[int, bool, int]] = []  # (valtype, mutable, init)
+        self.init_pages = 1
+        self.max_pages = 2
+
+    def add_global_i64(self, init_val: int = 0, mutable: bool = True) -> int:
+        idx = len(self.globals)
+        self.globals.append((I64, mutable, init_val))
+        return idx
+
+    def add_func(
+        self,
+        name: Optional[str],
+        params: List[int],
+        results: List[int],
+        locals_spec: List[Tuple[int, int]],
+        body: bytearray,
+    ) -> int:
+        idx = len(self.funcs)
+        self.funcs.append(WasmFunc(name, params, results, locals_spec, body))
+        return idx
+
+    def build(self) -> bytes:
+        out = bytearray(b"\x00asm\x01\x00\x00\x00")
+
+        # 1. Type section
+        tsec = bytearray(_u32_leb(len(self.funcs)))
+        for fn in self.funcs:
+            tsec.append(0x60)
+            tsec.extend(_u32_leb(len(fn.params)))
+            tsec.extend(fn.params)
+            tsec.extend(_u32_leb(len(fn.results)))
+            tsec.extend(fn.results)
+        out.extend(_section(1, bytes(tsec)))
+
+        # 3. Function section
+        fsec = bytearray(_u32_leb(len(self.funcs)))
+        for i in range(len(self.funcs)):
+            fsec.extend(_u32_leb(i))
+        out.extend(_section(3, bytes(fsec)))
+
+        # 5. Memory section
+        msec = bytearray(_u32_leb(1))
+        msec.append(0x01)
+        msec.extend(_u32_leb(self.init_pages))
+        msec.extend(_u32_leb(self.max_pages))
+        out.extend(_section(5, bytes(msec)))
+
+        # 6. Global section
+        if self.globals:
+            gsec = bytearray(_u32_leb(len(self.globals)))
+            for vt, mut, init_val in self.globals:
+                gsec.append(vt)
+                gsec.append(0x01 if mut else 0x00)
+                if vt == I64:
+                    gsec.append(0x42)
+                    gsec.extend(_s64_leb(init_val))
+                else:
+                    gsec.append(0x41)
+                    gsec.extend(_s32_leb(init_val))
+                gsec.append(0x0B)
+            out.extend(_section(6, bytes(gsec)))
+
+        # 7. Export section
+        exports = [(i, fn.name) for i, fn in enumerate(self.funcs) if fn.name]
+        esec = bytearray(_u32_leb(len(exports)))
+        for i, name in exports:
+            assert name is not None
+            esec.extend(_str(name))
+            esec.append(0x00)
+            esec.extend(_u32_leb(i))
+        out.extend(_section(7, bytes(esec)))
+
+        # 10. Code section
+        csec = bytearray(_u32_leb(len(self.funcs)))
+        for fn in self.funcs:
+            code = bytearray(_u32_leb(len(fn.locals_spec)))
+            for cnt, vt in fn.locals_spec:
+                code.extend(_u32_leb(cnt))
+                code.append(vt)
+            code.extend(fn.body)
+            code.append(0x0B)
+            csec.extend(_u32_leb(len(code)))
+            csec.extend(code)
+        out.extend(_section(10, bytes(csec)))
+        return bytes(out)
+
+
+def _i32_const(b: bytearray, v: int) -> None:
+    b.append(0x41)
+    b.extend(_s32_leb(v))
+
+
+def _i64_const(b: bytearray, v: int) -> None:
+    b.append(0x42)
+    b.extend(_s64_leb(v))
+
+
+def _lget(b: bytearray, idx: int) -> None:
+    b.append(0x20)
+    b.extend(_u32_leb(idx))
+
+
+def _lset(b: bytearray, idx: int) -> None:
+    b.append(0x21)
+    b.extend(_u32_leb(idx))
+
+
+def _ltee(b: bytearray, idx: int) -> None:
+    b.append(0x22)
+    b.extend(_u32_leb(idx))
+
+
+def _memop(b: bytearray, op: int, align: int, offset: int) -> None:
+    b.append(op)
+    b.extend(_u32_leb(align))
+    b.extend(_u32_leb(offset))
+
+
+def generate_wasm_module(
+    seed: int,
+    enable_peephole: bool = True,
+    enable_loop_idiom: bool = True,
+    enable_private_helper: bool = True,
+) -> Tuple[bytes, List[Tuple[str, List[str]]]]:
+    """Deterministically build a Wasm module & test invocations from seed."""
+    rng = random.Random(seed)
+    mb = WasmModuleBuilder()
+    g_acc = mb.add_global_i64(0x123456789ABCDEF0, True)
+
+    # Func 0: private helper with 8 mixed args (exercises register + stack args + LazyPrivateTiering)
+    helper_body = bytearray()
+    # params: 0..5 i32, 6 i64, 7 f64; local 8: i32 i, 9: i64 acc
+    _lget(helper_body, 6)
+    _lset(helper_body, 9)
+    # Loop invariant computation + inner loop for X86CgLoopOpt & Tiering
+    _i32_const(helper_body, 0)
+    _lset(helper_body, 8)
+    helper_body.extend([0x02, VOID, 0x03, VOID])  # block, loop
+    _lget(helper_body, 8)
+    _i32_const(helper_body, 12)
+    helper_body.append(0x4F)  # i32.ge_u
+    helper_body.extend([0x0D, 0x01])  # br_if 1
+    # acc = acc * 33 ^ (p0 + (p1 << 2) + p2 + p3 + p4 + p5 + trunc(f64))
+    _lget(helper_body, 9)
+    _i64_const(helper_body, 33)
+    helper_body.append(0x7E)  # i64.mul
+    _lget(helper_body, 0)
+    _lget(helper_body, 1)
+    _i32_const(helper_body, 2)
+    helper_body.append(0x74)  # i32.shl (LEA64_32r candidate)
+    helper_body.append(0x6A)  # i32.add
+    _lget(helper_body, 2)
+    helper_body.append(0x6A)
+    _lget(helper_body, 3)
+    helper_body.append(0x6A)
+    _lget(helper_body, 4)
+    helper_body.append(0x6A)
+    _lget(helper_body, 5)
+    helper_body.append(0x6A)
+    _lget(helper_body, 8)
+    helper_body.append(0x73)  # i32.xor
+    helper_body.append(0xAD)  # i64.extend_i32_u
+    helper_body.append(0x85)  # i64.xor
+    _lget(helper_body, 7)
+    helper_body.append(0xBD)  # i64.reinterpret_f64
+    helper_body.append(0x85)  # i64.xor
+    _lset(helper_body, 9)
+    _lget(helper_body, 8)
+    _i32_const(helper_body, 1)
+    helper_body.append(0x6A)
+    _lset(helper_body, 8)
+    helper_body.extend([0x0C, 0x00, 0x0B, 0x0B])  # br 0, end, end
+    _lget(helper_body, 9)
+    helper_idx = mb.add_func(
+        None,
+        [I32, I32, I32, I32, I32, I32, I64, F64],
+        [I64],
+        [(1, I32), (1, I64)],
+        helper_body,
+    )
+
+    # Func 1: exported peephole + loop-idiom + helper kernel `run(a0, a1, a2, a3) -> i64`
+    # Params: 0..3 i32. Locals: 4..7 i32, 8..9 i64
+    b = bytearray()
+    _lget(b, 0)
+    _lset(b, 4)
+    _lget(b, 1)
+    _lset(b, 5)
+    _lget(b, 2)
+    _lset(b, 6)
+    _i64_const(b, 0)
+    _lset(b, 8)
+
+    if enable_peephole:
+        # Randomized Optimuzz-style MIRPeephole expression chain
+        i32_ops = [0x6A, 0x6B, 0x6C, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78]
+        magic_divs = [1, 2, 3, 4, 5, 7, 8, 10, 16, 100]
+        for step in range(rng.randint(6, 14)):
+            kind = rng.choice(["alg", "divrem", "bitcount", "select", "reassoc"])
+            if kind == "alg":
+                _lget(b, 4)
+                _lget(b, 5)
+                b.append(rng.choice(i32_ops))
+                _lget(b, 6)
+                _i32_const(b, rng.choice([0, 1, 2, 4, 8, -1, 0x55AA55AA]))
+                b.append(rng.choice(i32_ops))
+                b.append(0x6A)
+                _lset(b, 4)
+            elif kind == "divrem":
+                d = rng.choice(magic_divs)
+                _lget(b, 4)
+                _i32_const(b, d)
+                b.append(rng.choice([0x6E, 0x70, 0x6D]))  # div_u, rem_u, div_s
+                _lget(b, 5)
+                b.append(0x73)  # xor
+                _lset(b, 5)
+            elif kind == "bitcount":
+                _lget(b, 4)
+                b.append(rng.choice([0x67, 0x68, 0x69]))  # clz, ctz, popcnt
+                _i32_const(b, 0)
+                b.append(rng.choice([0x46, 0x47]))  # eq, ne
+                _lget(b, 5)
+                b.append(0x73)
+                _lset(b, 5)
+            elif kind == "select":
+                a_v = rng.randint(-100, 100)
+                b_v = rng.randint(-100, 100)
+                _i32_const(b, a_v)
+                _i32_const(b, b_v)
+                _lget(b, 4)
+                _i32_const(b, 1)
+                b.append(0x71)
+                b.append(0x1B)  # select
+                _i32_const(b, a_v)
+                b.append(rng.choice([0x46, 0x47]))
+                _lget(b, 6)
+                b.append(0x6A)
+                _lset(b, 6)
+            else:  # reassoc + LEA64_32r
+                c1 = rng.randint(-1000, 1000)
+                c2 = -c1 if step % 2 == 0 else rng.randint(-1000, 1000)
+                _lget(b, 4)
+                _i32_const(b, c1)
+                b.append(0x6A)
+                _i32_const(b, c2)
+                b.append(0x6A)
+                _lget(b, 5)
+                _i32_const(b, rng.choice([1, 2, 3]))
+                b.append(0x74)
+                b.append(0x6A)
+                _lset(b, 4)
+
+    if enable_loop_idiom:
+        # Fill 256 bytes at base 64 with deterministic pattern
+        fill_byte = rng.randint(1, 250)
+        _i32_const(b, 0)
+        _lset(b, 7)
+        b.extend([0x02, VOID, 0x03, VOID])
+        _lget(b, 7)
+        _i32_const(b, 256)
+        b.append(0x4F)
+        b.extend([0x0D, 0x01])
+        _lget(b, 7)
+        _i32_const(b, 64)
+        b.append(0x6A)
+        _lget(b, 7)
+        _i32_const(b, fill_byte)
+        b.append(0x6A)
+        _memop(b, 0x3A, 0, 0)  # i32.store8
+        _lget(b, 7)
+        _i32_const(b, 1)
+        b.append(0x6A)
+        _lset(b, 7)
+        b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
+        # Copy loop (with randomized overlap/direction)
+        n_copy = rng.choice([24, 32, 48, 64])
+        overlap_mode = rng.choice(["fwd_disjoint", "fwd_overlap", "bwd_disjoint", "bwd_overlap"])
+        if overlap_mode.startswith("fwd"):
+            src_base = 64
+            dst_base = 96 if overlap_mode == "fwd_disjoint" else 64 + rng.randint(1, 7)
+            _i32_const(b, 0)
+            _lset(b, 7)
+            b.extend([0x02, VOID, 0x03, VOID])
+            _lget(b, 7)
+            _i32_const(b, n_copy)
+            b.append(0x4F)
+            b.extend([0x0D, 0x01])
+            _lget(b, 7)
+            _i32_const(b, dst_base)
+            b.append(0x6A)
+            _lget(b, 7)
+            _i32_const(b, src_base)
+            b.append(0x6A)
+            _memop(b, 0x2D, 0, 0)  # i32.load8_u
+            _memop(b, 0x3A, 0, 0)  # i32.store8
+            _lget(b, 7)
+            _i32_const(b, 1)
+            b.append(0x6A)
+            _lset(b, 7)
+            b.extend([0x0C, 0x00, 0x0B, 0x0B])
+        else:
+            src_base = 128
+            dst_base = 300 if overlap_mode == "bwd_disjoint" else 128 - rng.randint(1, 7)
+            _i32_const(b, n_copy)
+            _lset(b, 7)
+            b.extend([0x02, VOID, 0x03, VOID])
+            _lget(b, 7)
+            b.append(0x45)  # i32.eqz
+            b.extend([0x0D, 0x01])
+            _lget(b, 7)
+            _i32_const(b, 1)
+            b.append(0x6B)
+            _lset(b, 7)
+            _lget(b, 7)
+            _i32_const(b, dst_base)
+            b.append(0x6A)
+            _lget(b, 7)
+            _i32_const(b, src_base)
+            b.append(0x6A)
+            _memop(b, 0x2D, 0, 0)
+            _memop(b, 0x3A, 0, 0)
+            b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
+        # Constant fill loop (triggers memset idiom)
+        fill_const = rng.randint(0, 255)
+        _i32_const(b, 0)
+        _lset(b, 7)
+        b.extend([0x02, VOID, 0x03, VOID])
+        _lget(b, 7)
+        _i32_const(b, 32)
+        b.append(0x4F)
+        b.extend([0x0D, 0x01])
+        _lget(b, 7)
+        _i32_const(b, 512)
+        b.append(0x6A)
+        _i32_const(b, fill_const)
+        _memop(b, 0x3A, 0, 0)
+        _lget(b, 7)
+        _i32_const(b, 1)
+        b.append(0x6A)
+        _lset(b, 7)
+        b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
+    if enable_private_helper:
+        # Call private helper 8 times to trigger lazy private tiering admission & promotion
+        _i32_const(b, 0)
+        _lset(b, 7)
+        b.extend([0x02, VOID, 0x03, VOID])
+        _lget(b, 7)
+        _i32_const(b, 8)
+        b.append(0x4F)
+        b.extend([0x0D, 0x01])
+        _lget(b, 4)
+        _lget(b, 5)
+        _lget(b, 6)
+        _lget(b, 3)
+        _lget(b, 7)
+        _i32_const(b, 99)
+        _lget(b, 8)
+        b.append(0x44)  # f64.const 1.5
+        b.extend(b"\x00\x00\x00\x00\x00\x00\xf8\x3f")
+        b.append(0x10)
+        b.extend(_u32_leb(helper_idx))
+        _lget(b, 8)
+        b.append(0x7C)  # i64.add
+        _lset(b, 8)
+        _lget(b, 7)
+        _i32_const(b, 1)
+        b.append(0x6A)
+        _lset(b, 7)
+        b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
+    # Fold linear memory region [64..600) into i64 checksum + global update
+    _i32_const(b, 64)
+    _lset(b, 7)
+    b.extend([0x02, VOID, 0x03, VOID])
+    _lget(b, 7)
+    _i32_const(b, 600)
+    b.append(0x4F)
+    b.extend([0x0D, 0x01])
+    _lget(b, 8)
+    _i64_const(b, 131)
+    b.append(0x7E)
+    _lget(b, 7)
+    _memop(b, 0x2D, 0, 0)
+    b.append(0xAD)
+    b.append(0x7C)
+    _lset(b, 8)
+    _lget(b, 7)
+    _i32_const(b, 1)
+    b.append(0x6A)
+    _lset(b, 7)
+    b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
+    # Update global and combine with local states
+    b.append(0x23)  # global.get
+    b.extend(_u32_leb(g_acc))
+    _lget(b, 8)
+    b.append(0x85)  # xor
+    _lget(b, 4)
+    b.append(0xAD)
+    b.append(0x7C)
+    _lget(b, 5)
+    b.append(0xAD)
+    b.append(0x85)
+    _lget(b, 6)
+    b.append(0xAD)
+    b.append(0x7C)
+    _ltee(b, 9)
+    b.append(0x24)  # global.set
+    b.extend(_u32_leb(g_acc))
+    _lget(b, 9)
+
+    mb.add_func("run", [I32, I32, I32, I32], [I64], [(4, I32), (2, I64)], b)
+
+    args = [
+        str(rng.randint(-50000, 50000)),
+        str(rng.randint(1, 20000)),
+        str(rng.randint(-200, 200)),
+        str(rng.randint(0, 1000)),
+    ]
+    return mb.build(), [("run", args)]
+
+
+def parse_result_token(stdout: str) -> Tuple[str, Any]:
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    if not lines:
+        return ("empty", None)
+    s = lines[-1]
+    m = TYPED_HEX_RE.match(s)
+    if m:
+        bits = int(m.group(1), 16)
+        ty = m.group(2)
+        if ty == "i32":
+            return ("i32", bits & 0xFFFFFFFF)
+        if ty == "i64":
+            return ("i64", bits & 0xFFFFFFFFFFFFFFFF)
+        return (ty, bits)
+    if DEC_INT_RE.match(s):
+        return ("int", int(s, 10))
+    if HEX_INT_RE.match(s):
+        return ("int", int(s, 16))
+    return ("raw", s)
+
+
+def tokens_equal(a: Tuple[str, Any], b: Tuple[str, Any]) -> bool:
+    if a == b:
+        return True
+    ka, va = a
+    kb, vb = b
+    if va is None or vb is None:
+        return False
+    if {ka, kb} == {"i64", "int"} and isinstance(va, int) and isinstance(vb, int):
+        return (va & 0xFFFFFFFFFFFFFFFF) == (vb & 0xFFFFFFFFFFFFFFFF)
+    if {ka, kb} == {"i32", "int"} and isinstance(va, int) and isinstance(vb, int):
+        return (va & 0xFFFFFFFF) == (vb & 0xFFFFFFFF)
+    return False
+
+
+def _is_load_or_validation_error(stdout: str, stderr: str) -> bool:
+    msg = (stdout + "\n" + stderr).lower()
+    markers = (
+        "failed to load",
+        "failed to parse",
+        "validation failed",
+        "type mismatch",
+        "invalid wasm",
+        "unknown opcode",
+        "unexpected end",
+    )
+    return any(m in msg for m in markers)
+
+
+def run_engine_call(
+    engine: str,
+    bin_path: Path,
+    wasm_path: Path,
+    func: str,
+    args: Sequence[str],
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    if engine in DTVM_MODES:
+        cmd = [str(bin_path), *DTVM_MODES[engine], "-f", func, str(wasm_path), "--args", *args]
+    elif engine in WASMTIME_MODES:
+        cmd = [str(bin_path), *WASMTIME_MODES[engine], "--invoke", func, str(wasm_path), *args]
+    else:
+        raise ValueError(f"Unknown engine: {engine}")
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    tok = parse_result_token(stdout)
+    load_err = _is_load_or_validation_error(stdout, stderr)
+    return {
+        "engine": engine,
+        "exit": proc.returncode,
+        "ok": proc.returncode == 0 and not load_err,
+        "load_error": load_err,
+        "stdout": stdout,
+        "stderr": stderr,
+        "token": tok,
+    }
+
+
+def detect_supported_dtvm_modes(dtvm: Path, requested: Sequence[str], probe_wasm: Path) -> List[str]:
+    supported: List[str] = []
+    for mode in requested:
+        if mode not in DTVM_MODES:
+            raise ValueError(f"Unknown dtvm mode: {mode}")
+        res = run_engine_call(mode, dtvm, probe_wasm, "run", ["1", "2", "3", "4"])
+        if res["load_error"]:
+            raise RuntimeError(
+                f"Generated probe Wasm failed load/validation on {mode}: "
+                f"stdout={res['stdout']!r} stderr={res['stderr']!r}"
+            )
+        if res["ok"]:
+            supported.append(mode)
+        else:
+            # Skip only when the mode itself is disabled at compile time
+            msg = (res["stdout"] + "\n" + res["stderr"]).lower()
+            if (
+                "not supported" in msg
+                or "not compiled" in msg
+                or "running mode" in msg
+                or "--mode" in msg
+            ):
+                continue
+            raise RuntimeError(
+                f"Probe execution failed unexpectedly on {mode} (exit={res['exit']}): "
+                f"stdout={res['stdout']!r} stderr={res['stderr']!r}"
+            )
+    return supported
+
+
+def results_match(a: Dict[str, Any], b: Dict[str, Any], allow_trap: bool = False) -> bool:
+    if a.get("load_error") or b.get("load_error"):
+        return False
+    if not allow_trap and (not a["ok"] or not b["ok"]):
+        return False
+    if a["ok"] != b["ok"]:
+        return False
+    if not a["ok"]:
+        return True
+    return tokens_equal(a["token"], b["token"])
+
+
+def minimize_mismatch(
+    seed: int,
+    engines: List[Tuple[str, Path]],
+    tmp_dir: Path,
+    allow_trap: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Shrink failing generated module by disabling optimization families."""
+    configs = [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, False),
+        (True, False, True),
+        (False, True, True),
+        (True, True, True),
+    ]
+    for peep, idiom, priv in configs:
+        wasm_bytes, calls = generate_wasm_module(seed, peep, idiom, priv)
+        wasm_path = tmp_dir / f"min_seed_{seed}_{int(peep)}{int(idiom)}{int(priv)}.wasm"
+        wasm_path.write_bytes(wasm_bytes)
+        for fn, args in calls:
+            outs = [run_engine_call(eng, bpath, wasm_path, fn, args) for eng, bpath in engines]
+            ref = outs[0]
+            bad_single = ref.get("load_error") or (not allow_trap and not ref["ok"])
+            mismatch_got = None if not bad_single else ref
+            if not bad_single:
+                for got in outs[1:]:
+                    if not results_match(ref, got, allow_trap=allow_trap):
+                        mismatch_got = got
+                        break
+            if mismatch_got is not None:
+                wat_path = wasm_path.with_suffix(".wat")
+                if shutil.which("wasm2wat"):
+                    subprocess.run(
+                        ["wasm2wat", str(wasm_path), "-o", str(wat_path)],
+                        capture_output=True,
+                    )
+                return {
+                    "seed": seed,
+                    "wasm": str(wasm_path),
+                    "wat": str(wat_path) if wat_path.is_file() else None,
+                    "flags": {"peephole": peep, "loop_idiom": idiom, "private_helper": priv},
+                    "function": fn,
+                    "args": list(args),
+                    "ref": ref,
+                    "got": mismatch_got,
+                }
+    return None
+
+
+def record_trace(
+    seed: int,
+    dtvm: Path,
+    ref_mode: str,
+    out_path: Path,
+) -> Dict[str, Any]:
+    wasm_bytes, calls = generate_wasm_module(seed)
+    with tempfile.TemporaryDirectory(prefix="wasm-r3-rec-") as td:
+        wasm_path = Path(td) / f"seed_{seed}.wasm"
+        wasm_path.write_bytes(wasm_bytes)
+        events = []
+        for fn, args in calls:
+            res = run_engine_call(ref_mode, dtvm, wasm_path, fn, args)
+            if res.get("load_error") or not res["ok"]:
+                raise RuntimeError(
+                    f"record_trace failed on seed={seed} mode={ref_mode}: "
+                    f"exit={res['exit']} stdout={res['stdout']!r} stderr={res['stderr']!r}"
+                )
+            events.append(
+                {
+                    "op": "call",
+                    "function": fn,
+                    "args": list(args),
+                    "expected": {
+                        "ok": res["ok"],
+                        "exit": res["exit"],
+                        "stdout": res["stdout"],
+                        "token_type": res["token"][0],
+                        "token_bits": res["token"][1],
+                    },
+                }
+            )
+    trace = {
+        "schema": "wasm-r3-trace-v1",
+        "seed": seed,
+        "wasm_b64": base64.b64encode(wasm_bytes).decode("ascii"),
+        "events": events,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(trace, indent=2) + "\n", encoding="utf-8")
+    return trace
+
+
+def replay_trace(
+    trace_path: Path,
+    engines: List[Tuple[str, Path]],
+    allow_trap: bool = False,
+) -> Tuple[bool, List[str]]:
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    if trace.get("schema") != "wasm-r3-trace-v1":
+        return False, [f"Unsupported trace schema: {trace.get('schema')}"]
+    wasm_bytes = base64.b64decode(trace["wasm_b64"])
+    errors: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="wasm-r3-rep-") as td:
+        wasm_path = Path(td) / "replay.wasm"
+        wasm_path.write_bytes(wasm_bytes)
+        for idx, ev in enumerate(trace["events"]):
+            if ev.get("op") != "call":
+                continue
+            exp = ev["expected"]
+            if not allow_trap and not exp.get("ok"):
+                errors.append(f"event[{idx}]: trace expected ok=False in non-trapping replay")
+                continue
+            exp_tok = (exp["token_type"], exp["token_bits"])
+            for eng, bpath in engines:
+                got = run_engine_call(eng, bpath, wasm_path, ev["function"], ev["args"])
+                if got.get("load_error") or got["ok"] != exp["ok"] or (
+                    exp["ok"] and not tokens_equal(got["token"], exp_tok)
+                ):
+                    errors.append(
+                        f"event[{idx}] {eng}: expected={exp} got={{ok={got['ok']}, load_error={got.get('load_error')}, tok={got['token']}, stdout={got['stdout']!r}}}"
+                    )
+    return (len(errors) == 0), errors
+
+
+def run_fuzz_rounds(
+    rounds: int,
+    base_seed: int,
+    engines: List[Tuple[str, Path]],
+    artifact_dir: Optional[Path] = None,
+    allow_trap: bool = False,
+) -> Tuple[int, List[Dict[str, Any]]]:
+    mismatches: List[Dict[str, Any]] = []
+    exec_count = 0
+    with tempfile.TemporaryDirectory(prefix="wasm-diff-fuzz-") as td:
+        td_path = Path(td)
+        for r in range(rounds):
+            seed = base_seed + r
+            wasm_bytes, calls = generate_wasm_module(seed)
+            wasm_path = td_path / f"fuzz_{seed}.wasm"
+            wasm_path.write_bytes(wasm_bytes)
+            for fn, args in calls:
+                outs = []
+                for eng, bpath in engines:
+                    outs.append(run_engine_call(eng, bpath, wasm_path, fn, args))
+                    exec_count += 1
+                ref = outs[0]
+                failing_got: Optional[Dict[str, Any]] = None
+                if ref.get("load_error") or (not allow_trap and not ref["ok"]):
+                    failing_got = ref
+                else:
+                    for got in outs[1:]:
+                        if not results_match(ref, got, allow_trap=allow_trap):
+                            failing_got = got
+                            break
+                if failing_got is not None:
+                    repro_dir = artifact_dir or Path(tempfile.mkdtemp(prefix="wasm-fuzz-repro-"))
+                    repro_dir.mkdir(parents=True, exist_ok=True)
+                    min_info = minimize_mismatch(seed, engines, repro_dir, allow_trap=allow_trap)
+                    mismatches.append(
+                        min_info
+                        or {
+                            "seed": seed,
+                            "function": fn,
+                            "args": list(args),
+                            "ref": ref,
+                            "got": failing_got,
+                        }
+                    )
+    return exec_count, mismatches
+
+
+def find_default_dtvm(explicit: Optional[str]) -> Optional[Path]:
+    if explicit:
+        p = Path(explicit)
+        return p if p.is_file() and os.access(p, os.X_OK) else None
+    repo = Path(__file__).resolve().parents[2]
+    for cand in (
+        Path("/tmp/dtvm-w4-base/dtvm"),
+        repo / "build-rel" / "dtvm",
+        repo / "build" / "dtvm",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+class WasmDiffFuzzTests(unittest.TestCase):
+    def test_wasm_generation_is_deterministic_and_valid(self) -> None:
+        w1, c1 = generate_wasm_module(42)
+        w2, c2 = generate_wasm_module(42)
+        self.assertEqual(w1, w2)
+        self.assertEqual(c1, c2)
+        self.assertEqual(w1[:8], b"\x00asm\x01\x00\x00\x00")
+        self.assertNotEqual(w1, generate_wasm_module(43)[0])
+        if shutil.which("wasm-validate"):
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "test.wasm"
+                p.write_bytes(w1)
+                proc = subprocess.run(["wasm-validate", str(p)], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_token_equivalence_and_deterministic_raw_token(self) -> None:
+        t_dtvm = parse_result_token("0xffffffffffffffff:i64\n")
+        t_wt = parse_result_token("-1\n")
+        self.assertTrue(tokens_equal(t_dtvm, t_wt))
+        self.assertFalse(tokens_equal(t_dtvm, parse_result_token("0:i64\n")))
+        raw = parse_result_token("hello world\n")
+        self.assertEqual(raw, ("raw", "hello world"))
+
+    def test_trace_record_replay_and_fuzz_with_dtvm_or_mock(self) -> None:
+        dtvm = find_default_dtvm(None)
+        if dtvm is not None:
+            with tempfile.TemporaryDirectory() as td:
+                probe = Path(td) / "probe.wasm"
+                probe.write_bytes(generate_wasm_module(1)[0])
+                modes = detect_supported_dtvm_modes(dtvm, ["interp", "singlepass", "multipass", "lazy", "lazy-priv"], probe)
+                self.assertGreaterEqual(len(modes), 1)
+                trace_path = Path(td) / "trace.json"
+                trace = record_trace(7, dtvm, modes[0], trace_path)
+                self.assertEqual(trace["schema"], "wasm-r3-trace-v1")
+                self.assertTrue(trace["events"][0]["expected"]["ok"])
+                self.assertEqual(trace["events"][0]["expected"]["token_type"], "i64")
+                self.assertIsInstance(trace["events"][0]["expected"]["token_bits"], int)
+                engines = [(m, dtvm) for m in modes]
+                ok, errs = replay_trace(trace_path, engines)
+                self.assertTrue(ok, errs)
+                execs, mismatches = run_fuzz_rounds(3, 100, engines)
+                self.assertEqual(mismatches, [])
+                self.assertEqual(execs, 3 * len(engines))
+        else:
+            # Mocked CLI fallback for Python-only CI runners without compiled dtvm
+            with tempfile.TemporaryDirectory() as td:
+                mock = Path(td) / "mock_dtvm.py"
+                mock.write_text(
+                    f"#!{sys.executable}\n"
+                    "import sys\n"
+                    "print('0x1234:i64')\n",
+                    encoding="utf-8",
+                )
+                mock.chmod(0o755)
+                trace_path = Path(td) / "trace.json"
+                trace = record_trace(7, mock, "interp", trace_path)
+                self.assertTrue(trace["events"][0]["expected"]["ok"])
+                ok, errs = replay_trace(trace_path, [("interp", mock), ("multipass", mock)])
+                self.assertTrue(ok, errs)
+                execs, mismatches = run_fuzz_rounds(3, 100, [("interp", mock), ("multipass", mock)])
+                self.assertEqual(mismatches, [])
+                self.assertEqual(execs, 6)
+
+    def test_load_error_and_unexpected_failure_never_vacuously_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad_load = Path(td) / "bad_load.py"
+            bad_load.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "print('failed to load module: type mismatch expect i64 but got f64')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            bad_load.chmod(0o755)
+            execs, mismatches = run_fuzz_rounds(
+                1, 1, [("interp", bad_load), ("multipass", bad_load)], artifact_dir=Path(td) / "repro"
+            )
+            self.assertEqual(execs, 2)
+            self.assertEqual(len(mismatches), 1)
+            with self.assertRaises(RuntimeError):
+                record_trace(1, bad_load, "interp", Path(td) / "trace.json")
+
+    def test_mismatch_minimization_reports_buggy_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            good = Path(td) / "good.py"
+            bad = Path(td) / "bad.py"
+            good.write_text(f"#!{sys.executable}\nprint('0x1:i64')\n", encoding="utf-8")
+            bad.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "print('0x2:i64' if 'multipass' in sys.argv else '0x1:i64')\n",
+                encoding="utf-8",
+            )
+            good.chmod(0o755)
+            bad.chmod(0o755)
+            execs, mismatches = run_fuzz_rounds(
+                1, 5, [("interp", good), ("multipass", bad)], artifact_dir=Path(td) / "repro"
+            )
+            self.assertEqual(execs, 2)
+            self.assertEqual(len(mismatches), 1)
+            self.assertEqual(mismatches[0]["seed"], 5)
+            self.assertTrue(Path(mismatches[0]["wasm"]).is_file())
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Optimuzz-style Wasm differential fuzzer & Wasm-R3 trace CLI")
+    ap.add_argument("--rounds", type=int, default=30, help="number of deterministic fuzz rounds")
+    ap.add_argument("--seed", type=int, default=1, help="initial PRNG seed")
+    ap.add_argument("--dtvm", help="path to dtvm executable")
+    ap.add_argument(
+        "--modes",
+        default="interp,singlepass,multipass,lazy,lazy-priv",
+        help="comma-separated dtvm modes",
+    )
+    ap.add_argument("--wasmtime", help="optional path to wasmtime executable")
+    ap.add_argument("--require-wasmtime", action="store_true")
+    ap.add_argument("--record", help="record deterministic Wasm-R3 trace JSON to path")
+    ap.add_argument("--replay", help="replay Wasm-R3 trace JSON across engines")
+    ap.add_argument("--repro-dir", help="directory to store minimized failing artifacts")
+    ap.add_argument("--selftest", action="store_true", help="run unit tests")
+    args = ap.parse_args(argv)
+
+    if args.selftest:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(WasmDiffFuzzTests)
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        return 0 if res.wasSuccessful() else 1
+
+    dtvm = find_default_dtvm(args.dtvm)
+    if dtvm is None:
+        print("error: dtvm binary not found (pass --dtvm)", file=sys.stderr)
+        return 2
+
+    req_modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    with tempfile.TemporaryDirectory(prefix="wasm-diff-probe-") as td:
+        probe = Path(td) / "probe.wasm"
+        probe.write_bytes(generate_wasm_module(args.seed)[0])
+        active_modes = detect_supported_dtvm_modes(dtvm, req_modes, probe)
+
+    if not active_modes:
+        print("error: no requested DTVM modes are supported by this binary", file=sys.stderr)
+        return 2
+
+    engines: List[Tuple[str, Path]] = [(m, dtvm) for m in active_modes]
+
+    wt_path: Optional[Path] = None
+    if args.wasmtime:
+        cand = Path(args.wasmtime)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            wt_path = cand
+    elif os.environ.get("WASMTIME"):
+        cand = Path(os.environ["WASMTIME"])
+        if cand.is_file() and os.access(cand, os.X_OK):
+            wt_path = cand
+    else:
+        which_wt = shutil.which("wasmtime")
+        if which_wt:
+            wt_path = Path(which_wt)
+
+    if wt_path is not None:
+        engines.append(("wasmtime-cranelift", wt_path))
+        engines.append(("wasmtime-winch", wt_path))
+    elif args.require_wasmtime:
+        print("error: wasmtime binary not found", file=sys.stderr)
+        return 2
+
+    if args.record:
+        trace_path = Path(args.record)
+        record_trace(args.seed, dtvm, active_modes[0], trace_path)
+        print(f"Recorded Wasm-R3 trace (seed={args.seed}) to {trace_path}")
+
+    if args.replay:
+        ok, errs = replay_trace(Path(args.replay), engines)
+        if not ok:
+            for e in errs:
+                print(f"REPLAY MISMATCH: {e}", file=sys.stderr)
+            return 1
+        print(f"Replay PASS across {len(engines)} engines: {[e for e, _ in engines]}")
+        if not args.record:
+            return 0
+
+    repro_dir = Path(args.repro_dir) if args.repro_dir else None
+    execs, mismatches = run_fuzz_rounds(args.rounds, args.seed, engines, repro_dir)
+    if mismatches:
+        for mm in mismatches:
+            print(f"MISMATCH: {json.dumps(mm, default=str)}", file=sys.stderr)
+        return 1
+
+    print(
+        f"[wasm_diff_fuzz] PASS: {args.rounds} rounds ({execs} executions) across "
+        f"{[e for e, _ in engines]} with 0 mismatches."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

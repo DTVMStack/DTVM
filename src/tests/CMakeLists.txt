@@ -480,6 +480,37 @@ if(ZEN_ENABLE_SPEC_TEST)
   add_test(NAME mempoolTests COMMAND mempoolTests)
   add_test(NAME cAPITests COMMAND cAPITests)
 
+  if(NOT ZEN_ENABLE_EVM)
+    add_executable(wasmOptDiffTests wasm_opt_diff_tests.cpp)
+    target_include_directories(
+      wasmOptDiffTests PRIVATE ${googletest_SOURCE_DIR}/googletest/include
+    )
+    if(ZEN_TEST_ENABLE_ASAN)
+      target_compile_options(wasmOptDiffTests PRIVATE -fsanitize=address)
+      if(ZEN_BUILD_PLATFORM_DARWIN)
+        target_link_libraries(
+          wasmOptDiffTests
+          PRIVATE dtvmcore gtest_main Threads::Threads -fsanitize=address
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      else()
+        target_link_libraries(
+          wasmOptDiffTests
+          PRIVATE dtvmcore gtest_main Threads::Threads -fsanitize=address
+                  -static-libasan
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      endif()
+    else()
+      target_link_libraries(
+        wasmOptDiffTests
+        PRIVATE dtvmcore gtest_main Threads::Threads
+        PUBLIC ${GTEST_BOTH_LIBRARIES}
+      )
+    endif()
+    add_test(NAME wasmOptDiffTests COMMAND wasmOptDiffTests)
+  endif()
+
   if(ZEN_BUILD_TARGET_X86_64)
     add_executable(lazyJitStubTests lazy_jit_stub_tests.cpp)
     target_include_directories(

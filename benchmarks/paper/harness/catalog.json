@@ -6,7 +6,8 @@
     "dtvm_hostapi_only": "DTVM overflow path imports env::checked_i64_*; Wasmtime cannot run that module. Not a same-wasm comparison.",
     "different_wasm": "Wasmtime overflow uses emscripten wasm with opcode 0xfc / bulk-memory that DTVM cannot load. Paper overflow table is different-wasm by construction.",
     "zuk_standin": "Paper WAPM row 'zuk' is reproduced with fortune.wasm (same as scripts/run_lazy_20.sh).",
-    "scales": "fib/overflow 'dev' matches Phase 1.5 (1e6 iters). 'paper' matches REPRODUCE_fib_overflow_5way.md (500M fib / 100M overflow)."
+    "scales": "fib/overflow 'dev' matches Phase 1.5 (1e6 iters). 'paper' matches REPRODUCE_fib_overflow_5way.md (500M fib / 100M overflow).",
+    "lazy_priv": "Canonical mode 'lazy-priv' runs multipass with --enable-multipass-lazy --enable-lazy-private-tiering."
   },
   "polybench": {
     "dir": "benchmarks/polybenchc",
@@ -336,6 +337,8 @@
     "fib": ["fib_iter_dev", "fib_iter_unrolled_dev"],
     "overflow": ["overflow_non_dtvm_dev", "overflow_dtvm_dev"],
     "wapm": "wapm",
+    "codegen": ["wide_compare_dev"],
+    "idiom": ["atax", "jacobi-2d", "figlet", "wide_compare_dev"],
     "all": "all"
   }
 }
