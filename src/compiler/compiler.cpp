@@ -35,6 +35,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <thread>
 
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
 #include "singlepass/singlepass.h"
@@ -850,6 +851,12 @@ LazyJITCompiler::~LazyJITCompiler() {
                      static_cast<unsigned long long>(P.ProfileCompileNs));
     }
   }
+  if (Config.EnableStatistics &&
+      OSRQueuedCount.load(std::memory_order_relaxed) > 0) {
+    const auto O = getOSRStats();
+    ZEN_LOG_INFO("Loop OSR: queued=%u compiled=%u failed=%u", O.QueuedSites,
+                 O.CompiledSites, O.FailedSites);
+  }
   MainContext->ThreadMemPool.deleteObject(Mod);
   delete MainContext;
 }
@@ -1017,8 +1024,12 @@ uint8_t *LazyJITCompiler::compileTier0Function(uint32_t FuncIdx) {
 #ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
   LazyInitialRAPolicy::Timer BudgetTimer(InitialRAPolicy, true);
   std::call_once(Tier0InitOnce, [this] {
-    Tier0Compiler =
-        std::make_unique<zen::singlepass::Tier0SinglepassCompiler>(WasmMod);
+    const bool EnableOSR = Config.EnableLazyLoopOSR &&
+                           Config.LazyLoopOSRMaxSites > 0 &&
+                           !Config.DisableMultipassGreedyRA && ThreadPool;
+    Tier0Compiler = std::make_unique<zen::singlepass::Tier0SinglepassCompiler>(
+        WasmMod, EnableOSR, static_cast<int64_t>(Config.LazyLoopOSRThreshold),
+        EnableOSR ? &LazyJITCompiler::requestLoopOSR : nullptr);
   });
   uint8_t *BodyPtr = Tier0Compiler->compileFunction(FuncIdx);
   ForegroundTier0CompileCount.fetch_add(1, std::memory_order_release);
@@ -1028,6 +1039,192 @@ uint8_t *LazyJITCompiler::compileTier0Function(uint32_t FuncIdx) {
   ZEN_UNREACHABLE();
 #endif
 }
+
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+uint8_t *
+LazyJITCompiler::requestLoopOSR(runtime::Instance *Inst,
+                                zen::singlepass::OSRLoopSite *Site) noexcept {
+  if (!Inst || !Site) {
+    return nullptr;
+  }
+  if (uint8_t *Ready = Site->OSRCodePtr.load(std::memory_order_acquire)) {
+    return Ready;
+  }
+  try {
+    auto *Compiler = Inst->getModule()->getLazyJITCompiler();
+    if (!Compiler || !Compiler->ThreadPool) {
+      Site->State.store(3, std::memory_order_relaxed);
+      Site->Countdown.store(1000000000LL, std::memory_order_relaxed);
+      return nullptr;
+    }
+
+    uint8_t Expected = 0; // Cold
+    if (Site->State.compare_exchange_strong(Expected, 1,
+                                            std::memory_order_acq_rel)) {
+      uint32_t PrevQueued =
+          Compiler->OSRQueuedCount.load(std::memory_order_relaxed);
+      bool Admitted = false;
+      while (PrevQueued < Compiler->Config.LazyLoopOSRMaxSites) {
+        if (Compiler->OSRQueuedCount.compare_exchange_weak(
+                PrevQueued, PrevQueued + 1, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+          Admitted = true;
+          break;
+        }
+      }
+      if (!Admitted) {
+        Site->State.store(3, std::memory_order_release);
+        Site->Countdown.store(1000000000LL, std::memory_order_release);
+        return nullptr;
+      }
+      Site->Countdown.store(
+          static_cast<int64_t>(Compiler->Config.LazyLoopOSRCooldown),
+          std::memory_order_release);
+      Compiler->ThreadPool->pushTask(
+          [Compiler, Site](WasmFrontendContext *Ctx) {
+            Compiler->compileLoopOSR(*Ctx, Site);
+          });
+      return nullptr;
+    }
+
+    const uint8_t CurState = Site->State.load(std::memory_order_acquire);
+    if (CurState == 1) {
+      if (uint8_t *Ready = Site->OSRCodePtr.load(std::memory_order_acquire)) {
+        return Ready;
+      }
+      Site->Countdown.store(
+          static_cast<int64_t>(Compiler->Config.LazyLoopOSRCooldown),
+          std::memory_order_release);
+      return nullptr;
+    }
+
+    if (CurState == 2) {
+      return Site->OSRCodePtr.load(std::memory_order_acquire);
+    }
+
+    Site->Countdown.store(1000000000LL, std::memory_order_relaxed);
+    return nullptr;
+  } catch (...) {
+    Site->State.store(3, std::memory_order_release);
+    Site->Countdown.store(1000000000LL, std::memory_order_release);
+    return nullptr;
+  }
+}
+
+void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
+                                     zen::singlepass::OSRLoopSite *Site) {
+  try {
+    if (Ctx.Inited) {
+      Ctx.MemPool.reset();
+      if (Ctx.Lazy) {
+        Ctx.reinitialize();
+      }
+    } else {
+      Ctx.initialize();
+    }
+
+    const uint32_t FuncIdx = Site->FuncIdx;
+    const uint32_t RealFuncIdx = FuncIdx + WasmMod->getNumImportFunctions();
+    TypeEntry *FuncType = WasmMod->getFunctionType(RealFuncIdx);
+    CodeEntry *FuncCode = WasmMod->getCodeEntry(RealFuncIdx);
+    ZEN_ASSERT(FuncType && FuncCode);
+
+    Ctx.LoopTick = nullptr;
+    Ctx.CollectTieringMetadata = false;
+    Ctx.setCurFunc(FuncIdx, FuncType, FuncCode);
+    Ctx.OSRLoopOrdinal = Site->LoopOrdinal;
+
+    MFunction MFunc(Ctx, NumInternalFunctions);
+    CgFunction CgFunc(Ctx, MFunc);
+    MType *MRetType = Ctx.getMIRTypeFromWASMType(
+        FuncType->NumReturns > 0 ? FuncType->ReturnTypes[0] : WASMType::VOID);
+    MType *VoidPtrTy = MPointerType::create(Ctx, Ctx.VoidType);
+    MType *OSRParamTypes[2] = {VoidPtrTy, VoidPtrTy};
+    MFunc.setFunctionType(MFunctionType::create(Ctx, *MRetType, OSRParamTypes));
+
+    FunctionMirBuilder MIRBuilder(Ctx, MFunc, /*CollectInitialRAHints=*/true);
+    if (!MIRBuilder.compile(&Ctx)) {
+      Ctx.OSRLoopOrdinal = WasmFrontendContext::NoOSRLoop;
+      OSRFailedCount.fetch_add(1, std::memory_order_relaxed);
+      Site->State.store(3, std::memory_order_release);
+      Site->Countdown.store(1000000000LL, std::memory_order_release);
+      return;
+    }
+    Ctx.OSRLoopOrdinal = WasmFrontendContext::NoOSRLoop;
+    uint32_t LiveBBs = 0;
+    uint32_t LiveStmts = 0;
+    for (const MBasicBlock *BB : MFunc) {
+      if (!BB->empty()) {
+        ++LiveBBs;
+        LiveStmts += BB->getNumStatements();
+      }
+    }
+    static constexpr uint32_t MaxOSRLiveBBs = 48;
+    static constexpr uint32_t MaxOSRLiveStmts = 800;
+    if (LiveBBs > MaxOSRLiveBBs || LiveStmts > MaxOSRLiveStmts) {
+      OSRFailedCount.fetch_add(1, std::memory_order_relaxed);
+      Site->State.store(3, std::memory_order_release);
+      Site->Countdown.store(1000000000LL, std::memory_order_release);
+      return;
+    }
+
+    const bool FP = MIRBuilder.hasCallFreeNestedFPLoop();
+    const bool Word = MIRBuilder.hasCallFreeDeepWordLoop();
+    const bool AutoScalarAVX = FP || Word;
+    Ctx.EnableGreedyScalarAVX = false;
+    if (Config.EnableGreedyScalarAVX ||
+        (!Config.DisableAutoGreedyScalarAVX && AutoScalarAVX)) {
+      static const bool HostHasAVX = [] {
+        llvm::StringMap<bool> Features;
+        return llvm::sys::getHostCPUFeatures(Features) &&
+               Features.lookup("avx");
+      }();
+      Ctx.EnableGreedyScalarAVX = ScalarAVXPolicy::enabled(
+          Config.EnableGreedyScalarAVX, !Config.DisableAutoGreedyScalarAVX,
+          HostHasAVX, /*UsesGreedyRA=*/true, AutoScalarAVX);
+    }
+
+#ifdef NDEBUG
+    constexpr bool VerifyWasmMIR = false;
+#else
+    constexpr bool VerifyWasmMIR = true;
+#endif
+    compileMIRToCgIR(*Mod, MFunc, CgFunc, /*DisableGreedyRA=*/false, false,
+                     VerifyWasmMIR);
+    Ctx.getMCLowering().runOnCgFunction(CgFunc, NumInternalFunctions);
+    emitObjectBufferImpl(&Ctx, NumInternalFunctions);
+    uint8_t *JITCode = const_cast<uint8_t *>(Ctx.CodeMPool->getMemStart());
+    for (const auto &Reloc : Ctx.ExternRelocs) {
+      uint64_t RelOffset = Ctx.CodeOffset + Reloc.Offset;
+      uint64_t FuncSymValue =
+          StubBuilder.getFuncStubCodePtr(Reloc.CalleeFuncIdx) - JITCode;
+      uint64_t RelValue = FuncSymValue + Reloc.Addend - RelOffset;
+      JITCode[RelOffset] = RelValue & 0xff;
+      JITCode[RelOffset + 1] = (RelValue >> 8) & 0xff;
+      JITCode[RelOffset + 2] = (RelValue >> 16) & 0xff;
+      JITCode[RelOffset + 3] = (RelValue >> 24) & 0xff;
+    }
+    Ctx.ExternRelocs.clear();
+    Ctx.FuncOffsetMap.clear();
+    uint8_t *OSRPtr = Ctx.CodePtr;
+    platform::mprotect(OSRPtr, TO_MPROTECT_CODE_SIZE(Ctx.CodeSize),
+                       PROT_READ | PROT_EXEC);
+
+    Site->OSRCodePtr.store(OSRPtr, std::memory_order_release);
+    Site->State.store(2, std::memory_order_release);
+    Site->Countdown.store(0, std::memory_order_release);
+    OSRCompiledCount.fetch_add(1, std::memory_order_release);
+  } catch (...) {
+    Ctx.OSRLoopOrdinal = WasmFrontendContext::NoOSRLoop;
+    Ctx.ExternRelocs.clear();
+    Ctx.FuncOffsetMap.clear();
+    Ctx.getObjBuffer().clear();
+    OSRFailedCount.fetch_add(1, std::memory_order_relaxed);
+    Site->State.store(3, std::memory_order_release);
+    Site->Countdown.store(1000000000LL, std::memory_order_release);
+  }
+}
+#endif
 
 uint8_t *LazyJITCompiler::installPrivateEntryGate(
     uint32_t FuncIdx, uint8_t *FuncStubCodePtr, uint8_t *FastCodePtr,
@@ -1471,6 +1668,14 @@ uint64_t LazyJITCompiler::getObservedLoopHeat(uint32_t FuncIdx) const {
     return 0;
   std::lock_guard<std::mutex> Lock(PrivateMutex);
   return PrivateFunctions[FuncIdx].ObservedLoops;
+}
+
+LazyJITCompiler::OSRStats LazyJITCompiler::getOSRStats() const {
+  OSRStats S;
+  S.QueuedSites = OSRQueuedCount.load(std::memory_order_acquire);
+  S.CompiledSites = OSRCompiledCount.load(std::memory_order_acquire);
+  S.FailedSites = OSRFailedCount.load(std::memory_order_acquire);
+  return S;
 }
 
 std::pair<std::unique_ptr<MModule>, std::vector<void *>>

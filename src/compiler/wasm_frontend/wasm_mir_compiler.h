@@ -41,6 +41,7 @@ public:
   void setCurFunc(uint32_t FuncIdx, runtime::TypeEntry *FuncType,
                   runtime::CodeEntry *FuncCode) {
     NumWasmLoops = NumGuestCalls = 0;
+    OSRLoopOrdinal = NoOSRLoop;
     CurFuncIdx = FuncIdx;
     WasmFuncType = FuncType;
     WasmFuncCode = FuncCode;
@@ -51,6 +52,10 @@ public:
   const runtime::TypeEntry &getWasmFuncType() const { return *WasmFuncType; }
 
   const runtime::CodeEntry &getWasmFuncCode() const { return *WasmFuncCode; }
+
+  static constexpr uint32_t NoOSRLoop = UINT32_MAX;
+  uint32_t OSRLoopOrdinal = NoOSRLoop;
+  bool isOSR() const { return OSRLoopOrdinal != NoOSRLoop; }
 
   uint8_t *LoopTick = nullptr;
   uint32_t NumWasmLoops = 0;
@@ -923,10 +928,17 @@ private:
     }
   }
 
+  uint32_t wasmLocalVarOffset() const { return IsOSR ? 2u : 1u; }
+
   uint32_t LoopDepth = 0;
   bool HasCallFreeNestedFPLoop = false;
   bool HasCallFreeDeepWordLoop = false;
   const bool CollectInitialRAHints;
+  const bool IsOSR;
+  const uint32_t TargetOSRLoopOrdinal;
+  uint32_t CurLoopOrdinal = 0;
+  bool FoundTargetOSRLoop = false;
+  MBasicBlock *OSREntryBB = nullptr;
   CompilerContext &Ctx;
   CompileVector<BlockInfo> ControlStack; // manage nested block
   MFunction *CurFunc = nullptr;

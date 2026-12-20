@@ -108,6 +108,12 @@ public:
     const auto IntLoopLocal = (Ctx->UseSoftMemCheck || Ctx->SelfContainedABI)
                                   ? Module::NoLoopLocal
                                   : LoopLocals.Int;
+    const auto &FloatLoopLocals =
+        (Ctx->SelfContainedABI && Ctx->EnableLoopOSR &&
+         Func->CodeSize <= 4096 && Func->Summary.LoopCount <= 8 &&
+         !Func->Summary.hasIndirectCall())
+            ? Module::NoLoopLocals.Float
+            : LoopLocals.Float;
     HasIntLoopLocal = IntLoopLocal != Module::NoLoopLocal;
 
     ZEN_ASSERT(Locals.empty());
@@ -156,10 +162,10 @@ public:
         layoutLocal<WASMType::I64>(StackTop);
         break;
       case WASMType::F32:
-        layoutFloatLocal<WASMType::F32>(I, StackTop, LoopLocals.Float);
+        layoutFloatLocal<WASMType::F32>(I, StackTop, FloatLoopLocals);
         break;
       case WASMType::F64:
-        layoutFloatLocal<WASMType::F64>(I, StackTop, LoopLocals.Float);
+        layoutFloatLocal<WASMType::F64>(I, StackTop, FloatLoopLocals);
         break;
       default:
         ZEN_ABORT();

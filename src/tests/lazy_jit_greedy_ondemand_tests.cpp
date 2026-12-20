@@ -1125,6 +1125,305 @@ TEST(LazyJitGreedyOndemand,
     }
   }
 }
+
+TEST(LazyJitGreedyOndemand, LoopOSRPromotesHotSingleCallLoopAndRespectsFlags) {
+  auto Bytes = loadWasmFile(PRIVATE_TIER_WASM_PATH);
+  ASSERT_FALSE(Bytes.empty());
+  auto ExpectedVal = [](uint32_t Count, uint32_t Trips) -> double {
+    uint64_t X = 1, Sum = 0;
+    for (uint32_t I = 0; I < Trips; ++I) {
+      X = (X * 1664525 + 1013904223) & 1023;
+      Sum += X;
+    }
+    return Count * (double(Sum + 36) + 11.25);
+  };
+
+  // Disabled / zero-max / explicit FastRA must never queue OSR sites.
+  for (unsigned Mode = 0; Mode < 3; ++Mode) {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.EnableMultipassLazy = true;
+    Cfg.NumMultipassThreads = 2;
+    Cfg.LazyLoopOSRThreshold = 32;
+    Cfg.LazyLoopOSRCooldown = 16;
+    if (Mode == 0) {
+      Cfg.EnableLazyLoopOSR = false;
+    } else if (Mode == 1) {
+      Cfg.LazyLoopOSRMaxSites = 0;
+    } else {
+      Cfg.DisableMultipassGreedyRA = true;
+    }
+    auto RT = Runtime::newRuntime(Cfg);
+    ASSERT_NE(RT, nullptr);
+    auto ModRet = RT->loadModule("osr_disabled", Bytes.data(), Bytes.size());
+    ASSERT_TRUE(ModRet);
+    auto *Mod = *ModRet;
+    auto *Lazy = Mod->getLazyJITCompiler();
+    ASSERT_NE(Lazy, nullptr);
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 2, 5000));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto InstRet = Iso->createInstance(*Mod);
+    ASSERT_TRUE(InstRet);
+    std::vector<TypedValue> Results;
+    ASSERT_TRUE(
+        RT->callWasmFunction(**InstRet, "repeat", {"1", "256"}, Results));
+    ASSERT_EQ(Results.size(), 1u);
+    EXPECT_DOUBLE_EQ(Results[0].Value.F64, ExpectedVal(1, 256));
+    EXPECT_EQ(Lazy->getOSRStats().QueuedSites, 0u);
+    EXPECT_EQ(Lazy->getOSRStats().CompiledSites, 0u);
+  }
+
+  // Active Loop OSR compiles hot private loop on background pool and enters it
+  // seamlessly without private tiering enabled.
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.EnableMultipassLazy = true;
+    Cfg.EnableLazyLoopOSR = true;
+    Cfg.LazyLoopOSRThreshold = 64;
+    Cfg.LazyLoopOSRCooldown = 32;
+    Cfg.NumMultipassThreads = 2;
+    auto RT = Runtime::newRuntime(Cfg);
+    ASSERT_NE(RT, nullptr);
+    auto ModRet = RT->loadModule("osr_active", Bytes.data(), Bytes.size());
+    ASSERT_TRUE(ModRet);
+    auto *Mod = *ModRet;
+    auto *Lazy = Mod->getLazyJITCompiler();
+    ASSERT_NE(Lazy, nullptr);
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 2, 5000));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto InstRet = Iso->createInstance(*Mod);
+    ASSERT_TRUE(InstRet);
+    auto *Inst = *InstRet;
+
+    for (unsigned I = 0; I < 1000; ++I) {
+      std::vector<TypedValue> Results;
+      ASSERT_TRUE(RT->callWasmFunction(*Inst, "repeat", {"1", "256"}, Results));
+      ASSERT_EQ(Results.size(), 1u);
+      EXPECT_DOUBLE_EQ(Results[0].Value.F64, ExpectedVal(1, 256));
+      if (Lazy->getOSRCompiledCount() >= 1u) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto S = Lazy->getOSRStats();
+    EXPECT_GE(S.QueuedSites, 1u);
+    EXPECT_GE(S.CompiledSites, 1u);
+    EXPECT_EQ(S.FailedSites, 0u);
+    EXPECT_EQ(Lazy->getForegroundTier0CompileCount(), 1u);
+
+    // Execute directly into OSR-ready loop and verify exact result.
+    std::vector<TypedValue> Results;
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "repeat", {"2", "1024"}, Results));
+    ASSERT_EQ(Results.size(), 1u);
+    EXPECT_DOUBLE_EQ(Results[0].Value.F64, ExpectedVal(2, 1024));
+  }
+}
+
+TEST(LazyJitGreedyOndemand,
+     LoopOSRHandlesSoftwareBoundsChecksNestedLoopsAndTraps) {
+  auto AppendU32 = [](std::vector<uint8_t> &Out, uint32_t V) {
+    do {
+      uint8_t B = static_cast<uint8_t>(V & 0x7fu);
+      V >>= 7;
+      if (V) {
+        B |= 0x80u;
+      }
+      Out.push_back(B);
+    } while (V);
+  };
+  auto AppendSection = [&](std::vector<uint8_t> &Out, uint8_t Id,
+                           const std::vector<uint8_t> &Payload) {
+    Out.push_back(Id);
+    AppendU32(Out, static_cast<uint32_t>(Payload.size()));
+    Out.insert(Out.end(), Payload.begin(), Payload.end());
+  };
+  auto AppendStr = [&](std::vector<uint8_t> &Out, const char *S) {
+    const uint32_t Len = static_cast<uint32_t>(std::strlen(S));
+    AppendU32(Out, Len);
+    Out.insert(Out.end(), S, S + Len);
+  };
+
+  // Module with:
+  //   type 0: (i32, i32) -> (i32)
+  //   type 1: (i32) -> (i32)
+  // Internal funcs:
+  //   0: priv_nested(outer, inner) -> outer*inner (inner loop OSR)
+  //   1: priv_mem_fill_sum(dst, n) -> stores bytes 1..n, sums them, traps OOB
+  //   2: run_nested(outer, inner) -> call 0
+  //   3: run_mem(dst, n) -> call 1
+  std::vector<uint8_t> Wasm = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 1);
+    Sec.insert(Sec.end(), {0x60, 2, 0x7f, 0x7f, 1, 0x7f});
+    AppendSection(Wasm, 1, Sec);
+  }
+  {
+    std::vector<uint8_t> Sec = {4, 0, 0, 0, 0};
+    AppendSection(Wasm, 3, Sec);
+  }
+  {
+    std::vector<uint8_t> Sec = {1, 0x01, 1, 2};
+    AppendSection(Wasm, 5, Sec);
+  }
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 2);
+    AppendStr(Sec, "run_nested");
+    Sec.push_back(0x00);
+    AppendU32(Sec, 2);
+    AppendStr(Sec, "run_mem");
+    Sec.push_back(0x00);
+    AppendU32(Sec, 3);
+    AppendSection(Wasm, 7, Sec);
+  }
+  {
+    auto WrapBody = [&](const std::vector<uint8_t> &Body) {
+      std::vector<uint8_t> Out;
+      AppendU32(Out, static_cast<uint32_t>(Body.size()));
+      Out.insert(Out.end(), Body.begin(), Body.end());
+      return Out;
+    };
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 4);
+    // func 0: priv_nested(outer=0, inner=1) -> acc
+    // locals: 2=i, 3=j, 4=acc
+    {
+      std::vector<uint8_t> Body = {
+          1,    3,    0x7f,                         // 3 x i32
+          0x02, 0x40,                               // block $outer_done
+          0x03, 0x40,                               // loop $outer
+          0x20, 0x02, 0x20, 0x00, 0x4f, 0x0d, 0x01, // br_if 1 (i >=u outer)
+          0x41, 0x00, 0x21, 0x03,                   // j = 0
+          0x02, 0x40,                               // block $inner_done
+          0x03, 0x40,                               // loop $inner
+          0x20, 0x03, 0x20, 0x01, 0x4f, 0x0d, 0x01, // br_if 1 (j >=u inner)
+          0x20, 0x04, 0x41, 0x01, 0x6a, 0x21, 0x04, // acc += 1
+          0x20, 0x03, 0x41, 0x01, 0x6a, 0x21, 0x03, // j += 1
+          0x0c, 0x00,                               // br $inner
+          0x0b,                                     // end loop $inner
+          0x0b,                                     // end block $inner_done
+          0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02, // i += 1
+          0x0c, 0x00,                               // br $outer
+          0x0b,                                     // end loop $outer
+          0x0b,                                     // end block $outer_done
+          0x20, 0x04,                               // get acc
+          0x0b                                      // end
+      };
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    // func 1: priv_mem_fill_sum(dst=0, n=1) -> sum
+    // locals: 2=i, 3=sum
+    {
+      std::vector<uint8_t> Body = {
+          1,    2,    0x7f,                         // 2 x i32
+          0x02, 0x40,                               // block $done
+          0x03, 0x40,                               // loop $L
+          0x20, 0x02, 0x20, 0x01, 0x4f, 0x0d, 0x01, // br_if 1 (i >=u n)
+          0x20, 0x00, 0x20, 0x02, 0x6a,             // dst + i
+          0x41, 0x03,                               // val = 3
+          0x3a, 0x00, 0x00,                         // i32.store8
+          0x20, 0x03,                               // sum
+          0x20, 0x00, 0x20, 0x02, 0x6a,             // dst + i
+          0x2d, 0x00, 0x00,                         // i32.load8_u
+          0x6a, 0x21, 0x03,                         // sum += loaded
+          0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02, // i += 1
+          0x0c, 0x00,                               // br $L
+          0x0b,                                     // end loop
+          0x0b,                                     // end block
+          0x20, 0x03,                               // get sum
+          0x0b                                      // end
+      };
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    // func 2: run_nested
+    {
+      std::vector<uint8_t> Body = {0, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x0b};
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    // func 3: run_mem
+    {
+      std::vector<uint8_t> Body = {0, 0x20, 0x00, 0x20, 0x01, 0x10, 0x01, 0x0b};
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    AppendSection(Wasm, 10, Sec);
+  }
+
+  RuntimeConfig Cfg;
+  Cfg.Mode = RunMode::MultipassMode;
+  Cfg.EnableMultipassLazy = true;
+  Cfg.DisableMultipassMultithread = false;
+  Cfg.DisableWasmMemoryMap = true;
+  Cfg.EnableLazyLoopOSR = true;
+  Cfg.LazyLoopOSRThreshold = 32;
+  Cfg.LazyLoopOSRCooldown = 16;
+  Cfg.NumMultipassThreads = 2;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Cfg.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Cfg);
+  ASSERT_NE(RT, nullptr);
+  auto ModRet = RT->loadModule("osr_softmem_nested", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(ModRet);
+  auto *Mod = *ModRet;
+  auto *Lazy = Mod->getLazyJITCompiler();
+  ASSERT_NE(Lazy, nullptr);
+  ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 2, 5000));
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto InstRet = Iso->createInstance(*Mod);
+  ASSERT_TRUE(InstRet);
+  auto *Inst = *InstRet;
+
+  auto Call2 = [&](const char *Name, int32_t A, int32_t B) -> int32_t {
+    Inst->setGas(1000000000ULL);
+    std::vector<TypedValue> Res;
+    EXPECT_TRUE(RT->callWasmFunction(
+        *Inst, Name, {std::to_string(A), std::to_string(B)}, Res));
+    EXPECT_EQ(Res.size(), 1u);
+    return Res.empty() ? -1 : Res[0].Value.I32;
+  };
+
+  for (unsigned I = 0; I < 1000; ++I) {
+    EXPECT_EQ(Call2("run_nested", 4, 100), 400);
+    EXPECT_EQ(Call2("run_mem", 0, 100), 300);
+    if (Lazy->getOSRCompiledCount() >= 2u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_GE(Lazy->getOSRCompiledCount(), 2u);
+  EXPECT_EQ(Call2("run_nested", 5, 200), 1000);
+  EXPECT_EQ(Call2("run_mem", 128, 256), 768);
+
+  // Trigger OOB inside OSR-compiled run_mem and verify clean recovery.
+  Inst->setGas(1000000000ULL);
+  std::vector<TypedValue> Results;
+  EXPECT_FALSE(
+      RT->callWasmFunction(*Inst, "run_mem", {"65500", "100"}, Results));
+#ifdef ZEN_ENABLE_DWASM
+  EXPECT_EQ(Inst->getError().getCode(),
+            zen::common::ErrorCode::DWasmOutOfBoundsMemory);
+#else
+  EXPECT_EQ(Inst->getError().getCode(),
+            zen::common::ErrorCode::OutOfBoundsMemory);
+#endif
+  Inst->clearError();
+  EXPECT_EQ(Call2("run_mem", 0, 64), 192);
+}
 #endif
 
 TEST(ValidationFunctionSummary,

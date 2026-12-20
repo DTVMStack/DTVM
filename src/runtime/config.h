@@ -62,6 +62,13 @@ struct RuntimeConfig {
   uint32_t LazyAutoGreedyMaxFunctionBytes = 2048;
   uint32_t LazyAutoGreedyBudgetMs = 0;
 
+  // Continuation-based Loop OSR from Tier-0 Singlepass to Multipass Greedy.
+  // Zero LazyLoopOSRMaxSites disables OSR.
+  bool EnableLazyLoopOSR = true;
+  uint64_t LazyLoopOSRThreshold = 65536;
+  uint64_t LazyLoopOSRCooldown = 4096;
+  uint32_t LazyLoopOSRMaxSites = 64;
+
   // Enable profile-guided JIT:
   // contracts start in interpreter mode; runtime profiling (sliding window
   // of recent calls) determines which contracts are hot enough to trigger
@@ -103,6 +110,11 @@ struct RuntimeConfig {
            LazyTierBenefitRatio == 0)) {
         ZEN_LOG_ERROR(
             "private tiering thresholds and benefit ratio must be positive");
+        return false;
+      }
+      if (EnableLazyLoopOSR &&
+          (LazyLoopOSRThreshold == 0 || LazyLoopOSRCooldown == 0)) {
+        ZEN_LOG_ERROR("loop OSR threshold and cooldown must be positive");
         return false;
       }
       if (!DisableMultipassMultithread && NumMultipassThreads == 0) {
