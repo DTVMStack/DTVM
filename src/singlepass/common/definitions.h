@@ -14,12 +14,16 @@
 
 #include <algorithm>
 #include <asmjit/asmjit.h>
+#include <deque>
 #include <exception>
 #include <map>
 #include <string>
 #include <utility>
 
 namespace zen::singlepass {
+
+struct OSRLoopSite;
+using OSRRequestFn = uint8_t *(*)(runtime::Instance *, OSRLoopSite *);
 
 using common::BinaryOperator;
 using common::CompareOperator;
@@ -43,6 +47,10 @@ struct JITCompilerContext {
   Module *Mod = nullptr;
   bool UseSoftMemCheck = true;
   bool SelfContainedABI = false;
+  bool EnableLoopOSR = false;
+  int64_t OSRThreshold = 2048;
+  OSRRequestFn RequestOSR = nullptr;
+  std::deque<OSRLoopSite> *OSRSites = nullptr;
   CodeEntry *Func = nullptr;
   TypeEntry *FuncType = nullptr;
   uint32_t InternalFuncIdx = -1; // exclude imported functions

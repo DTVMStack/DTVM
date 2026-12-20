@@ -7,9 +7,21 @@
 #include "runtime/instance.h"
 #include "runtime/module.h"
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 
 namespace zen::singlepass {
+
+struct OSRLoopSite {
+  uint32_t FuncIdx = 0;
+  uint32_t LoopOrdinal = 0;
+  alignas(8) std::atomic<int64_t> Countdown{0};
+  alignas(8) std::atomic<uint8_t *> OSRCodePtr{nullptr};
+  std::atomic<uint8_t> State{0}; // 0: Cold, 1: Queued, 2: Ready, 3: Disabled
+};
+
+using OSRRequestFn = uint8_t *(*)(runtime::Instance *, OSRLoopSite *);
 
 class LazySinglepassCompiler {
 public:
@@ -26,11 +38,15 @@ private:
 
 class Tier0SinglepassCompiler {
 public:
-  explicit Tier0SinglepassCompiler(runtime::Module *Mod);
+  explicit Tier0SinglepassCompiler(runtime::Module *Mod,
+                                   bool EnableLoopOSR = false,
+                                   int64_t OSRThreshold = 2048,
+                                   OSRRequestFn RequestFn = nullptr);
   ~Tier0SinglepassCompiler();
 
   static bool isSupported();
   uint8_t *compileFunction(uint32_t FuncIdx);
+  size_t getNumOSRSites() const;
 
 private:
   struct Impl;

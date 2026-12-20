@@ -324,6 +324,10 @@ public:
       self().branch(CurFuncState.ExceptionExitLabel);
     }
 
+#ifdef ZEN_BUILD_TARGET_X86_64
+    self().prepareOSRStubs();
+#endif
+
     if (CurFuncState.ExceptionExitLabel != InvalidLabelId) {
       bindLabel(CurFuncState.ExceptionExitLabel);
 
@@ -406,6 +410,9 @@ public:
     auto Res = (Type == WASMType::VOID) ? Operand() : getTempStackOperand(Type);
     Stack.push_back(BlockInfo(CtrlBlockKind::LOOP, Res, Label, Estack));
     bindLabel(Label);
+#ifdef ZEN_BUILD_TARGET_X86_64
+    self().onLoopHeader(Estack);
+#endif
   }
 
   void handleIf(Operand Op, WASMType Type, uint32_t Estack) {

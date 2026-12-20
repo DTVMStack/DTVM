@@ -15,6 +15,7 @@
 
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
 namespace zen::singlepass {
+struct OSRLoopSite;
 class Tier0SinglepassCompiler;
 } // namespace zen::singlepass
 #endif
@@ -149,11 +150,27 @@ public:
   PrivateTieringStats getPrivateTieringStats() const;
   uint64_t getObservedLoopHeat(uint32_t FuncIdx) const;
 
+  struct OSRStats {
+    uint32_t QueuedSites = 0;
+    uint32_t CompiledSites = 0;
+    uint32_t FailedSites = 0;
+  };
+  OSRStats getOSRStats() const;
+  uint32_t getOSRCompiledCount() const {
+    return OSRCompiledCount.load(std::memory_order_acquire);
+  }
+
 private:
   uint32_t findDeferredWasiEntry() const;
   bool isExportedOrStartFunc(uint32_t RealFuncIdx) const;
   bool canUseTier0Singlepass() const;
   uint8_t *compileTier0Function(uint32_t FuncIdx);
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  static uint8_t *requestLoopOSR(runtime::Instance *Inst,
+                                 zen::singlepass::OSRLoopSite *Site) noexcept;
+  void compileLoopOSR(WasmFrontendContext &Ctx,
+                      zen::singlepass::OSRLoopSite *Site);
+#endif
 
   enum class CompileStatus : uint8_t {
     None,
@@ -242,6 +259,9 @@ private:
   std::atomic<uint32_t> ForegroundTier0CompileCount{0};
   std::atomic<uint32_t> BackgroundCompileCount{0};
   std::atomic<uint32_t> BackgroundPublishCount{0};
+  std::atomic<uint32_t> OSRQueuedCount{0};
+  std::atomic<uint32_t> OSRCompiledCount{0};
+  std::atomic<uint32_t> OSRFailedCount{0};
 };
 
 class MIRTextJITCompiler final : public JITCompilerBase {

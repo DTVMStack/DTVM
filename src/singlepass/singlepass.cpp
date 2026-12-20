@@ -365,6 +365,7 @@ struct Tier0SinglepassCompiler::Impl {
   uint8_t *CodeSlabCursor = nullptr;
   uint8_t *CodeSlabEnd = nullptr;
   std::vector<uint8_t *> CompiledBodies;
+  std::deque<OSRLoopSite> OSRSites;
   std::mutex CompileMtx;
   OnePassCompiler<X86OnePassCompiler> Compiler;
   JITCompilerContext Ctx = {};
@@ -372,11 +373,16 @@ struct Tier0SinglepassCompiler::Impl {
   asmjit::CodeHolder Holder;
   OnePassErrorHandler ErrHandler;
 
-  explicit Impl(Module *M)
+  explicit Impl(Module *M, bool EnableLoopOSR, int64_t OSRThreshold,
+                OSRRequestFn RequestFn)
       : Mod(M), CompiledBodies(M->getNumInternalFunctions(), nullptr) {
     Ctx.Mod = M;
     Ctx.UseSoftMemCheck = M->checkUseSoftLinearMemoryCheck();
     Ctx.SelfContainedABI = true;
+    Ctx.EnableLoopOSR = EnableLoopOSR && RequestFn != nullptr;
+    Ctx.OSRThreshold = OSRThreshold;
+    Ctx.RequestOSR = RequestFn;
+    Ctx.OSRSites = &OSRSites;
     Compiler.initModule(&Ctx);
   }
 
@@ -417,6 +423,7 @@ struct Tier0SinglepassCompiler::Impl {
     ZEN_ASSERT(Ctx.FuncType && Ctx.Func);
     Ctx.InternalFuncIdx = FuncIdx;
 
+    const size_t OSRSitesBefore = OSRSites.size();
     try {
       Holder.reset(asmjit::ResetPolicy::kSoft);
       checkAsmJit(Holder.init(Env));
@@ -436,18 +443,27 @@ struct Tier0SinglepassCompiler::Impl {
       CompiledBodies[FuncIdx] = BodyPtr;
       return BodyPtr;
     } catch (...) {
+      OSRSites.resize(OSRSitesBefore);
       Compiler.clearPatchInfos();
       throw;
     }
   }
 };
 
-Tier0SinglepassCompiler::Tier0SinglepassCompiler(Module *Mod)
-    : State(std::make_unique<Impl>(Mod)) {}
+Tier0SinglepassCompiler::Tier0SinglepassCompiler(Module *Mod,
+                                                 bool EnableLoopOSR,
+                                                 int64_t OSRThreshold,
+                                                 OSRRequestFn RequestFn)
+    : State(std::make_unique<Impl>(Mod, EnableLoopOSR, OSRThreshold,
+                                   RequestFn)) {}
 Tier0SinglepassCompiler::~Tier0SinglepassCompiler() = default;
 bool Tier0SinglepassCompiler::isSupported() { return true; }
 uint8_t *Tier0SinglepassCompiler::compileFunction(uint32_t FuncIdx) {
   return State->compileFunction(FuncIdx);
+}
+size_t Tier0SinglepassCompiler::getNumOSRSites() const {
+  std::lock_guard<std::mutex> Lock(State->CompileMtx);
+  return State->OSRSites.size();
 }
 #else
 struct LazySinglepassCompiler::Impl {};
@@ -459,12 +475,14 @@ uint8_t *LazySinglepassCompiler::compileFunctionOnRequest(uint8_t *) {
 }
 
 struct Tier0SinglepassCompiler::Impl {};
-Tier0SinglepassCompiler::Tier0SinglepassCompiler(Module *) {}
+Tier0SinglepassCompiler::Tier0SinglepassCompiler(Module *, bool, int64_t,
+                                                 OSRRequestFn) {}
 Tier0SinglepassCompiler::~Tier0SinglepassCompiler() = default;
 bool Tier0SinglepassCompiler::isSupported() { return false; }
 uint8_t *Tier0SinglepassCompiler::compileFunction(uint32_t) {
   ZEN_UNREACHABLE();
 }
+size_t Tier0SinglepassCompiler::getNumOSRSites() const { return 0; }
 #endif
 
 void JITCompiler::compile(Module *Mod) {

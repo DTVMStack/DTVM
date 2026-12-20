@@ -14,6 +14,7 @@
 #include "singlepass/common/codegen.h"
 #include "singlepass/common/definitions.h"
 #include "singlepass/common/valtype.h"
+#include "singlepass/singlepass.h"
 #include "singlepass/x64/asm/assembler.h"
 #include "singlepass/x64/asm/register.h"
 #include "singlepass/x64/assembler.h"
@@ -119,6 +120,122 @@ private:
   };
   std::vector<Literal> Literals;
   size_t FunctionStartOffset = 0;
+
+  struct OSRLoopStubInfo {
+    OSRLoopSite *Site = nullptr;
+    uint32_t ColdLabel = InvalidLabelId;
+    uint32_t ResumeLabel = InvalidLabelId;
+  };
+  uint32_t CurFuncLoopOrdinal = 0;
+  std::vector<OSRLoopStubInfo> OSRStubs;
+
+  void onLoopHeader(uint32_t Estack) {
+    const uint32_t LoopOrdinal = CurFuncLoopOrdinal++;
+    if (!Ctx->EnableLoopOSR || !Ctx->SelfContainedABI || !Ctx->OSRSites ||
+        !Ctx->RequestOSR || Estack != 0 || Layout.getNumReturns() > 1 ||
+        Ctx->Func->CodeSize > 4096 || Ctx->Func->Summary.LoopCount > 8 ||
+        Ctx->Func->Summary.hasIndirectCall()) {
+      return;
+    }
+    static constexpr size_t MaxOSRSitesPerFunc = 64;
+    if (OSRStubs.size() >= MaxOSRSitesPerFunc) {
+      return;
+    }
+    const uint32_t NumWasmVars =
+        Ctx->FuncType->NumParams + Ctx->Func->NumLocals;
+    if (NumWasmVars > 4096) {
+      return;
+    }
+
+    Ctx->OSRSites->emplace_back();
+    OSRLoopSite &Site = Ctx->OSRSites->back();
+    Site.FuncIdx = Ctx->InternalFuncIdx;
+    Site.LoopOrdinal = LoopOrdinal;
+    Site.Countdown.store(Ctx->OSRThreshold, std::memory_order_relaxed);
+
+    const uint32_t ColdLabel = createLabel();
+    const uint32_t ResumeLabel = createLabel();
+    _ mov(asmjit::x86::rax, reinterpret_cast<uint64_t>(&Site.Countdown));
+    _ dec(asmjit::x86::qword_ptr(asmjit::x86::rax));
+    _ jle(asmjit::Label(ColdLabel));
+    bindLabel(ResumeLabel);
+    OSRStubs.push_back({&Site, ColdLabel, ResumeLabel});
+  }
+
+  void prepareOSRStubs() {
+    if (!OSRStubs.empty() &&
+        CurFuncState.ExceptionExitLabel == InvalidLabelId) {
+      CurFuncState.ExceptionExitLabel = createLabel();
+    }
+  }
+
+  void emitOSRStubs() {
+    if (OSRStubs.empty()) {
+      return;
+    }
+    ZEN_ASSERT(CurFuncState.ExceptionExitLabel != InvalidLabelId);
+    const uint32_t SharedEnterLabel = createLabel();
+    for (const auto &Stub : OSRStubs) {
+      OSRLoopSite *Site = Stub.Site;
+      bindLabel(Stub.ColdLabel);
+      _ mov(asmjit::x86::rax, reinterpret_cast<uint64_t>(&Site->OSRCodePtr));
+      _ mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rax));
+      _ test(asmjit::x86::rax, asmjit::x86::rax);
+      _ jnz(asmjit::Label(SharedEnterLabel));
+
+      _ mov(asmjit::x86::rdi, ABI.getModuleInstReg());
+      _ mov(asmjit::x86::rsi, reinterpret_cast<uint64_t>(Site));
+      _ mov(asmjit::x86::rax, reinterpret_cast<uint64_t>(Ctx->RequestOSR));
+      _ call(asmjit::x86::rax);
+      _ test(asmjit::x86::rax, asmjit::x86::rax);
+      _ jz(asmjit::Label(Stub.ResumeLabel));
+      _ jmp(asmjit::Label(SharedEnterLabel));
+    }
+
+    bindLabel(SharedEnterLabel);
+    _ mov(asmjit::x86::r11, asmjit::x86::rax);
+
+    const uint32_t NumVars = Ctx->FuncType->NumParams + Ctx->Func->NumLocals;
+    const uint32_t AllocBytes = NumVars ? ZEN_ALIGN(NumVars * 8u, 16u) : 0u;
+    if (AllocBytes) {
+      _ sub(asmjit::x86::rsp, AllocBytes);
+      for (uint32_t I = 0; I < NumVars; ++I) {
+        const auto &Info = Layout.getLocalInfo(I);
+        ZEN_ASSERT(!Info.inReg());
+        const int32_t Off = Info.getOffset();
+        const WASMType Ty = Info.getType();
+        if (Ty == WASMType::I32 || Ty == WASMType::F32) {
+          _ mov(asmjit::x86::edx,
+                asmjit::x86::dword_ptr(ABI.getFrameBaseReg(), Off));
+          _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp,
+                                       static_cast<int32_t>(I * 8)),
+                asmjit::x86::rdx);
+        } else {
+          _ mov(asmjit::x86::rdx,
+                asmjit::x86::qword_ptr(ABI.getFrameBaseReg(), Off));
+          _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp,
+                                       static_cast<int32_t>(I * 8)),
+                asmjit::x86::rdx);
+        }
+      }
+      _ mov(asmjit::x86::rsi, asmjit::x86::rsp);
+    } else {
+      _ xor_(asmjit::x86::esi, asmjit::x86::esi);
+    }
+    _ mov(asmjit::x86::rdi, ABI.getModuleInstReg());
+    _ call(asmjit::x86::r11);
+    if (AllocBytes) {
+      _ add(asmjit::x86::rsp, AllocBytes);
+    }
+
+    _ cmp(asmjit::x86::dword_ptr(ABI.getModuleInstReg(), ExceptionOffset), 0);
+    _ jne(asmjit::Label(CurFuncState.ExceptionExitLabel));
+    if (Layout.getNumReturns() > 0) {
+      emitEpilog(getReturnRegOperand(Layout.getReturnType(0)));
+    } else {
+      emitEpilog(Operand());
+    }
+  }
 
   //
   // prolog and epilog
@@ -339,6 +456,7 @@ public:
     _ setOffset(CurFuncState.FrameSizePatchOffset);
     _ long_().sub(ABI.getStackPointerReg(), Layout.getStackBudget());
     _ setOffset(CurrOffset);
+    emitOSRStubs();
     // Emit literals after the return and exception paths.
     for (const auto &Lit : Literals) {
       _ align(asmjit::AlignMode::kData, Lit.Size);

@@ -3,6 +3,7 @@
 #include "compiler/wasm_frontend/wasm_mir_compiler.h"
 #include "action/bytecode_visitor.h"
 #include "compiler/mir/module.h"
+#include "compiler/mir/pass/dead_basicblock_elim.h"
 #include "compiler/mir/pass/dwasm_gas_batch.h"
 #include "compiler/mir/pointer.h"
 #include "llvm/ADT/DenseMap.h"
@@ -90,13 +91,24 @@ void buildAllMIRFuncTypes(WasmFrontendContext &Context, MModule &MMod,
 FunctionMirBuilder::FunctionMirBuilder(CompilerContext &Context,
                                        MFunction &MFunc,
                                        bool CollectInitialRAHints)
-    : CollectInitialRAHints(CollectInitialRAHints), Ctx(Context),
+    : CollectInitialRAHints(CollectInitialRAHints), IsOSR(Context.isOSR()),
+      TargetOSRLoopOrdinal(Context.OSRLoopOrdinal), Ctx(Context),
       ControlStack(Context.MemPool), CurFunc(&MFunc) {}
 
 bool FunctionMirBuilder::compile([[maybe_unused]] CompilerContext *Context) {
   zen::action::WASMByteCodeVisitor<FunctionMirBuilder> Visitor(*this, &Ctx);
   const bool Ok = Visitor.compile();
-  if (ZEN_UNLIKELY(Ok && Ctx.getWasmMod().getGasFuncIdx() != -1u &&
+  if (!Ok) {
+    return false;
+  }
+  if (IsOSR) {
+    if (!FoundTargetOSRLoop) {
+      return false;
+    }
+    DeadMBasicBlockElim MBBDCE;
+    MBBDCE.runOnMFunction(*CurFunc);
+  }
+  if (ZEN_UNLIKELY(Ctx.getWasmMod().getGasFuncIdx() != -1u &&
                    Ctx.NumWasmLoops > 0 && Ctx.LoopTick == nullptr)) {
     const auto &Layout = Ctx.getWasmMod().getLayout();
     DwasmGasBatch::Config BatchCfg;
@@ -105,8 +117,8 @@ bool FunctionMirBuilder::compile([[maybe_unused]] CompilerContext *Context) {
     BatchCfg.GlobalVarSize = Layout.GlobalVarSize;
     BatchCfg.MemorySizeOffset = Layout.MemorySizeOffset;
     BatchCfg.MemoryPagesOffset = Layout.MemoryPagesOffset;
-    BatchCfg.NumWasmVars =
-        Ctx.getWasmFuncType().NumParams + Ctx.getWasmFuncCode().NumLocals;
+    BatchCfg.NumWasmVars = Ctx.getWasmFuncType().NumParams +
+                           Ctx.getWasmFuncCode().NumLocals + (IsOSR ? 1u : 0u);
     BatchCfg.MemoryBaseIdx = MemoryBaseIdx;
     BatchCfg.MemorySizeIdx = MemorySizeIdx;
     DwasmGasBatch Batcher(BatchCfg);
@@ -116,8 +128,9 @@ bool FunctionMirBuilder::compile([[maybe_unused]] CompilerContext *Context) {
 }
 
 bool FunctionMirBuilder::hasIntegerLoopCarriedLocals() const {
-  // Wasm parameters and locals occupy the first MIR variables after the
-  // hidden instance parameter. Ignore MIR temporaries when counting.
+  // Wasm parameters and locals occupy consecutive MIR variables after the
+  // hidden instance parameter (and LiveLocals* in OSR mode).
+  const uint32_t FirstWasmVar = wasmLocalVarOffset();
   const uint32_t NumWasmVars =
       Ctx.getWasmFuncType().NumParams + Ctx.getWasmFuncCode().NumLocals;
   if (Ctx.NumWasmLoops != 1 || Ctx.NumGuestCalls || NumWasmVars < 4 ||
@@ -142,8 +155,10 @@ bool FunctionMirBuilder::hasIntegerLoopCarriedLocals() const {
       switch (Inst->getKind()) {
       case MInstruction::DREAD: {
         const auto Idx = llvm::cast<DreadInstruction>(Inst)->getVarIdx();
-        if (Idx > 0 && Idx <= NumWasmVars)
-          ReadOnEntry |= (uint64_t(1) << Idx) & ~Assigned;
+        if (Idx >= FirstWasmVar && Idx < FirstWasmVar + NumWasmVars) {
+          const uint32_t Bit = Idx - FirstWasmVar;
+          ReadOnEntry |= (uint64_t(1) << Bit) & ~Assigned;
+        }
         return true;
       }
       case MInstruction::CONSTANT:
@@ -170,8 +185,8 @@ bool FunctionMirBuilder::hasIntegerLoopCarriedLocals() const {
       // Process a self-update's input before publishing its new value.
       if (const auto *Write = llvm::dyn_cast<DassignInstruction>(Stmt)) {
         const auto Idx = Write->getVarIdx();
-        if (Idx > 0 && Idx <= NumWasmVars)
-          Assigned |= uint64_t(1) << Idx;
+        if (Idx >= FirstWasmVar && Idx < FirstWasmVar + NumWasmVars)
+          Assigned |= uint64_t(1) << (Idx - FirstWasmVar);
       }
     }
     return llvm::countPopulation(ReadOnEntry & Assigned) >= 4;
@@ -186,7 +201,46 @@ void FunctionMirBuilder::initFunction(
   WASMType RetType = Type.getReturnType();
 
   // Create and enter the entry basic block
-  setInsertBlock(createBasicBlock());
+  MBasicBlock *EntryBB = createBasicBlock();
+  setInsertBlock(EntryBB);
+
+  if (IsOSR) {
+    OSREntryBB = EntryBB;
+    const uint32_t NumWasmVars = Type.NumParams + Code.NumLocals;
+    for (uint32_t I = 0; I < NumWasmVars; ++I) {
+      const WASMType WTy =
+          (I < Type.NumParams)
+              ? Type.getParamTypes()[I]
+              : static_cast<WASMType>(Code.LocalTypes[I - Type.NumParams]);
+      MType *MTy = Ctx.getMIRTypeFromWASMType(WTy);
+      Variable *Var = CurFunc->createVariable(MTy);
+      ZEN_ASSERT(Var->getVarIdx() == I + wasmLocalVarOffset());
+      (void)Var;
+    }
+
+    MBasicBlock *ReturnBB = createBasicBlock();
+    enterBlock(CtrlBlockKind::FUNC_ENTRY, RetType, 0, ReturnBB);
+
+    loadWASMInstanceAttr();
+
+    for (uint32_t I = 0; I < NumWasmVars; ++I) {
+      const WASMType WTy =
+          (I < Type.NumParams)
+              ? Type.getParamTypes()[I]
+              : static_cast<WASMType>(Code.LocalTypes[I - Type.NumParams]);
+      MType *MTy = Ctx.getMIRTypeFromWASMType(WTy);
+      MPointerType *PtrTy = MPointerType::create(Ctx, *MTy);
+      MInstruction *Ptr = createInstruction<DreadInstruction>(false, PtrTy, 1);
+      MInstruction *Val = createInstruction<LoadInstruction>(
+          false, MTy, Ptr, 1, nullptr, static_cast<int32_t>(I * 8));
+      createInstruction<DassignInstruction>(true, &Ctx.VoidType, Val,
+                                            I + wasmLocalVarOffset());
+    }
+
+    MBasicBlock *ColdPrefixBB = createBasicBlock();
+    setInsertBlock(ColdPrefixBB);
+    return;
+  }
 
   for (uint32_t I = 0; I < Code.NumLocals; ++I) {
     WASMType Type = (WASMType)Code.LocalTypes[I];
@@ -233,19 +287,20 @@ void FunctionMirBuilder::loadWASMInstanceAttr() {
       getOrCreateExceptionSetBB(ErrorCode::CallStackExhausted);
   MInstruction *StackCost =
       getInstanceElement(&Ctx.I32Type, Layout.StackCostOffset);
-  MInstruction *CurFuncStackCost = createIntConstInstruction(
-      &Ctx.I32Type, Ctx.getWasmFuncCode().JITStackCost);
-  MInstruction *NewStackCost = createInstruction<BinaryInstruction>(
-      false, OP_add, &Ctx.I32Type, StackCost, CurFuncStackCost);
-  MInstruction *ResuableNewStackCost =
-      makeReusableValue(NewStackCost, &Ctx.I32Type);
-  setInstanceElement(&Ctx.I32Type, ResuableNewStackCost,
-                     Layout.StackCostOffset);
+  MInstruction *NewStackCost = StackCost;
+  if (!IsOSR) {
+    MInstruction *CurFuncStackCost = createIntConstInstruction(
+        &Ctx.I32Type, Ctx.getWasmFuncCode().JITStackCost);
+    NewStackCost = createInstruction<BinaryInstruction>(
+        false, OP_add, &Ctx.I32Type, StackCost, CurFuncStackCost);
+    NewStackCost = makeReusableValue(NewStackCost, &Ctx.I32Type);
+    setInstanceElement(&Ctx.I32Type, NewStackCost, Layout.StackCostOffset);
+  }
 
   MInstruction *StackCostLimit =
       createIntConstInstruction(&Ctx.I32Type, common::PresetReservedStackSize);
   MInstruction *IsExhausted = createInstruction<CmpInstruction>(
-      false, CmpInstruction::ICMP_UGT, &Ctx.I8Type, ResuableNewStackCost,
+      false, CmpInstruction::ICMP_UGT, &Ctx.I8Type, NewStackCost,
       StackCostLimit);
   createInstruction<BrIfInstruction>(true, Ctx, IsExhausted,
                                      CallStackExhaustedBB);
@@ -472,11 +527,18 @@ void FunctionMirBuilder::handleBlock(WASMType Type, uint32_t StackSize) {
 }
 
 void FunctionMirBuilder::handleLoop(WASMType Type, uint32_t StackSize) {
+  const uint32_t LoopOrdinal = CurLoopOrdinal++;
   ++Ctx.NumWasmLoops;
   MBasicBlock *LoopBlock = createBasicBlock();
   MBasicBlock *EndBlock = createBasicBlock();
   createInstruction<BrInstruction>(true, Ctx, LoopBlock);
   addSuccessor(LoopBlock);
+  if (IsOSR && LoopOrdinal == TargetOSRLoopOrdinal) {
+    FoundTargetOSRLoop = true;
+    CurFunc->createInstruction<BrInstruction>(true, *OSREntryBB, Ctx,
+                                              LoopBlock);
+    OSREntryBB->addSuccessor(LoopBlock);
+  }
 
   enterBlock(CtrlBlockKind::LOOP, Type, StackSize, LoopBlock, EndBlock);
   setInsertBlock(LoopBlock);
@@ -632,14 +694,16 @@ void FunctionMirBuilder::handleBranchTable(
 
 void FunctionMirBuilder::handleReturn(Operand Opnd) {
 #ifdef ZEN_ENABLE_DWASM
-  const auto &Layout = Ctx.getWasmMod().getLayout();
-  MInstruction *StackCost =
-      getInstanceElement(&Ctx.I32Type, Layout.StackCostOffset);
-  MInstruction *CurFuncStackCost = createIntConstInstruction(
-      &Ctx.I32Type, Ctx.getWasmFuncCode().JITStackCost);
-  MInstruction *NewStackCost = createInstruction<BinaryInstruction>(
-      false, OP_sub, &Ctx.I32Type, StackCost, CurFuncStackCost);
-  setInstanceElement(&Ctx.I32Type, NewStackCost, Layout.StackCostOffset);
+  if (!IsOSR) {
+    const auto &Layout = Ctx.getWasmMod().getLayout();
+    MInstruction *StackCost =
+        getInstanceElement(&Ctx.I32Type, Layout.StackCostOffset);
+    MInstruction *CurFuncStackCost = createIntConstInstruction(
+        &Ctx.I32Type, Ctx.getWasmFuncCode().JITStackCost);
+    MInstruction *NewStackCost = createInstruction<BinaryInstruction>(
+        false, OP_sub, &Ctx.I32Type, StackCost, CurFuncStackCost);
+    setInstanceElement(&Ctx.I32Type, NewStackCost, Layout.StackCostOffset);
+  }
 #endif
 
   MInstruction *Ret = extractOperand(Opnd);
@@ -799,8 +863,8 @@ FunctionMirBuilder::handleSelect(Operand CondOp, Operand LHSOp, Operand RHSOp) {
 
 FunctionMirBuilder::Operand
 FunctionMirBuilder::handleGetLocal(uint32_t LocalIdx) {
-  // skip instance
-  LocalIdx++;
+  // skip instance (and LiveLocals* in OSR mode)
+  LocalIdx += wasmLocalVarOffset();
   ZEN_ASSERT(LocalIdx < CurFunc->getNumVariables());
   MType *MTy = CurFunc->getVariableType(LocalIdx);
   WASMType Wtype = Ctx.getWASMTypeFromMIRType(MTy);
@@ -811,8 +875,8 @@ FunctionMirBuilder::handleGetLocal(uint32_t LocalIdx) {
 }
 
 void FunctionMirBuilder::handleSetLocal(uint32_t LocalIdx, Operand Val) {
-  // skip instance
-  LocalIdx++;
+  // skip instance (and LiveLocals* in OSR mode)
+  LocalIdx += wasmLocalVarOffset();
   ZEN_ASSERT(LocalIdx < CurFunc->getNumVariables());
 
   createInstruction<DassignInstruction>(true, &(Ctx.VoidType),
