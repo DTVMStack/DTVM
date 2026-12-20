@@ -30,7 +30,7 @@ constexpr uint32_t kNoVar = ~0u;
 constexpr size_t kMaxBetweenBlocks = 64;
 constexpr uint64_t kMaxSafeMemEndOff = (1ULL << 40);
 constexpr size_t kMaxDataflowWork = 2000000;
-constexpr unsigned kMaxDataflowIters = 32;
+constexpr unsigned kMaxDataflowIters = 128;
 
 struct ExprKey {
   uint16_t Kind = 0;
@@ -496,6 +496,7 @@ private:
   };
   llvm::DenseMap<const MInstruction *, SharedExprInfo> FuncSeenExprs;
   llvm::SmallPtrSet<const MInstruction *, 16> PinnedSharedExprs;
+  llvm::SmallPtrSet<const MInstruction *, 16> PinnedPhiExprs;
 
   // Undo logs for dominator tree scoping
   struct VarUndo {
@@ -1046,6 +1047,40 @@ private:
     }
   }
 
+  void growNumVars(uint32_t NewNumVars, bool MarkNewModified = true) {
+    if (NewNumVars <= NumVars) {
+      return;
+    }
+    CurVarVN.resize(NewNumVars, 0);
+    CurVarConst.resize(NewNumVars, nullptr);
+    VarModifiedAnywhere.resize(NewNumVars, MarkNewModified ? 1 : 0);
+    NumVars = NewNumVars;
+  }
+
+  void collectPhiPinnedExprs(const MInstruction *Inst) {
+    if (!Inst || Inst->getKind() == MInstruction::CONSTANT ||
+        Inst->getKind() == MInstruction::DREAD ||
+        Inst->getKind() == MInstruction::PHI) {
+      return;
+    }
+    if (!PinnedPhiExprs.insert(Inst).second) {
+      return;
+    }
+    for (OperandNum I = 0, E = Inst->getNumOperands(); I != E; ++I) {
+      collectPhiPinnedExprs(Inst->getOperand(I));
+    }
+    if (const auto *Ld = llvm::dyn_cast<LoadInstruction>(Inst)) {
+      collectPhiPinnedExprs(Ld->getIndex());
+    } else if (const auto *St = llvm::dyn_cast<StoreInstruction>(Inst)) {
+      collectPhiPinnedExprs(St->getIndex());
+    } else if (const auto *Chk =
+                   llvm::dyn_cast<WasmCheckMemoryAccessInstruction>(Inst)) {
+      collectPhiPinnedExprs(Chk->getBase());
+    } else if (const auto *IC = llvm::dyn_cast<ICallInstruction>(Inst)) {
+      collectPhiPinnedExprs(IC->getCalleeAddr());
+    }
+  }
+
   void runDomTreeValueOpt() {
     CurVarVN.assign(NumVars, 0);
     CurVarConst.assign(NumVars, nullptr);
@@ -1054,7 +1089,18 @@ private:
     MemCheckTable.clear();
     FuncSeenExprs.clear();
     PinnedSharedExprs.clear();
+    PinnedPhiExprs.clear();
     PhiVNs.clear();
+
+    for (MBasicBlock *BB : RPOBlocks) {
+      for (const MInstruction *Stmt : *BB) {
+        if (const auto *Phi = llvm::dyn_cast<PhiInstruction>(Stmt)) {
+          for (size_t J = 0; J < Phi->getNumIncoming(); ++J) {
+            collectPhiPinnedExprs(Phi->getIncomingValue(J));
+          }
+        }
+      }
+    }
 
     const uint32_t NumParams = F.getNumParams();
     for (uint32_t P = 0; P < NumParams; ++P) {
@@ -1542,13 +1588,23 @@ private:
       return {Inst, 0};
     }
 
-    // 5. Check intra-statement or cross-statement pointer sharing (local.tee).
+    // 5. Check Phi-pinned or intra-statement / cross-statement pointer sharing.
+    if (PinnedPhiExprs.contains(Inst)) {
+      return {Inst, 0};
+    }
+    const bool CarryBlock = (BlockHasCarryChain[BB.getIdx()] != 0);
+    const bool PreserveCarryOp =
+        CarryBlock &&
+        (Inst->getOpcode() == OP_add || Inst->getOpcode() == OP_sub ||
+         Inst->getKind() == MInstruction::ADC ||
+         Inst->getKind() == MInstruction::SBB);
+
     if (auto StmtIt = StmtVisitedVN.find(Inst); StmtIt != StmtVisitedVN.end()) {
       return {Inst, StmtIt->second};
     }
     if (auto FuncIt = FuncSeenExprs.find(Inst); FuncIt != FuncSeenExprs.end()) {
       const SharedExprInfo &Info = FuncIt->second;
-      if (Info.AssignVar != kNoVar &&
+      if (!PreserveCarryOp && Info.AssignVar != kNoVar &&
           CurVarVN[Info.AssignVar] == Info.AssignVN &&
           Info.AssignVar != ProtectedVar &&
           typesMatchForVarReplace(F.getVariableType(Info.AssignVar),
@@ -1563,9 +1619,9 @@ private:
     // 6. Recursively rewrite children.
     const bool ChildIsCarry = (Inst->getKind() == MInstruction::ADC ||
                                Inst->getKind() == MInstruction::SBB);
-    const bool ChildAllowConst = !ChildIsCarry;
+    const bool ChildAllowConst = !ChildIsCarry && !PreserveCarryOp;
     const bool ChildAllowSubexprCSE =
-        AllowSubexprCSE && !ChildIsCarry && !BlockHasCarryChain[BB.getIdx()];
+        AllowSubexprCSE && !ChildIsCarry && !CarryBlock;
 
     llvm::SmallVector<uint32_t, 4> OpVNs;
     OpVNs.reserve(Inst->getNumOperands());
@@ -1630,6 +1686,11 @@ private:
       return {Inst, 0};
     }
 
+    if (PreserveCarryOp) {
+      StmtVisitedVN[Inst] = 0;
+      return {Inst, 0};
+    }
+
     // 7. Try local constant / identity fold when pure.
     MInstruction *Simplified = tryLocalFold(BB, Inst, OpVNs);
     if (Simplified != Inst) {
@@ -1671,7 +1732,7 @@ private:
           return {makeFreshDread(BB, Inst->getType(), RepVar), VN};
         }
       } else if (AllowSubexprCSE && DefRPO == CurRPO && Cost >= 2 &&
-                 ParentInst != nullptr && !BlockHasCarryChain[BB.getIdx()]) {
+                 ParentInst != nullptr && !CarryBlock) {
         // Materialize an earlier same-block embedded subexpression (cost >= 2)
         // into a fresh CSE temporary so we don't recompute it.
         auto SubIt = BlockSubexprDefs.find(VN);
@@ -1680,7 +1741,8 @@ private:
           BlockSubexprDefs.erase(SubIt);
           if (Def.ParentStmt && Def.ParentInst &&
               Def.ParentInst->getOperand(Def.Slot) == Def.Expr &&
-              !PinnedSharedExprs.contains(Def.Expr)) {
+              !PinnedSharedExprs.contains(Def.Expr) &&
+              !PinnedPhiExprs.contains(Def.Expr)) {
             Variable *CseVar = F.createVariable(Def.Expr->getType());
             const uint32_t CseVarIdx = CseVar->getVarIdx();
             MInstruction *Assign = F.createInstruction<DassignInstruction>(
@@ -1688,10 +1750,7 @@ private:
             Def.ParentInst->setOperand(
                 Def.Slot, makeFreshDread(BB, Def.Expr->getType(), CseVarIdx));
             PendingInserts.emplace_back(Def.ParentStmt, Assign);
-            // CurVarVN needs to grow to accommodate CseVarIdx.
-            CurVarVN.resize(F.getNumVariables(), 0);
-            CurVarConst.resize(F.getNumVariables(), nullptr);
-            NumVars = F.getNumVariables();
+            growNumVars(F.getNumVariables(), /*MarkNewModified=*/true);
             setVarState(CseVarIdx, VN, nullptr);
             bindVNToVar(VN, CseVarIdx);
             // Update FuncSeenExprs for Def.Expr so it isn't misidentified.
@@ -2205,14 +2264,60 @@ private:
         static_cast<size_t>(NumReach) * static_cast<size_t>(NumVars) <=
         kMaxDataflowWork;
 
-    auto unionBlockRPO = [&](const MBasicBlock *T, llvm::BitVector &LV,
+    llvm::DenseMap<uint64_t, llvm::SmallVector<uint32_t, 4>> EdgePhiUses;
+    auto makeEdgeKey = [](uint32_t PredRPO, uint32_t SuccRPO) -> uint64_t {
+      return (static_cast<uint64_t>(PredRPO) << 32) |
+             static_cast<uint64_t>(SuccRPO);
+    };
+    if (UseGlobalLiveness) {
+      for (uint32_t SuccRPO = 0; SuccRPO < NumReach; ++SuccRPO) {
+        MBasicBlock *BB = RPOBlocks[SuccRPO];
+        for (const MInstruction *Stmt : *BB) {
+          if (const auto *Phi = llvm::dyn_cast<PhiInstruction>(Stmt)) {
+            for (size_t J = 0; J < Phi->getNumIncoming(); ++J) {
+              MBasicBlock *PredBB = Phi->getIncomingBlock(J);
+              const MInstruction *Val = Phi->getIncomingValue(J);
+              if (!PredBB || !Val) {
+                continue;
+              }
+              const int32_t PredRPO = RPOIdxByBB[PredBB->getIdx()];
+              if (PredRPO >= 0) {
+                auto &Vec = EdgePhiUses[makeEdgeKey(
+                    static_cast<uint32_t>(PredRPO), SuccRPO)];
+                collectDreadsInExpr(Val, [&](uint32_t V) { Vec.push_back(V); });
+              }
+            }
+          }
+        }
+      }
+      for (auto &KV : EdgePhiUses) {
+        auto &Vec = KV.second;
+        std::sort(Vec.begin(), Vec.end());
+        Vec.erase(std::unique(Vec.begin(), Vec.end()), Vec.end());
+      }
+    }
+
+    auto unionEdgeRPO = [&](uint32_t PredRPO, uint32_t SuccRPO,
+                            llvm::BitVector &LV,
+                            llvm::ArrayRef<llvm::BitVector> LiveIn) {
+      LV |= LiveIn[static_cast<size_t>(SuccRPO)];
+      auto It = EdgePhiUses.find(makeEdgeKey(PredRPO, SuccRPO));
+      if (It != EdgePhiUses.end()) {
+        for (uint32_t V : It->second) {
+          LV.set(V);
+        }
+      }
+    };
+
+    auto unionBlockRPO = [&](uint32_t PredRPO, const MBasicBlock *T,
+                             llvm::BitVector &LV,
                              llvm::ArrayRef<llvm::BitVector> LiveIn) {
       if (!T) {
         return;
       }
       const int32_t TR = RPOIdxByBB[T->getIdx()];
       if (TR >= 0) {
-        LV |= LiveIn[static_cast<size_t>(TR)];
+        unionEdgeRPO(PredRPO, static_cast<uint32_t>(TR), LV, LiveIn);
       }
     };
 
@@ -2235,14 +2340,12 @@ private:
 
     // Up to 2 passes to catch cross-block dead assignment cascades cleanly.
     for (int Pass = 0; Pass < 2; ++Pass) {
-      llvm::SmallVector<llvm::BitVector, 32> PhiLiveOut(
-          NumReach, llvm::BitVector(NumVars, false));
       llvm::SmallVector<llvm::BitVector, 32> LiveIn(
           NumReach, llvm::BitVector(NumVars, false));
       llvm::SmallVector<llvm::BitVector, 32> LiveOut(
           NumReach, llvm::BitVector(NumVars, false));
 
-      auto stepStmtBackward = [&](const MInstruction *Stmt,
+      auto stepStmtBackward = [&](uint32_t CurRPO, const MInstruction *Stmt,
                                   llvm::BitVector &LV) {
         if (Stmt->getKind() == MInstruction::PHI) {
           return;
@@ -2254,22 +2357,22 @@ private:
           return;
         }
         if (const auto *Br = llvm::dyn_cast<BrInstruction>(Stmt)) {
-          unionBlockRPO(Br->getTargetBlock(), LV, LiveIn);
+          unionBlockRPO(CurRPO, Br->getTargetBlock(), LV, LiveIn);
           return;
         }
         if (const auto *BI = llvm::dyn_cast<BrIfInstruction>(Stmt)) {
-          unionBlockRPO(BI->getTrueBlock(), LV, LiveIn);
+          unionBlockRPO(CurRPO, BI->getTrueBlock(), LV, LiveIn);
           if (BI->hasFalseBlock()) {
-            unionBlockRPO(BI->getFalseBlock(), LV, LiveIn);
+            unionBlockRPO(CurRPO, BI->getFalseBlock(), LV, LiveIn);
           }
           collectDreadsInExpr(BI->getOperand<0>(),
                               [&](uint32_t V) { LV.set(V); });
           return;
         }
         if (const auto *Sw = llvm::dyn_cast<SwitchInstruction>(Stmt)) {
-          unionBlockRPO(Sw->getDefaultBlock(), LV, LiveIn);
+          unionBlockRPO(CurRPO, Sw->getDefaultBlock(), LV, LiveIn);
           for (uint32_t K = 0; K < Sw->getNumCases(); ++K) {
-            unionBlockRPO(Sw->getCaseBlock(K), LV, LiveIn);
+            unionBlockRPO(CurRPO, Sw->getCaseBlock(K), LV, LiveIn);
           }
           collectDreadsInExpr(Sw->getOperand<0>(),
                               [&](uint32_t V) { LV.set(V); });
@@ -2281,39 +2384,19 @@ private:
         collectDreadsInExpr(Stmt, [&](uint32_t V) { LV.set(V); });
       };
 
+      bool Converged = false;
       if (UseGlobalLiveness) {
-        for (uint32_t R = 0; R < NumReach; ++R) {
-          MBasicBlock *BB = RPOBlocks[R];
-          for (const MInstruction *Stmt : *BB) {
-            if (const auto *Phi = llvm::dyn_cast<PhiInstruction>(Stmt)) {
-              for (size_t J = 0; J < Phi->getNumIncoming(); ++J) {
-                MBasicBlock *PredBB = Phi->getIncomingBlock(J);
-                const MInstruction *Val = Phi->getIncomingValue(J);
-                if (!PredBB || !Val) {
-                  continue;
-                }
-                const int32_t PredRPO = RPOIdxByBB[PredBB->getIdx()];
-                if (PredRPO >= 0) {
-                  collectDreadsInExpr(
-                      Val, [&](uint32_t V) { PhiLiveOut[PredRPO].set(V); });
-                }
-              }
-            }
-          }
-        }
-
         llvm::BitVector TmpOut(NumVars, false);
         llvm::BitVector TmpIn(NumVars, false);
-        bool Changed = true;
-        for (unsigned Iter = 0; Iter < kMaxDataflowIters && Changed; ++Iter) {
-          Changed = false;
+        for (unsigned Iter = 0; Iter < kMaxDataflowIters; ++Iter) {
+          bool Changed = false;
           for (uint32_t I = NumReach; I > 0; --I) {
             const uint32_t R = I - 1;
             const MBasicBlock &BB = *RPOBlocks[R];
-            TmpOut = PhiLiveOut[R];
+            TmpOut.reset();
             if (!hasFullTerminator(BB)) {
               for (uint32_t SR : TrueSuccs[R]) {
-                TmpOut |= LiveIn[SR];
+                unionEdgeRPO(R, SR, TmpOut, LiveIn);
               }
             }
             if (TmpOut != LiveOut[R]) {
@@ -2322,15 +2405,20 @@ private:
             }
             TmpIn = TmpOut;
             for (size_t K = BB.getNumStatements(); K > 0; --K) {
-              stepStmtBackward(BB.begin()[K - 1], TmpIn);
+              stepStmtBackward(R, BB.begin()[K - 1], TmpIn);
             }
             if (TmpIn != LiveIn[R]) {
               LiveIn[R] = TmpIn;
               Changed = true;
             }
           }
+          if (!Changed) {
+            Converged = true;
+            break;
+          }
         }
-      } else {
+      }
+      if (!UseGlobalLiveness || !Converged) {
         for (uint32_t R = 0; R < NumReach; ++R) {
           LiveOut[R].set(0, NumVars);
           LiveIn[R].set(0, NumVars);
@@ -2372,7 +2460,7 @@ private:
                                 [&](uint32_t ReadV) { LiveVars.set(ReadV); });
             continue;
           }
-          stepStmtBackward(Stmt, LiveVars);
+          stepStmtBackward(R, Stmt, LiveVars);
         }
 
         if (DeadInBB == 0) {
