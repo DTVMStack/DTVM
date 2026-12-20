@@ -11,6 +11,7 @@
 #include "compiler/mir/pass/dead_basicblock_elim.h"
 #include "compiler/mir/pass/peephole.h"
 #include "compiler/mir/pass/verifier.h"
+#include "compiler/mir/pointer.h"
 #include "compiler/mir/type.h"
 #include "compiler/utils/magic_div.h"
 #include "runtime/isolation.h"
@@ -2084,16 +2085,24 @@ TEST(MIRPeepholeLitmus, AssignmentIndexDoesNotCrossBlockBoundary) {
   MirBuilder B;
   B.F.createVariable(B.I32);
   B.F.createVariable(B.I32);
-  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
-                                            B.iconst(7), 1);
-  for (unsigned I = 0; I < 48; ++I) {
-    B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
-                                              B.iconst(I), 2);
-  }
+  auto *Arm = B.F.createBasicBlock();
+  B.F.appendBlock(Arm);
   auto *Next = B.F.createBasicBlock();
   B.F.appendBlock(Next);
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            B.param(), 1);
+  B.F.createInstruction<BrIfInstruction>(true, *B.Entry, B.Ctx, B.param(), Arm,
+                                         Next);
+  B.Entry->addSuccessor(Arm);
   B.Entry->addSuccessor(Next);
-  B.F.createInstruction<BrInstruction>(true, *B.Entry, B.Ctx, Next);
+  B.F.createInstruction<DassignInstruction>(true, *Arm, &B.Ctx.VoidType,
+                                            B.iconst(7), 1);
+  for (unsigned I = 0; I < 48; ++I) {
+    B.F.createInstruction<DassignInstruction>(true, *Arm, &B.Ctx.VoidType,
+                                              B.iconst(I), 2);
+  }
+  Arm->addSuccessor(Next);
+  B.F.createInstruction<BrInstruction>(true, *Arm, B.Ctx, Next);
   for (unsigned I = 0; I < 48; ++I) {
     B.F.createInstruction<DassignInstruction>(true, *Next, &B.Ctx.VoidType,
                                               B.iconst(I), 2);
@@ -2214,4 +2223,412 @@ TEST(MIRPeepholeLitmus, URemNonPow2KeepsRawTrappingDivision) {
   const std::string Dump = dumpFunc(B.F);
   EXPECT_NE(Dump.find("urem"), std::string::npos) << Dump;
   EXPECT_NE(Dump.find("udiv"), std::string::npos) << Dump;
+}
+
+TEST(MIRValueOptLitmus, CopyChainAndDeadDassignEliminated) {
+  MirBuilder B;
+  MModule Mod(B.Ctx);
+  auto *V1 = B.F.createVariable(B.I32);
+  auto *V2 = B.F.createVariable(B.I32);
+  auto *V3 = B.F.createVariable(B.I32);
+  auto Rd0 = [&] {
+    return B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32, 0);
+  };
+  auto Rd1 = [&] {
+    return B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                   V1->getVarIdx());
+  };
+  auto Rd2 = [&] {
+    return B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                   V2->getVarIdx());
+  };
+  auto Rd3 = [&] {
+    return B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                   V3->getVarIdx());
+  };
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            Rd0(), V1->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            Rd1(), V2->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            B.bin(OP_add, Rd2(), Rd1()),
+                                            V3->getVarIdx());
+  B.ret(Rd3());
+  B.run();
+  MVerifier Verifier(Mod, B.F, llvm::errs());
+  EXPECT_TRUE(Verifier.verify());
+  const std::string Dump = dumpFunc(B.F);
+  EXPECT_EQ(Dump.find("$1 ="), std::string::npos) << Dump;
+  EXPECT_EQ(Dump.find("$2 ="), std::string::npos) << Dump;
+  EXPECT_NE(Dump.find("add ($0, $0)"), std::string::npos) << Dump;
+}
+
+TEST(MIRValueOptLitmus, DominatedCrossBlockGVNAndConstProp) {
+  MirBuilder B;
+  MModule Mod(B.Ctx);
+  auto *V1 = B.F.createVariable(B.I32);
+  auto *V2 = B.F.createVariable(B.I32);
+  auto *V3 = B.F.createVariable(B.I32);
+  auto *V4 = B.F.createVariable(B.I32);
+  auto *Next = B.F.createBasicBlock();
+  B.F.appendBlock(Next);
+  B.Entry->addSuccessor(Next);
+
+  B.F.createInstruction<DassignInstruction>(
+      true, *B.Entry, &B.Ctx.VoidType, B.bin(OP_add, B.param(), B.iconst(3)),
+      V1->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            B.iconst(4), V2->getVarIdx());
+  B.F.createInstruction<BrInstruction>(true, *B.Entry, B.Ctx, Next);
+
+  auto *Read0Next =
+      B.F.createInstruction<DreadInstruction>(false, *Next, B.I32, 0);
+  auto *ReadV2Next = B.F.createInstruction<DreadInstruction>(
+      false, *Next, B.I32, V2->getVarIdx());
+  auto *ReadV3Next = B.F.createInstruction<DreadInstruction>(
+      false, *Next, B.I32, V3->getVarIdx());
+  auto *ReadV4Next = B.F.createInstruction<DreadInstruction>(
+      false, *Next, B.I32, V4->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(
+      true, *Next, &B.Ctx.VoidType,
+      B.F.createInstruction<BinaryInstruction>(
+          false, *Next, OP_add, B.I32, Read0Next,
+          B.F.createInstruction<ConstantInstruction>(
+              false, *Next, B.I32, *MConstantInt::get(B.Ctx, *B.I32, 3))),
+      V3->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(
+      true, *Next, &B.Ctx.VoidType,
+      B.F.createInstruction<BinaryInstruction>(false, *Next, OP_mul, B.I32,
+                                               ReadV3Next, ReadV2Next),
+      V4->getVarIdx());
+  B.F.createInstruction<ReturnInstruction>(true, *Next, B.I32, ReadV4Next);
+
+  B.run();
+  MVerifier Verifier(Mod, B.F, llvm::errs());
+  EXPECT_TRUE(Verifier.verify());
+  const std::string Dump = dumpFunc(B.F);
+  EXPECT_EQ(Dump.find("$2 ="), std::string::npos) << Dump;
+  EXPECT_EQ(Dump.find("$3 ="), std::string::npos) << Dump;
+  EXPECT_NE(Dump.find("shl ($1, const.i32 2)"), std::string::npos) << Dump;
+}
+
+TEST(MIRValueOptLitmus, DeadDassignPreservesTrappingAndCallRHS) {
+  MirBuilder B;
+  auto *V = B.F.createVariable(B.I32);
+  auto *FP = B.F.createVariable(&CompileContext::F64Type);
+  B.F.createInstruction<DassignInstruction>(
+      true, *B.Entry, &B.Ctx.VoidType, B.bin(OP_udiv, B.param(), B.iconst(0)),
+      V->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(
+      true, *B.Entry, &B.Ctx.VoidType, B.bin(OP_sdiv, B.param(), B.iconst(-1)),
+      V->getVarIdx());
+  llvm::ArrayRef<MInstruction *> CallArgs;
+  B.F.createInstruction<DassignInstruction>(
+      true, *B.Entry, &B.Ctx.VoidType,
+      B.F.createInstruction<CallInstruction>(false, *B.Entry, B.I32, 0u,
+                                             CallArgs),
+      V->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(
+      true, *B.Entry, &B.Ctx.VoidType,
+      B.F.createInstruction<ConversionInstruction>(
+          false, *B.Entry, OP_wasm_fptosi, B.I32,
+          B.F.createInstruction<DreadInstruction>(
+              false, *B.Entry, &CompileContext::F64Type, FP->getVarIdx())),
+      V->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(
+      true, *B.Entry, &B.Ctx.VoidType, B.bin(OP_add, B.param(), B.iconst(1)),
+      V->getVarIdx());
+  B.ret(B.param());
+  B.run();
+  const std::string Dump = dumpFunc(B.F);
+  EXPECT_NE(Dump.find("udiv"), std::string::npos) << Dump;
+  EXPECT_NE(Dump.find("sdiv"), std::string::npos) << Dump;
+  EXPECT_NE(Dump.find("call %0"), std::string::npos) << Dump;
+  EXPECT_NE(Dump.find("wasm_fptosi"), std::string::npos) << Dump;
+  EXPECT_EQ(Dump.find("add ($0, const.i32 1)"), std::string::npos) << Dump;
+}
+
+TEST(MIRValueOptLitmus, WasmCheckMemoryAccessSubsumesAndWidensSafely) {
+  auto countSubstring = [](const std::string &S, const std::string &Sub) {
+    size_t Count = 0, Pos = 0;
+    while ((Pos = S.find(Sub, Pos)) != std::string::npos) {
+      ++Count;
+      Pos += Sub.size();
+    }
+    return Count;
+  };
+
+  // Subsumption: dominated smaller/equal end-offset is removed across blocks.
+  {
+    MirBuilder B;
+    auto *SzVar = B.F.createVariable(B.I32);
+    auto *Child = B.F.createBasicBlock();
+    B.F.appendBlock(Child);
+    B.Entry->addSuccessor(Child);
+    B.F.createInstruction<DassignInstruction>(
+        true, *B.Entry, &B.Ctx.VoidType, B.iconst(65536), SzVar->getVarIdx());
+    B.F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *B.Entry, B.Ctx, B.param(), 8ULL, 8U,
+        B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                SzVar->getVarIdx()));
+    B.F.createInstruction<BrInstruction>(true, *B.Entry, B.Ctx, Child);
+    B.F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *Child, B.Ctx,
+        B.F.createInstruction<DreadInstruction>(false, *Child, B.I32, 0), 0ULL,
+        4U,
+        B.F.createInstruction<DreadInstruction>(false, *Child, B.I32,
+                                                SzVar->getVarIdx()));
+    B.F.createInstruction<ReturnInstruction>(
+        true, *Child, B.I32,
+        B.F.createInstruction<DreadInstruction>(false, *Child, B.I32, 0));
+    B.run();
+    EXPECT_EQ(countSubstring(dumpFunc(B.F), "wasm_check_memory_access"), 1u)
+        << dumpFunc(B.F);
+  }
+
+  // Straight-line widening without store/call/trap merges consecutive checks.
+  {
+    MirBuilder B;
+    auto *SzVar = B.F.createVariable(B.I32);
+    B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                              B.param(), SzVar->getVarIdx());
+    B.F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *B.Entry, B.Ctx, B.param(), 0ULL, 4U,
+        B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                SzVar->getVarIdx()));
+    B.F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *B.Entry, B.Ctx, B.param(), 4ULL, 4U,
+        B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                SzVar->getVarIdx()));
+    B.ret(B.param());
+    B.run();
+    const std::string Dump = dumpFunc(B.F);
+    EXPECT_EQ(countSubstring(Dump, "wasm_check_memory_access"), 1u) << Dump;
+    EXPECT_NE(Dump.find("offset = 4, size = 4"), std::string::npos) << Dump;
+  }
+
+  // Must NOT widen across Store or Call.
+  {
+    MirBuilder B;
+    auto *PtrVar = B.F.createVariable(MPointerType::create(B.Ctx, *B.I32));
+    B.F.createInstruction<DassignInstruction>(
+        true, *B.Entry, &B.Ctx.VoidType,
+        B.F.createInstruction<ConversionInstruction>(
+            false, *B.Entry, OP_inttoptr, MPointerType::create(B.Ctx, *B.I32),
+            B.F.createInstruction<ConstantInstruction>(
+                false, *B.Entry, &CompileContext::I64Type,
+                *MConstantInt::get(B.Ctx, CompileContext::I64Type, 0))),
+        PtrVar->getVarIdx());
+    B.F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *B.Entry, B.Ctx, B.param(), 0ULL, 4U, B.param());
+    B.F.createInstruction<StoreInstruction>(
+        true, *B.Entry, &B.Ctx.VoidType, B.iconst(1),
+        B.F.createInstruction<DreadInstruction>(
+            false, *B.Entry, MPointerType::create(B.Ctx, *B.I32),
+            PtrVar->getVarIdx()));
+    B.F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *B.Entry, B.Ctx, B.param(), 4ULL, 4U, B.param());
+    llvm::ArrayRef<MInstruction *> CallArgs;
+    B.F.createInstruction<CallInstruction>(true, *B.Entry, &B.Ctx.VoidType, 0u,
+                                           CallArgs);
+    B.F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *B.Entry, B.Ctx, B.param(), 0ULL, 4U, B.param());
+    B.ret(B.param());
+    B.run();
+    EXPECT_EQ(countSubstring(dumpFunc(B.F), "wasm_check_memory_access"), 3u)
+        << dumpFunc(B.F);
+  }
+}
+
+TEST(MIRValueOptLitmus, EvmCarryChainPreserved) {
+  MirBuilder B;
+  MModule Mod(B.Ctx);
+  auto *V1 = B.F.createVariable(B.I32);
+  auto *V2 = B.F.createVariable(B.I32);
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            B.bin(OP_add, B.param(), B.param()),
+                                            V1->getVarIdx());
+  B.F.createInstruction<DassignInstruction>(
+      true, *B.Entry, &B.Ctx.VoidType,
+      B.F.createInstruction<AdcInstruction>(false, *B.Entry, B.I32, B.param(),
+                                            B.param(), B.iconst(0)),
+      V2->getVarIdx());
+  B.ret(B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                V2->getVarIdx()));
+  B.run();
+  MVerifier Verifier(Mod, B.F, llvm::errs());
+  EXPECT_TRUE(Verifier.verify());
+  const std::string Dump = dumpFunc(B.F);
+  EXPECT_NE(Dump.find("$1 = add"), std::string::npos) << Dump;
+  EXPECT_NE(Dump.find("adc ($0, $0, const.i32 0)"), std::string::npos) << Dump;
+}
+
+TEST(MIRValueOptLitmus, PhiIncomingKeepsPredecessorAssignLive) {
+  MirBuilder B;
+  MModule Mod(B.Ctx);
+  auto *V1 = B.F.createVariable(B.I32);
+  auto *Arm1 = B.F.createBasicBlock();
+  auto *Arm2 = B.F.createBasicBlock();
+  auto *Merge = B.F.createBasicBlock();
+  B.F.appendBlock(Arm1);
+  B.F.appendBlock(Arm2);
+  B.F.appendBlock(Merge);
+  B.F.createInstruction<BrIfInstruction>(true, *B.Entry, B.Ctx, B.param(), Arm1,
+                                         Arm2);
+  B.Entry->addSuccessor(Arm1);
+  B.Entry->addSuccessor(Arm2);
+
+  B.F.createInstruction<DassignInstruction>(
+      true, *Arm1, &B.Ctx.VoidType,
+      B.F.createInstruction<ConstantInstruction>(
+          false, *Arm1, B.I32, *MConstantInt::get(B.Ctx, *B.I32, 10)),
+      V1->getVarIdx());
+  B.F.createInstruction<BrInstruction>(true, *Arm1, B.Ctx, Merge);
+  Arm1->addSuccessor(Merge);
+
+  B.F.createInstruction<DassignInstruction>(
+      true, *Arm2, &B.Ctx.VoidType,
+      B.F.createInstruction<ConstantInstruction>(
+          false, *Arm2, B.I32, *MConstantInt::get(B.Ctx, *B.I32, 20)),
+      V1->getVarIdx());
+  B.F.createInstruction<BrInstruction>(true, *Arm2, B.Ctx, Merge);
+  Arm2->addSuccessor(Merge);
+
+  PhiInstruction::Incoming Incs[2] = {
+      {Arm1, B.F.createInstruction<DreadInstruction>(false, *Merge, B.I32,
+                                                     V1->getVarIdx())},
+      {Arm2, B.F.createInstruction<DreadInstruction>(false, *Merge, B.I32,
+                                                     V1->getVarIdx())},
+  };
+  auto *Phi = B.F.createInstruction<PhiInstruction>(true, *Merge, B.I32, Incs);
+  B.F.createInstruction<ReturnInstruction>(true, *Merge, B.I32, Phi);
+
+  B.run();
+  MVerifier Verifier(Mod, B.F, llvm::errs());
+  EXPECT_TRUE(Verifier.verify());
+  const std::string Dump = dumpFunc(B.F);
+  EXPECT_NE(Dump.find("const.i32 10"), std::string::npos) << Dump;
+  EXPECT_NE(Dump.find("const.i32 20"), std::string::npos) << Dump;
+}
+
+TEST(MIRValueOptLitmus, FoldConstBrIfKeepsEarlierSingleTargetBrIfSuccessor) {
+  MirBuilder B;
+  MModule Mod(B.Ctx);
+  auto *V1 = B.F.createVariable(B.I32);
+  auto *NormalBB = B.F.createBasicBlock();
+  auto *TrapBB = B.F.createBasicBlock();
+  B.F.appendBlock(NormalBB);
+  B.F.appendBlock(TrapBB);
+
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            B.iconst(-1), V1->getVarIdx());
+  B.F.createInstruction<BrIfInstruction>(
+      true, *B.Entry, B.Ctx,
+      B.F.createInstruction<CmpInstruction>(false, *B.Entry,
+                                            CmpInstruction::ICMP_NE, B.I32,
+                                            B.param(), B.iconst(-2147483648)),
+      NormalBB);
+  B.F.createInstruction<BrIfInstruction>(
+      true, *B.Entry, B.Ctx,
+      B.F.createInstruction<CmpInstruction>(
+          false, *B.Entry, CmpInstruction::ICMP_EQ, B.I32,
+          B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                  V1->getVarIdx()),
+          B.iconst(-1)),
+      TrapBB, NormalBB);
+  B.Entry->addSuccessor(NormalBB);
+  B.Entry->addSuccessor(TrapBB);
+
+  B.F.createInstruction<ReturnInstruction>(
+      true, *NormalBB, B.I32,
+      B.F.createInstruction<DreadInstruction>(false, *NormalBB, B.I32, 0));
+  B.F.createInstruction<ReturnInstruction>(
+      true, *TrapBB, B.I32,
+      B.F.createInstruction<ConstantInstruction>(
+          false, *TrapBB, B.I32, *MConstantInt::get(B.Ctx, *B.I32, 999)));
+
+  B.run();
+  MVerifier Verifier(Mod, B.F, llvm::errs());
+  EXPECT_TRUE(Verifier.verify());
+  auto Succs = B.Entry->successors();
+  EXPECT_NE(std::find(Succs.begin(), Succs.end(), NormalBB), Succs.end())
+      << dumpFunc(B.F);
+  EXPECT_NE(std::find(Succs.begin(), Succs.end(), TrapBB), Succs.end())
+      << dumpFunc(B.F);
+}
+
+TEST(MIRValueOptLitmus, MissingSuccessorEdgeStillInvalidatesMerge) {
+  MirBuilder B;
+  auto *V1 = B.F.createVariable(B.I32);
+  auto *ArmBB = B.F.createBasicBlock();
+  auto *ExitBB = B.F.createBasicBlock();
+  B.F.appendBlock(ArmBB);
+  B.F.appendBlock(ExitBB);
+
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            B.iconst(0), V1->getVarIdx());
+  B.F.createInstruction<BrIfInstruction>(true, *B.Entry, B.Ctx, B.param(),
+                                         ExitBB, ArmBB);
+  B.Entry->addSuccessor(ExitBB);
+  B.Entry->addSuccessor(ArmBB);
+
+  B.F.createInstruction<DassignInstruction>(
+      true, *ArmBB, &B.Ctx.VoidType, B.bin(OP_srem, B.param(), B.iconst(7)),
+      V1->getVarIdx());
+  // Intentionally omit ArmBB->addSuccessor(ExitBB) to mirror BO_REM_S MIR.
+  B.F.createInstruction<BrInstruction>(true, *ArmBB, B.Ctx, ExitBB);
+
+  B.F.createInstruction<ReturnInstruction>(
+      true, *ExitBB, B.I32,
+      B.F.createInstruction<DreadInstruction>(false, *ExitBB, B.I32,
+                                              V1->getVarIdx()));
+
+  B.run();
+  const std::string Dump = dumpFunc(B.F);
+  EXPECT_NE(Dump.find("return $1"), std::string::npos) << Dump;
+  EXPECT_NE(Dump.find("srem"), std::string::npos) << Dump;
+}
+
+TEST(MIRValueOptLitmus, MidBlockBrIfKeepsPriorAssignLive) {
+  MirBuilder B;
+  MModule Mod(B.Ctx);
+  auto *V1 = B.F.createVariable(B.I32);
+  auto *GuardBB = B.F.createBasicBlock();
+  auto *FallbackBB = B.F.createBasicBlock();
+  auto *FastExitBB = B.F.createBasicBlock();
+  B.F.appendBlock(GuardBB);
+  B.F.appendBlock(FallbackBB);
+  B.F.appendBlock(FastExitBB);
+
+  B.F.createInstruction<DassignInstruction>(true, *B.Entry, &B.Ctx.VoidType,
+                                            B.iconst(0), V1->getVarIdx());
+  B.F.createInstruction<BrInstruction>(true, *B.Entry, B.Ctx, GuardBB);
+  B.Entry->addSuccessor(GuardBB);
+
+  // Mid-block br_if exits to FallbackBB BEFORE $1 = 99 at the end of GuardBB.
+  B.F.createInstruction<BrIfInstruction>(true, *GuardBB, B.Ctx, B.param(),
+                                         FallbackBB);
+  B.F.createInstruction<DassignInstruction>(
+      true, *GuardBB, &B.Ctx.VoidType,
+      B.F.createInstruction<ConstantInstruction>(
+          false, *GuardBB, B.I32, *MConstantInt::get(B.Ctx, *B.I32, 99)),
+      V1->getVarIdx());
+  B.F.createInstruction<BrInstruction>(true, *GuardBB, B.Ctx, FastExitBB);
+  GuardBB->addSuccessor(FallbackBB);
+  GuardBB->addSuccessor(FastExitBB);
+
+  B.F.createInstruction<ReturnInstruction>(
+      true, *FallbackBB, B.I32,
+      B.F.createInstruction<DreadInstruction>(false, *FallbackBB, B.I32,
+                                              V1->getVarIdx()));
+  B.F.createInstruction<ReturnInstruction>(
+      true, *FastExitBB, B.I32,
+      B.F.createInstruction<DreadInstruction>(false, *FastExitBB, B.I32,
+                                              V1->getVarIdx()));
+
+  B.run();
+  MVerifier Verifier(Mod, B.F, llvm::errs());
+  EXPECT_TRUE(Verifier.verify());
+  const std::string Dump = dumpFunc(B.F);
+  EXPECT_NE(Dump.find("$1 = const.i32 0"), std::string::npos) << Dump;
 }
