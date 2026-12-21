@@ -141,7 +141,8 @@
     (br_if $b (i32.lt_u (local.tee $j (i32.add (local.get $j) (i32.const 1))) (local.get $n))))
    (br_if $a (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
   (local.get $s))
- (func $one (result f64) (f64.const 1))
+ ;; Keep $one non-inlined so call-in-loop disqualification checks see a real call.
+ (func $one (result f64) (if (i32.const 0) (then (loop))) (f64.const 1))
 
  (func $indirect_callful (param $n i32) (result f64)
   (local $i i32) (local $j i32) (local $s f64)

@@ -81,7 +81,8 @@
 (br_if $j (i32.lt_u (local.tee $j (i32.add (local.get $j) (i32.const 1))) (local.get $n))))
 (br_if $i (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
 (i32.load (i32.const 0)))
-(func $one (result i32) (i32.const 1))
+;; Keep $one non-inlined so call-in-loop disqualification checks see a real call.
+(func $one (result i32) (if (i32.const 0) (then (loop))) (i32.const 1))
 (func $blocks (param $n i32) (result i32) (local $i i32) (local $j i32) (local $k i32) (local $h i32) (local $s i32)
 (i32.store (i32.const 0) (i32.const 0))
 (i32.store (i32.const 8) (i32.const 1))
