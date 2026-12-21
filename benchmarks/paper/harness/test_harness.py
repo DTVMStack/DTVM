@@ -554,6 +554,97 @@ class HarnessTests(unittest.TestCase):
         syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
+    def test_lazy_priv_mode_and_stats_breakdown(self):
+        self.assertEqual(harness.canonicalize_mode("lazy-priv"), "lazy-priv")
+        self.assertEqual(harness.canonicalize_mode("lazy-private-tiering"), "lazy-priv")
+        atax = next(c for c in self.cases if c["id"] == "atax")
+        cmd = harness.dtvm_cmd(Path("/fake/dtvm"), atax, "lazy-priv", stats=False)
+        self.assertIn("--enable-multipass-lazy", cmd)
+        self.assertIn("--enable-lazy-private-tiering", cmd)
+
+        stats_output = (
+            "================  [Begin] ZetaEngine Statistics  ================\n"
+            "Load:\t\t\t1 times, avg 1.000ms, total 1.000ms, 1.00%\n"
+            "JIT Lazy Precompilation:\t1 times, avg 0.500ms, total 0.500ms, 0.50%\n"
+            "JIT Lazy Compilation(Fg):\t2 times, avg 2.000ms, total 4.000ms, 4.00%\n"
+            "Instantiation:\t\t1 times, avg 0.200ms, total 0.200ms, 0.20%\n"
+            "Execution:\t\t1 times, avg 94.300ms, total 94.300ms, 94.30%\n"
+            "Total:\t\t100.000ms\n"
+            "=================  [End] ZetaEngine Statistics =================\n"
+        )
+
+        def sample(cmd, *args):
+            rec = self.sample()
+            if "--enable-statistics" in cmd:
+                rec["output"] = stats_output
+            return rec
+
+        code, result = self.run_main(
+            ["--runtimes", "dtvm", "--dtvm-modes", "lazy-priv", "--stats-breakdown"],
+            sample,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(result["config"]["stats_breakdown"])
+        cell = result["runs"][0]
+        self.assertEqual(cell["mode"], "lazy-priv")
+        self.assertIsNotNone(cell["stats_breakdown"])
+        self.assertEqual(cell["stats_breakdown"]["load_ms"], 1.0)
+        self.assertEqual(cell["stats_breakdown"]["compile_ms"], 4.5)
+        self.assertEqual(cell["stats_breakdown"]["instantiation_ms"], 0.2)
+        self.assertEqual(cell["stats_breakdown"]["exec_ms"], 94.3)
+        self.assertIn("stats_breakdown", result)
+        self.assertEqual(len(result["stats_breakdown"]), 1)
+
+    def test_ci_wasm_perf_abba_and_regression_detection(self):
+        import ci_wasm_perf
+
+        seen = []
+
+        def fake_time(cmd, cwd, stdin, timeout, env, expected_exits=(0,)):
+            tag = "B" if cmd[0] == "/fake/base" else "C"
+            seen.append(tag)
+            wall = 0.010 if tag == "B" else 0.0105
+            return {
+                "ok": True,
+                "exit": 0,
+                "timeout": False,
+                "wall_s": wall,
+                "stdout": "1234567890\n",
+                "stderr": "",
+                "output": "1234567890\n",
+            }
+
+        echo_case = next(c for c in self.cases if c["id"] == "echo")
+        with patch.object(harness, "time_once", side_effect=fake_time), \
+                patch.object(harness, "require_wasm"):
+            rep = ci_wasm_perf.compare_abba_binaries(
+                Path("/fake/base"), Path("/fake/cand"), [echo_case],
+                ["multipass-G-MT"], warmup=1, repeats=2, timeout=5.0,
+                cpu=None, threshold=0.15, min_diff_ms=2.0,
+            )
+        self.assertTrue(rep["ok"])
+        # Warmup: B, C; Round 1: B, C, C, B; Round 2: B, C, C, B
+        self.assertEqual(seen, ["B", "C", "B", "C", "C", "B", "B", "C", "C", "B"])
+
+        # Regression exceeding both threshold and min_diff_ms must fail
+        def slow_cand(cmd, cwd, stdin, timeout, env, expected_exits=(0,)):
+            tag = "B" if cmd[0] == "/fake/base" else "C"
+            return {
+                "ok": True, "exit": 0, "timeout": False,
+                "wall_s": 0.020 if tag == "B" else 0.040,
+                "stdout": "1234567890\n", "stderr": "", "output": "1234567890\n",
+            }
+
+        with patch.object(harness, "time_once", side_effect=slow_cand), \
+                patch.object(harness, "require_wasm"):
+            rep_reg = ci_wasm_perf.compare_abba_binaries(
+                Path("/fake/base"), Path("/fake/cand"), [echo_case],
+                ["multipass-G-MT"], warmup=0, repeats=1, timeout=5.0,
+                cpu=None, threshold=0.15, min_diff_ms=2.0,
+            )
+        self.assertFalse(rep_reg["ok"])
+        self.assertEqual(rep_reg["rows"][0]["status"], "REGRESSED")
+
 
 if __name__ == "__main__":
     unittest.main()

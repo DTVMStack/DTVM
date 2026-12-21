@@ -1,0 +1,1254 @@
+// Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "runtime/isolation.h"
+#include "runtime/module.h"
+#include "runtime/runtime.h"
+#include "zetaengine.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+using zen::common::ErrorCode;
+using zen::common::RunMode;
+using zen::common::TypedValue;
+using zen::common::UntypedValue;
+using zen::common::WASMType;
+using zen::runtime::Instance;
+using zen::runtime::Isolation;
+using zen::runtime::LazyPrivateTierPolicy;
+using zen::runtime::Module;
+using zen::runtime::Runtime;
+using zen::runtime::RuntimeConfig;
+
+namespace {
+
+// Deterministic SplitMix64 PRNG for reproducible Optimuzz-style generation.
+struct SplitMix64 {
+  uint64_t State;
+  explicit SplitMix64(uint64_t Seed) : State(Seed) {}
+
+  uint64_t next() {
+    uint64_t Z = (State += 0x9e3779b97f4a7c15ULL);
+    Z = (Z ^ (Z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    Z = (Z ^ (Z >> 27)) * 0x94d049bb133111ebULL;
+    return Z ^ (Z >> 31);
+  }
+
+  uint32_t u32(uint32_t Bound) { return static_cast<uint32_t>(next() % Bound); }
+  int32_t s32Range(int32_t Lo, int32_t Hi) {
+    const uint64_t Span = static_cast<uint64_t>(int64_t(Hi) - int64_t(Lo) + 1);
+    return static_cast<int32_t>(int64_t(Lo) +
+                                static_cast<int64_t>(next() % Span));
+  }
+  bool coin() { return (next() & 1ULL) != 0; }
+};
+
+namespace wasm_gen {
+
+constexpr uint8_t kI32 = 0x7f;
+constexpr uint8_t kI64 = 0x7e;
+constexpr uint8_t kF32 = 0x7d;
+constexpr uint8_t kF64 = 0x7c;
+constexpr uint8_t kVoid = 0x40;
+
+constexpr uint8_t kOpBlock = 0x02;
+constexpr uint8_t kOpLoop = 0x03;
+constexpr uint8_t kOpIf = 0x04;
+constexpr uint8_t kOpElse = 0x05;
+constexpr uint8_t kOpEnd = 0x0b;
+constexpr uint8_t kOpBr = 0x0c;
+constexpr uint8_t kOpBrIf = 0x0d;
+constexpr uint8_t kOpCall = 0x10;
+constexpr uint8_t kOpDrop = 0x1a;
+constexpr uint8_t kOpSelect = 0x1b;
+constexpr uint8_t kOpLocalGet = 0x20;
+constexpr uint8_t kOpLocalSet = 0x21;
+constexpr uint8_t kOpLocalTee = 0x22;
+constexpr uint8_t kOpGlobalGet = 0x23;
+constexpr uint8_t kOpGlobalSet = 0x24;
+
+constexpr uint8_t kOpI32Load = 0x28;
+constexpr uint8_t kOpI64Load = 0x29;
+constexpr uint8_t kOpF32Load = 0x2a;
+constexpr uint8_t kOpF64Load = 0x2b;
+constexpr uint8_t kOpI32Load8S = 0x2c;
+constexpr uint8_t kOpI32Load8U = 0x2d;
+constexpr uint8_t kOpI32Load16U = 0x2f;
+constexpr uint8_t kOpI32Store = 0x36;
+constexpr uint8_t kOpI64Store = 0x37;
+constexpr uint8_t kOpF32Store = 0x38;
+constexpr uint8_t kOpF64Store = 0x39;
+constexpr uint8_t kOpI32Store8 = 0x3a;
+constexpr uint8_t kOpI32Store16 = 0x3b;
+
+constexpr uint8_t kOpI32Const = 0x41;
+constexpr uint8_t kOpI64Const = 0x42;
+constexpr uint8_t kOpF32Const = 0x43;
+constexpr uint8_t kOpF64Const = 0x44;
+
+constexpr uint8_t kOpI32Eqz = 0x45;
+constexpr uint8_t kOpI32Eq = 0x46;
+constexpr uint8_t kOpI32Ne = 0x47;
+constexpr uint8_t kOpI32LtS = 0x48;
+constexpr uint8_t kOpI32LtU = 0x49;
+constexpr uint8_t kOpI32GtS = 0x4a;
+constexpr uint8_t kOpI32GtU = 0x4b;
+constexpr uint8_t kOpI32LeS = 0x4c;
+constexpr uint8_t kOpI32LeU = 0x4d;
+constexpr uint8_t kOpI32GeS = 0x4e;
+constexpr uint8_t kOpI32GeU = 0x4f;
+
+constexpr uint8_t kOpI32Clz = 0x67;
+constexpr uint8_t kOpI32Ctz = 0x68;
+constexpr uint8_t kOpI32Popcnt = 0x69;
+constexpr uint8_t kOpI32Add = 0x6a;
+constexpr uint8_t kOpI32Sub = 0x6b;
+constexpr uint8_t kOpI32Mul = 0x6c;
+constexpr uint8_t kOpI32DivS = 0x6d;
+constexpr uint8_t kOpI32DivU = 0x6e;
+constexpr uint8_t kOpI32RemS = 0x6f;
+constexpr uint8_t kOpI32RemU = 0x70;
+constexpr uint8_t kOpI32And = 0x71;
+constexpr uint8_t kOpI32Or = 0x72;
+constexpr uint8_t kOpI32Xor = 0x73;
+constexpr uint8_t kOpI32Shl = 0x74;
+constexpr uint8_t kOpI32ShrS = 0x75;
+constexpr uint8_t kOpI32ShrU = 0x76;
+constexpr uint8_t kOpI32Rotl = 0x77;
+constexpr uint8_t kOpI32Rotr = 0x78;
+
+constexpr uint8_t kOpI64Clz = 0x79;
+constexpr uint8_t kOpI64Ctz = 0x7a;
+constexpr uint8_t kOpI64Add = 0x7c;
+constexpr uint8_t kOpI64Sub = 0x7d;
+constexpr uint8_t kOpI64Mul = 0x7e;
+constexpr uint8_t kOpI64And = 0x83;
+constexpr uint8_t kOpI64Or = 0x84;
+constexpr uint8_t kOpI64Xor = 0x85;
+constexpr uint8_t kOpI64Shl = 0x86;
+constexpr uint8_t kOpI64ShrU = 0x88;
+constexpr uint8_t kOpI64Rotr = 0x8a;
+
+constexpr uint8_t kOpF32Abs = 0x8b;
+constexpr uint8_t kOpF32Neg = 0x8c;
+constexpr uint8_t kOpF64Abs = 0x99;
+constexpr uint8_t kOpF64Neg = 0x9a;
+constexpr uint8_t kOpF64Add = 0xa0;
+constexpr uint8_t kOpF64Mul = 0xa2;
+
+constexpr uint8_t kOpI32WrapI64 = 0xa7;
+constexpr uint8_t kOpI64ExtendI32S = 0xac;
+constexpr uint8_t kOpI64ExtendI32U = 0xad;
+constexpr uint8_t kOpF64ConvertI32S = 0xb7;
+constexpr uint8_t kOpI32ReinterpretF32 = 0xbc;
+constexpr uint8_t kOpI64ReinterpretF64 = 0xbd;
+
+using Bytes = std::vector<uint8_t>;
+
+void writeU32(Bytes &Out, uint32_t V) {
+  do {
+    uint8_t B = static_cast<uint8_t>(V & 0x7fu);
+    V >>= 7;
+    if (V != 0) {
+      B |= 0x80u;
+    }
+    Out.push_back(B);
+  } while (V != 0);
+}
+
+void writeS32(Bytes &Out, int32_t V) {
+  bool More = true;
+  while (More) {
+    uint8_t B = static_cast<uint8_t>(V & 0x7f);
+    V >>= 7;
+    if ((V == 0 && (B & 0x40) == 0) || (V == -1 && (B & 0x40) != 0)) {
+      More = false;
+    } else {
+      B |= 0x80u;
+    }
+    Out.push_back(B);
+  }
+}
+
+void writeS64(Bytes &Out, int64_t V) {
+  bool More = true;
+  while (More) {
+    uint8_t B = static_cast<uint8_t>(V & 0x7f);
+    V >>= 7;
+    if ((V == 0 && (B & 0x40) == 0) || (V == -1 && (B & 0x40) != 0)) {
+      More = false;
+    } else {
+      B |= 0x80u;
+    }
+    Out.push_back(B);
+  }
+}
+
+void writeStr(Bytes &Out, const std::string &S) {
+  writeU32(Out, static_cast<uint32_t>(S.size()));
+  Out.insert(Out.end(), S.begin(), S.end());
+}
+
+void emitI32Const(Bytes &B, int32_t V) {
+  B.push_back(kOpI32Const);
+  writeS32(B, V);
+}
+
+void emitI64Const(Bytes &B, int64_t V) {
+  B.push_back(kOpI64Const);
+  writeS64(B, V);
+}
+
+void emitF32Bits(Bytes &B, uint32_t Bits) {
+  B.push_back(kOpF32Const);
+  for (int I = 0; I < 4; ++I) {
+    B.push_back(static_cast<uint8_t>((Bits >> (8 * I)) & 0xffu));
+  }
+}
+
+void emitF64Bits(Bytes &B, uint64_t Bits) {
+  B.push_back(kOpF64Const);
+  for (int I = 0; I < 8; ++I) {
+    B.push_back(static_cast<uint8_t>((Bits >> (8 * I)) & 0xffu));
+  }
+}
+
+void emitGas(Bytes &B, uint64_t Cost) {
+  emitI64Const(B, static_cast<int64_t>(Cost));
+  B.push_back(kOpCall);
+  writeU32(B, 0); // Func 0 is __instrumented_use_gas
+}
+
+void emitLocalGet(Bytes &B, uint32_t Idx) {
+  B.push_back(kOpLocalGet);
+  writeU32(B, Idx);
+}
+
+void emitLocalSet(Bytes &B, uint32_t Idx) {
+  B.push_back(kOpLocalSet);
+  writeU32(B, Idx);
+}
+
+void emitLocalTee(Bytes &B, uint32_t Idx) {
+  B.push_back(kOpLocalTee);
+  writeU32(B, Idx);
+}
+
+void emitMemOp(Bytes &B, uint8_t Op, uint32_t Align, uint32_t Offset) {
+  B.push_back(Op);
+  writeU32(B, Align);
+  writeU32(B, Offset);
+}
+
+struct FuncDef {
+  std::string Name;
+  std::vector<uint8_t> Params;
+  std::vector<uint8_t> Results;
+  std::vector<std::pair<uint32_t, uint8_t>> Locals;
+  Bytes Body;
+};
+
+struct ModuleBuilder {
+  uint32_t InitMemPages = 1;
+  uint32_t MaxMemPages = 2;
+  std::vector<FuncDef> Funcs;
+
+  ModuleBuilder() {
+    FuncDef GasFn;
+    GasFn.Name = "__instrumented_use_gas";
+    GasFn.Params = {kI64};
+    Funcs.push_back(std::move(GasFn));
+  }
+
+  uint32_t addFunc(FuncDef Fn) {
+    uint32_t Idx = static_cast<uint32_t>(Funcs.size());
+    Funcs.push_back(std::move(Fn));
+    return Idx;
+  }
+
+  Bytes finish() const {
+    Bytes Out = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+
+    auto appendSection = [&](uint8_t SecId, const Bytes &Payload) {
+      Out.push_back(SecId);
+      writeU32(Out, static_cast<uint32_t>(Payload.size()));
+      Out.insert(Out.end(), Payload.begin(), Payload.end());
+    };
+
+    // Section 1: Type
+    {
+      Bytes Sec;
+      writeU32(Sec, static_cast<uint32_t>(Funcs.size()));
+      for (const auto &Fn : Funcs) {
+        Sec.push_back(0x60);
+        writeU32(Sec, static_cast<uint32_t>(Fn.Params.size()));
+        Sec.insert(Sec.end(), Fn.Params.begin(), Fn.Params.end());
+        writeU32(Sec, static_cast<uint32_t>(Fn.Results.size()));
+        Sec.insert(Sec.end(), Fn.Results.begin(), Fn.Results.end());
+      }
+      appendSection(1, Sec);
+    }
+
+    // Section 3: Function
+    {
+      Bytes Sec;
+      writeU32(Sec, static_cast<uint32_t>(Funcs.size()));
+      for (uint32_t I = 0; I < Funcs.size(); ++I) {
+        writeU32(Sec, I);
+      }
+      appendSection(3, Sec);
+    }
+
+    // Section 5: Memory
+    {
+      Bytes Sec;
+      writeU32(Sec, 1);
+      Sec.push_back(0x01);
+      writeU32(Sec, InitMemPages);
+      writeU32(Sec, MaxMemPages);
+      appendSection(5, Sec);
+    }
+
+    // Section 6: Globals (global 0: mutable i32, global 1: mutable i64)
+    {
+      Bytes Sec;
+      writeU32(Sec, 2);
+      Sec.push_back(kI32);
+      Sec.push_back(0x01);
+      emitI32Const(Sec, 0);
+      Sec.push_back(kOpEnd);
+      Sec.push_back(kI64);
+      Sec.push_back(0x01);
+      emitI64Const(Sec, 0);
+      Sec.push_back(kOpEnd);
+      appendSection(6, Sec);
+    }
+
+    // Section 7: Export
+    {
+      Bytes Sec;
+      uint32_t NumExports = 0;
+      for (const auto &Fn : Funcs) {
+        if (!Fn.Name.empty()) {
+          ++NumExports;
+        }
+      }
+      writeU32(Sec, NumExports);
+      for (uint32_t I = 0; I < Funcs.size(); ++I) {
+        if (Funcs[I].Name.empty()) {
+          continue;
+        }
+        writeStr(Sec, Funcs[I].Name);
+        Sec.push_back(0x00);
+        writeU32(Sec, I);
+      }
+      appendSection(7, Sec);
+    }
+
+    // Section 10: Code
+    {
+      Bytes Sec;
+      writeU32(Sec, static_cast<uint32_t>(Funcs.size()));
+      for (const auto &Fn : Funcs) {
+        Bytes Code;
+        writeU32(Code, static_cast<uint32_t>(Fn.Locals.size()));
+        for (const auto &[Count, Ty] : Fn.Locals) {
+          writeU32(Code, Count);
+          Code.push_back(Ty);
+        }
+        Code.insert(Code.end(), Fn.Body.begin(), Fn.Body.end());
+        Code.push_back(kOpEnd);
+        writeU32(Sec, static_cast<uint32_t>(Code.size()));
+        Sec.insert(Sec.end(), Code.begin(), Code.end());
+      }
+      appendSection(10, Sec);
+    }
+
+    return Out;
+  }
+};
+
+// Emit an Optimuzz-style randomized MIRPeephole & X86MCLowering function
+void emitPeepholeKernel(Bytes &B, SplitMix64 &Rng, uint32_t AIdx, uint32_t BIdx,
+                        uint32_t CIdx, uint32_t DIdx, uint32_t Acc64Idx,
+                        bool AllowTrap) {
+  static constexpr uint8_t kI32BinOps[] = {
+      kOpI32Add, kOpI32Sub,  kOpI32Mul,  kOpI32And,  kOpI32Or,  kOpI32Xor,
+      kOpI32Shl, kOpI32ShrS, kOpI32ShrU, kOpI32Rotl, kOpI32Rotr};
+  static constexpr uint32_t kNonZeroDivs[] = {1, 2, 3,  4,  5,   7,
+                                              8, 9, 10, 16, 100, 0x80000001u};
+
+  const uint32_t Steps = 8 + Rng.u32(8);
+  for (uint32_t S = 0; S < Steps; ++S) {
+    const uint32_t Kind = Rng.u32(7);
+    if (Kind == 0) {
+      // Algebra + commuteSelfAssignBinOp: a = rhs + a or a = (a op b) op const
+      emitLocalGet(B, Rng.coin() ? BIdx : AIdx);
+      emitLocalGet(B, Rng.coin() ? AIdx : CIdx);
+      B.push_back(kI32BinOps[Rng.u32(sizeof(kI32BinOps))]);
+      emitI32Const(B, Rng.s32Range(-4096, 4096));
+      B.push_back(kI32BinOps[Rng.u32(sizeof(kI32BinOps))]);
+      emitLocalSet(B, AIdx);
+    } else if (Kind == 1) {
+      // Magic / pow2 divrem + trapping urem(div_u(x, d), 1) preservation
+      const uint32_t Div =
+          kNonZeroDivs[Rng.u32(sizeof(kNonZeroDivs) / sizeof(uint32_t))];
+      emitLocalGet(B, AIdx);
+      if (AllowTrap && (S % 7 == 0)) {
+        emitLocalGet(B, DIdx);
+        B.push_back(kOpI32DivU); // May trap if DIdx == 0; urem(., 1) must
+                                 // preserve trap!
+        emitI32Const(B, 1);
+        B.push_back(kOpI32RemU);
+      } else {
+        emitI32Const(B, static_cast<int32_t>(Div));
+        const uint32_t OpPick = Rng.u32(4);
+        if (OpPick == 0) {
+          B.push_back(kOpI32DivU);
+        } else if (OpPick == 1) {
+          B.push_back(kOpI32RemU);
+        } else if (OpPick == 2) {
+          // Avoid INT32_MIN / -1 when signed
+          B.push_back(kOpI32DivS);
+        } else {
+          B.push_back(kOpI32RemS);
+        }
+      }
+      emitLocalGet(B, BIdx);
+      B.push_back(kOpI32Xor);
+      emitLocalSet(B, BIdx);
+    } else if (Kind == 2) {
+      // ctz / clz == 0 & != 0 + popcnt
+      emitLocalGet(B, AIdx);
+      const uint32_t UnaryPick = Rng.u32(3);
+      B.push_back(UnaryPick == 0 ? kOpI32Ctz
+                                 : (UnaryPick == 1 ? kOpI32Clz : kOpI32Popcnt));
+      emitI32Const(B, 0);
+      B.push_back(Rng.coin() ? kOpI32Eq : kOpI32Ne);
+      emitLocalGet(B, CIdx);
+      B.push_back(kOpI32Add);
+      emitLocalSet(B, CIdx);
+    } else if (Kind == 3) {
+      // select(cond, A, B) == Key
+      const int32_t VA = Rng.s32Range(-100, 100);
+      const int32_t VB = Rng.s32Range(-100, 100);
+      const int32_t Key = Rng.u32(3) == 0 ? VA : (Rng.u32(2) == 0 ? VB : 999);
+      emitI32Const(B, VA);
+      emitI32Const(B, VB);
+      emitLocalGet(B, AIdx);
+      emitI32Const(B, 3);
+      B.push_back(kOpI32And);
+      B.push_back(kOpSelect);
+      emitI32Const(B, Key);
+      B.push_back(Rng.coin() ? kOpI32Eq : kOpI32Ne);
+      emitLocalGet(B, BIdx);
+      B.push_back(kOpI32Xor);
+      emitLocalSet(B, BIdx);
+    } else if (Kind == 4) {
+      // Reassoc add(add(x, C1), C2) + LEA64_32r scaled add base + (idx << k) +
+      // disp
+      const int32_t C1 = Rng.s32Range(-10000, 10000);
+      const int32_t C2 = Rng.coin() ? -C1 : Rng.s32Range(-10000, 10000);
+      emitLocalGet(B, AIdx);
+      emitI32Const(B, C1);
+      B.push_back(kOpI32Add);
+      emitI32Const(B, C2);
+      B.push_back(kOpI32Add);
+      emitLocalGet(B, CIdx);
+      emitI32Const(B, static_cast<int32_t>(1 + Rng.u32(3)));
+      B.push_back(kOpI32Shl);
+      B.push_back(kOpI32Add);
+      emitLocalSet(B, AIdx);
+    } else if (Kind == 5) {
+      // Const br_if folding + absorption (x & (x | y), not(not(x)))
+      emitI32Const(B, Rng.coin() ? 1 : 0);
+      B.push_back(kOpIf);
+      B.push_back(kVoid);
+      emitLocalGet(B, AIdx);
+      emitLocalGet(B, AIdx);
+      emitLocalGet(B, BIdx);
+      B.push_back(kOpI32Or);
+      B.push_back(kOpI32And);
+      emitI32Const(B, -1);
+      B.push_back(kOpI32Xor);
+      emitI32Const(B, -1);
+      B.push_back(kOpI32Xor);
+      emitLocalSet(B, AIdx);
+      B.push_back(kOpEnd);
+    } else {
+      // i64 uext/sext/wrap + rotate + bitcount + global update
+      emitLocalGet(B, Acc64Idx);
+      emitLocalGet(B, AIdx);
+      B.push_back(Rng.coin() ? kOpI64ExtendI32U : kOpI64ExtendI32S);
+      emitI64Const(B, static_cast<int64_t>(Rng.u32(64)));
+      B.push_back(kOpI64Rotr);
+      B.push_back(kOpI64Clz);
+      B.push_back(kOpI64Ctz);
+      emitLocalGet(B, BIdx);
+      B.push_back(kOpI64ExtendI32U);
+      B.push_back(kOpI64Xor);
+      B.push_back(kOpI64Add);
+      emitLocalSet(B, Acc64Idx);
+    }
+  }
+}
+
+// Emit MIRLoopIdiom copy / fill / scan + X86CgLoopOpt LICM kernels
+void emitLoopIdiomAndCgOptKernel(Bytes &B, SplitMix64 &Rng, uint32_t BaseIdx,
+                                 uint32_t Tmp1Idx, uint32_t Tmp2Idx,
+                                 uint32_t Acc64Idx, bool WithGas) {
+  // 1. Fill memory region with deterministic pattern or constant (i8 / i32 /
+  // f64 NaN)
+  const uint32_t FillKind = Rng.u32(4);
+  const uint32_t FillBase = 128 + Rng.u32(64) * 8;
+  const uint32_t FillIters = 16 + Rng.u32(32);
+
+  emitI32Const(B, 0);
+  emitLocalSet(B, Tmp1Idx);
+  B.push_back(kOpBlock);
+  B.push_back(kVoid);
+  B.push_back(kOpLoop);
+  B.push_back(kVoid);
+  emitLocalGet(B, Tmp1Idx);
+  emitI32Const(B, static_cast<int32_t>(FillIters));
+  B.push_back(kOpI32GeU);
+  B.push_back(kOpBrIf);
+  writeU32(B, 1);
+  if (WithGas) {
+    emitGas(B, 5);
+  }
+  if (FillKind == 0) {
+    // Byte fill (i8)
+    emitLocalGet(B, Tmp1Idx);
+    emitI32Const(B, static_cast<int32_t>(FillBase));
+    B.push_back(kOpI32Add);
+    emitI32Const(B, static_cast<int32_t>(Rng.u32(255)));
+    emitMemOp(B, kOpI32Store8, 0, 0);
+  } else if (FillKind == 1) {
+    // i32 fill
+    emitLocalGet(B, Tmp1Idx);
+    emitI32Const(B, 2);
+    B.push_back(kOpI32Shl);
+    emitI32Const(B, static_cast<int32_t>(FillBase));
+    B.push_back(kOpI32Add);
+    emitI32Const(B, Rng.s32Range(-100000, 100000));
+    emitMemOp(B, kOpI32Store, 2, 0);
+  } else if (FillKind == 2) {
+    // f64 fill with NaN payload or -0.0 (bit-exact preservation!)
+    emitLocalGet(B, Tmp1Idx);
+    emitI32Const(B, 3);
+    B.push_back(kOpI32Shl);
+    emitI32Const(B, static_cast<int32_t>(FillBase));
+    B.push_back(kOpI32Add);
+    emitF64Bits(B, Rng.coin() ? 0x7ff8000000001234ULL : 0x8000000000000000ULL);
+    emitMemOp(B, kOpF64Store, 3, 0);
+  } else {
+    // f32 fill with non-zero FP const (exercises hoistNonEntryFPConsts too!)
+    emitLocalGet(B, Tmp1Idx);
+    emitI32Const(B, 2);
+    B.push_back(kOpI32Shl);
+    emitI32Const(B, static_cast<int32_t>(FillBase));
+    B.push_back(kOpI32Add);
+    emitF32Bits(B, Rng.coin() ? 0x7fc00055u : 0x40490fdbu);
+    emitMemOp(B, kOpF32Store, 2, 0);
+  }
+  emitLocalGet(B, Tmp1Idx);
+  emitI32Const(B, 1);
+  B.push_back(kOpI32Add);
+  emitLocalSet(B, Tmp1Idx);
+  B.push_back(kOpBr);
+  writeU32(B, 0);
+  B.push_back(kOpEnd);
+  B.push_back(kOpEnd);
+
+  // 2. Copy loop: randomized forward/backward + overlap/disjoint +
+  // PostTest1/PreTest2
+  const bool Forward = Rng.coin();
+  const bool Overlap = Rng.coin();
+  const bool Unrolled2 = Forward && Rng.coin();
+  const uint32_t CopyIters = 20 + Rng.u32(20);
+  if (Forward) {
+    const uint32_t Src = 128;
+    const uint32_t Dst = Overlap ? (Src + 1 + Rng.u32(7)) : (Src + 512);
+    emitI32Const(B, 0);
+    emitLocalSet(B, Tmp1Idx);
+    emitI32Const(B, static_cast<int32_t>(CopyIters));
+    B.push_back(kOpIf);
+    B.push_back(kVoid);
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    if (WithGas) {
+      emitGas(B, 7);
+    }
+    if (Unrolled2) {
+      for (uint32_t U = 0; U < 2; ++U) {
+        emitLocalGet(B, Tmp1Idx);
+        emitI32Const(B, 1);
+        B.push_back(kOpI32Shl);
+        emitI32Const(B, static_cast<int32_t>(Dst + U));
+        B.push_back(kOpI32Add);
+        emitLocalGet(B, Tmp1Idx);
+        emitI32Const(B, 1);
+        B.push_back(kOpI32Shl);
+        emitI32Const(B, static_cast<int32_t>(Src + U));
+        B.push_back(kOpI32Add);
+        emitMemOp(B, kOpI32Load8U, 0, 0);
+        emitMemOp(B, kOpI32Store8, 0, 0);
+      }
+    } else {
+      emitLocalGet(B, Tmp1Idx);
+      emitI32Const(B, static_cast<int32_t>(Dst));
+      B.push_back(kOpI32Add);
+      emitLocalGet(B, Tmp1Idx);
+      emitI32Const(B, static_cast<int32_t>(Src));
+      B.push_back(kOpI32Add);
+      emitMemOp(B, kOpI32Load8U, 0, 0);
+      emitMemOp(B, kOpI32Store8, 0, 0);
+    }
+    emitLocalGet(B, Tmp1Idx);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalTee(B, Tmp1Idx);
+    emitI32Const(B, static_cast<int32_t>(CopyIters));
+    B.push_back(kOpI32LtU);
+    B.push_back(kOpBrIf);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+  } else {
+    // Backward copy loop (countdown != 0)
+    const uint32_t Src = 256;
+    const uint32_t Dst = Overlap ? (Src - 1 - Rng.u32(7)) : (Src + 512);
+    emitI32Const(B, static_cast<int32_t>(CopyIters));
+    emitLocalSet(B, Tmp1Idx);
+    emitI32Const(B, static_cast<int32_t>(CopyIters));
+    B.push_back(kOpIf);
+    B.push_back(kVoid);
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    if (WithGas) {
+      emitGas(B, 7);
+    }
+    emitLocalGet(B, Tmp1Idx);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Sub);
+    emitLocalTee(B, Tmp1Idx);
+    emitI32Const(B, static_cast<int32_t>(Dst));
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, Tmp1Idx);
+    emitI32Const(B, static_cast<int32_t>(Src));
+    B.push_back(kOpI32Add);
+    emitMemOp(B, kOpI32Load8U, 0, 0);
+    emitMemOp(B, kOpI32Store8, 0, 0);
+    emitLocalGet(B, Tmp1Idx);
+    B.push_back(kOpBrIf);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+  }
+
+  // 3. Bounded byte scan loop (exercises tryTransformByteScan + X86CgLoopOpt
+  // preheader LICM)
+  const uint32_t ScanTarget =
+      Rng.coin() ? Rng.u32(256) : 300u; // 300 tests >255 fallback!
+  const bool SignedByte = Rng.coin();
+  emitI32Const(B, 0);
+  emitLocalSet(B, Tmp1Idx);
+  B.push_back(kOpBlock);
+  B.push_back(kVoid);
+  B.push_back(kOpLoop);
+  B.push_back(kVoid);
+  emitLocalGet(B, Tmp1Idx);
+  emitI32Const(B, 48);
+  B.push_back(kOpI32GeU);
+  B.push_back(kOpBrIf);
+  writeU32(B, 1);
+  if (WithGas) {
+    emitGas(B, 3);
+  }
+  emitLocalGet(B, Tmp1Idx);
+  emitI32Const(B, 128);
+  B.push_back(kOpI32Add);
+  emitMemOp(B, SignedByte ? kOpI32Load8S : kOpI32Load8U, 0, 0);
+  emitI32Const(B, static_cast<int32_t>(ScanTarget));
+  B.push_back(kOpI32Eq);
+  B.push_back(kOpBrIf);
+  writeU32(B, 1);
+  // Loop-invariant LEA64_32r candidate (BaseIdx << 2) + 17 hoisted by
+  // X86CgLoopOpt
+  emitLocalGet(B, Acc64Idx);
+  emitLocalGet(B, BaseIdx);
+  emitI32Const(B, 2);
+  B.push_back(kOpI32Shl);
+  emitI32Const(B, 17);
+  B.push_back(kOpI32Add);
+  emitLocalGet(B, Tmp1Idx);
+  B.push_back(kOpI32Xor);
+  B.push_back(kOpI64ExtendI32U);
+  B.push_back(kOpI64Add);
+  emitLocalSet(B, Acc64Idx);
+
+  emitLocalGet(B, Tmp1Idx);
+  emitI32Const(B, 1);
+  B.push_back(kOpI32Add);
+  emitLocalSet(B, Tmp1Idx);
+  B.push_back(kOpBr);
+  writeU32(B, 0);
+  B.push_back(kOpEnd);
+  B.push_back(kOpEnd);
+
+  // Record scan stop index in global 0 and acc
+  emitLocalGet(B, Tmp1Idx);
+  B.push_back(kOpGlobalSet);
+  writeU32(B, 0);
+  emitLocalGet(B, Acc64Idx);
+  emitLocalGet(B, Tmp1Idx);
+  B.push_back(kOpI64ExtendI32U);
+  B.push_back(kOpI64Xor);
+  emitLocalSet(B, Acc64Idx);
+}
+
+// Build a deterministic module containing `NumPrograms` distinct seeded Wasm
+// programs (each with its own peephole, loop-idiom, X86CgLoopOpt, and helper
+// call kernel) so all 220 programs execute across all engines fast even in
+// Debug+ASan builds.
+Bytes buildSeededBatchModule(
+    uint64_t BaseSeed, uint32_t NumPrograms,
+    std::vector<std::tuple<std::string, std::vector<TypedValue>, bool,
+                           uint64_t>> &OutSpecs) {
+  SplitMix64 ModRng(BaseSeed * 9973ULL + 17ULL);
+  ModuleBuilder M;
+  OutSpecs.clear();
+
+  // Func 1: Private helper with 10 mixed register+stack arguments (exercises
+  // Tier0Singlepass & LazyPrivateTiering ABI + X86CgLoopOpt + FP const hoist).
+  uint32_t HelperIdx = 0;
+  {
+    FuncDef F;
+    F.Params = {kI32, kI32, kI32, kI32, kI32, kI32, kI64, kI64, kF32, kF64};
+    F.Results = {kI64};
+    F.Locals = {{1, kI32}, {1, kI64}}; // 10: i, 11: acc
+    auto &B = F.Body;
+    emitLocalGet(B, 6);
+    emitLocalGet(B, 7);
+    B.push_back(kOpI64Xor);
+    emitLocalSet(B, 11);
+
+    emitI32Const(B, 0);
+    emitLocalSet(B, 10);
+    B.push_back(kOpBlock);
+    B.push_back(kVoid);
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    emitLocalGet(B, 10);
+    emitI32Const(B, 10);
+    B.push_back(kOpI32GeU);
+    B.push_back(kOpBrIf);
+    writeU32(B, 1);
+    emitGas(B, 9);
+    // Mix register + stack args + non-zero FP constants inside loop
+    emitLocalGet(B, 11);
+    emitI64Const(B, 131);
+    B.push_back(kOpI64Mul);
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 1);
+    emitI32Const(B, 2);
+    B.push_back(kOpI32Shl);
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, 2);
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, 3);
+    B.push_back(kOpI32Xor);
+    emitLocalGet(B, 4);
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, 5);
+    B.push_back(kOpI32Xor);
+    emitLocalGet(B, 10);
+    B.push_back(kOpI32Add);
+    B.push_back(kOpI64ExtendI32U);
+    B.push_back(kOpI64Xor);
+    emitLocalGet(B, 8);
+    B.push_back(kOpF32Abs);
+    B.push_back(kOpI32ReinterpretF32);
+    B.push_back(kOpI64ExtendI32U);
+    B.push_back(kOpI64Xor);
+    emitLocalGet(B, 9);
+    emitF64Bits(B, 0x3ff4000000000000ULL); // 1.25
+    B.push_back(kOpF64Add);
+    B.push_back(kOpF64Neg);
+    B.push_back(kOpI64ReinterpretF64);
+    B.push_back(kOpI64Xor);
+    emitLocalSet(B, 11);
+
+    emitLocalGet(B, 10);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalSet(B, 10);
+    B.push_back(kOpBr);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+    emitLocalGet(B, 11);
+    HelperIdx = M.addFunc(std::move(F));
+  }
+
+  for (uint32_t P = 0; P < NumPrograms; ++P) {
+    const uint64_t Seed = BaseSeed + P;
+    SplitMix64 Rng(Seed);
+    const bool WithGas = (Seed % 2 == 0);
+    const bool AllowTrap = (Seed % 5 == 0);
+
+    FuncDef F;
+    std::string ExportName =
+        (NumPrograms == 1) ? "run" : ("prog_" + std::to_string(P));
+    F.Name = ExportName;
+    F.Params = {kI32, kI32, kI32, kI32};
+    F.Results = {kI64};
+    F.Locals = {{3, kI32}, {2, kI64}};
+    auto &B = F.Body;
+    emitLocalGet(B, 0);
+    emitLocalSet(B, 4);
+    emitLocalGet(B, 1);
+    emitLocalSet(B, 5);
+    emitLocalGet(B, 2);
+    emitLocalSet(B, 6);
+    emitI64Const(B, static_cast<int64_t>(Seed ^ 0x55aa1234ULL));
+    emitLocalSet(B, 7);
+
+    emitPeepholeKernel(B, Rng, 4, 5, 6, 3, 7, AllowTrap);
+    emitLoopIdiomAndCgOptKernel(B, Rng, 0, 4, 5, 7, WithGas);
+
+    // Call private helper 8 times in a loop to exercise LazyPrivateTiering
+    emitI32Const(B, 0);
+    emitLocalSet(B, 5);
+    B.push_back(kOpBlock);
+    B.push_back(kVoid);
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    emitLocalGet(B, 5);
+    emitI32Const(B, 8);
+    B.push_back(kOpI32GeU);
+    B.push_back(kOpBrIf);
+    writeU32(B, 1);
+    if (WithGas) {
+      emitGas(B, 11);
+    }
+    emitLocalGet(B, 4);
+    emitLocalGet(B, 5);
+    emitLocalGet(B, 6);
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 1);
+    emitLocalGet(B, 2);
+    emitLocalGet(B, 7);
+    emitI64Const(B, 0x123456789ULL);
+    emitF32Bits(B, 0x40200000u);           // 2.5f
+    emitF64Bits(B, 0x400c000000000000ULL); // 3.5
+    B.push_back(kOpCall);
+    writeU32(B, HelperIdx);
+    emitLocalGet(B, 7);
+    B.push_back(kOpI64Xor);
+    emitLocalSet(B, 7);
+
+    emitLocalGet(B, 5);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalSet(B, 5);
+    B.push_back(kOpBr);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+
+    // Update global 1 and return combined state
+    emitLocalGet(B, 7);
+    emitLocalGet(B, 4);
+    B.push_back(kOpI64ExtendI32U);
+    B.push_back(kOpI64Xor);
+    emitLocalTee(B, 8);
+    B.push_back(kOpGlobalSet);
+    writeU32(B, 1);
+    emitLocalGet(B, 8);
+    M.addFunc(std::move(F));
+
+    std::vector<TypedValue> Args = {
+        TypedValue(UntypedValue(Rng.s32Range(-100000, 100000)), WASMType::I32),
+        TypedValue(UntypedValue(Rng.s32Range(1, 50000)), WASMType::I32),
+        TypedValue(UntypedValue(Rng.s32Range(-500, 500)), WASMType::I32),
+        TypedValue(UntypedValue(
+                       AllowTrap && (Seed % 19 == 0) ? 0 : Rng.s32Range(1, 97)),
+                   WASMType::I32),
+    };
+    const uint64_t GasBudget =
+        WithGas && (Seed % 17 == 0) ? 120ULL : 1000000ULL;
+    OutSpecs.emplace_back(std::move(ExportName), std::move(Args), true,
+                          GasBudget);
+  }
+  (void)ModRng;
+  return M.finish();
+}
+
+Bytes buildSeededModule(uint64_t Seed, bool /*WithGas*/, bool /*AllowTrap*/,
+                        std::vector<TypedValue> &OutArgs) {
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Specs;
+  auto Wasm = buildSeededBatchModule(Seed, 1, Specs);
+  OutArgs = std::move(std::get<1>(Specs[0]));
+  return Wasm;
+}
+
+} // namespace wasm_gen
+
+struct EngineSlot {
+  std::string Label;
+  std::unique_ptr<Runtime> RT;
+
+  EngineSlot(std::string L, RuntimeConfig Cfg) : Label(std::move(L)) {
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    RT = Runtime::newRuntime(Cfg);
+    EXPECT_NE(RT, nullptr) << Label;
+  }
+};
+
+struct ExecSnapshot {
+  bool Ok = false;
+  ErrorCode Err = ErrorCode::NoError;
+  uint64_t RetBits = 0;
+  uint64_t GasLeft = 0;
+  uint32_t Global0 = 0;
+  uint64_t Global1 = 0;
+  std::vector<uint8_t> Mem;
+};
+
+std::vector<ExecSnapshot> runBatchOnEngine(
+    EngineSlot &Eng, const char *ModName, const std::vector<uint8_t> &WasmBytes,
+    const std::vector<std::tuple<std::string, std::vector<TypedValue>, bool,
+                                 uint64_t>> &Calls,
+    uint32_t RepeatCalls = 1) {
+  std::vector<ExecSnapshot> Out;
+  auto ModRet = Eng.RT->loadModule(ModName, WasmBytes.data(), WasmBytes.size());
+  EXPECT_TRUE(bool(ModRet)) << Eng.Label;
+  if (!ModRet) {
+    return Out;
+  }
+  Module *Mod = *ModRet;
+  Isolation *Iso = Eng.RT->createManagedIsolation();
+  EXPECT_NE(Iso, nullptr) << Eng.Label;
+  auto InstRet = Iso->createInstance(*Mod, 1000000ULL);
+  EXPECT_TRUE(bool(InstRet)) << Eng.Label;
+  if (!InstRet) {
+    Eng.RT->deleteManagedIsolation(Iso);
+    Eng.RT->unloadModule(Mod);
+    return Out;
+  }
+  Instance *Inst = *InstRet;
+
+  auto &Mem = Inst->getDefaultMemoryInst();
+  std::vector<uint8_t> InitMem(Mem.MemSize);
+  for (size_t I = 0; I < InitMem.size(); ++I) {
+    InitMem[I] = static_cast<uint8_t>((I * 97u + 31u) & 0xffu);
+  }
+
+  for (const auto &[FuncName, Args, CaptureMem, GasBudget] : Calls) {
+    uint32_t FuncIdx = 0;
+    EXPECT_TRUE(Mod->getExportFunc(FuncName.c_str(), FuncIdx)) << FuncName;
+    ExecSnapshot Snap;
+    for (uint32_t R = 0; R < RepeatCalls; ++R) {
+      std::memcpy(Mem.MemBase, InitMem.data(), InitMem.size());
+      uint32_t Z32 = 0;
+      uint64_t Z64 = 0;
+      std::memcpy(Inst->getGlobalAddr(0), &Z32, sizeof(Z32));
+      std::memcpy(Inst->getGlobalAddr(1), &Z64, sizeof(Z64));
+      Inst->clearError();
+      Inst->setGas(GasBudget);
+
+      std::vector<TypedValue> Results;
+      const bool Ok = Eng.RT->callWasmFunction(*Inst, FuncIdx, Args, Results);
+
+      Snap.Ok = Ok && !Inst->hasError();
+      Snap.Err =
+          Inst->hasError() ? Inst->getError().getCode() : ErrorCode::NoError;
+      Snap.GasLeft = Inst->getGas();
+      std::memcpy(&Snap.Global0, Inst->getGlobalAddr(0), sizeof(Snap.Global0));
+      std::memcpy(&Snap.Global1, Inst->getGlobalAddr(1), sizeof(Snap.Global1));
+      if (Snap.Ok && !Results.empty()) {
+        switch (Results[0].Type) {
+        case WASMType::I32:
+          Snap.RetBits = static_cast<uint32_t>(Results[0].Value.I32);
+          break;
+        case WASMType::I64:
+          Snap.RetBits = static_cast<uint64_t>(Results[0].Value.I64);
+          break;
+        case WASMType::F32: {
+          uint32_t B = 0;
+          std::memcpy(&B, &Results[0].Value.F32, sizeof(B));
+          Snap.RetBits = B;
+          break;
+        }
+        case WASMType::F64: {
+          uint64_t B = 0;
+          std::memcpy(&B, &Results[0].Value.F64, sizeof(B));
+          Snap.RetBits = B;
+          break;
+        }
+        default:
+          Snap.RetBits = 0;
+          break;
+        }
+      } else {
+        Snap.RetBits = 0;
+      }
+    }
+    if (CaptureMem) {
+      Snap.Mem.assign(Mem.MemBase, Mem.MemBase + Mem.MemSize);
+    }
+    Out.push_back(std::move(Snap));
+  }
+
+  Iso->deleteInstance(Inst);
+  Eng.RT->deleteManagedIsolation(Iso);
+  Eng.RT->unloadModule(Mod);
+  return Out;
+}
+
+ExecSnapshot runModuleOnEngine(EngineSlot &Eng, const char *ModName,
+                               const std::vector<uint8_t> &WasmBytes,
+                               const char *FuncName,
+                               const std::vector<TypedValue> &Args,
+                               uint64_t GasBudget, bool CaptureMem,
+                               uint32_t RepeatCalls = 1) {
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls;
+  Calls.emplace_back(FuncName, Args, CaptureMem, GasBudget);
+  auto Res = runBatchOnEngine(Eng, ModName, WasmBytes, Calls, RepeatCalls);
+  return Res.empty() ? ExecSnapshot{} : std::move(Res[0]);
+}
+
+std::vector<std::unique_ptr<EngineSlot>> buildAllEngineSlots() {
+  std::vector<std::unique_ptr<EngineSlot>> Slots;
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::InterpMode;
+    Slots.push_back(std::make_unique<EngineSlot>("interp", Cfg));
+  }
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::SinglepassMode;
+    Cfg.DisableWasmMemoryMap = true;
+    Slots.push_back(std::make_unique<EngineSlot>("singlepass.soft", Cfg));
+  }
+#if defined(ZEN_ENABLE_CPU_EXCEPTION) && !defined(ZEN_ENABLE_SGX)
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::SinglepassMode;
+    Cfg.DisableWasmMemoryMap = false;
+    Slots.push_back(std::make_unique<EngineSlot>("singlepass.guarded", Cfg));
+  }
+#endif
+#endif
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+    Cfg.DisableMultipassMultithread = true;
+    Cfg.DisableMultipassGreedyRA = false;
+    Cfg.DisableWasmMemoryMap = true;
+    Slots.push_back(
+        std::make_unique<EngineSlot>("multipass.eager.greedy.st", Cfg));
+  }
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+    Cfg.DisableMultipassMultithread = false;
+    Cfg.NumMultipassThreads = 2;
+    Cfg.DisableMultipassGreedyRA = false;
+    Cfg.DisableWasmMemoryMap = true;
+    Slots.push_back(
+        std::make_unique<EngineSlot>("multipass.eager.greedy.mt", Cfg));
+  }
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+    Cfg.DisableMultipassMultithread = true;
+    Cfg.DisableMultipassGreedyRA = true;
+    Cfg.DisableWasmMemoryMap = true;
+    Slots.push_back(std::make_unique<EngineSlot>("multipass.eager.fast", Cfg));
+  }
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+    Cfg.EnableMultipassLazy = true;
+    Cfg.DisableMultipassMultithread = false;
+    Cfg.NumMultipassThreads = 2;
+    Cfg.DisableWasmMemoryMap = true;
+    Slots.push_back(std::make_unique<EngineSlot>("multipass.lazy.mt", Cfg));
+  }
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+    Cfg.EnableMultipassLazy = true;
+    Cfg.DisableMultipassMultithread = false;
+    Cfg.NumMultipassThreads = 2;
+    Cfg.EnableLazyPrivateTiering = true;
+    Cfg.LazyTierPolicy = LazyPrivateTierPolicy::Loops;
+    Cfg.LazyTierCallThreshold = 2;
+    Cfg.LazyTierLoopThreshold = 16;
+    Cfg.LazyTierBudgetMs = 1000;
+    Cfg.DisableWasmMemoryMap = true;
+    Slots.push_back(std::make_unique<EngineSlot>("multipass.lazy.priv", Cfg));
+  }
+#if defined(ZEN_ENABLE_CPU_EXCEPTION) && !defined(ZEN_ENABLE_SGX)
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+    Cfg.DisableMultipassMultithread = true;
+    Cfg.DisableMultipassGreedyRA = false;
+    Cfg.DisableWasmMemoryMap = false;
+    Slots.push_back(
+        std::make_unique<EngineSlot>("multipass.eager.greedy.guarded", Cfg));
+  }
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+    Cfg.EnableMultipassLazy = true;
+    Cfg.DisableMultipassMultithread = false;
+    Cfg.NumMultipassThreads = 2;
+    Cfg.EnableLazyPrivateTiering = true;
+    Cfg.LazyTierPolicy = LazyPrivateTierPolicy::Loops;
+    Cfg.LazyTierCallThreshold = 2;
+    Cfg.LazyTierLoopThreshold = 16;
+    Cfg.LazyTierBudgetMs = 1000;
+    Cfg.DisableWasmMemoryMap = false;
+    Slots.push_back(
+        std::make_unique<EngineSlot>("multipass.lazy.priv.guarded", Cfg));
+  }
+#endif
+#endif
+  return Slots;
+}
+
+void assertSnapshotsMatch(const ExecSnapshot &Expected, const ExecSnapshot &Got,
+                          const std::string &CtxLabel) {
+  ASSERT_EQ(Got.Ok, Expected.Ok) << CtxLabel;
+  ASSERT_EQ(Got.Err, Expected.Err) << CtxLabel;
+  ASSERT_EQ(Got.GasLeft, Expected.GasLeft) << CtxLabel;
+  ASSERT_EQ(Got.Global0, Expected.Global0) << CtxLabel;
+  ASSERT_EQ(Got.Global1, Expected.Global1) << CtxLabel;
+  if (Expected.Ok) {
+    ASSERT_EQ(Got.RetBits, Expected.RetBits) << CtxLabel;
+  }
+  ASSERT_EQ(Got.Mem, Expected.Mem) << CtxLabel;
+}
+
+} // namespace
+
+TEST(WasmOptDiff, DifferentialFuzz220GeneratedModulesAcrossAllEngines) {
+  auto Engines = buildAllEngineSlots();
+  ASSERT_GE(Engines.size(), 1u);
+
+  constexpr uint32_t kNumModules = 22;
+  constexpr uint32_t kProgramsPerModule = 10;
+  uint64_t TotalExecutions = 0;
+
+  for (uint32_t M = 0; M < kNumModules; ++M) {
+    const uint64_t BaseSeed = 1ULL + uint64_t(M) * kProgramsPerModule;
+    std::vector<
+        std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+        Specs;
+    const auto Wasm =
+        wasm_gen::buildSeededBatchModule(BaseSeed, kProgramsPerModule, Specs);
+    const std::string ModName = "opt_diff_mod_" + std::to_string(M);
+
+    const auto Expected =
+        runBatchOnEngine(*Engines[0], ModName.c_str(), Wasm, Specs, 1);
+    ASSERT_EQ(Expected.size(), kProgramsPerModule);
+    TotalExecutions += Expected.size();
+
+    for (size_t E = 1; E < Engines.size(); ++E) {
+      const auto Got =
+          runBatchOnEngine(*Engines[E], ModName.c_str(), Wasm, Specs, 1);
+      ASSERT_EQ(Got.size(), Expected.size());
+      TotalExecutions += Got.size();
+      for (size_t P = 0; P < Expected.size(); ++P) {
+        assertSnapshotsMatch(Expected[P], Got[P],
+                             ModName + " prog=" + std::to_string(P) +
+                                 " engine=" + Engines[E]->Label);
+      }
+    }
+  }
+
+  std::fprintf(stderr,
+               "[wasmOptDiffTests] Verified %u seeded programs (%llu "
+               "executions) across %zu engines with 0 mismatches.\n",
+               kNumModules * kProgramsPerModule,
+               static_cast<unsigned long long>(TotalExecutions),
+               Engines.size());
+}
+
+TEST(WasmOptDiff, LazyPrivateTieringMultiCallExactnessAcrossPolicies) {
+  std::vector<TypedValue> Args;
+  const auto Wasm = wasm_gen::buildSeededModule(4242, true, false, Args);
+
+  RuntimeConfig InterpCfg;
+  InterpCfg.Mode = RunMode::InterpMode;
+  EngineSlot Interp("interp", InterpCfg);
+  const auto Expected = runModuleOnEngine(Interp, "tier_ref", Wasm, "run", Args,
+                                          1000000ULL, true, 1);
+
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+  for (auto Policy :
+       {LazyPrivateTierPolicy::Calls, LazyPrivateTierPolicy::Loops,
+        LazyPrivateTierPolicy::Budgeted}) {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+    Cfg.EnableMultipassLazy = true;
+    Cfg.DisableMultipassMultithread = false;
+    Cfg.NumMultipassThreads = 2;
+    Cfg.EnableLazyPrivateTiering = true;
+    Cfg.LazyTierPolicy = Policy;
+    Cfg.LazyTierCallThreshold = 2;
+    Cfg.LazyTierLoopThreshold = 8;
+    Cfg.LazyTierBudgetMs = 1000;
+    EngineSlot TierEng("lazy_priv", Cfg);
+    // Repeat 12 calls on the same instance so Tier-0 -> profiling -> Greedy
+    // promotion happens cleanly while preserving exact results & memory.
+    const auto Got = runModuleOnEngine(TierEng, "tier_cand", Wasm, "run", Args,
+                                       1000000ULL, true, 12);
+    assertSnapshotsMatch(Expected, Got,
+                         "LazyPrivateTiering policy=" +
+                             std::to_string(static_cast<int>(Policy)));
+  }
+#endif
+}
+
+TEST(WasmOptDiff, DwasmGasBoundaryAndTrapPriorityExactness) {
+  auto Engines = buildAllEngineSlots();
+  std::vector<TypedValue> Args;
+  const auto Wasm = wasm_gen::buildSeededModule(777, true, true, Args);
+  // Test exact gas boundary budgets around loop & helper gas consumption
+  const uint64_t Budgets[] = {0ULL,   1ULL,   10ULL,    50ULL,
+                              100ULL, 250ULL, 100000ULL};
+  for (uint64_t Gas : Budgets) {
+    const auto Expected = runModuleOnEngine(*Engines[0], "gas_ref", Wasm, "run",
+                                            Args, Gas, true, 1);
+    for (size_t E = 1; E < Engines.size(); ++E) {
+      const auto Got = runModuleOnEngine(*Engines[E], "gas_cand", Wasm, "run",
+                                         Args, Gas, true, 1);
+      assertSnapshotsMatch(Expected, Got,
+                           "gas=" + std::to_string(Gas) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}

@@ -248,6 +248,46 @@ Located in `tests/mir/`. Tests for Middle Intermediate Representation.
 cd tests/mir && ./test_mir.sh
 ```
 
+### 8. Optimization Differential Fuzzing (`wasmOptDiffTests` & `wasm_diff_fuzz.py`)
+
+In-tree multi-engine differential fuzzing targets `MIRPeephole`, `MIRLoopIdiom`,
+`X86CgLoopOpt`, `X86MCLowering`, `Tier0Singlepass`, `LazyPrivateTiering`,
+`PreparedInterpreter`, and dWasm gas metering across all compiled engines:
+
+```bash
+# In-tree C++ GoogleTest differential optimization fuzzer (registered in CTest)
+./build/wasmOptDiffTests
+
+# Cross-runtime differential fuzzer + Wasm-R3-style JSON trace record/replay
+python3 tests/fuzz/wasm_diff_fuzz.py --rounds 30 --dtvm build/dtvm
+python3 tests/fuzz/wasm_diff_fuzz.py --dtvm build/dtvm --record /tmp/trace.json
+python3 tests/fuzz/wasm_diff_fuzz.py --dtvm build/dtvm --replay /tmp/trace.json
+python3 -m unittest tests/fuzz/wasm_diff_fuzz.py
+```
+
+### 9. Formal Bit-Vector Compiler Proof Verification
+
+Zero-dependency bit-vector exhaustive prover (with optional `z3` backend)
+verifying `MIRLoopIdiom` overlap/range guards, `DwasmGasBatch` overflow/IV/memory
+proofs, `MIRPeephole` algebraic/divrem/bitcount folds, and `LEA64_32r` wrap32
+equivalence:
+
+```bash
+python3 tests/formal/verify_compiler_proofs.py
+python3 -m unittest tests/formal/verify_compiler_proofs.py
+```
+
+### 10. Wasm Paper-Bench Harness & ABBA Regression Check
+
+The paper-bench harness supports `lazy-priv` (`--enable-multipass-lazy --enable-lazy-private-tiering`)
+and `--stats-breakdown` phase metrics (`load_ms`, `compile_ms`, `instantiation_ms`, `exec_ms`):
+
+```bash
+python3 -m unittest discover -s benchmarks/paper/harness -p 'test_*.py'
+python3 benchmarks/paper/harness/run.py --selftest
+python3 benchmarks/paper/harness/ci_wasm_perf.py --base /path/to/base/dtvm --cand build/dtvm
+```
+
 ## Test Execution Modes
 
 | Mode | Flag | Description |

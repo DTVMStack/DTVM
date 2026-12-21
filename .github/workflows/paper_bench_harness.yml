@@ -4,11 +4,15 @@ on:
   pull_request:
     paths:
       - 'benchmarks/paper/harness/**'
+      - 'tests/formal/**'
+      - 'tests/fuzz/**'
       - '.github/workflows/paper_bench_harness.yml'
   push:
     branches: [main]
     paths:
       - 'benchmarks/paper/harness/**'
+      - 'tests/formal/**'
+      - 'tests/fuzz/**'
       - '.github/workflows/paper_bench_harness.yml'
 
 permissions:
@@ -29,3 +33,9 @@ jobs:
         run: python3 -m unittest discover -s benchmarks/paper/harness -p 'test_*.py'
       - name: Check catalog and command construction
         run: python3 benchmarks/paper/harness/run.py --selftest
+      - name: Verify formal compiler bit-vector proofs
+        run: |
+          python3 tests/formal/verify_compiler_proofs.py
+          python3 -m unittest tests/formal/verify_compiler_proofs.py
+      - name: Run Wasm differential fuzzer unit tests
+        run: python3 -m unittest tests/fuzz/wasm_diff_fuzz.py

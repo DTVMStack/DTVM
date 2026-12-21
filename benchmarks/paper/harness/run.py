@@ -57,6 +57,12 @@ DTVM_MODE_FLAGS = {
     # TTFI scripts' "greedy RA + multithread fully on" (not Phase 1.5 serial).
     "multipass-G-MT": ["-m", "multipass"],
     "lazy-G-MT": ["-m", "multipass", "--enable-multipass-lazy"],
+    "lazy-priv": [
+        "-m",
+        "multipass",
+        "--enable-multipass-lazy",
+        "--enable-lazy-private-tiering",
+    ],
 }
 
 DEFAULT_DTVM_MODES = ["interp", "singlepass", "multipass-G-ST", "lazy-F-ST"]
@@ -83,6 +89,11 @@ MODE_ALIASES = {
     "multipass-g-st": "multipass-G-ST",
     "multipass_greedy_mt": "multipass-G-MT",
     "lazy_greedy_mt": "lazy-G-MT",
+    "lazy-priv": "lazy-priv",
+    "lazy_priv": "lazy-priv",
+    "lazy-private": "lazy-priv",
+    "lazy_private": "lazy-priv",
+    "lazy-private-tiering": "lazy-priv",
     "default": WASMTIME_MODE,
     "wasmtime": WASMTIME_MODE,
     "cranelift": WASMTIME_MODE,
@@ -111,11 +122,25 @@ STAT_FIELDS = {
     "jit_lazy_fg_ms": re.compile(
         r"JIT Lazy Compilation\(Fg\):\s+\d+ times,.*?total ([\d.]+)ms"
     ),
+    "jit_lazy_bg_ms": re.compile(
+        r"JIT Lazy Compilation\(Bg\):\s+\d+ times,.*?total ([\d.]+)ms"
+    ),
+    "jit_lazy_release_delay_ms": re.compile(
+        r"JIT Lazy Release Delay:\s+\d+ times,.*?total ([\d.]+)ms"
+    ),
+    "memory_bucket_map_ms": re.compile(
+        r"Memory Bucket Map:\s+\d+ times,.*?total ([\d.]+)ms"
+    ),
     "instantiation_ms": re.compile(
         r"Instantiation:\s+\d+ times,.*?total ([\d.]+)ms"
     ),
     "execution_ms": re.compile(r"Execution:\s+\d+ times,.*?total ([\d.]+)ms"),
     "total_ms": re.compile(r"Total:\s+([\d.]+)ms"),
+}
+
+STAT_EXTRA_INTS = {
+    "jit_functions_eager": re.compile(r"JIT functions compiled \(eager\):\s+(\d+)"),
+    "jit_lazy_stubs_precompiled": re.compile(r"JIT lazy stubs precompiled:\s+(\d+)"),
 }
 
 
@@ -164,6 +189,10 @@ def parse_dtvm_stats(text: str) -> Optional[Dict[str, float]]:
         m = cre.search(text)
         if m:
             out[key] = float(m.group(1))
+    for key, cre in STAT_EXTRA_INTS.items():
+        m = cre.search(text)
+        if m:
+            out[key] = float(int(m.group(1)))
     fg = STAT_COUNT_TOTAL_RE.search(text)
     if fg:
         out["jit_lazy_fg_count"] = float(fg.group(1))
@@ -179,6 +208,45 @@ def parse_dtvm_stats(text: str) -> Optional[Dict[str, float]]:
                 + (out["jit_lazy_fg_ms"] / count)
             )
     return out or None
+
+
+def build_stats_breakdown(stats: Optional[Dict[str, float]]) -> Optional[Dict[str, Any]]:
+    if not stats:
+        return None
+    load_ms = float(stats.get("load_ms", 0.0))
+    eager_ms = float(stats.get("jit_compilation_ms", 0.0))
+    precompile_ms = float(stats.get("jit_lazy_precompile_ms", 0.0))
+    fg_ms = float(stats.get("jit_lazy_fg_ms", 0.0))
+    bg_ms = float(stats.get("jit_lazy_bg_ms", 0.0))
+    release_delay_ms = float(stats.get("jit_lazy_release_delay_ms", 0.0))
+    mem_bucket_ms = float(stats.get("memory_bucket_map_ms", 0.0))
+    inst_ms = float(stats.get("instantiation_ms", 0.0))
+    exec_ms = float(stats.get("execution_ms", 0.0))
+    compile_ms = eager_ms + precompile_ms + fg_ms
+    total_ms = float(
+        stats.get("total_ms", load_ms + compile_ms + release_delay_ms + mem_bucket_ms + inst_ms + exec_ms)
+    )
+    breakdown: Dict[str, Any] = {
+        "load_ms": round(load_ms, 4),
+        "compile_ms": round(compile_ms, 4),
+        "jit_eager_ms": round(eager_ms, 4),
+        "jit_lazy_precompile_ms": round(precompile_ms, 4),
+        "jit_lazy_fg_ms": round(fg_ms, 4),
+        "jit_lazy_bg_ms": round(bg_ms, 4),
+        "jit_lazy_release_delay_ms": round(release_delay_ms, 4),
+        "memory_bucket_map_ms": round(mem_bucket_ms, 4),
+        "instantiation_ms": round(inst_ms, 4),
+        "exec_ms": round(exec_ms, 4),
+        "total_ms": round(total_ms, 4),
+    }
+    if total_ms > 0.0:
+        breakdown["compile_pct"] = round(compile_ms / total_ms * 100.0, 2)
+        breakdown["exec_pct"] = round(exec_ms / total_ms * 100.0, 2)
+    if "jit_functions_eager" in stats:
+        breakdown["jit_functions_eager"] = int(stats["jit_functions_eager"])
+    if "jit_lazy_stubs_precompiled" in stats:
+        breakdown["jit_lazy_stubs_precompiled"] = int(stats["jit_lazy_stubs_precompiled"])
+    return breakdown
 
 
 def empty_ttfi(reason: str) -> Dict[str, Any]:
@@ -608,6 +676,8 @@ def dtvm_cmd(
     kind = case.get("kind", "wasi-main")
     if kind == "reactor":
         cmd.extend(["-f", case["function"]])
+    if case.get("gas_limit") is not None:
+        cmd.extend(["--gas-limit", str(case["gas_limit"])])
     # INPUT_FILE must precede --dir: CLI11 treats --dir as a vector and will
     # otherwise swallow the wasm path ("INPUT_FILE is required").
     cmd.append(wasm)
@@ -1280,8 +1350,14 @@ def selftest() -> int:
     assert canonicalize_mode("lazy") == "lazy-F-ST"
     assert canonicalize_mode("multipass") == "multipass-F-ST"
     assert canonicalize_mode("multipass_greedy_mt") == "multipass-G-MT"
+    assert canonicalize_mode("lazy-priv") == "lazy-priv"
+    assert canonicalize_mode("lazy_private") == "lazy-priv"
     assert canonicalize_mode("default") == WASMTIME_MODE
     assert canonicalize_mode("winch") == "winch-nocache"
+    lp_cmd = dtvm_cmd(dtvm, fig, "lazy-priv", stats=False)
+    assert "--enable-multipass-lazy" in lp_cmd and "--enable-lazy-private-tiering" in lp_cmd
+    bd = build_stats_breakdown(parsed)
+    assert bd is not None and bd["load_ms"] == 1.0 and bd["compile_ms"] == 87.0 and bd["exec_ms"] == 72.1
 
     # Interleaved & ABBA round scheduling.
     assert build_round_order(2, 2, "blocked") == [(0, 0), (0, 1), (1, 0), (1, 1)]
@@ -1433,7 +1509,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument(
         "--preset",
         default="smoke",
-        choices=["smoke", "phase15", "polybench", "fib", "overflow", "wapm", "all"],
+        choices=["smoke", "phase15", "polybench", "fib", "overflow", "wapm", "codegen", "idiom", "all"],
     )
     p.add_argument("--cases", help="comma-separated case ids (overrides preset)")
     p.add_argument("--suites", help="comma-separated suite filter")
@@ -1451,7 +1527,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument(
         "--dtvm-modes",
         default=",".join(DEFAULT_DTVM_MODES),
-        help="comma-separated dtvm modes (aliases: lazy, multipass, multipass_greedy_mt)",
+        help="comma-separated dtvm modes (aliases: lazy, multipass, multipass_greedy_mt, lazy-priv)",
     )
     p.add_argument(
         "--wasmtime-modes",
@@ -1496,6 +1572,11 @@ def build_argparser() -> argparse.ArgumentParser:
         help="collect DTVM statistics in a separate instrumented pass",
     )
     p.add_argument(
+        "--stats-breakdown",
+        action="store_true",
+        help="collect DTVM statistics and emit phase breakdown JSON metrics (load/compile/instantiate/exec)",
+    )
+    p.add_argument(
         "--metric",
         default="wall",
         choices=["wall", "ttfi", "both"],
@@ -1532,6 +1613,7 @@ def _build_run_record(
 ) -> Dict[str, Any]:
     if instrumented is not None:
         instrumented = {k: v for k, v in instrumented.items() if k != "_sample_stdouts"}
+    stats_obj = (instrumented or cell)["statistics"]
     rec: Dict[str, Any] = {
         "bench": case["id"],
         "suite": case["suite"],
@@ -1554,7 +1636,8 @@ def _build_run_record(
         "median_s": cell["median_s"],
         "min_s": cell["min_s"],
         "max_s": cell["max_s"],
-        "statistics": (instrumented or cell)["statistics"],
+        "statistics": stats_obj,
+        "stats_breakdown": build_stats_breakdown(stats_obj) if rt == "dtvm" else None,
         "ttfi": (instrumented or cell).get("ttfi"),
         "instrumented": instrumented,
     }
@@ -1610,7 +1693,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"unknown wasmtime mode {mode!r}; known: {sorted(WASMTIME_MODE_FLAGS)}"
             )
 
-    want_stats = bool(args.stats) or args.metric in ("ttfi", "both")
+    want_stats = bool(args.stats) or bool(args.stats_breakdown) or args.metric in ("ttfi", "both")
     cpu = None if args.cpu < 0 else args.cpu
     prefix = pin_prefix(cpu)
 
@@ -2003,6 +2086,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     primary_wt = wt_targets[0][1] if wt_targets else None
     primary_wt_ver = wt_targets[0][2] if wt_targets else None
+    stats_breakdown_rows = [
+        {
+            "bench": r["bench"],
+            "mode": r["mode"],
+            **r["stats_breakdown"],
+        }
+        for r in runs
+        if r.get("stats_breakdown") is not None
+    ]
     result = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": stamp,
@@ -2018,6 +2110,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "repeats": args.repeats,
             "timeout_s": args.timeout,
             "stats": want_stats,
+            "stats_breakdown": bool(args.stats_breakdown),
             "statistics_separate_pass": want_stats,
             "dtvm": str(dtvm_bin) if dtvm_bin else None,
             "wasmtime": str(primary_wt) if primary_wt else None,
@@ -2041,6 +2134,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
         "fairness_notes": catalog.get("notes", {}),
         "equivalence": equivalence,
+        "stats_breakdown": stats_breakdown_rows,
         "runs": runs,
     }
     raw_path = out_dir / "results.json"
