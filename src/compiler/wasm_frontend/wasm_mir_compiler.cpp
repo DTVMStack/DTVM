@@ -6,6 +6,7 @@
 #include "compiler/mir/pass/dead_basicblock_elim.h"
 #include "compiler/mir/pass/dwasm_gas_batch.h"
 #include "compiler/mir/pointer.h"
+#include "compiler/wasm_frontend/wasm_inliner.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -123,6 +124,10 @@ bool FunctionMirBuilder::compile([[maybe_unused]] CompilerContext *Context) {
     BatchCfg.MemorySizeIdx = MemorySizeIdx;
     DwasmGasBatch Batcher(BatchCfg);
     NumBatchedGasLoops = Batcher.runOnMFunction(*CurFunc);
+  }
+  if (NumInlinedCalls > 0) {
+    ZEN_LOG_DEBUG("inlined %u calls (%u bytes) in wasm func %u",
+                  NumInlinedCalls, InlinedBytes, Ctx.getCurFuncIdx());
   }
   return Ok;
 }
@@ -711,9 +716,123 @@ void FunctionMirBuilder::handleReturn(Operand Opnd) {
   createInstruction<ReturnInstruction>(true, Type, Ret);
 }
 
+bool FunctionMirBuilder::tryInlineCall(uint32_t ModuleFuncIdx,
+                                       const ArgumentInfo &ArgInfo,
+                                       const std::vector<Operand> &Args,
+                                       Operand &OutResult) {
+  if (InlineDepth >= WasmInliner::MaxInlineDepth ||
+      InlinedBytes >= WasmInliner::MaxCallerInlinedBytes) {
+    return false;
+  }
+
+  const runtime::Module &Mod = Ctx.getWasmMod();
+  if (InlineDepth == 0) {
+    ActiveInlineFuncs[0] = Ctx.getCurFuncIdx() + Mod.getNumImportFunctions();
+  }
+
+  WasmInliner::InlineLimits Limits;
+  Limits.MaxCodeSize = WasmInliner::MaxCalleeCodeSize;
+  Limits.MaxRemainingBytes = WasmInliner::MaxCallerInlinedBytes - InlinedBytes;
+  Limits.RemainingDepth = WasmInliner::MaxInlineDepth - InlineDepth;
+  Limits.MaxLocals = WasmInliner::MaxCalleeLocals;
+
+  const WasmInliner::CalleeInlineInfo Info = WasmInliner::analyzeCallee(
+      Mod, ModuleFuncIdx, Limits, ActiveInlineFuncs, InlineDepth + 1);
+  if (!Info.Eligible) {
+    return false;
+  }
+
+  const runtime::TypeEntry *CalleeType = Mod.getFunctionType(ModuleFuncIdx);
+  const runtime::CodeEntry *CalleeCode = Mod.getCodeEntry(ModuleFuncIdx);
+  ZEN_ASSERT(CalleeType && CalleeCode);
+  ZEN_ASSERT(Args.size() == CalleeType->NumParams);
+  ZEN_ASSERT(ArgInfo.getReturnType() == CalleeType->getReturnType());
+
+  const uint32_t TotalCalleeVars =
+      CalleeType->NumParams + CalleeCode->NumLocals;
+  std::vector<Variable *> CalleeVars(TotalCalleeVars, nullptr);
+  for (uint32_t I = 0; I < CalleeType->NumParams; ++I) {
+    WASMType WTy = CalleeType->getParamTypes()[I];
+    MType *MTy = Ctx.getMIRTypeFromWASMType(WTy);
+    Variable *Var = CurFunc->createVariable(MTy);
+    CalleeVars[I] = Var;
+    makeAssignment(WTy, Operand(Var, WTy), Args[I]);
+  }
+  for (uint32_t I = 0; I < CalleeCode->NumLocals; ++I) {
+    WASMType WTy = static_cast<WASMType>(CalleeCode->LocalTypes[I]);
+    MType *MTy = Ctx.getMIRTypeFromWASMType(WTy);
+    Variable *Var = CurFunc->createVariable(MTy);
+    CalleeVars[CalleeType->NumParams + I] = Var;
+    MConstant *ZeroConst = nullptr;
+    if (WTy == WASMType::I32 || WTy == WASMType::I64) {
+      ZeroConst = MConstantInt::get(Ctx, *MTy, 0);
+    } else if (WTy == WASMType::F32) {
+      ZeroConst = MConstantFloat::get(Ctx, *MTy, float(0));
+    } else if (WTy == WASMType::F64) {
+      ZeroConst = MConstantFloat::get(Ctx, *MTy, double(0));
+    } else {
+      ZEN_UNREACHABLE();
+    }
+    MInstruction *ConstInst =
+        createInstruction<ConstantInstruction>(false, MTy, *ZeroConst);
+    createInstruction<DassignInstruction>(true, &Ctx.VoidType, ConstInst,
+                                          Var->getVarIdx());
+  }
+
+  // If the caller had no memory ops of its own, lazily load MemoryBase (and
+  // MemorySize for SoftMemCheck) into scoped temps for the duration of this
+  // inlined body so they always dominate every inlined access.
+  const VariableIdx SavedMemBaseIdx = MemoryBaseIdx;
+  const VariableIdx SavedMemSizeIdx = MemorySizeIdx;
+  if (Info.UsesMemory && MemoryBaseIdx == VariableIdx(-1)) {
+    Variable *MemBaseVar = CurFunc->createVariable(&Ctx.I64Type);
+    MemoryBaseIdx = MemBaseVar->getVarIdx();
+    createInstruction<DassignInstruction>(true, &Ctx.VoidType, getMemoryBase(),
+                                          MemoryBaseIdx);
+    if (Ctx.UseSoftMemCheck) {
+      Variable *MemSizeVar = CurFunc->createVariable(&Ctx.I32Type);
+      MemorySizeIdx = MemSizeVar->getVarIdx();
+      createInstruction<DassignInstruction>(true, &Ctx.VoidType,
+                                            getMemorySize(), MemorySizeIdx);
+    }
+  }
+
+  ActiveInlineFuncs[InlineDepth + 1] = ModuleFuncIdx;
+  ++InlineDepth;
+  InlinedBytes += Info.OwnCodeSize;
+  ++NumInlinedCalls;
+
+  Variable *ResultVar = nullptr;
+  bool HasResult = false;
+  const bool Ok = WasmInliner::emitInlineBody(*this, ModuleFuncIdx, CalleeVars,
+                                              CalleeType->getReturnType(),
+                                              ResultVar, HasResult);
+  ZEN_ASSERT(Ok);
+  (void)Ok;
+
+  --InlineDepth;
+  MemoryBaseIdx = SavedMemBaseIdx;
+  MemorySizeIdx = SavedMemSizeIdx;
+
+  if (HasResult) {
+    ZEN_ASSERT(ResultVar != nullptr);
+    OutResult = Operand(ResultVar, CalleeType->getReturnType());
+  } else {
+    OutResult = Operand();
+  }
+  return true;
+}
+
 FunctionMirBuilder::Operand FunctionMirBuilder::handleCall(
     uint32_t FuncIdx, uintptr_t Target, bool IsImport, bool FarCall,
     const ArgumentInfo &ArgInfo, const std::vector<Operand> &Args) {
+  if (!IsImport && !IsOSR) {
+    Operand InlineResult;
+    if (tryInlineCall(FuncIdx, ArgInfo, Args, InlineResult)) {
+      return InlineResult;
+    }
+  }
+
   ++Ctx.NumGuestCalls;
   if (CollectInitialRAHints)
     ControlStack.back().noteGuestCall();
@@ -860,6 +979,23 @@ FunctionMirBuilder::handleSelect(Operand CondOp, Operand LHSOp, Operand RHSOp) {
 }
 
 // ==================== Variable Instruction Handlers ====================
+
+FunctionMirBuilder::Operand
+FunctionMirBuilder::handleGetLocalVar(Variable *Var) {
+  ZEN_ASSERT(Var);
+  MType *MTy = Var->getType();
+  WASMType Wtype = Ctx.getWASMTypeFromMIRType(MTy);
+  MInstruction *LocalVal =
+      createInstruction<DreadInstruction>(false, MTy, Var->getVarIdx());
+  MInstruction *SafeLocalVal = protectUnsafeValue(LocalVal, MTy);
+  return Operand(SafeLocalVal, Wtype);
+}
+
+void FunctionMirBuilder::handleSetLocalVar(Variable *Var, Operand Val) {
+  ZEN_ASSERT(Var);
+  createInstruction<DassignInstruction>(true, &(Ctx.VoidType),
+                                        extractOperand(Val), Var->getVarIdx());
+}
 
 FunctionMirBuilder::Operand
 FunctionMirBuilder::handleGetLocal(uint32_t LocalIdx) {

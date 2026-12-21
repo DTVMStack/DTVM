@@ -254,6 +254,12 @@ public:
 
   // ==================== Variable Instruction Handlers ====================
 
+  const runtime::Module &getWasmMod() const { return Ctx.getWasmMod(); }
+
+  Operand handleGetLocalVar(Variable *Var);
+
+  void handleSetLocalVar(Variable *Var, Operand Val);
+
   Operand handleGetLocal(uint32_t LocalIdx);
 
   void handleSetLocal(uint32_t LocalIdx, Operand Val);
@@ -928,6 +934,9 @@ private:
     }
   }
 
+  bool tryInlineCall(uint32_t ModuleFuncIdx, const ArgumentInfo &ArgInfo,
+                     const std::vector<Operand> &Args, Operand &OutResult);
+
   uint32_t wasmLocalVarOffset() const { return IsOSR ? 2u : 1u; }
 
   uint32_t LoopDepth = 0;
@@ -952,6 +961,11 @@ private:
   VariableIdx MemoryBaseIdx = (VariableIdx)-1;
   VariableIdx MemorySizeIdx = (VariableIdx)-1;
   uint32_t NumBatchedGasLoops = 0;
+
+  uint32_t InlinedBytes = 0;
+  uint32_t InlineDepth = 0;
+  uint32_t NumInlinedCalls = 0;
+  uint32_t ActiveInlineFuncs[3] = {};
 };
 
 } // namespace COMPILER
