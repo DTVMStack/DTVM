@@ -2713,7 +2713,7 @@ bool runScalarLICM(
         if (V == ProtectedVar) {
           return false;
         }
-        if (ModVars[V]) {
+        if (V < ModVars.size() && ModVars[V]) {
           return VarToHoistVar.count(V) != 0;
         }
         return true;
@@ -2919,12 +2919,19 @@ bool runScalarLICM(
               rewriteExprLICM(rewriteExprLICM, BB, OldRHS, HasCarry, false);
           if (NewRHS != OldRHS) {
             DA->setOperand<0>(NewRHS);
-            if (auto *NewDr = llvm::dyn_cast<DreadInstruction>(NewRHS);
-                NewDr && WriteCount[DstVar] == 1 && !ReadBeforeWrite[DstVar] &&
-                SingleDefBB[DstVar] == &BB && NewDr->getVarIdx() != DstVar &&
-                (&BB == HeaderBB ||
-                 (NL.Blocks.size() == 2 && &BB == NL.Blocks[1]))) {
-              VarToHoistVar[DstVar] = NewDr->getVarIdx();
+          }
+          if (auto *NewDr = llvm::dyn_cast<DreadInstruction>(NewRHS);
+              NewDr && WriteCount[DstVar] == 1 && !ReadBeforeWrite[DstVar] &&
+              SingleDefBB[DstVar] == &BB && NewDr->getVarIdx() != DstVar &&
+              (&BB == HeaderBB ||
+               (NL.Blocks.size() == 2 && &BB == NL.Blocks[1]))) {
+            const uint32_t SrcVar = NewDr->getVarIdx();
+            const bool SrcInvariant =
+                SrcVar != ProtectedVar &&
+                (SrcVar >= ModVars.size() || !ModVars[SrcVar] ||
+                 VarToHoistVar.count(SrcVar) != 0);
+            if (SrcInvariant) {
+              VarToHoistVar[DstVar] = resolveVar(SrcVar);
             }
           }
         } else if (auto *St = llvm::dyn_cast<StoreInstruction>(Stmt)) {
