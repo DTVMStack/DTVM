@@ -927,6 +927,7 @@ TEST(ModuleCodeCacheTest, BoundedLRUEvictionAndConcurrentMultiRuntime) {
   // Restore higher limit and stress concurrent multi-Runtime cache access.
   Cache.clear();
   Cache.setLimits(64, 64 * 1024 * 1024);
+  const auto BeforeStress = Cache.getStats();
   const auto ManyWasm = makeManyFuncWasm(12);
   std::vector<std::thread> Workers;
   for (unsigned T = 0; T < 4; ++T) {
@@ -956,7 +957,14 @@ TEST(ModuleCodeCacheTest, BoundedLRUEvictionAndConcurrentMultiRuntime) {
   for (auto &W : Workers) {
     W.join();
   }
-  EXPECT_GE(Cache.getStats().Hits, 28u);
+  const auto AfterStress = Cache.getStats();
+  const uint64_t StressHits = AfterStress.Hits - BeforeStress.Hits;
+  const uint64_t StressMisses = AfterStress.Misses - BeforeStress.Misses;
+  EXPECT_EQ(StressHits + StressMisses, 32u);
+  EXPECT_GE(StressMisses, 2u);
+  EXPECT_LE(StressMisses, 8u);
+  EXPECT_GE(StressHits, 24u);
+  EXPECT_EQ(AfterStress.CurrentEntries, 2u);
 }
 
 TEST(ModuleCodeCacheTest, OutputAndTrapParityAcrossModesAndSoftMemCheck) {
