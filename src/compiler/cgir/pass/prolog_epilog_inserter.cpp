@@ -6,9 +6,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #include "compiler/cgir/pass/prolog_epilog_inserter.h"
 #include "compiler/cgir/pass/cg_frame_info.h"
+#include "compiler/cgir/pass/cg_verifier.h"
 #include "compiler/context.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/raw_ostream.h"
 
 #define DEBUG_TYPE "prologepilog"
 
@@ -890,4 +892,13 @@ PrologEpilogInserter::~PrologEpilogInserter() = default;
 void PrologEpilogInserter::runOnCgFunction(CgFunction &cg_func) {
   Impl Runner;
   Runner.runOnCgFunction(cg_func);
+#if !defined(NDEBUG) || defined(ZEN_ENABLE_CG_VERIFY)
+  std::string ErrMsg;
+  if (!CgVerifier::verifyFunction(cg_func, &ErrMsg)) {
+    llvm::errs() << "CgVerifier failed on cgfunc %" << cg_func.getName() << ": "
+                 << ErrMsg << "\n";
+    cg_func.dump();
+    ZEN_ASSERT(false && "Post-RA CgVerifier failed");
+  }
+#endif
 }

@@ -36,6 +36,9 @@ jobs:
       - name: Verify formal compiler bit-vector proofs
         run: |
           python3 tests/formal/verify_compiler_proofs.py
+          python3 tests/formal/verify_compiler_proofs.py --unittest
           python3 -m unittest tests/formal/verify_compiler_proofs.py
       - name: Run Wasm differential fuzzer unit tests
-        run: python3 -m unittest tests/fuzz/wasm_diff_fuzz.py
+        run: |
+          python3 tests/fuzz/wasm_diff_fuzz.py --selftest
+          python3 -m unittest tests/fuzz/wasm_diff_fuzz.py

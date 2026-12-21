@@ -244,6 +244,9 @@ def generate_wasm_module(
     enable_peephole: bool = True,
     enable_loop_idiom: bool = True,
     enable_private_helper: bool = True,
+    enable_br_table: bool = True,
+    enable_mem_grow: bool = True,
+    enable_loop_carried: bool = True,
 ) -> Tuple[bytes, List[Tuple[str, List[str]]]]:
     """Deterministically build a Wasm module & test invocations from seed."""
     rng = random.Random(seed)
@@ -494,6 +497,107 @@ def generate_wasm_module(
         _lset(b, 7)
         b.extend([0x0C, 0x00, 0x0B, 0x0B])
 
+    if enable_br_table:
+        # Dense br_table (6 cases + default) with side-effecting selector and arm-specific updates
+        # (block $d (block $c3 (block $c2 (block $c1 (block $c0
+        #   (br_table 0 1 2 3 0 1 4 (local.tee 7 (i32.and (i32.add (local.get 4) (i32.const 1)) (i32.const 7)))))
+        # ) ... ))))
+        b.extend([0x02, VOID, 0x02, VOID, 0x02, VOID, 0x02, VOID, 0x02, VOID])
+        _lget(b, 4)
+        _i32_const(b, 1)
+        b.append(0x6A)  # i32.add
+        _i32_const(b, rng.choice([7, 15, -1]))
+        b.append(0x71 if (seed % 3 != 0) else 0x6A)  # and or add (exercises OOB default arm)
+        _ltee(b, 7)
+        b.append(0x0E)  # br_table
+        b.extend(_u32_leb(6))
+        for tgt in (0, 1, 2, 3, 1, 2, 4):
+            b.extend(_u32_leb(tgt))
+        b.append(0x0B)  # end $c0
+        _lget(b, 8)
+        _i64_const(b, 0x101)
+        b.append(0x7C)
+        _lset(b, 8)
+        b.extend([0x0C, 0x03, 0x0B])  # br $d, end $c1
+        _lget(b, 8)
+        _i64_const(b, 0x202)
+        b.append(0x85)
+        _lset(b, 8)
+        b.extend([0x0C, 0x02, 0x0B])  # br $d, end $c2
+        _lget(b, 8)
+        _i64_const(b, 0x303)
+        b.append(0x7D)
+        _lset(b, 8)
+        b.extend([0x0C, 0x01, 0x0B])  # br $d, end $c3
+        _lget(b, 8)
+        _i64_const(b, 0x404)
+        b.append(0x7C)
+        _lset(b, 8)
+        b.append(0x0B)  # end $d
+
+    if enable_mem_grow:
+        # Bounds invalidation across memory.grow: load before grow, grow 1 page (within max=2),
+        # access newly grown page [65536..65540), then fold memory.size into acc.
+        _i32_const(b, 64)
+        _memop(b, 0x28, 2, 0)  # i32.load
+        b.append(0xAD)
+        _lget(b, 8)
+        b.append(0x7C)
+        _lset(b, 8)
+        _i32_const(b, 1)
+        b.extend([0x40, 0x00])  # memory.grow 0
+        _ltee(b, 7)
+        _i32_const(b, -1)
+        b.append(0x47)  # i32.ne
+        b.extend([0x04, VOID])  # if grow succeeded
+        _i32_const(b, 65536)
+        _lget(b, 4)
+        _i32_const(b, 0x5A5A)
+        b.append(0x73)
+        _memop(b, 0x36, 2, 0)  # i32.store in new page
+        _i32_const(b, 65536)
+        _memop(b, 0x28, 2, 0)  # i32.load from new page
+        b.append(0xAD)
+        _lget(b, 8)
+        b.append(0x85)
+        _lset(b, 8)
+        b.append(0x0B)  # end if
+        b.extend([0x3F, 0x00])  # memory.size 0
+        b.append(0xAD)
+        _lget(b, 8)
+        b.append(0x7C)
+        _lset(b, 8)
+
+    if enable_loop_carried:
+        # Multi-accumulator loop-carried state with select, rotl, and carried i64 values
+        _i32_const(b, 0)
+        _lset(b, 7)
+        b.extend([0x02, VOID, 0x03, VOID])
+        _lget(b, 7)
+        _i32_const(b, 10)
+        b.append(0x4F)
+        b.extend([0x0D, 0x01])
+        _lget(b, 4)
+        _lget(b, 5)
+        _lget(b, 7)
+        _i32_const(b, 1)
+        b.append(0x71)
+        b.append(0x1B)  # select
+        _i32_const(b, 3)
+        b.append(0x77)  # i32.rotl
+        _ltee(b, 4)
+        b.append(0xAD)
+        _lget(b, 8)
+        _i64_const(b, 17)
+        b.append(0x7C)
+        b.append(0x85)
+        _lset(b, 8)
+        _lget(b, 7)
+        _i32_const(b, 1)
+        b.append(0x6A)
+        _lset(b, 7)
+        b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
     # Fold linear memory region [64..600) into i64 checksum + global update
     _i32_const(b, 64)
     _lset(b, 7)
@@ -676,18 +780,24 @@ def minimize_mismatch(
 ) -> Optional[Dict[str, Any]]:
     """Shrink failing generated module by disabling optimization families."""
     configs = [
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (False, False, True),
-        (True, True, False),
-        (True, False, True),
-        (False, True, True),
-        (True, True, True),
+        (False, False, False, False, False, False),
+        (True, False, False, False, False, False),
+        (False, True, False, False, False, False),
+        (False, False, True, False, False, False),
+        (False, False, False, True, False, False),
+        (False, False, False, False, True, False),
+        (False, False, False, False, False, True),
+        (True, True, False, False, False, False),
+        (True, True, True, True, True, True),
     ]
-    for peep, idiom, priv in configs:
-        wasm_bytes, calls = generate_wasm_module(seed, peep, idiom, priv)
-        wasm_path = tmp_dir / f"min_seed_{seed}_{int(peep)}{int(idiom)}{int(priv)}.wasm"
+    for peep, idiom, priv, brt, mgrow, lcarr in configs:
+        wasm_bytes, calls = generate_wasm_module(
+            seed, peep, idiom, priv, brt, mgrow, lcarr
+        )
+        wasm_path = tmp_dir / (
+            f"min_seed_{seed}_{int(peep)}{int(idiom)}{int(priv)}"
+            f"{int(brt)}{int(mgrow)}{int(lcarr)}.wasm"
+        )
         wasm_path.write_bytes(wasm_bytes)
         for fn, args in calls:
             outs = [run_engine_call(eng, bpath, wasm_path, fn, args) for eng, bpath in engines]
@@ -710,7 +820,14 @@ def minimize_mismatch(
                     "seed": seed,
                     "wasm": str(wasm_path),
                     "wat": str(wat_path) if wat_path.is_file() else None,
-                    "flags": {"peephole": peep, "loop_idiom": idiom, "private_helper": priv},
+                    "flags": {
+                        "peephole": peep,
+                        "loop_idiom": idiom,
+                        "private_helper": priv,
+                        "br_table": brt,
+                        "mem_grow": mgrow,
+                        "loop_carried": lcarr,
+                    },
                     "function": fn,
                     "args": list(args),
                     "ref": ref,
@@ -847,6 +964,7 @@ def find_default_dtvm(explicit: Optional[str]) -> Optional[Path]:
         return p if p.is_file() and os.access(p, os.X_OK) else None
     repo = Path(__file__).resolve().parents[2]
     for cand in (
+        Path("/tmp/dtvm-w5-base/dtvm"),
         Path("/tmp/dtvm-w4-base/dtvm"),
         repo / "build-rel" / "dtvm",
         repo / "build" / "dtvm",
@@ -870,6 +988,22 @@ class WasmDiffFuzzTests(unittest.TestCase):
                 p.write_bytes(w1)
                 proc = subprocess.run(["wasm-validate", str(p)], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_pattern_mutator_slices_are_valid_wasm(self) -> None:
+        for flags in (
+            (False, False, False, True, False, False),
+            (False, False, False, False, True, False),
+            (False, False, False, False, False, True),
+            (True, True, True, True, True, True),
+        ):
+            w, _ = generate_wasm_module(17, *flags)
+            self.assertEqual(w[:8], b"\x00asm\x01\x00\x00\x00")
+            if shutil.which("wasm-validate"):
+                with tempfile.TemporaryDirectory() as td:
+                    p = Path(td) / "mut.wasm"
+                    p.write_bytes(w)
+                    proc = subprocess.run(["wasm-validate", str(p)], capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_token_equivalence_and_deterministic_raw_token(self) -> None:
         t_dtvm = parse_result_token("0xffffffffffffffff:i64\n")

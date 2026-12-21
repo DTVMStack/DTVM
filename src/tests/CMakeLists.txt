@@ -640,6 +640,40 @@ if(ZEN_ENABLE_SPEC_TEST)
     endif()
     add_test(NAME mirPeepholeTests COMMAND mirPeepholeTests)
 
+    add_executable(mirOptDiffTests mir_opt_diff_tests.cpp)
+    target_include_directories(
+      mirOptDiffTests PRIVATE ${googletest_SOURCE_DIR}/googletest/include
+    )
+    if(ZEN_TEST_ENABLE_ASAN)
+      target_compile_options(mirOptDiffTests PRIVATE -fsanitize=address)
+      if(ZEN_BUILD_PLATFORM_DARWIN)
+        target_link_libraries(
+          mirOptDiffTests
+          PRIVATE compiler dtvmcore gtest_main Threads::Threads
+                  -fsanitize=address
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      else()
+        target_link_libraries(
+          mirOptDiffTests
+          PRIVATE compiler
+                  dtvmcore
+                  gtest_main
+                  Threads::Threads
+                  -fsanitize=address
+                  -static-libasan
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      endif()
+    else()
+      target_link_libraries(
+        mirOptDiffTests
+        PRIVATE compiler dtvmcore gtest_main Threads::Threads
+        PUBLIC ${GTEST_BOTH_LIBRARIES}
+      )
+    endif()
+    add_test(NAME mirOptDiffTests COMMAND mirOptDiffTests)
+
     add_executable(statisticsTests statistics_tests.cpp)
     target_include_directories(
       statisticsTests PRIVATE ${googletest_SOURCE_DIR}/googletest/include
