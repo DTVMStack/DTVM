@@ -47,6 +47,7 @@ set(COMPILER_SRCS
     mir/pass/verifier.cpp
     mir/pass/loop_idiom.cpp
     mir/pass/peephole.cpp
+    mir/pass/value_opt.cpp
     cgir/cg_basic_block.cpp
     cgir/cg_instruction.cpp
     cgir/cg_function.cpp

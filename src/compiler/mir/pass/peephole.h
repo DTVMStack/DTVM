@@ -27,6 +27,7 @@ private:
   llvm::SmallVector<const DassignInstruction *, 16> LastAssignments;
   llvm::SmallVector<uint32_t, 16> AssignedVars;
   bool CacheBlockAssignments = false;
+  bool CurBlockHasCarryChain = false;
 
   void rewriteBlock(MBasicBlock &BB);
   MInstruction *rewriteExpr(MInstruction *Inst);

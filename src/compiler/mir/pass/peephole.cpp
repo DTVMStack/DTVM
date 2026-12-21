@@ -9,6 +9,7 @@
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/opcode.h"
 #include "compiler/mir/pass/loop_idiom.h"
+#include "compiler/mir/pass/value_opt.h"
 #include "compiler/mir/variable.h"
 #include "compiler/utils/magic_div.h"
 #include "llvm/ADT/DenseMap.h"
@@ -28,6 +29,8 @@ void MIRPeephole::runOnMFunction(MFunction &Func) {
   }
   MIRLoopIdiom LoopIdiom;
   LoopIdiom.runOnMFunction(Func);
+  MIRValueOpt ValueOpt;
+  ValueOpt.runOnMFunction(Func);
   hoistNonEntryFPConsts(Func);
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT_LOGGING
@@ -113,6 +116,28 @@ void MIRPeephole::rewriteBlock(MBasicBlock &BB) {
   CacheBlockAssignments = BB.getNumStatements() >= 32;
   if (CacheBlockAssignments && LastAssignments.empty()) {
     LastAssignments.assign(F->getNumVariables(), nullptr);
+  }
+  CurBlockHasCarryChain = false;
+  auto hasCarryOp = [](auto &&Self, const MInstruction *Inst) -> bool {
+    if (!Inst) {
+      return false;
+    }
+    if (Inst->getKind() == MInstruction::ADC ||
+        Inst->getKind() == MInstruction::SBB) {
+      return true;
+    }
+    for (OperandNum I = 0, E = Inst->getNumOperands(); I != E; ++I) {
+      if (Self(Self, Inst->getOperand(I))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const MInstruction *S : BB) {
+    if (hasCarryOp(hasCarryOp, S)) {
+      CurBlockHasCarryChain = true;
+      break;
+    }
   }
   // Use an index so branch folding can replace or erase the current
   // statement. Erasure moves the next statement into the same slot.
@@ -393,6 +418,9 @@ MInstruction *MIRPeephole::foldAlgebra(MInstruction *Inst) {
   MInstruction *RHS = Inst->getOperand<1>();
   const Opcode Opc = Inst->getOpcode();
   MType *Ty = Inst->getType();
+  if (CurBlockHasCarryChain && (Opc == OP_add || Opc == OP_sub)) {
+    return nullptr;
+  }
 
   llvm::APInt LV, RV;
   const bool LConst = matchIntConst(LHS, LV) || matchAssignedIntConst(LHS, LV);
