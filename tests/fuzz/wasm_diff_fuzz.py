@@ -736,6 +736,16 @@ def detect_supported_dtvm_modes(dtvm: Path, requested: Sequence[str], probe_wasm
         if mode not in DTVM_MODES:
             raise ValueError(f"Unknown dtvm mode: {mode}")
         res = run_engine_call(mode, dtvm, probe_wasm, "run", ["1", "2", "3", "4"])
+        msg = (res["stdout"] + "\n" + res["stderr"]).lower()
+        if not res["ok"] and (
+            "please recompile with -dzen_enable_" in msg
+            or "not supported" in msg
+            or "not compiled" in msg
+            or "running mode" in msg
+            or "--mode" in msg
+        ):
+            # Skip only when the mode itself is disabled at compile time
+            continue
         if res["load_error"]:
             raise RuntimeError(
                 f"Generated probe Wasm failed load/validation on {mode}: "
@@ -744,15 +754,6 @@ def detect_supported_dtvm_modes(dtvm: Path, requested: Sequence[str], probe_wasm
         if res["ok"]:
             supported.append(mode)
         else:
-            # Skip only when the mode itself is disabled at compile time
-            msg = (res["stdout"] + "\n" + res["stderr"]).lower()
-            if (
-                "not supported" in msg
-                or "not compiled" in msg
-                or "running mode" in msg
-                or "--mode" in msg
-            ):
-                continue
             raise RuntimeError(
                 f"Probe execution failed unexpectedly on {mode} (exit={res['exit']}): "
                 f"stdout={res['stdout']!r} stderr={res['stderr']!r}"
