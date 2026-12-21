@@ -5,6 +5,7 @@
 #define ZEN_RUNTIME_MODULE_H
 
 #include "common/const_string_pool.h"
+#include "common/enums.h"
 #include "common/errors.h"
 #include "runtime/memory.h"
 #include "runtime/object.h"
@@ -35,6 +36,8 @@ class Instantiator;
 } // namespace action
 
 namespace runtime {
+
+struct CachedJITArtifact;
 
 using common::WASMType;
 
@@ -563,7 +566,32 @@ public:
   // ==================== JIT Methods ====================
 
 #ifdef ZEN_ENABLE_JIT
-  common::CodeMemPool &getJITCodeMemPool() { return JITCodeMemPool; }
+  common::CodeMemPool &getJITCodeMemPool() {
+    if (!JITCodeMemPool) {
+      JITCodeMemPool = std::make_shared<common::CodeMemPool>();
+    }
+    return *JITCodeMemPool;
+  }
+
+  std::shared_ptr<common::CodeMemPool> getJITCodeMemPoolPtr() const {
+    return JITCodeMemPool;
+  }
+
+  void setCachedJITArtifact(std::shared_ptr<const CachedJITArtifact> Artifact) {
+    CachedArtifact = std::move(Artifact);
+  }
+
+  const std::shared_ptr<const CachedJITArtifact> &getCachedJITArtifact() const {
+    return CachedArtifact;
+  }
+
+  bool isCodeCacheHit() const { return CodeCacheHit; }
+
+  bool canPublishToCodeCache() const;
+  std::shared_ptr<const CachedJITArtifact>
+  exportCachedJITArtifact(common::RunMode Mode) const;
+  void
+  applyCachedJITArtifact(std::shared_ptr<const CachedJITArtifact> Artifact);
 
   void *getJITCode() const { return JITCode; }
 
@@ -819,9 +847,11 @@ private:
   // ==================== JIT Members ====================
 
 #ifdef ZEN_ENABLE_JIT
-  common::CodeMemPool JITCodeMemPool;
+  std::shared_ptr<common::CodeMemPool> JITCodeMemPool;
+  std::shared_ptr<const CachedJITArtifact> CachedArtifact;
   void *JITCode = nullptr;
   size_t JITCodeSize = 0;
+  bool CodeCacheHit = false;
 
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
   // Only used in mutlipass mode, save all functions jited_codes

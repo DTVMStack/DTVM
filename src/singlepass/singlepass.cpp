@@ -490,7 +490,8 @@ void JITCompiler::compile(Module *Mod) {
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITCompilation);
 
 #ifdef ZEN_SINGLEPASS_LAZY_COMPILE
-  if (Mod->getNumInternalFunctions() >= MinLazySinglepassFunctions) {
+  if (Mod->getNumInternalFunctions() >= MinLazySinglepassFunctions &&
+      !Mod->getRuntime()->getConfig().EnableModuleCodeCache) {
     auto *LazySP = Mod->newLazySinglepassCompiler();
     LazySP->precompileStubs();
     Stats.stopRecord(Timer);

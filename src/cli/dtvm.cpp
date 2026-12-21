@@ -187,6 +187,7 @@ int main(int argc, char *argv[]) {
   LoggerLevel LogLevel = LoggerLevel::Info;
   uint32_t NumExtraCompilations = 0;
   uint32_t NumExtraExecutions = 0;
+  uint32_t NumExtraRuntimeRuns = 0;
   RuntimeConfig Config;
   bool EnableBenchmark = false;
   bool DeployMode = false;
@@ -261,8 +262,14 @@ int main(int argc, char *argv[]) {
                           "The number of extra compilations");
     CLIParser->add_option("--num-extra-executions", NumExtraExecutions,
                           "The number of extra executions");
+    CLIParser->add_option(
+        "--num-extra-runtime-runs", NumExtraRuntimeRuns,
+        "The number of extra full Runtime load+compile+exec runs");
     CLIParser->add_flag("--enable-statistics", Config.EnableStatistics,
                         "Enable statistics");
+    CLIParser->add_flag("--enable-module-code-cache",
+                        Config.EnableModuleCodeCache,
+                        "Enable cross-instance Wasm JIT code cache");
     CLIParser->add_flag("--disable-wasm-memory-map",
                         Config.DisableWasmMemoryMap, "Disable wasm memory map");
     CLIParser->add_flag("--benchmark", EnableBenchmark, "Enable benchmark");
@@ -717,6 +724,70 @@ int main(int argc, char *argv[]) {
       } else {
         RT->callWasmMain(*TestInst, Results);
       }
+    }
+  }
+
+  for (uint32_t I = 0; I < NumExtraRuntimeRuns; ++I) {
+    std::unique_ptr<Runtime> ExtraRT = Runtime::newRuntime(Config);
+    if (!ExtraRT) {
+      SIMPLE_LOG_ERROR("failed to create extra runtime");
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    ExtraRT->setWASIArgs(Filename, Args);
+    ExtraRT->setWASIEnvs(Envs);
+    ExtraRT->setWASIDirs(Dirs);
+    if (!LOAD_HOST_MODULE(ExtraRT, zen::host, wasi_snapshot_preview1)) {
+      SIMPLE_LOG_ERROR("failed to load WASI module in extra runtime");
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+#endif
+#ifdef ZEN_ENABLE_BUILTIN_ENV
+    if (!LOAD_HOST_MODULE(ExtraRT, zen::host, env)) {
+      SIMPLE_LOG_ERROR("failed to load env module in extra runtime");
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+#endif
+#ifdef ZEN_ENABLE_EVMABI_TEST
+    if (!LOAD_HOST_MODULE(ExtraRT, zen::host, env)) {
+      SIMPLE_LOG_ERROR("failed to load evmabi mock module in extra runtime");
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+#endif
+    MayBe<Module *> ExtraModRet =
+        ExtraRT->loadModule(Filename, ActualEntryHint);
+    if (!ExtraModRet) {
+      const Error &Err = ExtraModRet.getError();
+      const auto &ErrMsg = Err.getFormattedMessage(false);
+      SIMPLE_LOG_ERROR("failed to load module in extra runtime: %s",
+                       ErrMsg.c_str());
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+    Isolation *ExtraIso = ExtraRT->createManagedIsolation();
+    if (!ExtraIso) {
+      SIMPLE_LOG_ERROR("failed to create isolation in extra runtime");
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+    MayBe<Instance *> ExtraInstRet =
+        ExtraIso->createInstance(**ExtraModRet, GasLimit);
+    if (!ExtraInstRet) {
+      const Error &Err = ExtraInstRet.getError();
+      const auto &ErrMsg = Err.getFormattedMessage(false);
+      SIMPLE_LOG_ERROR("failed to create instance in extra runtime: %s",
+                       ErrMsg.c_str());
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+    std::vector<TypedValue> ExtraResults;
+    bool ExtraCallRet =
+        !FuncName.empty() ? ExtraRT->callWasmFunction(**ExtraInstRet, FuncName,
+                                                      Args, ExtraResults)
+                          : ExtraRT->callWasmMain(**ExtraInstRet, ExtraResults);
+    if (!ExtraCallRet) {
+      const Error &Err = (*ExtraInstRet)->getError();
+      const auto &ErrMsg = Err.getFormattedMessage(false);
+      SIMPLE_LOG_ERROR("failed to execute in extra runtime: %s",
+                       ErrMsg.c_str());
+      return exitMain(EXIT_FAILURE, RT.get());
     }
   }
 

@@ -9,6 +9,7 @@ set(RUNTIME_SRCS
     module.cpp
     instance.cpp
     codeholder.cpp
+    code_cache.cpp
     destroyer.cpp
     memory.cpp
 )

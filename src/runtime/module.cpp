@@ -7,6 +7,7 @@
 #include "action/module_loader.h"
 #include "common/enums.h"
 #include "common/errors.h"
+#include "runtime/code_cache.h"
 #include "runtime/codeholder.h"
 #include "runtime/symbol_wrapper.h"
 #include "utils/statistics.h"
@@ -210,6 +211,108 @@ ModuleUniquePtr Module::newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
 }
 
 // ==================== JIT Methods ====================
+#ifdef ZEN_ENABLE_JIT
+bool Module::canPublishToCodeCache() const {
+#ifdef ZEN_ENABLE_SGX
+  return false;
+#else
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  if (LazySPCompiler) {
+    return false;
+  }
+#endif
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+  if (LazyJITCompiler) {
+    return false;
+  }
+#endif
+  if (!JITCodeMemPool || !JITCode || NumInternalFunctions == 0) {
+    return false;
+  }
+  const uint8_t *PoolStart = JITCodeMemPool->getMemStart();
+  const uint8_t *PoolEnd = JITCodeMemPool->getMemEnd();
+  if (!PoolStart || PoolEnd < PoolStart) {
+    return false;
+  }
+  for (uint32_t I = 0; I < NumInternalFunctions; ++I) {
+    const uint8_t *Ptr = CodeTable[I].JITCodePtr;
+    if (!Ptr || Ptr < PoolStart || Ptr >= PoolEnd) {
+      return false;
+    }
+  }
+  return true;
+#endif
+}
+
+std::shared_ptr<const CachedJITArtifact>
+Module::exportCachedJITArtifact(common::RunMode Mode) const {
+#ifdef ZEN_ENABLE_SGX
+  (void)Mode;
+  return nullptr;
+#else
+  if (!canPublishToCodeCache()) {
+    return nullptr;
+  }
+  auto Artifact = std::make_shared<CachedJITArtifact>();
+  const uint8_t *PoolStart = JITCodeMemPool->getMemStart();
+  const uint8_t *PoolPageEnd = JITCodeMemPool->getMemPageEnd();
+  Artifact->CodePool = JITCodeMemPool;
+  Artifact->JITCodeOffset =
+      static_cast<uint64_t>(static_cast<const uint8_t *>(JITCode) - PoolStart);
+  Artifact->JITCodeSize = JITCodeSize;
+  Artifact->RetainedCodeBytes = static_cast<size_t>(PoolPageEnd - PoolStart);
+  Artifact->Mode = Mode;
+  Artifact->FuncEntryOffsets.resize(NumInternalFunctions);
+  for (uint32_t I = 0; I < NumInternalFunctions; ++I) {
+    Artifact->FuncEntryOffsets[I] =
+        static_cast<uint64_t>(CodeTable[I].JITCodePtr - PoolStart);
+  }
+  return Artifact;
+#endif
+}
+
+void Module::applyCachedJITArtifact(
+    std::shared_ptr<const CachedJITArtifact> Artifact) {
+  ZEN_ASSERT(Artifact);
+  ZEN_ASSERT(Artifact->FuncEntryOffsets.size() == NumInternalFunctions);
+  const uint8_t *PoolBase = Artifact->getCodeBase();
+  ZEN_ASSERT(PoolBase);
+
+  CachedArtifact = std::move(Artifact);
+  JITCode = CachedArtifact->getJITCodePtr();
+  JITCodeSize = CachedArtifact->JITCodeSize;
+  Type = ModuleType::AOT;
+  CodeCacheHit = true;
+
+#ifdef ZEN_ENABLE_DUMP_CALL_STACK
+  if (CachedArtifact->Mode == common::RunMode::MultipassMode) {
+    SortedJITFuncPtrs.clear();
+    SortedJITFuncPtrs.reserve(NumInternalFunctions);
+  }
+#endif
+
+  for (uint32_t I = 0; I < NumInternalFunctions; ++I) {
+    const uint8_t *FuncPtr = PoolBase + CachedArtifact->FuncEntryOffsets[I];
+    CodeTable[I].JITCodePtr = FuncPtr;
+#ifdef ZEN_ENABLE_DUMP_CALL_STACK
+    if (CachedArtifact->Mode == common::RunMode::MultipassMode) {
+      SortedJITFuncPtrs.emplace_back(
+          const_cast<void *>(static_cast<const void *>(FuncPtr)),
+          NumImportFunctions + I);
+    }
+#endif
+  }
+
+#ifdef ZEN_ENABLE_DUMP_CALL_STACK
+  if (CachedArtifact->Mode == common::RunMode::MultipassMode) {
+    std::sort(
+        SortedJITFuncPtrs.begin(), SortedJITFuncPtrs.end(),
+        [](const auto &A, const auto &B) -> bool { return A.first > B.first; });
+  }
+#endif
+}
+#endif // ZEN_ENABLE_JIT
+
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
 singlepass::LazySinglepassCompiler *Module::newLazySinglepassCompiler() {
   LazySPCompiler = std::make_unique<singlepass::LazySinglepassCompiler>(this);

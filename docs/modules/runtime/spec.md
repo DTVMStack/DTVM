@@ -146,3 +146,16 @@ Guarded memory grows within its own reservation. The initial file-backed
 prefix keeps its private writes. An anonymous tail supplies zeroed pages,
 and the runtime opens only the newly added range after checking the page
 limits. Each destroyed instance unmaps its reservation.
+
+### Cross-instance Wasm JIT code cache
+
+`RuntimeConfig::EnableModuleCodeCache` (default `false`) enables the
+process-wide thread-safe bounded-LRU `ModuleCodeCache` (`src/runtime/code_cache.h`).
+Keys combine a 256-bit BLAKE2b digest and exact byte comparison of the Wasm
+bytecode, resolved import function pointers, compilation mode/flags (SoftMemCheck,
+GreedyRA, multithread, scalar AVX, checked arithmetic, dWasm gas function index),
+build flags, and host CPU feature digest. Cached entries hold an immutable `RX`
+`CodeMemPool` via `std::shared_ptr<const CachedJITArtifact>` so cached modules
+(`ModuleType::AOT`) remain executable after creator `Module`/`Runtime` destruction
+and cache eviction. Lazy compilation modes (`EnableMultipassLazy`, `LazySinglepass`)
+are excluded from shared stub caching.
