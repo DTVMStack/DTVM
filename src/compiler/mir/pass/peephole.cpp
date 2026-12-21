@@ -9,6 +9,7 @@
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/opcode.h"
 #include "compiler/mir/pass/loop_idiom.h"
+#include "compiler/mir/pass/loop_opt.h"
 #include "compiler/mir/pass/value_opt.h"
 #include "compiler/mir/variable.h"
 #include "compiler/utils/magic_div.h"
@@ -31,6 +32,8 @@ void MIRPeephole::runOnMFunction(MFunction &Func) {
   LoopIdiom.runOnMFunction(Func);
   MIRValueOpt ValueOpt;
   ValueOpt.runOnMFunction(Func);
+  MIRLoopOpt LoopOpt;
+  LoopOpt.runOnMFunction(Func);
   hoistNonEntryFPConsts(Func);
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT_LOGGING

@@ -145,6 +145,13 @@ weights for all non-PHI intervals.
 
 Every failed guard falls back to the unmodified original scalar loop before any loop variable is mutated, preserving exact overlap-repeat semantics, partial writes before OOB traps, 32-bit wraparound behavior, dWasm gas accounting, and deterministic function-local dMIR.
 
+### Counted Affine Bounds-Check Versioning and Scalar LICM (`MIRLoopOpt`)
+
+`MIRLoopOpt` runs inside `MIRPeephole::runOnMFunction` after `MIRLoopIdiom` and `MIRValueOpt` (and triggers a conditional cleanup `MIRValueOpt` pass when it modifies the function):
+
+- **Part A — Counted Affine Loop Bounds-Check Versioning**: On Wasm linear-memory functions with software bounds checks (`UseSoftMemCheck`), single-entry 1-block bottom-tested (`PostTest1`) and 2-block top-tested (`PreTest2`) call-free, trap-free, gas-free inner loops whose exit condition tests a linear `i32` induction variable (`Countup*` / `Countdown*`) and whose `WasmCheckMemoryAccess` addresses are affine functions of linear IVs and loop invariants receive a preheader guard checking `TripCount >= 1`, 32-bit non-wraparound, and `uint64` bounds `<= Boundary`. On guard success, execution enters a cloned fast loop with all covered `WasmCheckMemoryAccess` instructions removed (eliminating `startNewBlockAfterBranch()` basic-block splits inside hot inner loops) and optionally hoists non-overlapping invariant scalar linear-memory loads under an explicit `[LdStart, LdEnd)` vs `[StMin, StMax)` disjointness guard; on any guard failure, execution falls back to the untouched original slow loop, preserving exact OOB trap timing, partial writes, aliasing behavior, and gas accounting.
+- **Part B — Deterministic Trap-Safe dMIR Scalar LICM**: On natural loops without calls, gas checks, or stack checks, pure non-trapping loop-invariant expressions and pure invariant `dassign` computations (arithmetic, shifts, `uext`/`sext`, FP arithmetic, non-branch `cmp`/`select`, excluding trapping `div`/`rem`/`fptosi`/`fptoui`/overflow, loads, stores, calls, EVM carry chains, and protected EVM gas register) are hoisted into a preheader (lazily created when needed) in deterministic RPO and source order.
+
 ### Lexicographic two-limb comparisons
 
 X86 lowering recognizes i32 boolean selects expressing lexicographic i128
