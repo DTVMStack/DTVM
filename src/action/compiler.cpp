@@ -3,6 +3,7 @@
 
 #include "action/compiler.h"
 #include "common/enums.h"
+#include "runtime/code_cache.h"
 
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
 #include "singlepass/singlepass.h"
@@ -17,7 +18,27 @@
 namespace zen::action {
 
 void performJITCompile(runtime::Module &Mod) {
-  switch (Mod.getRuntime()->getConfig().Mode) {
+  const auto &Config = Mod.getRuntime()->getConfig();
+  if (Config.Mode == common::RunMode::InterpMode) {
+    return;
+  }
+
+#ifdef ZEN_ENABLE_JIT
+  auto &Cache = runtime::ModuleCodeCache::global();
+  const bool Eligible = runtime::ModuleCodeCache::isEligible(Mod, Config);
+  runtime::CodeCacheLookupKey LookupKey;
+  if (Eligible) {
+    LookupKey = runtime::ModuleCodeCache::buildLookupKey(Mod, Config);
+    if (auto Cached = Cache.lookup(LookupKey)) {
+      Mod.applyCachedJITArtifact(std::move(Cached));
+      return;
+    }
+  }
+#else
+  (void)Config;
+#endif
+
+  switch (Config.Mode) {
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
   case common::RunMode::SinglepassMode: {
     singlepass::JITCompiler::compile(&Mod);
@@ -26,7 +47,7 @@ void performJITCompile(runtime::Module &Mod) {
 #endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
   case common::RunMode::MultipassMode: {
-    if (Mod.getRuntime()->getConfig().EnableMultipassLazy) {
+    if (Config.EnableMultipassLazy) {
       auto *LCompiler = Mod.newLazyJITCompiler();
       LCompiler->precompile();
     } else {
@@ -37,8 +58,21 @@ void performJITCompile(runtime::Module &Mod) {
   }
 #endif
   default:
-    break;
+    return;
   }
+
+#ifdef ZEN_ENABLE_JIT
+  if (Eligible && Mod.canPublishToCodeCache()) {
+    auto Artifact = Mod.exportCachedJITArtifact(Config.Mode);
+    if (Artifact) {
+      const auto *OrigPtr = Artifact.get();
+      auto Stored = Cache.insert(LookupKey, std::move(Artifact));
+      if (Stored && Stored.get() == OrigPtr) {
+        Mod.setCachedJITArtifact(std::move(Stored));
+      }
+    }
+  }
+#endif
 }
 
 #ifdef ZEN_ENABLE_EVM

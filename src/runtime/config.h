@@ -32,6 +32,8 @@ struct RuntimeConfig {
   bool EnableStatistics = false;
   // Enable cpu instruction tracer hook
   bool EnableGdbTracingHook = false;
+  // Enable cross-instance/cross-runtime Wasm JIT code cache
+  bool EnableModuleCodeCache = false;
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
   // Disable greedy register allocation of multipass JIT
   bool DisableMultipassGreedyRA = false;
