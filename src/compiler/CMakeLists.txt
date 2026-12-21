@@ -35,6 +35,7 @@ set(COMPILER_SRCS
     common/llvm_workaround.cpp
     frontend/parser.cpp
     frontend/lexer.cpp
+    wasm_frontend/wasm_inliner.cpp
     wasm_frontend/wasm_mir_compiler.cpp
     mir/function.cpp
     mir/pointer.cpp

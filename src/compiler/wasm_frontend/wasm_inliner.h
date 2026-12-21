@@ -1,0 +1,67 @@
+// Copyright (C) 2021-2025 the DTVM authors. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef WASM_FRONTEND_WASM_INLINER_H
+#define WASM_FRONTEND_WASM_INLINER_H
+
+#include "common/type.h"
+#include <cstdint>
+#include <vector>
+
+namespace zen {
+namespace runtime {
+class Module;
+} // namespace runtime
+namespace common {
+enum class WASMType : uint8_t;
+} // namespace common
+} // namespace zen
+
+namespace COMPILER {
+
+class FunctionMirBuilder;
+class Variable;
+
+class WasmInliner {
+public:
+  static constexpr uint32_t MaxCalleeCodeSize = 64;
+  static constexpr uint32_t MaxCallerInlinedBytes = 512;
+  static constexpr uint32_t MaxInlineDepth = 2;
+  static constexpr uint32_t MaxCalleeLocals = 32;
+
+  struct InlineLimits {
+    uint32_t MaxCodeSize = MaxCalleeCodeSize;
+    uint32_t MaxRemainingBytes = MaxCallerInlinedBytes;
+    uint32_t RemainingDepth = MaxInlineDepth;
+    uint32_t MaxLocals = MaxCalleeLocals;
+  };
+
+  struct CalleeInlineInfo {
+    bool Eligible = false;
+    bool UsesMemory = false;
+    bool HasCalls = false;
+    uint32_t OwnCodeSize = 0;
+    uint32_t TotalCodeSize = 0;
+  };
+
+  // Statically and deterministically checks whether ModuleFuncIdx is a safe,
+  // loop-free, provably terminating leaf (or bounded nested leaf) callee.
+  static CalleeInlineInfo analyzeCallee(const zen::runtime::Module &Mod,
+                                        uint32_t ModuleFuncIdx,
+                                        const InlineLimits &Limits,
+                                        const uint32_t *ActiveFuncs,
+                                        uint32_t ActiveCount);
+
+  // Emits the analyzed callee's Wasm body directly into Builder inside an
+  // isolated CtrlBlockKind::BLOCK. Returns the callee's result operand
+  // (empty Operand if void).
+  static bool emitInlineBody(FunctionMirBuilder &Builder,
+                             uint32_t ModuleFuncIdx,
+                             const std::vector<Variable *> &CalleeVars,
+                             zen::common::WASMType RetType,
+                             Variable *&OutResultVar, bool &OutHasResult);
+};
+
+} // namespace COMPILER
+
+#endif // WASM_FRONTEND_WASM_INLINER_H
