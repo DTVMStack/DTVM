@@ -108,12 +108,7 @@ public:
     const auto IntLoopLocal = (Ctx->UseSoftMemCheck || Ctx->SelfContainedABI)
                                   ? Module::NoLoopLocal
                                   : LoopLocals.Int;
-    const auto &FloatLoopLocals =
-        (Ctx->SelfContainedABI && Ctx->EnableLoopOSR &&
-         Func->CodeSize <= 4096 && Func->Summary.LoopCount <= 8 &&
-         !Func->Summary.hasIndirectCall())
-            ? Module::NoLoopLocals.Float
-            : LoopLocals.Float;
+    const auto &FloatLoopLocals = LoopLocals.Float;
     HasIntLoopLocal = IntLoopLocal != Module::NoLoopLocal;
 
     ZEN_ASSERT(Locals.empty());

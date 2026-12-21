@@ -131,9 +131,12 @@ private:
 
   void onLoopHeader(uint32_t Estack) {
     const uint32_t LoopOrdinal = CurFuncLoopOrdinal++;
+    static constexpr uint32_t MaxOSRFuncCodeSize = 40 * 1024;
+    static constexpr uint32_t MaxOSRFuncLoopCount = 64;
     if (!Ctx->EnableLoopOSR || !Ctx->SelfContainedABI || !Ctx->OSRSites ||
         !Ctx->RequestOSR || Estack != 0 || Layout.getNumReturns() > 1 ||
-        Ctx->Func->CodeSize > 4096 || Ctx->Func->Summary.LoopCount > 8 ||
+        Ctx->Func->CodeSize > MaxOSRFuncCodeSize ||
+        Ctx->Func->Summary.LoopCount > MaxOSRFuncLoopCount ||
         Ctx->Func->Summary.hasIndirectCall()) {
       return;
     }
@@ -174,6 +177,18 @@ private:
       return;
     }
     ZEN_ASSERT(CurFuncState.ExceptionExitLabel != InvalidLabelId);
+    const uint32_t NumVars = Ctx->FuncType->NumParams + Ctx->Func->NumLocals;
+    std::vector<uint32_t> InRegLocals;
+    for (uint32_t I = 0; I < NumVars; ++I) {
+      if (Layout.getLocalInfo(I).inReg()) {
+        InRegLocals.push_back(I);
+      }
+    }
+    const uint32_t SaveBytes =
+        InRegLocals.empty()
+            ? 0u
+            : ZEN_ALIGN(static_cast<uint32_t>(InRegLocals.size()) * 8u, 16u);
+
     const uint32_t SharedEnterLabel = createLabel();
     for (const auto &Stub : OSRStubs) {
       OSRLoopSite *Site = Stub.Site;
@@ -183,10 +198,73 @@ private:
       _ test(asmjit::x86::rax, asmjit::x86::rax);
       _ jnz(asmjit::Label(SharedEnterLabel));
 
+      if (SaveBytes) {
+        _ sub(asmjit::x86::rsp, SaveBytes);
+        for (size_t K = 0; K < InRegLocals.size(); ++K) {
+          const auto &Info = Layout.getLocalInfo(InRegLocals[K]);
+          const auto Reg = static_cast<X64::RegNum>(Info.getReg());
+          const int32_t Off = static_cast<int32_t>(K * 8);
+          switch (Info.getType()) {
+          case WASMType::F32:
+            _ movd(asmjit::x86::dword_ptr(asmjit::x86::rsp, Off),
+                   X64Reg::getRegRef<X64::F32>(Reg));
+            break;
+          case WASMType::F64:
+            _ movq(asmjit::x86::qword_ptr(asmjit::x86::rsp, Off),
+                   X64Reg::getRegRef<X64::F64>(Reg));
+            break;
+          case WASMType::I32:
+            ZEN_ASSERT(Reg != X64::RAX && Reg != X64::RDI && Reg != X64::RSI &&
+                       Reg != X64::RDX && Reg != X64::R11);
+            _ mov(asmjit::x86::dword_ptr(asmjit::x86::rsp, Off),
+                  X64Reg::getRegRef<X64::I32>(Reg));
+            break;
+          case WASMType::I64:
+            ZEN_ASSERT(Reg != X64::RAX && Reg != X64::RDI && Reg != X64::RSI &&
+                       Reg != X64::RDX && Reg != X64::R11);
+            _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, Off),
+                  X64Reg::getRegRef<X64::I64>(Reg));
+            break;
+          default:
+            ZEN_ABORT();
+          }
+        }
+      }
+
       _ mov(asmjit::x86::rdi, ABI.getModuleInstReg());
       _ mov(asmjit::x86::rsi, reinterpret_cast<uint64_t>(Site));
       _ mov(asmjit::x86::rax, reinterpret_cast<uint64_t>(Ctx->RequestOSR));
       _ call(asmjit::x86::rax);
+
+      if (SaveBytes) {
+        for (size_t K = 0; K < InRegLocals.size(); ++K) {
+          const auto &Info = Layout.getLocalInfo(InRegLocals[K]);
+          const auto Reg = static_cast<X64::RegNum>(Info.getReg());
+          const int32_t Off = static_cast<int32_t>(K * 8);
+          switch (Info.getType()) {
+          case WASMType::F32:
+            _ movd(X64Reg::getRegRef<X64::F32>(Reg),
+                   asmjit::x86::dword_ptr(asmjit::x86::rsp, Off));
+            break;
+          case WASMType::F64:
+            _ movq(X64Reg::getRegRef<X64::F64>(Reg),
+                   asmjit::x86::qword_ptr(asmjit::x86::rsp, Off));
+            break;
+          case WASMType::I32:
+            _ mov(X64Reg::getRegRef<X64::I32>(Reg),
+                  asmjit::x86::dword_ptr(asmjit::x86::rsp, Off));
+            break;
+          case WASMType::I64:
+            _ mov(X64Reg::getRegRef<X64::I64>(Reg),
+                  asmjit::x86::qword_ptr(asmjit::x86::rsp, Off));
+            break;
+          default:
+            ZEN_ABORT();
+          }
+        }
+        _ add(asmjit::x86::rsp, SaveBytes);
+      }
+
       _ test(asmjit::x86::rax, asmjit::x86::rax);
       _ jz(asmjit::Label(Stub.ResumeLabel));
       _ jmp(asmjit::Label(SharedEnterLabel));
@@ -195,26 +273,52 @@ private:
     bindLabel(SharedEnterLabel);
     _ mov(asmjit::x86::r11, asmjit::x86::rax);
 
-    const uint32_t NumVars = Ctx->FuncType->NumParams + Ctx->Func->NumLocals;
     const uint32_t AllocBytes = NumVars ? ZEN_ALIGN(NumVars * 8u, 16u) : 0u;
     if (AllocBytes) {
       _ sub(asmjit::x86::rsp, AllocBytes);
       for (uint32_t I = 0; I < NumVars; ++I) {
         const auto &Info = Layout.getLocalInfo(I);
-        ZEN_ASSERT(!Info.inReg());
-        const int32_t Off = Info.getOffset();
         const WASMType Ty = Info.getType();
+        const int32_t SlotOff = static_cast<int32_t>(I * 8);
+        if (Info.inReg()) {
+          const auto Reg = static_cast<X64::RegNum>(Info.getReg());
+          switch (Ty) {
+          case WASMType::F32:
+            _ movd(asmjit::x86::edx, X64Reg::getRegRef<X64::F32>(Reg));
+            _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, SlotOff),
+                  asmjit::x86::rdx);
+            break;
+          case WASMType::F64:
+            _ movq(asmjit::x86::rdx, X64Reg::getRegRef<X64::F64>(Reg));
+            _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, SlotOff),
+                  asmjit::x86::rdx);
+            break;
+          case WASMType::I32:
+            ZEN_ASSERT(Reg != X64::RDX && Reg != X64::R11);
+            _ mov(asmjit::x86::edx, X64Reg::getRegRef<X64::I32>(Reg));
+            _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, SlotOff),
+                  asmjit::x86::rdx);
+            break;
+          case WASMType::I64:
+            ZEN_ASSERT(Reg != X64::RDX && Reg != X64::R11);
+            _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, SlotOff),
+                  X64Reg::getRegRef<X64::I64>(Reg));
+            break;
+          default:
+            ZEN_ABORT();
+          }
+          continue;
+        }
+        const int32_t Off = Info.getOffset();
         if (Ty == WASMType::I32 || Ty == WASMType::F32) {
           _ mov(asmjit::x86::edx,
                 asmjit::x86::dword_ptr(ABI.getFrameBaseReg(), Off));
-          _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp,
-                                       static_cast<int32_t>(I * 8)),
+          _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, SlotOff),
                 asmjit::x86::rdx);
         } else {
           _ mov(asmjit::x86::rdx,
                 asmjit::x86::qword_ptr(ABI.getFrameBaseReg(), Off));
-          _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp,
-                                       static_cast<int32_t>(I * 8)),
+          _ mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, SlotOff),
                 asmjit::x86::rdx);
         }
       }
