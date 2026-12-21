@@ -1164,7 +1164,8 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
     if (LiveBBs > MaxOSRLiveBBs || LiveStmts > MaxOSRLiveStmts) {
       OSRFailedCount.fetch_add(1, std::memory_order_relaxed);
       Site->State.store(3, std::memory_order_release);
-      Site->Countdown.store(1000000000LL, std::memory_order_release);
+      Site->Countdown.store(std::numeric_limits<int64_t>::max() / 2,
+                            std::memory_order_release);
       return;
     }
 

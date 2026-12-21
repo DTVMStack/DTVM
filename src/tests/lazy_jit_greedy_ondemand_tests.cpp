@@ -1424,6 +1424,273 @@ TEST(LazyJitGreedyOndemand,
   Inst->clearError();
   EXPECT_EQ(Call2("run_mem", 0, 64), 192);
 }
+
+TEST(LazyJitGreedyOndemand, LoopOSRV2LargeMultiLoopAndFloatLoopLocals) {
+  auto AppendU32 = [](std::vector<uint8_t> &Out, uint32_t V) {
+    do {
+      uint8_t B = static_cast<uint8_t>(V & 0x7fu);
+      V >>= 7;
+      if (V != 0) {
+        B |= 0x80u;
+      }
+      Out.push_back(B);
+    } while (V != 0);
+  };
+  auto AppendSection = [&](std::vector<uint8_t> &Out, uint8_t Id,
+                           const std::vector<uint8_t> &Payload) {
+    Out.push_back(Id);
+    AppendU32(Out, static_cast<uint32_t>(Payload.size()));
+    Out.insert(Out.end(), Payload.begin(), Payload.end());
+  };
+  auto AppendStr = [&](std::vector<uint8_t> &Out, const char *S) {
+    const uint32_t Len = static_cast<uint32_t>(std::strlen(S));
+    AppendU32(Out, Len);
+    Out.insert(Out.end(), S, S + Len);
+  };
+  auto AppendF32 = [](std::vector<uint8_t> &Out, float V) {
+    uint32_t Bits = 0;
+    std::memcpy(&Bits, &V, sizeof(Bits));
+    Out.push_back(0x43); // f32.const
+    for (int I = 0; I < 4; ++I) {
+      Out.push_back(static_cast<uint8_t>((Bits >> (I * 8)) & 0xffu));
+    }
+  };
+  auto AppendF64 = [](std::vector<uint8_t> &Out, double V) {
+    uint64_t Bits = 0;
+    std::memcpy(&Bits, &V, sizeof(Bits));
+    Out.push_back(0x44); // f64.const
+    for (int I = 0; I < 8; ++I) {
+      Out.push_back(static_cast<uint8_t>((Bits >> (I * 8)) & 0xffu));
+    }
+  };
+
+  // Functions:
+  //   0: priv_large(n: i32) -> i32  (> 4096B body via nop padding, hot loop)
+  //   1: priv_multiloop(n: i32) -> i32 (10 loops, loop ordinal 9 is hot)
+  //   2: priv_float_f64(n: i32) -> f64 (F64 loop locals pinned in XMM regs)
+  //   3: priv_float_f32(n: i32) -> f32 (F32 loop locals pinned in XMM regs)
+  //   4: run_large(n: i32) -> i32
+  //   5: run_multiloop(n: i32) -> i32
+  //   6: run_float_f64(n: i32) -> f64
+  //   7: run_float_f32(n: i32) -> f32
+  std::vector<uint8_t> Wasm = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+
+  // Type section: (i32)->i32, (i32)->f64, (i32)->f32
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 3);
+    Sec.insert(Sec.end(), {0x60, 0x01, 0x7f, 0x01, 0x7f}); // 0: (i32)->i32
+    Sec.insert(Sec.end(), {0x60, 0x01, 0x7f, 0x01, 0x7c}); // 1: (i32)->f64
+    Sec.insert(Sec.end(), {0x60, 0x01, 0x7f, 0x01, 0x7d}); // 2: (i32)->f32
+    AppendSection(Wasm, 1, Sec);
+  }
+  // Function section
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 8);
+    Sec.insert(Sec.end(), {0, 0, 1, 2, 0, 0, 1, 2});
+    AppendSection(Wasm, 3, Sec);
+  }
+  // Export section
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 4);
+    AppendStr(Sec, "run_large");
+    Sec.insert(Sec.end(), {0x00, 0x04});
+    AppendStr(Sec, "run_multiloop");
+    Sec.insert(Sec.end(), {0x00, 0x05});
+    AppendStr(Sec, "run_float_f64");
+    Sec.insert(Sec.end(), {0x00, 0x06});
+    AppendStr(Sec, "run_float_f32");
+    Sec.insert(Sec.end(), {0x00, 0x07});
+    AppendSection(Wasm, 7, Sec);
+  }
+  // Code section
+  {
+    std::vector<std::vector<uint8_t>> Bodies;
+
+    // 0: priv_large(n) -> sum(0..n-1) with > 4600B nop padding
+    {
+      std::vector<uint8_t> B = {0x01, 0x02, 0x7f}; // 2 i32 locals: i=1, acc=2
+      // nop padding before loop (> 4600 bytes)
+      B.insert(B.end(), 4600, 0x01);
+      // loop: acc += i; i += 1; br_if 0 (i < n)
+      B.insert(B.end(), {0x03, 0x40, 0x20, 0x02, 0x20, 0x01, 0x6a, 0x21,
+                         0x02, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01,
+                         0x20, 0x00, 0x49, 0x0d, 0x00, 0x0b});
+      B.insert(B.end(), {0x20, 0x02, 0x0b});
+      Bodies.push_back(std::move(B));
+    }
+
+    // 1: priv_multiloop(n) -> 9 cold loops + 1 hot loop (ordinal 9)
+    {
+      std::vector<uint8_t> B = {0x01, 0x02, 0x7f}; // i=1, acc=2
+      for (int L = 0; L < 9; ++L) {
+        // Single-iteration cold loop: acc += 1; br_if 0 (0)
+        B.insert(B.end(), {0x03, 0x40, 0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02,
+                           0x41, 0x00, 0x0d, 0x00, 0x0b});
+      }
+      // Hot loop (ordinal 9): i = 0; while (i < n) { acc += 2; i += 1; }
+      B.insert(B.end(), {0x41, 0x00, 0x21, 0x01});
+      B.insert(B.end(), {0x03, 0x40, 0x20, 0x02, 0x41, 0x02, 0x6a, 0x21,
+                         0x02, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01,
+                         0x20, 0x00, 0x49, 0x0d, 0x00, 0x0b});
+      B.insert(B.end(), {0x20, 0x02, 0x0b});
+      Bodies.push_back(std::move(B));
+    }
+
+    // 2: priv_float_f64(n) -> f64 (locals: i=1 i32, acc=2 f64, step=3 f64)
+    {
+      std::vector<uint8_t> B = {0x02, 0x01, 0x7f, 0x02, 0x7c};
+      AppendF64(B, 1.25);
+      B.insert(B.end(), {0x21, 0x02}); // acc = 1.25
+      AppendF64(B, 0.375);
+      B.insert(B.end(), {0x21, 0x03}); // step = 0.375
+      // loop: acc = acc + step; step = step * 1.0001; i += 1; br_if (i < n)
+      B.insert(B.end(), {0x03, 0x40});
+      B.insert(B.end(), {0x20, 0x02, 0x20, 0x03, 0xa0, 0x21, 0x02});
+      B.insert(B.end(), {0x20, 0x03});
+      AppendF64(B, 1.0001);
+      B.insert(B.end(), {0xa2, 0x21, 0x03});
+      B.insert(B.end(), {0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00,
+                         0x49, 0x0d, 0x00, 0x0b});
+      B.insert(B.end(), {0x20, 0x02, 0x0b});
+      Bodies.push_back(std::move(B));
+    }
+
+    // 3: priv_float_f32(n) -> f32 (locals: i=1 i32, acc=2 f32, step=3 f32)
+    {
+      std::vector<uint8_t> B = {0x02, 0x01, 0x7f, 0x02, 0x7d};
+      AppendF32(B, 0.5f);
+      B.insert(B.end(), {0x21, 0x02}); // acc = 0.5f
+      AppendF32(B, 0.125f);
+      B.insert(B.end(), {0x21, 0x03}); // step = 0.125f
+      B.insert(B.end(), {0x03, 0x40});
+      B.insert(B.end(), {0x20, 0x02, 0x20, 0x03, 0x92, 0x21, 0x02});
+      B.insert(B.end(), {0x20, 0x03});
+      AppendF32(B, 1.001f);
+      B.insert(B.end(), {0x94, 0x21, 0x03});
+      B.insert(B.end(), {0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00,
+                         0x49, 0x0d, 0x00, 0x0b});
+      B.insert(B.end(), {0x20, 0x02, 0x0b});
+      Bodies.push_back(std::move(B));
+    }
+
+    // 4..7: thin export wrappers
+    for (uint8_t Target = 0; Target < 4; ++Target) {
+      Bodies.push_back({0x00, 0x20, 0x00, 0x10, Target, 0x0b});
+    }
+
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, static_cast<uint32_t>(Bodies.size()));
+    for (const auto &B : Bodies) {
+      AppendU32(Sec, static_cast<uint32_t>(B.size()));
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    AppendSection(Wasm, 10, Sec);
+  }
+
+  // Reference results from interpreter mode
+  int32_t RefLarge = 0;
+  int32_t RefMulti = 0;
+  uint64_t RefF64Bits = 0;
+  uint32_t RefF32Bits = 0;
+  {
+    RuntimeConfig InterpCfg;
+    InterpCfg.Mode = RunMode::InterpMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    InterpCfg.DisableWASI = true;
+#endif
+    auto RT = Runtime::newRuntime(InterpCfg);
+    ASSERT_NE(RT, nullptr);
+    auto ModRet = RT->loadModule("osr_v2_interp", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(ModRet);
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto InstRet = Iso->createInstance(**ModRet);
+    ASSERT_TRUE(InstRet);
+    auto *Inst = *InstRet;
+    std::vector<TypedValue> Res;
+    Inst->setGas(1000000000ULL);
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "run_large", {"300"}, Res));
+    RefLarge = Res[0].Value.I32;
+    Res.clear();
+    Inst->setGas(1000000000ULL);
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "run_multiloop", {"300"}, Res));
+    RefMulti = Res[0].Value.I32;
+    Res.clear();
+    Inst->setGas(1000000000ULL);
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "run_float_f64", {"300"}, Res));
+    std::memcpy(&RefF64Bits, &Res[0].Value.F64, sizeof(RefF64Bits));
+    Res.clear();
+    Inst->setGas(1000000000ULL);
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "run_float_f32", {"300"}, Res));
+    std::memcpy(&RefF32Bits, &Res[0].Value.F32, sizeof(RefF32Bits));
+  }
+
+  RuntimeConfig Cfg;
+  Cfg.Mode = RunMode::MultipassMode;
+  Cfg.EnableMultipassLazy = true;
+  Cfg.DisableMultipassMultithread = false;
+  Cfg.EnableLazyLoopOSR = true;
+  Cfg.LazyLoopOSRThreshold = 32;
+  Cfg.LazyLoopOSRCooldown = 16;
+  Cfg.NumMultipassThreads = 2;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Cfg.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Cfg);
+  ASSERT_NE(RT, nullptr);
+  auto ModRet = RT->loadModule("osr_v2_test", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(ModRet);
+  auto *Mod = *ModRet;
+  auto *Lazy = Mod->getLazyJITCompiler();
+  ASSERT_NE(Lazy, nullptr);
+  ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 4, 5000));
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto InstRet = Iso->createInstance(*Mod);
+  ASSERT_TRUE(InstRet);
+  auto *Inst = *InstRet;
+
+  auto Call = [&](const char *Name, int32_t N) -> TypedValue {
+    Inst->setGas(1000000000ULL);
+    std::vector<TypedValue> Res;
+    EXPECT_TRUE(RT->callWasmFunction(*Inst, Name, {std::to_string(N)}, Res));
+    EXPECT_EQ(Res.size(), 1u);
+    return Res.empty() ? TypedValue{} : Res[0];
+  };
+
+  for (unsigned Iter = 0; Iter < 1000; ++Iter) {
+    EXPECT_EQ(Call("run_large", 300).Value.I32, RefLarge);
+    EXPECT_EQ(Call("run_multiloop", 300).Value.I32, RefMulti);
+    uint64_t F64Bits = 0;
+    double F64Val = Call("run_float_f64", 300).Value.F64;
+    std::memcpy(&F64Bits, &F64Val, sizeof(F64Bits));
+    EXPECT_EQ(F64Bits, RefF64Bits);
+    uint32_t F32Bits = 0;
+    float F32Val = Call("run_float_f32", 300).Value.F32;
+    std::memcpy(&F32Bits, &F32Val, sizeof(F32Bits));
+    EXPECT_EQ(F32Bits, RefF32Bits);
+    if (Lazy->getOSRCompiledCount() >= 4u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const auto Stats = Lazy->getOSRStats();
+  EXPECT_GE(Stats.CompiledSites, 4u);
+  EXPECT_EQ(Stats.FailedSites, 0u);
+  EXPECT_EQ(Call("run_large", 300).Value.I32, RefLarge);
+  EXPECT_EQ(Call("run_multiloop", 300).Value.I32, RefMulti);
+  uint64_t F64Bits = 0;
+  double F64Val = Call("run_float_f64", 300).Value.F64;
+  std::memcpy(&F64Bits, &F64Val, sizeof(F64Bits));
+  EXPECT_EQ(F64Bits, RefF64Bits);
+  uint32_t F32Bits = 0;
+  float F32Val = Call("run_float_f32", 300).Value.F32;
+  std::memcpy(&F32Bits, &F32Val, sizeof(F32Bits));
+  EXPECT_EQ(F32Bits, RefF32Bits);
+}
 #endif
 
 TEST(ValidationFunctionSummary,
