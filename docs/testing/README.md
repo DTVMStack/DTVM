@@ -248,15 +248,20 @@ Located in `tests/mir/`. Tests for Middle Intermediate Representation.
 cd tests/mir && ./test_mir.sh
 ```
 
-### 8. Optimization Differential Fuzzing (`wasmOptDiffTests` & `wasm_diff_fuzz.py`)
+### 8. Optimization & Direct dMIR Differential Fuzzing (`wasmOptDiffTests`, `mirOptDiffTests` & `wasm_diff_fuzz.py`)
 
-In-tree multi-engine differential fuzzing targets `MIRPeephole`, `MIRLoopIdiom`,
-`X86CgLoopOpt`, `X86MCLowering`, `Tier0Singlepass`, `LazyPrivateTiering`,
-`PreparedInterpreter`, and dWasm gas metering across all compiled engines:
+In-tree multi-engine differential fuzzing targets `MIRPeephole`, `MIRValueOpt`,
+`MIRLoopIdiom`, `X86CgLoopOpt`, `X86MCLowering`, `Tier0Singlepass`,
+`LazyPrivateTiering`, `PreparedInterpreter`, dWasm gas metering, and
+CVE-style regressions (`memory.grow` bounds invalidation, `wrap32` `base+(idx<<k)`,
+dense/sparse `br_table`, high-local/function SSA pressure, and FPU NaN/trunc):
 
 ```bash
-# In-tree C++ GoogleTest differential optimization fuzzer (registered in CTest)
+# In-tree C++ Wasm differential optimization + CVE regression suite (CTest)
 ./build/wasmOptDiffTests
+
+# CLIR-style direct dMIR differential fuzzer + post-RA CgVerifier suite (CTest)
+./build/mirOptDiffTests
 
 # Cross-runtime differential fuzzer + Wasm-R3-style JSON trace record/replay
 python3 tests/fuzz/wasm_diff_fuzz.py --rounds 30 --dtvm build/dtvm
@@ -265,12 +270,21 @@ python3 tests/fuzz/wasm_diff_fuzz.py --dtvm build/dtvm --replay /tmp/trace.json
 python3 -m unittest tests/fuzz/wasm_diff_fuzz.py
 ```
 
+In Debug builds (or when `ZEN_ENABLE_CG_VERIFY` is defined), `CgVerifier`
+(`src/compiler/cgir/pass/cg_verifier.h`) automatically verifies every
+`CgFunction` after `PrologEpilogInserter` for zero remaining virtual registers,
+resolved `FrameIndex` operands, CFG pred/succ symmetry, reserved register
+protection, physical reg-unit def-use / MBB live-in consistency, `EFLAGS`
+preservation, and SysV CSR save/restore symmetry.
+
 ### 9. Formal Bit-Vector Compiler Proof Verification
 
 Zero-dependency bit-vector exhaustive prover (with optional `z3` backend)
 verifying `MIRLoopIdiom` overlap/range guards, `DwasmGasBatch` overflow/IV/memory
-proofs, `MIRPeephole` algebraic/divrem/bitcount folds, and `LEA64_32r` wrap32
-equivalence:
+proofs, `MIRPeephole` algebraic/divrem/bitcount folds, `LEA64_32r` wrap32
+equivalence, `MIRValueOpt` `MemCheckKey` subsumption/widening (`2^40` cap) and
+edge-Phi DCE liveness, Loop OSR `JITStackCost` balance / SysV alignment, and
+general affine loop bounds-check hoisting:
 
 ```bash
 python3 tests/formal/verify_compiler_proofs.py
