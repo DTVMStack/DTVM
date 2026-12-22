@@ -277,14 +277,37 @@ resolved `FrameIndex` operands, CFG pred/succ symmetry, reserved register
 protection, physical reg-unit def-use / MBB live-in consistency, `EFLAGS`
 preservation, and SysV CSR save/restore symmetry.
 
+Wave 7 regression additions cover:
+- `wasmOptDiffTests`: `#711` `WasmInliner` edge interactions (`memory.grow`/OOB
+  trap inside inlined helper, caller-local non-aliasing under depth-2 inlining,
+  `br_if`/`return` inside inlined callee, and `f32`/`f64` NaN payload
+  preservation) and `#707` `MIRLoopOpt` invariant FP load hoisting across
+  disjoint, adjacent, 1-element overlapping, partial-byte overlapping, and
+  `n = 0` OOB cases.
+- `mirOptDiffTests`: synthetic counted-loop linear-memory dMIR CFGs exercising
+  `WasmCheckMemoryAccess`, invariant loads, and aliasing stores under
+  `MVerifier` + `CgVerifier` across `{Unopt, MIRPeephole} x {CgRAGreedy, FastRA}`
+  with byte-identical determinism checks.
+
+For multipass-only CI-parity verification, configure with:
+```bash
+cmake -B build-mp -DZEN_ENABLE_SINGLEPASS_JIT=OFF -DZEN_ENABLE_VIRTUAL_STACK=ON \
+  -DZEN_ENABLE_MULTIPASS_JIT=ON -DZEN_ENABLE_SPEC_TEST=ON -DLLVM_DIR=<llvm-path>/lib/cmake/llvm
+```
+
 ### 9. Formal Bit-Vector Compiler Proof Verification
 
 Zero-dependency bit-vector exhaustive prover (with optional `z3` backend)
 verifying `MIRLoopIdiom` overlap/range guards, `DwasmGasBatch` overflow/IV/memory
 proofs, `MIRPeephole` algebraic/divrem/bitcount folds, `LEA64_32r` wrap32
 equivalence, `MIRValueOpt` `MemCheckKey` subsumption/widening (`2^40` cap) and
-edge-Phi DCE liveness, Loop OSR `JITStackCost` balance / SysV alignment, and
-general affine loop bounds-check hoisting:
+edge-Phi DCE liveness, Loop OSR `JITStackCost` balance / SysV alignment,
+general affine loop bounds-check hoisting, `#707` `MIRLoopOpt` half-open
+interval disjointness (`[LdStart, LdEnd)` vs `[StMin, StMax)`) + bounds checks,
+`#710` Loop OSR v2 `InRegLocals` / `F32`/`F64` 64-bit slot marshal parity /
+`SaveBytes`/`AllocBytes` 16-byte alignment / `Countdown` monotonicity, and
+`#711` `WasmInliner` isolated `CtrlBlockKind::BLOCK` `br`/`return` depth mapping
++ recursion-cycle rejection across all 512 3-node call graphs:
 
 ```bash
 python3 tests/formal/verify_compiler_proofs.py

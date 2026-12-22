@@ -946,3 +946,219 @@ TEST(MIROptDiff, CgVerifierNegativeMutationSuite) {
     EXPECT_NE(Err.find("callee-saved register"), std::string::npos) << Err;
   }
 }
+
+namespace {
+
+// Builds a counted-loop linear-memory dMIR CFG matching #707 MIRLoopOpt:
+//   (i64 src_off, i64 dst_off, i32 n, i32 seed, i64 mem_ptr, i32 mem_bytes) ->
+//   i64
+// Loop i = 0..n-1:
+//   check(src_off, 0, 8, mem_bytes)
+//   v = load.i64(mem_ptr + src_off)
+//   check(dst_off + i*8, 0, 8, mem_bytes)
+//   store.i64(mem_ptr + dst_off + i*8, acc ^ v)
+//   acc = acc + v + seed
+void buildCountedLoopMemFunc(CompileContext &Ctx, MModule &Mod, MFunction &F) {
+  MType *I32 = &CompileContext::I32Type;
+  MType *I64 = &CompileContext::I64Type;
+  MPointerType *VoidPtr = MPointerType::create(Ctx, Ctx.VoidType);
+
+  MFunctionType *FT =
+      MFunctionType::create(Ctx, *I64, {I64, I64, I32, I32, I64, I32});
+  Mod.addFuncType(FT);
+  F.setFunctionType(FT);
+
+  auto cInt = [&](MBasicBlock &BB, MType *Ty, uint64_t V) -> MInstruction * {
+    return F.createInstruction<ConstantInstruction>(
+        false, BB, Ty, *MConstantInt::get(Ctx, *Ty, V));
+  };
+  auto dread = [&](MBasicBlock &BB, uint32_t VarIdx) -> MInstruction * {
+    return F.createInstruction<DreadInstruction>(
+        false, BB, F.getVariableType(VarIdx), VarIdx);
+  };
+  auto dassign = [&](MBasicBlock &BB, uint32_t VarIdx, MInstruction *Val) {
+    F.createInstruction<DassignInstruction>(true, BB, &Ctx.VoidType, Val,
+                                            VarIdx);
+  };
+  auto bin = [&](MBasicBlock &BB, Opcode Op, MType *Ty, MInstruction *L,
+                 MInstruction *R) -> MInstruction * {
+    return F.createInstruction<BinaryInstruction>(false, BB, Op, Ty, L, R);
+  };
+  auto conv = [&](MBasicBlock &BB, Opcode Op, MType *Ty,
+                  MInstruction *Val) -> MInstruction * {
+    return F.createInstruction<ConversionInstruction>(false, BB, Op, Ty, Val);
+  };
+  auto icmp = [&](MBasicBlock &BB, CmpInstruction::Predicate Pred,
+                  MInstruction *L, MInstruction *R) -> MInstruction * {
+    return F.createInstruction<CmpInstruction>(false, BB, Pred, I32, L, R);
+  };
+
+  Variable *VI = F.createVariable(I32);
+  Variable *VAcc = F.createVariable(I64);
+  Variable *VPtr = F.createVariable(VoidPtr);
+
+  MBasicBlock *EntryBB = F.createBasicBlock();
+  MBasicBlock *HeaderBB = F.createBasicBlock();
+  MBasicBlock *BodyBB = F.createBasicBlock();
+  MBasicBlock *ExitBB = F.createBasicBlock();
+  MBasicBlock *OobBB =
+      F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+  F.appendBlock(EntryBB);
+  F.appendBlock(HeaderBB);
+  F.appendBlock(BodyBB);
+  F.appendBlock(ExitBB);
+  F.appendBlock(OobBB);
+
+  // Entry: initialize i=0, acc=seed, ptr=inttoptr(mem_ptr)
+  dassign(*EntryBB, VI->getVarIdx(), cInt(*EntryBB, I32, 0));
+  dassign(*EntryBB, VAcc->getVarIdx(),
+          conv(*EntryBB, OP_uext, I64, dread(*EntryBB, 3)));
+  dassign(*EntryBB, VPtr->getVarIdx(),
+          conv(*EntryBB, OP_inttoptr, VoidPtr, dread(*EntryBB, 4)));
+  F.createInstruction<BrInstruction>(true, *EntryBB, Ctx, HeaderBB);
+  EntryBB->addSuccessor(HeaderBB);
+
+  // Header: if (i <u n) goto Body else Exit
+  MInstruction *Cond =
+      icmp(*HeaderBB, CmpInstruction::ICMP_ULT,
+           dread(*HeaderBB, VI->getVarIdx()), dread(*HeaderBB, 2));
+  F.createInstruction<BrIfInstruction>(true, *HeaderBB, Ctx, Cond, BodyBB,
+                                       ExitBB);
+  HeaderBB->addSuccessor(BodyBB);
+  HeaderBB->addSuccessor(ExitBB);
+
+  // Body: invariant load at src_off + affine store at dst_off + i*8
+  MInstruction *SrcOff32 = conv(*BodyBB, OP_trunc, I32, dread(*BodyBB, 0));
+  MInstruction *SrcOff64 = conv(*BodyBB, OP_uext, I64, SrcOff32);
+  F.createInstruction<WasmCheckMemoryAccessInstruction>(
+      true, *BodyBB, Ctx, SrcOff32, 0, 8, dread(*BodyBB, 5));
+  MInstruction *Loaded = F.createInstruction<LoadInstruction>(
+      false, *BodyBB, I64, dread(*BodyBB, VPtr->getVarIdx()), 1, SrcOff64, 0);
+
+  MInstruction *Stride =
+      bin(*BodyBB, OP_shl, I32, dread(*BodyBB, VI->getVarIdx()),
+          cInt(*BodyBB, I32, 3));
+  MInstruction *DstBase32 = conv(*BodyBB, OP_trunc, I32, dread(*BodyBB, 1));
+  MInstruction *DstAddr32 = bin(*BodyBB, OP_add, I32, DstBase32, Stride);
+  MInstruction *DstAddr64 = conv(*BodyBB, OP_uext, I64, DstAddr32);
+  F.createInstruction<WasmCheckMemoryAccessInstruction>(
+      true, *BodyBB, Ctx, DstAddr32, 0, 8, dread(*BodyBB, 5));
+  BodyBB->addSuccessor(OobBB);
+
+  MInstruction *ToStore =
+      bin(*BodyBB, OP_xor, I64, dread(*BodyBB, VAcc->getVarIdx()), Loaded);
+  F.createInstruction<StoreInstruction>(true, *BodyBB, I64, ToStore,
+                                        dread(*BodyBB, VPtr->getVarIdx()), 1,
+                                        DstAddr64, 0);
+
+  MInstruction *NewAcc =
+      bin(*BodyBB, OP_add, I64,
+          bin(*BodyBB, OP_add, I64, dread(*BodyBB, VAcc->getVarIdx()), Loaded),
+          conv(*BodyBB, OP_uext, I64, dread(*BodyBB, 3)));
+  dassign(*BodyBB, VAcc->getVarIdx(), NewAcc);
+
+  dassign(*BodyBB, VI->getVarIdx(),
+          bin(*BodyBB, OP_add, I32, dread(*BodyBB, VI->getVarIdx()),
+              cInt(*BodyBB, I32, 1)));
+  F.createInstruction<BrInstruction>(true, *BodyBB, Ctx, HeaderBB);
+  BodyBB->addSuccessor(HeaderBB);
+
+  // Exit: return acc
+  F.createInstruction<ReturnInstruction>(true, *ExitBB, I64,
+                                         dread(*ExitBB, VAcc->getVarIdx()));
+}
+
+} // namespace
+
+TEST(MIROptDiff, CountedLoopMemoryOptAndCgVerifier) {
+  struct Variant {
+    bool Peephole;
+    bool FastRA;
+    const char *Name;
+  };
+  const Variant Variants[] = {
+      {false, false, "unopt+greedy"},
+      {false, true, "unopt+fast"},
+      {true, false, "peephole+greedy"},
+      {true, true, "peephole+fast"},
+  };
+
+  struct Case {
+    int64_t SrcOff;
+    int64_t DstOff;
+    int32_t N;
+    int32_t Seed;
+  };
+  const Case Cases[] = {
+      {0, 64, 8, 3},   // disjoint
+      {56, 64, 8, 7},  // adjacent non-overlapping
+      {64, 64, 8, 11}, // overlapping at iter 0
+      {120, 64, 8, 5}, // overlapping at last iter
+      {68, 64, 8, 13}, // partial byte overlap
+      {0, 64, 0, 17},  // zero-trip loop
+  };
+
+  std::vector<std::pair<int64_t, std::array<uint8_t, 256>>> RefOutputs;
+  std::vector<uint8_t> FirstOptGreedyCode;
+
+  for (size_t V = 0; V < 4; ++V) {
+    CodeMemPool CodePool;
+    CompileContext Ctx;
+    Ctx.CodeMPool = &CodePool;
+    MModule Mod(Ctx);
+    MFunction Func(Ctx, 0);
+    buildCountedLoopMemFunc(Ctx, Mod, Func);
+
+    DirectMIRHarness::CompileOutput Out;
+    DirectMIRHarness::compileWithOptions(Ctx, Mod, Func, Variants[V].Peephole,
+                                         Variants[V].FastRA, Out);
+    ASSERT_TRUE(Out.VerifyMIRPreOk)
+        << Variants[V].Name << ": " << Out.VerifyErr;
+    ASSERT_TRUE(Out.VerifyMIRPostOk)
+        << Variants[V].Name << ": " << Out.VerifyErr;
+    ASSERT_TRUE(Out.VerifyCgOk) << Variants[V].Name << ": " << Out.VerifyErr;
+    ASSERT_FALSE(Out.CodeBytes.empty()) << Variants[V].Name;
+
+    if (Variants[V].Peephole && !Variants[V].FastRA) {
+      FirstOptGreedyCode = Out.CodeBytes;
+    }
+
+    for (size_t CI = 0; CI < sizeof(Cases) / sizeof(Cases[0]); ++CI) {
+      const Case &C = Cases[CI];
+      std::array<uint8_t, 256> Mem{};
+      for (size_t K = 0; K < 32; ++K) {
+        uint64_t Val = 0x100ULL + K * 17ULL;
+        std::memcpy(Mem.data() + K * 8, &Val, sizeof(Val));
+      }
+      CodeMemPool Pool;
+      int64_t Res =
+          executeCompiled(Pool, Out, C.SrcOff, C.DstOff, C.N, C.Seed,
+                          Mem.data(), static_cast<uint32_t>(Mem.size()));
+      if (V == 0) {
+        RefOutputs.emplace_back(Res, Mem);
+      } else {
+        EXPECT_EQ(Res, RefOutputs[CI].first)
+            << Variants[V].Name << " case=" << CI;
+        EXPECT_EQ(Mem, RefOutputs[CI].second)
+            << Variants[V].Name << " mem mismatch case=" << CI;
+      }
+    }
+    finishLitmus(Func);
+  }
+
+  // Determinism check: second peephole+greedy compile must emit identical
+  // bytes.
+  {
+    CodeMemPool CodePool;
+    CompileContext Ctx;
+    Ctx.CodeMPool = &CodePool;
+    MModule Mod(Ctx);
+    MFunction Func(Ctx, 0);
+    buildCountedLoopMemFunc(Ctx, Mod, Func);
+    DirectMIRHarness::CompileOutput Out2;
+    DirectMIRHarness::compileWithOptions(Ctx, Mod, Func, true, false, Out2);
+    ASSERT_TRUE(Out2.VerifyCgOk) << Out2.VerifyErr;
+    EXPECT_EQ(Out2.CodeBytes, FirstOptGreedyCode);
+    finishLitmus(Func);
+  }
+}

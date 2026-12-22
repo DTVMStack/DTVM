@@ -71,6 +71,7 @@ constexpr uint8_t kOpEnd = 0x0b;
 constexpr uint8_t kOpBr = 0x0c;
 constexpr uint8_t kOpBrIf = 0x0d;
 constexpr uint8_t kOpBrTable = 0x0e;
+constexpr uint8_t kOpReturn = 0x0f;
 constexpr uint8_t kOpCall = 0x10;
 constexpr uint8_t kOpDrop = 0x1a;
 constexpr uint8_t kOpSelect = 0x1b;
@@ -1897,6 +1898,383 @@ TEST(WasmOptDiff, CVERegression_FPUNaNAndTruncEdgeCases) {
     for (size_t I = 0; I < Expected.size(); ++I) {
       assertSnapshotsMatch(Expected[I], Got[I],
                            "fpu_edge case=" + std::to_string(I) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Regression test for #711 WasmInliner edge interactions:
+// - memory.grow & OOB trap inside inlined helper
+// - caller-local non-aliasing under depth-2 inlining
+// - br_if / return inside inlined callee followed by caller code
+// - f32 / f64 NaN payload preservation across inlined helpers
+TEST(WasmOptDiffTest, WasmInlinerEdgeInteractions) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.InitMemPages = 1;
+  M.MaxMemPages = 3;
+
+  // Func 1: helper_grow_and_load(addr, do_grow) -> i32
+  uint32_t FnGrowLoad = 0;
+  {
+    FuncDef F;
+    F.Params = {kI32, kI32};
+    F.Results = {kI32};
+    auto &B = F.Body;
+    emitLocalGet(B, 1);
+    B.push_back(kOpIf);
+    B.push_back(kVoid);
+    emitI32Const(B, 1);
+    B.push_back(kOpMemoryGrow);
+    B.push_back(0x00);
+    B.push_back(kOpDrop);
+    B.push_back(kOpEnd);
+    emitLocalGet(B, 0);
+    emitMemOp(B, kOpI32Load, 2, 0);
+    FnGrowLoad = M.addFunc(std::move(F));
+  }
+
+  // Func 2: caller_grow(addr, do_grow) -> i32
+  {
+    FuncDef F;
+    F.Name = "caller_grow";
+    F.Params = {kI32, kI32};
+    F.Results = {kI32};
+    auto &B = F.Body;
+    // Store sentinel at 0 before calling helper_grow_and_load.
+    emitI32Const(B, 0);
+    emitI32Const(B, 0x12345678);
+    emitMemOp(B, kOpI32Store, 2, 0);
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 1);
+    B.push_back(kOpCall);
+    writeU32(B, FnGrowLoad);
+    emitI32Const(B, 7);
+    B.push_back(kOpI32Add);
+    M.addFunc(std::move(F));
+  }
+
+  // Func 3: leaf_local_br(x, y) -> i32
+  // Mutates its own locals 0/1 and uses br_if + return.
+  uint32_t FnLeaf = 0;
+  {
+    FuncDef F;
+    F.Params = {kI32, kI32};
+    F.Results = {kI32};
+    auto &B = F.Body;
+    B.push_back(kOpBlock);
+    B.push_back(kVoid);
+    emitLocalGet(B, 0);
+    emitI32Const(B, 10);
+    B.push_back(kOpI32Add);
+    emitLocalSet(B, 0);
+    emitLocalGet(B, 1);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32And);
+    B.push_back(kOpBrIf);
+    writeU32(B, 0); // branch out of block if (y & 1) != 0
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 1);
+    B.push_back(kOpI32Xor);
+    B.push_back(kOpReturn); // early return must stay inside isolated block
+    B.push_back(kOpEnd);
+    emitLocalGet(B, 0);
+    emitI32Const(B, 3);
+    B.push_back(kOpI32Mul);
+    FnLeaf = M.addFunc(std::move(F));
+  }
+
+  // Func 4: mid_local_br(a, b) -> i32 (calls leaf)
+  uint32_t FnMid = 0;
+  {
+    FuncDef F;
+    F.Params = {kI32, kI32};
+    F.Results = {kI32};
+    F.Locals = {{1, kI32}};
+    auto &B = F.Body;
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalSet(B, 2);
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 1);
+    B.push_back(kOpCall);
+    writeU32(B, FnLeaf);
+    emitLocalGet(B, 2);
+    B.push_back(kOpI32Add);
+    FnMid = M.addFunc(std::move(F));
+  }
+
+  // Func 5: caller_depth2(p0, p1) -> i32 (depth-2 inlining + caller local
+  // check)
+  {
+    FuncDef F;
+    F.Name = "caller_depth2";
+    F.Params = {kI32, kI32};
+    F.Results = {kI32};
+    auto &B = F.Body;
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 1);
+    B.push_back(kOpCall);
+    writeU32(B, FnMid);
+    // Caller locals 0 and 1 must be unchanged after depth-2 inlining.
+    emitLocalGet(B, 0);
+    emitI32Const(B, 100);
+    B.push_back(kOpI32Mul);
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, 1);
+    B.push_back(kOpI32Sub);
+    M.addFunc(std::move(F));
+  }
+
+  // Func 6 & 7: f32 / f64 NaN payload preservation helpers
+  uint32_t FnF32Id = 0;
+  uint32_t FnF64Id = 0;
+  {
+    FuncDef F;
+    F.Params = {kF32};
+    F.Results = {kF32};
+    emitLocalGet(F.Body, 0);
+    FnF32Id = M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Params = {kF64};
+    F.Results = {kF64};
+    emitLocalGet(F.Body, 0);
+    FnF64Id = M.addFunc(std::move(F));
+  }
+  // Func 8: caller_fp_bits(f32_bits, f64_bits) -> i64
+  {
+    FuncDef F;
+    F.Name = "caller_fp_bits";
+    F.Params = {kI32, kI64};
+    F.Results = {kI64};
+    auto &B = F.Body;
+    emitLocalGet(B, 0);
+    B.push_back(kOpF32ReinterpretI32);
+    B.push_back(kOpCall);
+    writeU32(B, FnF32Id);
+    B.push_back(kOpI32ReinterpretF32);
+    B.push_back(kOpI64ExtendI32U);
+    emitLocalGet(B, 1);
+    B.push_back(kOpF64ReinterpretI64);
+    B.push_back(kOpCall);
+    writeU32(B, FnF64Id);
+    B.push_back(kOpI64ReinterpretF64);
+    B.push_back(kOpI64Xor);
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls = {
+          // Valid load without grow
+          {"caller_grow",
+           {TypedValue(UntypedValue(int32_t(0)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(0)), WASMType::I32)},
+           false,
+           1000000ULL},
+          // OOB trap inside inlined helper before grow
+          {"caller_grow",
+           {TypedValue(UntypedValue(int32_t(65536)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(0)), WASMType::I32)},
+           false,
+           1000000ULL},
+          // Valid load after memory.grow(1) inside inlined helper
+          {"caller_grow",
+           {TypedValue(UntypedValue(int32_t(65536)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(1)), WASMType::I32)},
+           false,
+           1000000ULL},
+          // Depth-2 inlining: both br_if taken (odd y) and early return (even
+          // y)
+          {"caller_depth2",
+           {TypedValue(UntypedValue(int32_t(5)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(3)), WASMType::I32)},
+           false,
+           1000000ULL},
+          {"caller_depth2",
+           {TypedValue(UntypedValue(int32_t(5)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(4)), WASMType::I32)},
+           false,
+           1000000ULL},
+          {"caller_depth2",
+           {TypedValue(UntypedValue(int32_t(-7)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(0)), WASMType::I32)},
+           false,
+           1000000ULL},
+          // F32/F64 quiet NaN, signaling NaN, -0.0 bit preservation
+          {"caller_fp_bits",
+           {TypedValue(UntypedValue(static_cast<int32_t>(0x7fc00055u)),
+                       WASMType::I32),
+            TypedValue(
+                UntypedValue(static_cast<int64_t>(0x7ff8000000001234ULL)),
+                WASMType::I64)},
+           false,
+           1000000ULL},
+          {"caller_fp_bits",
+           {TypedValue(UntypedValue(static_cast<int32_t>(0x7f800001u)),
+                       WASMType::I32),
+            TypedValue(
+                UntypedValue(static_cast<int64_t>(0x7ff0000000000001ULL)),
+                WASMType::I64)},
+           false,
+           1000000ULL},
+          {"caller_fp_bits",
+           {TypedValue(UntypedValue(static_cast<int32_t>(0x80000000u)),
+                       WASMType::I32),
+            TypedValue(
+                UntypedValue(static_cast<int64_t>(0x8000000000000000ULL)),
+                WASMType::I64)},
+           false,
+           1000000ULL},
+      };
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w7_inliner_ref", Wasm, Calls, 1);
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w7_inliner_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "inliner case=" + std::to_string(I) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Regression test for #707 MIRLoopOpt aliasing vs non-aliasing invariant FP
+// load hoisting, including 1-element boundary overlap and n=0 OOB safety.
+TEST(WasmOptDiffTest, MIRLoopOptInvariantFPLoadAliasing) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.InitMemPages = 1;
+  M.MaxMemPages = 1;
+
+  // fp_loop_alias(src, dst, n) -> i64 (bit pattern of f64 accumulator)
+  // Initializes memory[0..256) with deterministic f64 values, then loops
+  // i = 0..n-1:
+  //   acc += f64.load(src)
+  //   f64.store(dst + i*8, acc)
+  {
+    FuncDef F;
+    F.Name = "fp_loop_alias";
+    F.Params = {kI32, kI32, kI32};
+    F.Results = {kI64};
+    F.Locals = {{1, kI32}, {1, kF64}}; // local 3: i, local 4: acc
+    auto &B = F.Body;
+
+    // Seed memory[0..256) with (k + 1) as f64.
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    emitLocalGet(B, 3);
+    emitI32Const(B, 3);
+    B.push_back(kOpI32Shl);
+    emitLocalGet(B, 3);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Add);
+    B.push_back(kOpF64ConvertI32S);
+    emitMemOp(B, kOpF64Store, 3, 0);
+    emitLocalGet(B, 3);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalTee(B, 3);
+    emitI32Const(B, 32);
+    B.push_back(kOpI32LtU);
+    B.push_back(kOpBrIf);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+
+    // Reset i = 0, acc = 0.0
+    emitI32Const(B, 0);
+    emitLocalSet(B, 3);
+    emitF64Bits(B, 0ULL);
+    emitLocalSet(B, 4);
+
+    // Main counted loop guarded by i <u n
+    B.push_back(kOpBlock);
+    B.push_back(kVoid);
+    emitLocalGet(B, 3);
+    emitLocalGet(B, 2);
+    B.push_back(kOpI32GeU);
+    B.push_back(kOpBrIf);
+    writeU32(B, 0);
+
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    // acc += f64.load(src)
+    emitLocalGet(B, 4);
+    emitLocalGet(B, 0);
+    emitMemOp(B, kOpF64Load, 3, 0);
+    B.push_back(kOpF64Add);
+    emitLocalSet(B, 4);
+    // f64.store(dst + i*8, acc)
+    emitLocalGet(B, 1);
+    emitLocalGet(B, 3);
+    emitI32Const(B, 3);
+    B.push_back(kOpI32Shl);
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, 4);
+    emitMemOp(B, kOpF64Store, 3, 0);
+    emitLocalGet(B, 3);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalTee(B, 3);
+    emitLocalGet(B, 2);
+    B.push_back(kOpI32LtU);
+    B.push_back(kOpBrIf);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+
+    emitLocalGet(B, 4);
+    B.push_back(kOpI64ReinterpretF64);
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  struct Case {
+    int32_t Src;
+    int32_t Dst;
+    int32_t N;
+  };
+  const Case Cases[] = {
+      {0, 64, 8},     // disjoint non-overlapping
+      {56, 64, 8},    // adjacent non-overlapping [56,64) vs [64,128)
+      {64, 64, 8},    // overlap at first element
+      {120, 64, 8},   // overlap at last element [120,128) vs [64,128)
+      {68, 64, 8},    // partial byte overlap [68,76) vs [64,128)
+      {128, 64, 8},   // adjacent right non-overlapping [128,136) vs [64,128)
+      {65532, 64, 0}, // OOB src with n=0 must NOT trap
+      {65532, 64, 1}, // OOB src with n=1 MUST trap
+  };
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls;
+  for (const Case &C : Cases) {
+    Calls.emplace_back(
+        "fp_loop_alias",
+        std::vector<TypedValue>{TypedValue(UntypedValue(C.Src), WASMType::I32),
+                                TypedValue(UntypedValue(C.Dst), WASMType::I32),
+                                TypedValue(UntypedValue(C.N), WASMType::I32)},
+        false, 1000000ULL);
+  }
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w7_loopopt_ref", Wasm, Calls, 1);
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w7_loopopt_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "loopopt case=" + std::to_string(I) +
                                " engine=" + Engines[E]->Label);
     }
   }
