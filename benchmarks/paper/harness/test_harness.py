@@ -645,6 +645,60 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse(rep_reg["ok"])
         self.assertEqual(rep_reg["rows"][0]["status"], "REGRESSED")
 
+    def test_polybench_fast_preset_covers_extended_kernels(self):
+        cases = self.select("polybench_fast", "dev")
+        ids = {c["id"] for c in cases}
+        for required in ("2mm", "3mm", "gesummv", "jacobi-2d", "mvt", "floyd-warshall", "syrk"):
+            self.assertIn(required, ids)
+        for c in cases:
+            self.assertTrue(harness.paper_join(c["wasm"]).is_file(), c["wasm"])
+
+    def test_ci_wasm_perf_preset_dry_run(self):
+        import ci_wasm_perf
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ci_wasm_perf.main([
+                "--base", "/fake/base",
+                "--cand", "/fake/cand",
+                "--preset", "polybench_fast",
+                "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("| 2mm |", out)
+        self.assertIn("| floyd-warshall |", out)
+
+    def test_compare_runtimes_dry_run_and_skip_missing_wasmtime(self):
+        import compare_runtimes
+        label, path = compare_runtimes.parse_wasmtime_spec("wt-49=/opt/wt49/wasmtime")
+        self.assertEqual(label, "wt-49")
+        self.assertEqual(path, Path("/opt/wt49/wasmtime"))
+        discovered = compare_runtimes.discover_wasmtime_binaries(None)
+        self.assertEqual([d[0] for d in discovered], ["wt-45.0.0", "wt-49.0.7", "wt-51.0.1"])
+
+        cases = self.select("polybench_fast", "dev")[:2]
+        rep = compare_runtimes.run_comparison(
+            dtvm_bin=Path("/fake/dtvm"),
+            dtvm_modes=["singlepass", "multipass-G-MT", "lazy-G-MT", "lazy-priv"],
+            wasmtimes=[("wt-49", None), ("wt-51", None)],
+            wasmtime_modes=["cranelift-nocache", "winch-nocache"],
+            cases=cases,
+            warmup=0,
+            repeats=1,
+            timeout=5.0,
+            cpu=None,
+            dry_run=True,
+        )
+        self.assertEqual(rep["schema"], "compare-runtimes-v1")
+        self.assertIn("wt-49:cranelift", rep["columns"])
+        self.assertIn("wt-51:winch", rep["columns"])
+        first = rep["rows"][0]["cells"]
+        self.assertEqual(first["dtvm:singlepass"]["status"], "dry-run")
+        self.assertEqual(first["wt-49:cranelift"]["status"], "skip")
+        md = compare_runtimes.format_markdown(rep)
+        self.assertIn("| bench | fairness |", md)
+        self.assertIn("skip", md)
+
 
 if __name__ == "__main__":
     unittest.main()

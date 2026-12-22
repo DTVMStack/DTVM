@@ -205,9 +205,14 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--base", required=True, help="baseline dtvm binary")
     p.add_argument("--cand", required=True, help="candidate dtvm binary")
     p.add_argument(
+        "--preset",
+        default=None,
+        help="optional catalog preset (e.g. polybench_fast, smoke); overrides --cases default",
+    )
+    p.add_argument(
         "--cases",
-        default=",".join(DEFAULT_CASES),
-        help="comma-separated catalog case ids",
+        default=None,
+        help="comma-separated catalog case ids (default: core smoke list)",
     )
     p.add_argument(
         "--modes",
@@ -230,8 +235,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_argparser().parse_args(argv)
     catalog = harness.read_json(harness.CATALOG_PATH)
     all_cases = harness.load_cases(catalog)
-    wanted = [s.strip() for s in args.cases.split(",") if s.strip()]
-    selected = harness.select_cases(all_cases, "all", catalog, wanted, "dev", None)
+    if args.cases:
+        wanted = [s.strip() for s in args.cases.split(",") if s.strip()]
+        preset = args.preset or "all"
+        selected = harness.select_cases(all_cases, preset, catalog, wanted, "dev", None)
+    elif args.preset:
+        selected = harness.select_cases(all_cases, args.preset, catalog, None, "dev", None)
+    else:
+        selected = harness.select_cases(all_cases, "all", catalog, DEFAULT_CASES, "dev", None)
     modes = [harness.canonicalize_mode(s.strip()) for s in args.modes.split(",") if s.strip()]
     cpu = None if args.cpu < 0 else args.cpu
 
