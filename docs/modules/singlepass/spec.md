@@ -81,6 +81,9 @@ For signed integer division and remainder by a power of two that fits the
 x64 immediate operand, the backend biases negative dividends to round
 toward zero. Division by `-1` retains the overflow check. Remainder
 by `1` or `-1` returns zero after evaluating the dividend.
+For other nonzero signed immediates the backend multiplies by a rounded-up
+reciprocal of the magnitude, corrects negative dividends toward zero,
+and negates only the quotient for negative divisors.
 
 The x64 backend can consume an integer comparison's flags directly in an
 integer `select`. It shares conditional move lowering with ordinary
