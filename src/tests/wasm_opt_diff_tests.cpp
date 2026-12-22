@@ -1,6 +1,7 @@
 // Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "common/errors.h"
 #include "runtime/isolation.h"
 #include "runtime/module.h"
 #include "runtime/runtime.h"
@@ -73,6 +74,7 @@ constexpr uint8_t kOpBrIf = 0x0d;
 constexpr uint8_t kOpBrTable = 0x0e;
 constexpr uint8_t kOpReturn = 0x0f;
 constexpr uint8_t kOpCall = 0x10;
+constexpr uint8_t kOpCallIndirect = 0x11;
 constexpr uint8_t kOpDrop = 0x1a;
 constexpr uint8_t kOpSelect = 0x1b;
 constexpr uint8_t kOpLocalGet = 0x20;
@@ -87,13 +89,23 @@ constexpr uint8_t kOpF32Load = 0x2a;
 constexpr uint8_t kOpF64Load = 0x2b;
 constexpr uint8_t kOpI32Load8S = 0x2c;
 constexpr uint8_t kOpI32Load8U = 0x2d;
+constexpr uint8_t kOpI32Load16S = 0x2e;
 constexpr uint8_t kOpI32Load16U = 0x2f;
+constexpr uint8_t kOpI64Load8S = 0x30;
+constexpr uint8_t kOpI64Load8U = 0x31;
+constexpr uint8_t kOpI64Load16S = 0x32;
+constexpr uint8_t kOpI64Load16U = 0x33;
+constexpr uint8_t kOpI64Load32S = 0x34;
+constexpr uint8_t kOpI64Load32U = 0x35;
 constexpr uint8_t kOpI32Store = 0x36;
 constexpr uint8_t kOpI64Store = 0x37;
 constexpr uint8_t kOpF32Store = 0x38;
 constexpr uint8_t kOpF64Store = 0x39;
 constexpr uint8_t kOpI32Store8 = 0x3a;
 constexpr uint8_t kOpI32Store16 = 0x3b;
+constexpr uint8_t kOpI64Store8 = 0x3c;
+constexpr uint8_t kOpI64Store16 = 0x3d;
+constexpr uint8_t kOpI64Store32 = 0x3e;
 constexpr uint8_t kOpMemorySize = 0x3f;
 constexpr uint8_t kOpMemoryGrow = 0x40;
 
@@ -285,6 +297,10 @@ struct FuncDef {
 struct ModuleBuilder {
   uint32_t InitMemPages = 1;
   uint32_t MaxMemPages = 2;
+  bool HasTable = false;
+  uint32_t TableInitSize = 0;
+  uint32_t TableMaxSize = 0;
+  std::vector<std::pair<uint32_t, std::vector<uint32_t>>> Elements;
   std::vector<FuncDef> Funcs;
 
   ModuleBuilder() {
@@ -333,6 +349,17 @@ struct ModuleBuilder {
       appendSection(3, Sec);
     }
 
+    // Section 4: Table (optional, funcref = 0x70)
+    if (HasTable) {
+      Bytes Sec;
+      writeU32(Sec, 1);
+      Sec.push_back(0x70);
+      Sec.push_back(0x01);
+      writeU32(Sec, TableInitSize);
+      writeU32(Sec, TableMaxSize);
+      appendSection(4, Sec);
+    }
+
     // Section 5: Memory
     {
       Bytes Sec;
@@ -377,6 +404,22 @@ struct ModuleBuilder {
         writeU32(Sec, I);
       }
       appendSection(7, Sec);
+    }
+
+    // Section 9: Element (optional active segments on table 0)
+    if (!Elements.empty()) {
+      Bytes Sec;
+      writeU32(Sec, static_cast<uint32_t>(Elements.size()));
+      for (const auto &[Offset, FuncIdxs] : Elements) {
+        writeU32(Sec, 0); // table index 0
+        emitI32Const(Sec, static_cast<int32_t>(Offset));
+        Sec.push_back(kOpEnd);
+        writeU32(Sec, static_cast<uint32_t>(FuncIdxs.size()));
+        for (uint32_t FIdx : FuncIdxs) {
+          writeU32(Sec, FIdx);
+        }
+      }
+      appendSection(9, Sec);
     }
 
     // Section 10: Code
@@ -2275,6 +2318,872 @@ TEST(WasmOptDiffTest, MIRLoopOptInvariantFPLoadAliasing) {
     for (size_t I = 0; I < Expected.size(); ++I) {
       assertSnapshotsMatch(Expected[I], Got[I],
                            "loopopt case=" + std::to_string(I) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Regression test inspired by CVE-2026-34987 (Wasmtime Winch 32-bit
+// index/offset assumption on 64-bit hosts): exercises dirty upper 32 bits via
+// i64->i32 wrap, dynamic wrapping i32.add near 0xFFFFFFFF / 0x80000000, and
+// large constant memarg.offset values for both loads and stores.
+TEST(WasmOptDiff, CVERegression_SandboxWrap32LargeOffsetAndAdd) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.InitMemPages = 1;
+  M.MaxMemPages = 1;
+
+  // wrap32_large_off(raw64: i64, delta: i32, mode: i32) -> i64
+  // Computes ea32 = i32.add(i32.wrap_i64(raw64), delta) so callers can pass
+  // non-zero upper 32 bits in raw64 alongside 32-bit wraparound deltas.
+  {
+    FuncDef F;
+    F.Name = "wrap32_large_off";
+    F.Params = {kI64, kI32, kI32};
+    F.Results = {kI64};
+    F.Locals = {{1, kI32}}; // 3: ea32
+    auto &B = F.Body;
+    emitLocalGet(B, 0);
+    B.push_back(kOpI32WrapI64);
+    emitLocalGet(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalSet(B, 3);
+
+    auto emitMode = [&](int32_t Mode, auto &&EmitBody) {
+      emitLocalGet(B, 2);
+      emitI32Const(B, Mode);
+      B.push_back(kOpI32Eq);
+      B.push_back(kOpIf);
+      B.push_back(kI64);
+      EmitBody();
+      B.push_back(kOpElse);
+    };
+
+    emitMode(0, [&] {
+      // offset = 0x0000FFFF (last byte of page 0 when ea32 == 0)
+      emitLocalGet(B, 3);
+      emitMemOp(B, kOpI32Load8U, 0, 0x0000ffffu);
+      B.push_back(kOpI64ExtendI32U);
+    });
+    emitMode(1, [&] {
+      // offset = 0x00010000 (exact start of unmapped page 1 -> MUST trap)
+      emitLocalGet(B, 3);
+      emitMemOp(B, kOpI32Load8U, 0, 0x00010000u);
+      B.push_back(kOpI64ExtendI32U);
+    });
+    emitMode(2, [&] {
+      // offset = 0x7FFFFFFF (large positive 31-bit offset -> MUST trap)
+      emitLocalGet(B, 3);
+      emitMemOp(B, kOpI32Load, 2, 0x7fffffffu);
+      B.push_back(kOpI64ExtendI32U);
+    });
+    emitMode(3, [&] {
+      // offset = 0xFFFFFFFC (near 2^32; wraps in 32-bit if mishandled)
+      emitLocalGet(B, 3);
+      emitMemOp(B, kOpI32Load, 2, 0xfffffffcu);
+      B.push_back(kOpI64ExtendI32U);
+    });
+    emitMode(4, [&] {
+      // store with offset = 0xFFFFFFFF (MUST trap without corrupting memory)
+      emitLocalGet(B, 3);
+      emitI32Const(B, 0x5a);
+      emitMemOp(B, kOpI32Store8, 0, 0xffffffffu);
+      emitI64Const(B, 0xaa);
+    });
+    emitMode(5, [&] {
+      // store8 at offset 0x0000FFFF (valid iff ea32 == 0)
+      emitLocalGet(B, 3);
+      emitI32Const(B, 0x7e);
+      emitMemOp(B, kOpI32Store8, 0, 0x0000ffffu);
+      emitLocalGet(B, 3);
+      emitMemOp(B, kOpI32Load8U, 0, 0x0000ffffu);
+      B.push_back(kOpI64ExtendI32U);
+    });
+    emitI64Const(B, 0);
+    for (int I = 0; I < 6; ++I) {
+      B.push_back(kOpEnd);
+    }
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  struct Case {
+    uint64_t Raw64;
+    uint32_t Delta;
+    int32_t Mode;
+  };
+  const Case Cases[] = {
+      {0xdeadbeef00000000ULL, 0u, 0},          // ea32=0, off=0xFFFF -> OK
+      {0xdeadbeef80000000ULL, 0x80000000u, 0}, // wraps to 0, off=0xFFFF -> OK
+      {0xffffffffffffffffULL, 1u, 0},          // wraps to 0, off=0xFFFF -> OK
+      {0xcafebabe00000000ULL, 1u, 0},          // ea32=1, off=0xFFFF -> trap
+      {0xdeadbeef00000000ULL, 0u, 1},          // ea32=0, off=0x10000 -> trap
+      {0xdeadbeef80000000ULL, 0x80000000u,
+       1},                            // wraps to 0, off=0x10000 -> trap
+      {0xdeadbeef80000001ULL, 0u, 2}, // high-bit ea32 + 0x7FFFFFFF -> trap
+      {0xdeadbeef00000004ULL, 0u, 3}, // 4 + 0xFFFFFFFC == 2^32 -> trap
+      {0xdeadbeef00000001ULL, 0u, 4}, // store 1 + 0xFFFFFFFF == 2^32 -> trap
+      {0xdeadbeef00000000ULL, 0u, 4}, // store 0 + 0xFFFFFFFF -> trap
+      {0xdeadbeef80000000ULL, 0x80000000u, 5}, // store8 wraps to 0xFFFF -> OK
+      {0xdeadbeeff0000000ULL, 0x10000001u,
+       5}, // store8 wraps to 0x10000 -> trap
+  };
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls;
+  for (const Case &C : Cases) {
+    Calls.emplace_back(
+        "wrap32_large_off",
+        std::vector<TypedValue>{
+            TypedValue(UntypedValue(static_cast<int64_t>(C.Raw64)),
+                       WASMType::I64),
+            TypedValue(UntypedValue(static_cast<int32_t>(C.Delta)),
+                       WASMType::I32),
+            TypedValue(UntypedValue(C.Mode), WASMType::I32)},
+        true, 1000000ULL);
+  }
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w8_wrap32_ref", Wasm, Calls, 1);
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w8_wrap32_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "wrap32_large_off case=" + std::to_string(I) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Verifies memory.grow failure (max pages exceeded and huge deltas),
+// memory.size invariance after failure, and subsequent exact-boundary
+// load/store traps across all engines.
+TEST(WasmOptDiff, CVERegression_MemoryGrowMaxExceededAndSizeChecks) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.InitMemPages = 1;
+  M.MaxMemPages = 2;
+
+  // grow_fail_and_probe(delta1: i32, delta2: i32, probe: i32, do_store: i32) ->
+  // i64
+  {
+    FuncDef F;
+    F.Name = "grow_fail_and_probe";
+    F.Params = {kI32, kI32, kI32, kI32};
+    F.Results = {kI64};
+    F.Locals = {{4, kI32}}; // 4: r1, 5: r2, 6: sz, 7: val
+    auto &B = F.Body;
+
+    emitLocalGet(B, 0);
+    B.push_back(kOpMemoryGrow);
+    B.push_back(0x00);
+    emitLocalSet(B, 4);
+
+    emitLocalGet(B, 1);
+    B.push_back(kOpMemoryGrow);
+    B.push_back(0x00);
+    emitLocalSet(B, 5);
+
+    B.push_back(kOpMemorySize);
+    B.push_back(0x00);
+    emitLocalSet(B, 6);
+
+    emitLocalGet(B, 3);
+    B.push_back(kOpIf);
+    B.push_back(kVoid);
+    emitLocalGet(B, 2);
+    emitI32Const(B, 0xa5);
+    emitMemOp(B, kOpI32Store8, 0, 0);
+    B.push_back(kOpEnd);
+
+    emitLocalGet(B, 2);
+    emitMemOp(B, kOpI32Load8U, 0, 0);
+    emitLocalSet(B, 7);
+
+    // Pack (r1 & 0xff) | ((r2 & 0xff) << 8) | ((sz & 0xff) << 16) | ((val &
+    // 0xff) << 24)
+    emitLocalGet(B, 4);
+    emitI32Const(B, 0xff);
+    B.push_back(kOpI32And);
+    emitLocalGet(B, 5);
+    emitI32Const(B, 0xff);
+    B.push_back(kOpI32And);
+    emitI32Const(B, 8);
+    B.push_back(kOpI32Shl);
+    B.push_back(kOpI32Or);
+    emitLocalGet(B, 6);
+    emitI32Const(B, 0xff);
+    B.push_back(kOpI32And);
+    emitI32Const(B, 16);
+    B.push_back(kOpI32Shl);
+    B.push_back(kOpI32Or);
+    emitLocalGet(B, 7);
+    emitI32Const(B, 0xff);
+    B.push_back(kOpI32And);
+    emitI32Const(B, 24);
+    B.push_back(kOpI32Shl);
+    B.push_back(kOpI32Or);
+    B.push_back(kOpI64ExtendI32U);
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  struct Case {
+    uint32_t D1;
+    uint32_t D2;
+    uint32_t Probe;
+    int32_t DoStore;
+  };
+  const Case Cases[] = {
+      {1u, 1u, 131071u, 1}, // grow 1->2 ok, grow 2->3 fail(-1), size=2,
+                            // store/load last valid byte OK
+      {1u, 1u, 131072u,
+       0}, // grow 1->2 ok, grow 2->3 fail(-1), size=2, load 1 past end -> trap
+      {1u, 1u, 131072u, 1}, // store 1 past end -> trap
+      {1u, 0xffffffffu, 131071u,
+       1}, // huge unsigned delta -1 fails(-1), size stays 2, last byte OK
+      {1u, 0x7fffffffu, 131072u,
+       0}, // INT32_MAX delta fails(-1), size stays 2, 131072 -> trap
+      {65536u, 0u, 65535u,
+       1}, // first grow fails(-1), size stays 1, last byte of page 0 OK
+      {65536u, 0u, 65536u,
+       0}, // first grow fails(-1), size stays 1, 65536 -> trap
+      {0xffffffffu, 1u, 131071u,
+       0}, // first fails(-1), second succeeds(1->2), 131071 OK
+  };
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls;
+  for (const Case &C : Cases) {
+    Calls.emplace_back(
+        "grow_fail_and_probe",
+        std::vector<TypedValue>{
+            TypedValue(UntypedValue(static_cast<int32_t>(C.D1)), WASMType::I32),
+            TypedValue(UntypedValue(static_cast<int32_t>(C.D2)), WASMType::I32),
+            TypedValue(UntypedValue(static_cast<int32_t>(C.Probe)),
+                       WASMType::I32),
+            TypedValue(UntypedValue(C.DoStore), WASMType::I32)},
+        true, 1000000ULL);
+  }
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w8_growmax_ref", Wasm, Calls, 1);
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w8_growmax_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "grow_fail_and_probe case=" + std::to_string(I) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// MVP-compatible byte-loop memory.fill / memory.copy boundary tests (DTVM
+// disables 0xFC bulk-memory opcodes; loops also exercise MIRLoopIdiom
+// lowering): zero-length at exact end-of-memory vs 1 byte past, straddling OOB,
+// overlapping forward/backward/identical copies, and huge len wrap32 edges.
+TEST(WasmOptDiff, CVERegression_BulkFillAndCopyBoundaryLoops) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.InitMemPages = 1;
+  M.MaxMemPages = 1;
+
+  // fill_loop(dst: i32, val: i32, len: i32) -> i64
+  {
+    FuncDef F;
+    F.Name = "fill_loop";
+    F.Params = {kI32, kI32, kI32};
+    F.Results = {kI64};
+    F.Locals = {{1, kI32}}; // 3: i
+    auto &B = F.Body;
+    B.push_back(kOpBlock);
+    B.push_back(kVoid);
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    emitLocalGet(B, 3);
+    emitLocalGet(B, 2);
+    B.push_back(kOpI32GeU);
+    B.push_back(kOpBrIf);
+    writeU32(B, 1);
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 3);
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, 1);
+    emitMemOp(B, kOpI32Store8, 0, 0);
+    emitLocalGet(B, 3);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalSet(B, 3);
+    B.push_back(kOpBr);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+    emitLocalGet(B, 3);
+    B.push_back(kOpI64ExtendI32U);
+    M.addFunc(std::move(F));
+  }
+
+  // copy_loop(dst: i32, src: i32, len: i32) -> i64
+  // Handles overlap via memmove direction selection.
+  {
+    FuncDef F;
+    F.Name = "copy_loop";
+    F.Params = {kI32, kI32, kI32};
+    F.Results = {kI64};
+    F.Locals = {{1, kI32}}; // 3: i
+    auto &B = F.Body;
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 1);
+    B.push_back(kOpI32LeU);
+    B.push_back(kOpIf);
+    B.push_back(kVoid);
+    // Forward copy
+    B.push_back(kOpBlock);
+    B.push_back(kVoid);
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    emitLocalGet(B, 3);
+    emitLocalGet(B, 2);
+    B.push_back(kOpI32GeU);
+    B.push_back(kOpBrIf);
+    writeU32(B, 1);
+    emitLocalGet(B, 0);
+    emitLocalGet(B, 3);
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, 1);
+    emitLocalGet(B, 3);
+    B.push_back(kOpI32Add);
+    emitMemOp(B, kOpI32Load8U, 0, 0);
+    emitMemOp(B, kOpI32Store8, 0, 0);
+    emitLocalGet(B, 3);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Add);
+    emitLocalSet(B, 3);
+    B.push_back(kOpBr);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+    B.push_back(kOpElse);
+    // Backward copy
+    emitLocalGet(B, 2);
+    emitLocalSet(B, 3);
+    B.push_back(kOpBlock);
+    B.push_back(kVoid);
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    emitLocalGet(B, 3);
+    B.push_back(kOpI32Eqz);
+    B.push_back(kOpBrIf);
+    writeU32(B, 1);
+    emitLocalGet(B, 3);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Sub);
+    emitLocalTee(B, 3);
+    emitLocalGet(B, 0);
+    B.push_back(kOpI32Add);
+    emitLocalGet(B, 1);
+    emitLocalGet(B, 3);
+    B.push_back(kOpI32Add);
+    emitMemOp(B, kOpI32Load8U, 0, 0);
+    emitMemOp(B, kOpI32Store8, 0, 0);
+    B.push_back(kOpBr);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+    B.push_back(kOpEnd);
+    emitLocalGet(B, 2);
+    B.push_back(kOpI64ExtendI32U);
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls;
+  auto addCall = [&](const char *Name, uint32_t A, uint32_t B, uint32_t C) {
+    Calls.emplace_back(
+        Name,
+        std::vector<TypedValue>{
+            TypedValue(UntypedValue(static_cast<int32_t>(A)), WASMType::I32),
+            TypedValue(UntypedValue(static_cast<int32_t>(B)), WASMType::I32),
+            TypedValue(UntypedValue(static_cast<int32_t>(C)), WASMType::I32)},
+        true, 1000000ULL);
+  };
+
+  // fill_loop edge cases
+  addCall("fill_loop", 65536u, 0x33u, 0u); // zero-len at exact end -> OK
+  addCall("fill_loop", 65537u, 0x33u, 0u); // zero-len 1 byte past -> OK
+  addCall("fill_loop", 65535u, 0x44u, 1u); // last valid byte -> OK
+  addCall("fill_loop", 65536u, 0x44u, 1u); // 1 byte past end -> trap
+  addCall("fill_loop", 65535u, 0x55u, 2u); // straddles end -> trap
+  addCall("fill_loop", 65532u, 0x66u, 0xffffffffu); // huge wrap32 len -> trap
+
+  // copy_loop edge cases
+  addCall("copy_loop", 65536u, 65536u, 0u);    // zero-len at exact end -> OK
+  addCall("copy_loop", 65537u, 65536u, 0u);    // zero-len 1 byte past -> OK
+  addCall("copy_loop", 128u, 128u, 64u);       // identical overlap -> OK
+  addCall("copy_loop", 132u, 128u, 64u);       // backward overlap -> OK
+  addCall("copy_loop", 128u, 132u, 64u);       // forward overlap -> OK
+  addCall("copy_loop", 65535u, 0u, 2u);        // dst straddles end -> trap
+  addCall("copy_loop", 0u, 65535u, 2u);        // src straddles end -> trap
+  addCall("copy_loop", 10u, 20u, 0xfffffff0u); // huge wrap32 len -> trap
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w8_bulk_ref", Wasm, Calls, 1);
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w8_bulk_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "bulk_loop case=" + std::to_string(I) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Verifies call_indirect table bounds traps, null funcref traps, and signature
+// mismatch traps match identically across all engines.
+TEST(WasmOptDiff, CVERegression_CallIndirectBoundsNullAndSigMismatch) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.HasTable = true;
+  M.TableInitSize = 4;
+  M.TableMaxSize = 4;
+
+  // Func 1: (i32) -> i32
+  uint32_t FnI32 = 0;
+  {
+    FuncDef F;
+    F.Params = {kI32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 0);
+    emitI32Const(F.Body, 17);
+    F.Body.push_back(kOpI32Mul);
+    emitI32Const(F.Body, 3);
+    F.Body.push_back(kOpI32Add);
+    FnI32 = M.addFunc(std::move(F));
+  }
+
+  // Func 2: (i64) -> i64
+  uint32_t FnI64 = 0;
+  {
+    FuncDef F;
+    F.Params = {kI64};
+    F.Results = {kI64};
+    emitLocalGet(F.Body, 0);
+    emitI64Const(F.Body, 0x11223344ULL);
+    F.Body.push_back(kOpI64Xor);
+    FnI64 = M.addFunc(std::move(F));
+  }
+
+  // Populate table[0] = FnI32, table[1] = FnI64; table[2], table[3] stay null.
+  M.Elements.push_back({0u, {FnI32, FnI64}});
+
+  // Func 3: dispatch_i32(tbl_idx: i32, arg: i32) -> i32
+  {
+    FuncDef F;
+    F.Name = "dispatch_i32";
+    F.Params = {kI32, kI32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 0);
+    F.Body.push_back(kOpCallIndirect);
+    writeU32(F.Body, FnI32); // type index == func index in ModuleBuilder
+    writeU32(F.Body, 0);     // table index 0
+    M.addFunc(std::move(F));
+  }
+
+  // Func 4: dispatch_i64(tbl_idx: i32, arg: i64) -> i64
+  {
+    FuncDef F;
+    F.Name = "dispatch_i64";
+    F.Params = {kI32, kI64};
+    F.Results = {kI64};
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 0);
+    F.Body.push_back(kOpCallIndirect);
+    writeU32(F.Body, FnI64);
+    writeU32(F.Body, 0);
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls = {
+          // Valid i32 call_indirect at table[0]
+          {"dispatch_i32",
+           {TypedValue(UntypedValue(int32_t(0)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(5)), WASMType::I32)},
+           false,
+           1000000ULL},
+          // Signature mismatch: table[1] is (i64)->i64
+          {"dispatch_i32",
+           {TypedValue(UntypedValue(int32_t(1)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(5)), WASMType::I32)},
+           false,
+           1000000ULL},
+          // Null funcref at table[2] and table[3]
+          {"dispatch_i32",
+           {TypedValue(UntypedValue(int32_t(2)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(5)), WASMType::I32)},
+           false,
+           1000000ULL},
+          {"dispatch_i32",
+           {TypedValue(UntypedValue(int32_t(3)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(5)), WASMType::I32)},
+           false,
+           1000000ULL},
+          // Table OOB: 4, -1, 0x7FFFFFFF
+          {"dispatch_i32",
+           {TypedValue(UntypedValue(int32_t(4)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(5)), WASMType::I32)},
+           false,
+           1000000ULL},
+          {"dispatch_i32",
+           {TypedValue(UntypedValue(int32_t(-1)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(5)), WASMType::I32)},
+           false,
+           1000000ULL},
+          {"dispatch_i32",
+           {TypedValue(UntypedValue(int32_t(0x7fffffff)), WASMType::I32),
+            TypedValue(UntypedValue(int32_t(5)), WASMType::I32)},
+           false,
+           1000000ULL},
+          // Valid i64 call_indirect at table[1]
+          {"dispatch_i64",
+           {TypedValue(UntypedValue(int32_t(1)), WASMType::I32),
+            TypedValue(UntypedValue(int64_t(0x55aa)), WASMType::I64)},
+           false,
+           1000000ULL},
+          // Signature mismatch: table[0] is (i32)->i32
+          {"dispatch_i64",
+           {TypedValue(UntypedValue(int32_t(0)), WASMType::I32),
+            TypedValue(UntypedValue(int64_t(0x55aa)), WASMType::I64)},
+           false,
+           1000000ULL},
+          // Table OOB on i64 dispatch
+          {"dispatch_i64",
+           {TypedValue(UntypedValue(int32_t(4)), WASMType::I32),
+            TypedValue(UntypedValue(int64_t(0x55aa)), WASMType::I64)},
+           false,
+           1000000ULL},
+      };
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w8_callind_ref", Wasm, Calls, 1);
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w8_callind_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "call_indirect case=" + std::to_string(I) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Verifies 64-arm dense br_table boundary/default dispatch and deep recursion
+// safe-depth parity plus stack-overflow trap parity across engines.
+TEST(WasmOptDiff, CVERegression_DeepBrTableAndStackOverflowParity) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+
+  // deep_br_table(sel: i32) -> i32 (64 cases + default)
+  {
+    FuncDef F;
+    F.Name = "deep_br_table";
+    F.Params = {kI32};
+    F.Results = {kI32};
+    F.Locals = {{1, kI32}}; // 1: res
+    auto &B = F.Body;
+    constexpr uint32_t kArms = 64;
+    for (uint32_t I = 0; I < kArms + 1; ++I) {
+      B.push_back(kOpBlock);
+      B.push_back(kVoid);
+    }
+    emitLocalGet(B, 0);
+    B.push_back(kOpBrTable);
+    writeU32(B, kArms);
+    for (uint32_t I = 0; I < kArms; ++I) {
+      writeU32(B, I);
+    }
+    writeU32(B, kArms); // default
+    for (uint32_t I = 0; I < kArms; ++I) {
+      B.push_back(kOpEnd);
+      emitI32Const(B, static_cast<int32_t>(I * 13 + 7));
+      emitLocalSet(B, 1);
+      B.push_back(kOpBr);
+      writeU32(B, kArms - 1 - I);
+    }
+    B.push_back(kOpEnd); // default
+    emitLocalGet(B, 1);
+    M.addFunc(std::move(F));
+  }
+
+  // recurse(n: i32) -> i32
+  uint32_t FnRecurse = static_cast<uint32_t>(M.Funcs.size());
+  {
+    FuncDef F;
+    F.Name = "recurse";
+    F.Params = {kI32};
+    F.Results = {kI32};
+    auto &B = F.Body;
+    emitLocalGet(B, 0);
+    B.push_back(kOpI32Eqz);
+    B.push_back(kOpIf);
+    B.push_back(kI32);
+    emitI32Const(B, 0);
+    B.push_back(kOpElse);
+    emitLocalGet(B, 0);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Sub);
+    B.push_back(kOpCall);
+    writeU32(B, FnRecurse);
+    emitLocalGet(B, 0);
+    B.push_back(kOpI32Add);
+    B.push_back(kOpEnd);
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls;
+  const uint32_t BrSels[] = {0u,  1u,  31u,         32u,         62u,
+                             63u, 64u, 0x7fffffffu, 0x80000000u, 0xffffffffu};
+  for (uint32_t S : BrSels) {
+    Calls.emplace_back(
+        "deep_br_table",
+        std::vector<TypedValue>{
+            TypedValue(UntypedValue(static_cast<int32_t>(S)), WASMType::I32)},
+        false, 1000000ULL);
+  }
+  // Safe recursion depth returns exact triangular sum.
+  Calls.emplace_back("recurse",
+                     std::vector<TypedValue>{
+                         TypedValue(UntypedValue(int32_t(64)), WASMType::I32)},
+                     false, 1000000ULL);
+  // Excessive recursion depth must trap cleanly with CallStackExhausted on
+  // both interpreter and native JIT stacks (100000 fits in an 8 MB native
+  // stack when each frame is 16-32 bytes).
+  Calls.emplace_back("recurse",
+                     std::vector<TypedValue>{TypedValue(
+                         UntypedValue(int32_t(1000000)), WASMType::I32)},
+                     false, 1000000ULL);
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w8_brt_rec_ref", Wasm, Calls, 1);
+  ASSERT_TRUE(Expected[Expected.size() - 2].Ok);
+  ASSERT_EQ(Expected[Expected.size() - 2].RetBits, uint64_t(64 * 65 / 2));
+  ASSERT_FALSE(Expected.back().Ok);
+  ASSERT_EQ(Expected.back().Err,
+            zen::common::getError(ErrorCode::CallStackExhausted).getCode());
+
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w8_brt_rec_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "brt_rec case=" + std::to_string(I) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Verifies every sub-word load/store width (8/16/32/64-bit, signed and
+// unsigned) at the exact last valid byte offset and straddling 1 byte past the
+// end of page 0.
+TEST(WasmOptDiff, CVERegression_SubWordStraddlePageBoundary) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.InitMemPages = 1;
+  M.MaxMemPages = 1;
+
+  // subword_access(addr: i32, kind: i32) -> i64
+  {
+    FuncDef F;
+    F.Name = "subword_access";
+    F.Params = {kI32, kI32};
+    F.Results = {kI64};
+    auto &B = F.Body;
+    auto emitCase = [&](int32_t Kind, auto &&EmitBody) {
+      emitLocalGet(B, 1);
+      emitI32Const(B, Kind);
+      B.push_back(kOpI32Eq);
+      B.push_back(kOpIf);
+      B.push_back(kI64);
+      EmitBody();
+      B.push_back(kOpElse);
+    };
+
+    emitCase(0, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI32Load8S, 0, 0);
+      B.push_back(kOpI64ExtendI32S);
+    });
+    emitCase(1, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI32Load8U, 0, 0);
+      B.push_back(kOpI64ExtendI32U);
+    });
+    emitCase(2, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI32Load16S, 0, 0);
+      B.push_back(kOpI64ExtendI32S);
+    });
+    emitCase(3, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI32Load16U, 0, 0);
+      B.push_back(kOpI64ExtendI32U);
+    });
+    emitCase(4, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI32Load, 0, 0);
+      B.push_back(kOpI64ExtendI32U);
+    });
+    emitCase(5, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI64Load8S, 0, 0);
+    });
+    emitCase(6, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI64Load8U, 0, 0);
+    });
+    emitCase(7, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI64Load16S, 0, 0);
+    });
+    emitCase(8, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI64Load16U, 0, 0);
+    });
+    emitCase(9, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI64Load32S, 0, 0);
+    });
+    emitCase(10, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI64Load32U, 0, 0);
+    });
+    emitCase(11, [&] {
+      emitLocalGet(B, 0);
+      emitMemOp(B, kOpI64Load, 0, 0);
+    });
+    emitCase(12, [&] {
+      emitLocalGet(B, 0);
+      emitI32Const(B, 0x7f);
+      emitMemOp(B, kOpI32Store8, 0, 0);
+      emitI64Const(B, 12);
+    });
+    emitCase(13, [&] {
+      emitLocalGet(B, 0);
+      emitI32Const(B, 0x1234);
+      emitMemOp(B, kOpI32Store16, 0, 0);
+      emitI64Const(B, 13);
+    });
+    emitCase(14, [&] {
+      emitLocalGet(B, 0);
+      emitI32Const(B, static_cast<int32_t>(0x89abcdefu));
+      emitMemOp(B, kOpI32Store, 0, 0);
+      emitI64Const(B, 14);
+    });
+    emitCase(15, [&] {
+      emitLocalGet(B, 0);
+      emitI64Const(B, 0x11);
+      emitMemOp(B, kOpI64Store8, 0, 0);
+      emitI64Const(B, 15);
+    });
+    emitCase(16, [&] {
+      emitLocalGet(B, 0);
+      emitI64Const(B, 0x1122);
+      emitMemOp(B, kOpI64Store16, 0, 0);
+      emitI64Const(B, 16);
+    });
+    emitCase(17, [&] {
+      emitLocalGet(B, 0);
+      emitI64Const(B, 0x11223344);
+      emitMemOp(B, kOpI64Store32, 0, 0);
+      emitI64Const(B, 17);
+    });
+    emitCase(18, [&] {
+      emitLocalGet(B, 0);
+      emitI64Const(B, static_cast<int64_t>(0x0102030405060708ULL));
+      emitMemOp(B, kOpI64Store, 0, 0);
+      emitI64Const(B, 18);
+    });
+    emitI64Const(B, 0);
+    for (int I = 0; I < 19; ++I) {
+      B.push_back(kOpEnd);
+    }
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  struct OpSpec {
+    int32_t Kind;
+    uint32_t Width;
+  };
+  const OpSpec Specs[] = {
+      {0, 1},  {1, 1},  {2, 2},  {3, 2},  {4, 4},  {5, 1},  {6, 1},
+      {7, 2},  {8, 2},  {9, 4},  {10, 4}, {11, 8}, {12, 1}, {13, 2},
+      {14, 4}, {15, 1}, {16, 2}, {17, 4}, {18, 8},
+  };
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls;
+  for (const OpSpec &S : Specs) {
+    // Exact last valid address (65536 - Width) -> OK
+    Calls.emplace_back(
+        "subword_access",
+        std::vector<TypedValue>{
+            TypedValue(UntypedValue(static_cast<int32_t>(65536u - S.Width)),
+                       WASMType::I32),
+            TypedValue(UntypedValue(S.Kind), WASMType::I32)},
+        true, 1000000ULL);
+    // Straddling by 1 byte past page 0 (65536 - Width + 1) -> MUST trap
+    Calls.emplace_back("subword_access",
+                       std::vector<TypedValue>{
+                           TypedValue(UntypedValue(static_cast<int32_t>(
+                                          65536u - S.Width + 1u)),
+                                      WASMType::I32),
+                           TypedValue(UntypedValue(S.Kind), WASMType::I32)},
+                       true, 1000000ULL);
+  }
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w8_subword_ref", Wasm, Calls, 1);
+  for (size_t I = 0; I < std::size(Specs); ++I) {
+    ASSERT_TRUE(Expected[I * 2].Ok) << "kind=" << Specs[I].Kind;
+    ASSERT_FALSE(Expected[I * 2 + 1].Ok) << "kind=" << Specs[I].Kind;
+    ASSERT_EQ(Expected[I * 2 + 1].Err,
+              zen::common::getError(ErrorCode::OutOfBoundsMemory).getCode())
+        << "kind=" << Specs[I].Kind;
+  }
+
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w8_subword_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "subword case=" + std::to_string(I) +
                                " engine=" + Engines[E]->Label);
     }
   }

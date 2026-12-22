@@ -247,6 +247,7 @@ def generate_wasm_module(
     enable_br_table: bool = True,
     enable_mem_grow: bool = True,
     enable_loop_carried: bool = True,
+    enable_sandbox_boundary: bool = True,
 ) -> Tuple[bytes, List[Tuple[str, List[str]]]]:
     """Deterministically build a Wasm module & test invocations from seed."""
     rng = random.Random(seed)
@@ -597,6 +598,113 @@ def generate_wasm_module(
         b.append(0x6A)
         _lset(b, 7)
         b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
+    if enable_sandbox_boundary:
+        # 1. CVE-2026-34987-style wrap32 offset + dirty upper-32-bit index.
+        # Compute ea32 = i32.wrap_i64(0xdeadbeef00000000 | (a0 & 0xf)) + (0x80000000 + 0x80000000).
+        _i64_const(b, 0xDEADBEEF00000000)
+        _lget(b, 0)
+        _i32_const(b, 0x0F)
+        b.append(0x71)  # i32.and
+        b.append(0xAD)  # i64.extend_i32_u
+        b.append(0x84)  # i64.or
+        b.append(0xA7)  # i32.wrap_i64
+        _i32_const(b, -0x80000000)
+        b.append(0x6A)  # i32.add
+        _i32_const(b, -0x80000000)
+        b.append(0x6A)  # i32.add (wraps cleanly back to 0..15)
+        _ltee(b, 7)
+        # Access near exact end of page 0 via large memarg.offset (0xFFF0 + [0..15] -> 65520..65535)
+        _memop(b, 0x2D, 0, 0x0000FFF0)  # i32.load8_u
+        b.append(0xAD)
+        _lget(b, 8)
+        b.append(0x85)
+        _lset(b, 8)
+
+        # Guarded (unreachable at runtime) huge memarg.offset load/store so JIT
+        # compilers still lower and bounds-check the 31/32-bit offset paths.
+        _lget(b, 7)
+        _i32_const(b, 0x100)
+        b.append(0x4B)  # i32.gt_u (always false)
+        b.extend([0x04, VOID])
+        _lget(b, 7)
+        _memop(b, 0x28, 2, rng.choice([0x7FFFFFFF, 0xFFFFFFFC, 0x00010000]))
+        b.append(0xAD)
+        _lget(b, 8)
+        b.append(0x7C)
+        _lset(b, 8)
+        _lget(b, 7)
+        _i32_const(b, 0x5A)
+        _memop(b, 0x3A, 0, 0xFFFFFFFF)
+        b.extend([0x0B])
+
+        # 2. End-of-page fill/copy loop edge: zero-length at exact end (65536) and 1 byte past (65537).
+        edge_dst = rng.choice([65536, 65537])
+        _i32_const(b, 0)
+        _lset(b, 7)
+        b.extend([0x02, VOID, 0x03, VOID])
+        _lget(b, 7)
+        _i32_const(b, 0)  # len = 0
+        b.append(0x4F)  # i32.ge_u
+        b.extend([0x0D, 0x01])
+        _i32_const(b, edge_dst)
+        _lget(b, 7)
+        b.append(0x6A)
+        _i32_const(b, 0x33)
+        _memop(b, 0x3A, 0, 0)
+        _lget(b, 7)
+        _i32_const(b, 1)
+        b.append(0x6A)
+        _lset(b, 7)
+        b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
+        # 3. Sub-word boundary loads/stores straddling/touching exact end of page 0.
+        subword_loads = [
+            (0x2C, 1),  # i32.load8_s
+            (0x2D, 1),  # i32.load8_u
+            (0x2E, 2),  # i32.load16_s
+            (0x2F, 2),  # i32.load16_u
+            (0x28, 4),  # i32.load
+            (0x30, 1),  # i64.load8_s
+            (0x31, 1),  # i64.load8_u
+            (0x32, 2),  # i64.load16_s
+            (0x33, 2),  # i64.load16_u
+            (0x34, 4),  # i64.load32_s
+            (0x35, 4),  # i64.load32_u
+            (0x29, 8),  # i64.load
+        ]
+        load_op, width = rng.choice(subword_loads)
+        _i32_const(b, 65536 - width)
+        _memop(b, load_op, 0, 0)
+        if load_op in (0x2C, 0x2D, 0x2E, 0x2F, 0x28):
+            b.append(0xAC if load_op in (0x2C, 0x2E) else 0xAD)
+        _lget(b, 8)
+        b.append(0x85)
+        _lset(b, 8)
+
+        subword_stores = [
+            (0x3A, 1, False),  # i32.store8
+            (0x3B, 2, False),  # i32.store16
+            (0x3C, 1, True),   # i64.store8
+            (0x3D, 2, True),   # i64.store16
+            (0x3E, 4, True),   # i64.store32
+        ]
+        store_op, swidth, is_i64 = rng.choice(subword_stores)
+        _i32_const(b, 65536 - swidth)
+        if is_i64:
+            _i64_const(b, rng.randint(0, 0x7FFF))
+        else:
+            _i32_const(b, rng.randint(0, 0x7F))
+        _memop(b, store_op, 0, 0)
+
+        # Guarded straddling load at 65536 - width + 1 (exercises lowering without trapping)
+        if width > 1:
+            _i32_const(b, 0)
+            b.extend([0x04, VOID])
+            _i32_const(b, 65536 - width + 1)
+            _memop(b, load_op, 0, 0)
+            b.append(0x1A)  # drop
+            b.extend([0x0B])
 
     # Fold linear memory region [64..600) into i64 checksum + global update
     _i32_const(b, 64)
@@ -992,10 +1100,11 @@ class WasmDiffFuzzTests(unittest.TestCase):
 
     def test_pattern_mutator_slices_are_valid_wasm(self) -> None:
         for flags in (
-            (False, False, False, True, False, False),
-            (False, False, False, False, True, False),
-            (False, False, False, False, False, True),
-            (True, True, True, True, True, True),
+            (False, False, False, True, False, False, False),
+            (False, False, False, False, True, False, False),
+            (False, False, False, False, False, True, False),
+            (False, False, False, False, False, False, True),
+            (True, True, True, True, True, True, True),
         ):
             w, _ = generate_wasm_module(17, *flags)
             self.assertEqual(w[:8], b"\x00asm\x01\x00\x00\x00")
@@ -1005,6 +1114,26 @@ class WasmDiffFuzzTests(unittest.TestCase):
                     p.write_bytes(w)
                     proc = subprocess.run(["wasm-validate", str(p)], capture_output=True, text=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_sandbox_boundary_mutators_pass_wasm_validate(self) -> None:
+        if not shutil.which("wasm-validate"):
+            self.skipTest("wasm-validate not installed")
+        with tempfile.TemporaryDirectory() as td:
+            for seed in range(1, 21):
+                w, _ = generate_wasm_module(
+                    seed,
+                    enable_peephole=False,
+                    enable_loop_idiom=False,
+                    enable_private_helper=False,
+                    enable_br_table=False,
+                    enable_mem_grow=False,
+                    enable_loop_carried=False,
+                    enable_sandbox_boundary=True,
+                )
+                p = Path(td) / f"sandbox_{seed}.wasm"
+                p.write_bytes(w)
+                proc = subprocess.run(["wasm-validate", str(p)], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"seed={seed}: {proc.stderr}")
 
     def test_token_equivalence_and_deterministic_raw_token(self) -> None:
         t_dtvm = parse_result_token("0xffffffffffffffff:i64\n")
