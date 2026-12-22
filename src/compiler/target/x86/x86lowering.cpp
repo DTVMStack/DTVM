@@ -4,6 +4,7 @@
 #include "compiler/target/x86/x86_constants.h"
 #include "compiler/utils/array.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Support/DivisionByConstantInfo.h"
 #include <array>
 
 using namespace COMPILER;
@@ -232,13 +233,88 @@ CgRegister X86CgLowering::lowerFPRoundExpr(MVT VT, Opcode MOpc,
 
 // ==================== Binary Expressions ====================
 
+// Keep the dividend in a virtual register across the implicit RDX:RAX
+// clobbers. Both allocators must see the copy out of RDX before correction.
+CgRegister X86CgLowering::lowerConstantDivRem64(CgRegister X,
+                                                const APInt &Divisor,
+                                                Opcode Op) {
+  const auto *RC = &X86::GR64RegClass;
+  auto MulHigh = [&](const APInt &Magic, unsigned Opc) {
+    CgRegister Multiplier =
+        fastEmitInst_i(X86::MOV64ri, RC, Magic.getSExtValue());
+    SmallVector<CgOperand, 2> ToAX{CgOperand::createRegOperand(X86::RAX, true),
+                                   CgOperand::createRegOperand(X, false)};
+    MF->createCgInstruction(*CurBB, TII.get(TargetOpcode::COPY), ToAX);
+    SmallVector<CgOperand, 1> Mul{
+        CgOperand::createRegOperand(Multiplier, false)};
+    MF->createCgInstruction(*CurBB, TII.get(Opc), Mul);
+    CgRegister High = createReg(RC);
+    SmallVector<CgOperand, 2> FromDX{
+        CgOperand::createRegOperand(High, true),
+        CgOperand::createRegOperand(X86::RDX, false)};
+    MF->createCgInstruction(*CurBB, TII.get(TargetOpcode::COPY), FromDX);
+    return High;
+  };
+
+  const APInt Magnitude =
+      Op == OP_sdiv || Op == OP_srem ? Divisor.abs() : Divisor;
+  CgRegister Q;
+  if (Op == OP_udiv || Op == OP_urem) {
+    const auto Info = UnsignedDivisionByConstantInfo::get(Divisor);
+    Q = MulHigh(Info.Magic, X86::MUL64r);
+    unsigned Shift = Info.ShiftAmount;
+    if (Info.IsAdd) {
+      // Average X and Q without overflowing. This consumes one shift bit.
+      ZEN_ASSERT(Shift > 0);
+      CgRegister Diff = fastEmitInst_rr(X86::SUB64rr, RC, X, Q);
+      CgRegister Half = fastEmitInst_ri(X86::SHR64ri, RC, Diff, 1);
+      Q = fastEmitInst_rr(X86::ADD64rr, RC, Q, Half);
+      --Shift;
+    }
+    if (Shift) {
+      Q = fastEmitInst_ri(X86::SHR64ri, RC, Q, Shift);
+    }
+  } else {
+    const auto Info = SignedDivisionByConstantInfo::get(Magnitude);
+    Q = MulHigh(Info.Magic, X86::IMUL64r);
+    if (Info.Magic.isNegative()) {
+      Q = fastEmitInst_rr(X86::ADD64rr, RC, Q, X);
+    }
+    if (Info.ShiftAmount) {
+      Q = fastEmitInst_ri(X86::SAR64ri, RC, Q, Info.ShiftAmount);
+    }
+    // For a positive magnitude, X gives the sign correction independently
+    // of the product. Only a signed quotient needs the divisor sign.
+    CgRegister Sign = fastEmitInst_ri(X86::SHR64ri, RC, X, 63);
+    Q = fastEmitInst_rr(X86::ADD64rr, RC, Q, Sign);
+    if (Op == OP_sdiv && Divisor.isNegative()) {
+      Q = fastEmitInst_r(X86::NEG64r, RC, Q);
+    }
+  }
+  if (Op == OP_udiv || Op == OP_sdiv) {
+    return Q;
+  }
+  CgRegister D = fastEmitInst_i(X86::MOV64ri, RC, Magnitude.getSExtValue());
+  CgRegister Product = fastEmitInst_rr(X86::IMUL64rr, RC, Q, D);
+  return fastEmitInst_rr(X86::SUB64rr, RC, X, Product);
+}
+
 CgRegister X86CgLowering::lowerDivRemExpr(const MInstruction &LHS,
                                           const MInstruction &RHS,
                                           const MType &Type, Opcode Opcode) {
   MVT RetVT = getMVT(Type);
   const TargetRegisterClass *RC = TLI.getRegClassFor(RetVT);
-  CgRegister ResReg = createReg(RC);
   CgRegister LHSReg = lowerExpr(LHS);
+  if (Type.isI64()) {
+    if (const auto *C = dyn_cast<ConstantInstruction>(&RHS)) {
+      const auto &D = cast<MConstantInt>(&C->getConstant())->getValue();
+      const bool Signed = Opcode == OP_sdiv || Opcode == OP_srem;
+      if (!D.isZero() && !(Signed ? D.abs() : D).isPowerOf2()) {
+        return lowerConstantDivRem64(LHSReg, D, Opcode);
+      }
+    }
+  }
+  CgRegister ResReg = createReg(RC);
   CgRegister RHSReg = lowerExpr(RHS);
 
   const unsigned NumTypes = 2; // i32, i64

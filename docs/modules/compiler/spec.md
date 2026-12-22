@@ -169,7 +169,7 @@ before emitting CMP/SBB/SETcc, preserving their order and the borrow flag chain.
 No memory access, call or potentially trapping expression is moved. This
 requires baseline x86-64 instructions and applies to either register allocator.
 
-### Signed division and remainder by a literal divisor
+### Division and remainder by a literal divisor
 
 The Wasm multipass frontend recognizes i32 and i64 signed remainder with
 a literal divisor whose magnitude is a power of two greater than one.
@@ -187,9 +187,17 @@ magnitude. It sign-extends the dividend for the i64 product, takes the high
 product bits, and adds the dividend when the multiplier is negative.
 The sign correction rounds the quotient toward zero. Division negates the
 quotient for negative divisors. The remainder is `x - q * |d|` for either
-divisor sign. Zero, minus one, dynamic divisors, and non-power-of-two i64
-divisors use the existing lowering and trap checks. Signed division by a
-negative power of two also uses the existing lowering.
+divisor sign. Zero, signed minus one, dynamic divisors, and signed
+division by a negative power of two retain the existing checks and lowering.
+
+For i64 signed and unsigned division and remainder by a nonzero literal
+whose magnitude is not a power of two, the Wasm frontend evaluates the
+dividend once and preserves the literal operand in dMIR. The unsigned
+magnitude uses all 64 bits. Neither zero nor signed minus one can reach
+this path. The x86-64 backend uses LLVM 15 division parameters, takes the
+high half of the signed or unsigned product and corrects the quotient.
+The remainder is `x - q * d` modulo 2^64. No new opcode or runtime state
+is required.
 
 ### Register-count integer shifts
 

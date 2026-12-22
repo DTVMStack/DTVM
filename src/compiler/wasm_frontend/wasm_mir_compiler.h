@@ -397,6 +397,23 @@ public:
     MInstruction *LHSRaw = extractOperand(LHSOp);
     MInstruction *RHSRaw = extractOperand(RHSOp);
 
+    // For a nonzero, non-power-of-two i64 divisor neither Wasm trap
+    // is possible. Expose the literal directly to target lowering. Keep
+    // the dividend evaluated once, even for a dropped result.
+    if constexpr (Type == WASMType::I64) {
+      if (const auto *C = llvm::dyn_cast<ConstantInstruction>(RHSRaw)) {
+        const auto &D = llvm::cast<MConstantInt>(&C->getConstant())->getValue();
+        constexpr bool Signed = Opeator == BinaryOperator::BO_DIV_S ||
+                                Opeator == BinaryOperator::BO_REM_S;
+        if (!D.isZero() && !(Signed ? D.abs() : D).isPowerOf2()) {
+          MInstruction *X = makeReusableValue(LHSRaw, Mtype);
+          return Operand(createInstruction<BinaryInstruction>(
+                             false, getBinOpcode(Opeator), Mtype, X, RHSRaw),
+                         Type);
+        }
+      }
+    }
+
     // Fold supported signed literals before emitting the Wasm trap checks.
     if constexpr (Opeator == BinaryOperator::BO_DIV_S) {
       if (MInstruction *Folded = tryFoldSignedConstDiv(LHSRaw, RHSRaw, Mtype)) {
