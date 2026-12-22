@@ -1,5 +1,11 @@
 // Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Direct dMIR differential test harness.
+// Design reference:
+//   Inspired by Cranelift's `clif-util` / `filetests` direct-IR differential
+//   testing approach, bypassing Wasm frontend decoding to stress dMIR
+//   optimization, register allocation, and post-RA `CgVerifier` invariants.
 
 #include "common/mem_pool.h"
 #include "compiler/cgir/cg_basic_block.h"

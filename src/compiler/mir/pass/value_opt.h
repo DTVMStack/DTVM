@@ -16,6 +16,11 @@ namespace COMPILER {
 ///     elimination (preserving trapping RHS, EVM carry/borrow chains, and
 ///     EVM gas register variable).
 /// Function-local, deterministic, no shared mutable state.
+///
+/// Design references:
+///   - Dominator-tree scoped hash-table GVN/CSE with undo stacks follows
+///     Cooper & Torczon / Simpson's DVNT (Dominator-based Value Numbering
+///     Technique) and LLVM's `EarlyCSE` scoped table design.
 class MIRValueOpt {
 public:
   void runOnMFunction(MFunction &Func);

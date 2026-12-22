@@ -12,7 +12,10 @@ namespace COMPILER {
 ///    instructions (wide 64-bit immediates, pure register extensions/copies,
 ///    register-only LEAs, BMI2 non-flag shifts/rotates) to a dominating loop
 ///    preheader/predecessor. Preserves dWasm gas-metering and trap semantics.
-/// 2. Marks natural loop headers for code alignment during x86 MC emission.
+/// 2. Marks natural loop headers for code alignment during x86 MC emission
+///    (following the Intel 64 and IA-32 Architectures Optimization Reference
+///    Manual guidance on 16B loop header alignment and 32B JCC erratum
+///    boundary avoidance, paired with `X86MCLowering`).
 class X86CgLoopOpt {
 public:
   explicit X86CgLoopOpt(CgFunction &MF);
