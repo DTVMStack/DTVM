@@ -15,7 +15,9 @@ namespace COMPILER {
 ///     fast loop with covered `WasmCheckMemoryAccess` instructions removed,
 ///     falling back to the untouched original slow loop on any guard failure.
 ///     Optionally hoists non-overlapping invariant linear-memory scalar loads
-///     under the preheader guard.
+///     under the preheader guard (in Guarded mode without soft bounds checks,
+///     strictly gated on feeding downstream loop-invariant pure arithmetic so
+///     LICM eliminates per-iteration work).
 ///  2. Part B — Deterministic Trap-Safe dMIR Scalar LICM:
 ///     hoists pure, non-trapping loop-invariant expressions and pure invariant
 ///     `dassign` RHS computations into the loop preheader in deterministic RPO

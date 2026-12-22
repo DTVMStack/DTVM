@@ -779,7 +779,7 @@ bool analyzePartALoop(MFunction &Func, const PartALoopTopology &Topo,
       }
     }
   }
-  if (!HasMemCheck) {
+  if (MemInfo.UseSoftMemCheck && !HasMemCheck) {
     return false;
   }
   if (LA.ModifiedVars[0] || LA.ModifiedVars[MemInfo.MemBaseVarIdx]) {
@@ -1027,7 +1027,10 @@ bool analyzePartALoop(MFunction &Func, const PartALoopTopology &Topo,
     }
   }
 
-  return !LA.Checks.empty();
+  if (MemInfo.UseSoftMemCheck) {
+    return !LA.Checks.empty();
+  }
+  return LA.AllLinearStoresAffine && !LA.LoadCands.empty();
 }
 
 void unwrapPartACondCmp(
@@ -1338,6 +1341,14 @@ struct PartAMIRBuilder {
   MInstruction *uextI32ToI64(MInstruction *V) {
     return Func.createInstruction<ConversionInstruction>(false, *CurBB, OP_uext,
                                                          &Ctx.I64Type, V);
+  }
+
+  MInstruction *loadInstanceI64(uint64_t Offset) {
+    MPointerType *PtrTy = MPointerType::create(Ctx, Ctx.I64Type);
+    MInstruction *InstPtr =
+        Func.createInstruction<DreadInstruction>(false, *CurBB, PtrTy, 0u);
+    return Func.createInstruction<LoadInstruction>(
+        false, *CurBB, &Ctx.I64Type, InstPtr, static_cast<int32_t>(Offset));
   }
 
   void brIfFallthrough(MInstruction *Cond, MBasicBlock *TrueBB) {
@@ -1733,6 +1744,230 @@ MInstruction *cloneLoopExpr(
   return Res;
 }
 
+bool isPureNontrappingLICMNode(const MInstruction *Inst,
+                               bool BlockHasCarryChain);
+void collectReadVarsInExpr(const MInstruction *Inst, llvm::BitVector &Reads);
+
+bool isProfitableGuardedArithRoot(const MInstruction *Inst) {
+  if (!Inst) {
+    return false;
+  }
+  switch (Inst->getKind()) {
+  case MInstruction::BINARY: {
+    switch (Inst->getOpcode()) {
+    case OP_add:
+    case OP_sub:
+    case OP_mul:
+    case OP_and:
+    case OP_or:
+    case OP_xor:
+    case OP_shl:
+    case OP_sshr:
+    case OP_ushr:
+    case OP_fpdiv:
+    case OP_fpmin:
+    case OP_fpmax:
+    case OP_fpcopysign:
+      return true;
+    default:
+      return false;
+    }
+  }
+  case MInstruction::UNARY: {
+    switch (Inst->getOpcode()) {
+    case OP_fpneg:
+    case OP_fpsqrt:
+    case OP_fpabs:
+    case OP_fpround_ceil:
+    case OP_fpround_floor:
+    case OP_fpround_trunc:
+    case OP_fpround_nearest:
+      return true;
+    default:
+      return false;
+    }
+  }
+  default:
+    return false;
+  }
+}
+
+/// Deterministic profitability gate for Guarded-mode (`!UseSoftMemCheck`)
+/// invariant linear-memory load hoisting: keeps only candidate loads that feed
+/// at least one downstream loop-invariant pure arithmetic expression (e.g.
+/// `A[i][k] * 1.5` in `gemm`) so that Part B scalar LICM eliminates actual
+/// per-iteration arithmetic rather than paying guard overhead for zero savings.
+bool filterProfitableGuardedLoads(
+    const MFunction &Func, const PartALoopTopology &Topo,
+    const PartALoopAnalysis &LA,
+    llvm::SmallVectorImpl<PartALoadCand> &HoistLoads) {
+  if (HoistLoads.empty()) {
+    return false;
+  }
+  ZEN_ASSERT(HoistLoads.size() <= 8);
+
+  uint32_t ProtectedVar = kNoVar;
+#ifdef ZEN_ENABLE_EVM_GAS_REGISTER
+  ProtectedVar = Func.getGasRegisterVarIdx();
+#endif
+
+  llvm::DenseMap<const MInstruction *, uint32_t> LoadToIdx;
+  for (uint32_t I = 0; I < HoistLoads.size(); ++I) {
+    LoadToIdx[HoistLoads[I].Inst] = I;
+  }
+
+  const uint32_t NumVars = Func.getNumVariables();
+  llvm::SmallVector<uint32_t, 64> WriteCount(NumVars, 0);
+  llvm::SmallVector<const MBasicBlock *, 64> SingleDefBB(NumVars, nullptr);
+  llvm::BitVector ReadBeforeWrite(NumVars, false);
+  llvm::BitVector WrittenSoFar(NumVars, false);
+  llvm::BitVector ReadVars(NumVars, false);
+
+  for (const MBasicBlock *BB : Topo.LoopBlocks) {
+    for (const MInstruction *Stmt : *BB) {
+      if (const auto *DA = llvm::dyn_cast<DassignInstruction>(Stmt)) {
+        ReadVars.reset();
+        collectReadVarsInExpr(DA->getOperand<0>(), ReadVars);
+        for (int V = ReadVars.find_first(); V >= 0; V = ReadVars.find_next(V)) {
+          if (!WrittenSoFar[static_cast<uint32_t>(V)]) {
+            ReadBeforeWrite.set(static_cast<uint32_t>(V));
+          }
+        }
+        const uint32_t Dst = DA->getVarIdx();
+        ++WriteCount[Dst];
+        SingleDefBB[Dst] = BB;
+        WrittenSoFar.set(Dst);
+      } else {
+        ReadVars.reset();
+        collectReadVarsInExpr(Stmt, ReadVars);
+        for (int V = ReadVars.find_first(); V >= 0; V = ReadVars.find_next(V)) {
+          if (!WrittenSoFar[static_cast<uint32_t>(V)]) {
+            ReadBeforeWrite.set(static_cast<uint32_t>(V));
+          }
+        }
+      }
+    }
+  }
+
+  // Track single-def loop-local variables that directly copy a hoisted load.
+  llvm::SmallVector<uint8_t, 64> VarHoistMask(NumVars, 0);
+  for (unsigned Pass = 0; Pass < 4; ++Pass) {
+    bool Changed = false;
+    for (const MBasicBlock *BB : Topo.LoopBlocks) {
+      for (const MInstruction *Stmt : *BB) {
+        const auto *DA = llvm::dyn_cast<DassignInstruction>(Stmt);
+        if (!DA) {
+          continue;
+        }
+        const uint32_t Dst = DA->getVarIdx();
+        if (Dst == ProtectedVar || WriteCount[Dst] != 1 ||
+            ReadBeforeWrite[Dst] || SingleDefBB[Dst] != BB) {
+          continue;
+        }
+        uint8_t Mask = 0;
+        const MInstruction *RHS = DA->getOperand<0>();
+        if (auto It = LoadToIdx.find(RHS); It != LoadToIdx.end()) {
+          Mask = static_cast<uint8_t>(1u << It->second);
+        } else if (const auto *Dr = llvm::dyn_cast<DreadInstruction>(RHS)) {
+          const uint32_t Src = Dr->getVarIdx();
+          if (Src != Dst && Src < VarHoistMask.size()) {
+            Mask = VarHoistMask[Src];
+          }
+        }
+        if (Mask != 0 && VarHoistMask[Dst] != Mask) {
+          VarHoistMask[Dst] = Mask;
+          Changed = true;
+        }
+      }
+    }
+    if (!Changed) {
+      break;
+    }
+  }
+
+  auto EvalInvHoistMask = [&](auto &&Self, const MInstruction *Inst,
+                              uint8_t &MaskOut) -> bool {
+    MaskOut = 0;
+    if (!Inst) {
+      return false;
+    }
+    if (Inst->getKind() == MInstruction::CONSTANT) {
+      return true;
+    }
+    if (Inst->getKind() == MInstruction::LOAD) {
+      if (auto It = LoadToIdx.find(Inst); It != LoadToIdx.end()) {
+        MaskOut = static_cast<uint8_t>(1u << It->second);
+        return true;
+      }
+      return false;
+    }
+    if (Inst->getKind() == MInstruction::DREAD) {
+      const uint32_t V = llvm::cast<DreadInstruction>(Inst)->getVarIdx();
+      if (V == ProtectedVar) {
+        return false;
+      }
+      if (V < VarHoistMask.size() && VarHoistMask[V] != 0) {
+        MaskOut = VarHoistMask[V];
+        return true;
+      }
+      return V < LA.ModifiedVars.size() && !LA.ModifiedVars[V];
+    }
+    if (!isPureNontrappingLICMNode(Inst, /*BlockHasCarryChain=*/false)) {
+      return false;
+    }
+    for (OperandNum I = 0, E = Inst->getNumOperands(); I != E; ++I) {
+      uint8_t SubMask = 0;
+      if (!Self(Self, Inst->getOperand(I), SubMask)) {
+        return false;
+      }
+      MaskOut = static_cast<uint8_t>(MaskOut | SubMask);
+    }
+    return true;
+  };
+
+  uint8_t ProfitableMask = 0;
+  auto ScanExpr = [&](auto &&Self, const MInstruction *Inst) -> void {
+    if (!Inst) {
+      return;
+    }
+    if (isProfitableGuardedArithRoot(Inst)) {
+      uint8_t Mask = 0;
+      if (EvalInvHoistMask(EvalInvHoistMask, Inst, Mask) && Mask != 0) {
+        ProfitableMask = static_cast<uint8_t>(ProfitableMask | Mask);
+      }
+    }
+    for (OperandNum I = 0, E = Inst->getNumOperands(); I != E; ++I) {
+      Self(Self, Inst->getOperand(I));
+    }
+  };
+
+  for (const MBasicBlock *BB : Topo.LoopBlocks) {
+    for (const MInstruction *Stmt : *BB) {
+      if (const auto *DA = llvm::dyn_cast<DassignInstruction>(Stmt)) {
+        ScanExpr(ScanExpr, DA->getOperand<0>());
+      } else if (const auto *St = llvm::dyn_cast<StoreInstruction>(Stmt)) {
+        ScanExpr(ScanExpr, St->getValue());
+      } else if (const auto *BrIf = llvm::dyn_cast<BrIfInstruction>(Stmt)) {
+        ScanExpr(ScanExpr, BrIf->getOperand<0>());
+      }
+    }
+  }
+
+  if (ProfitableMask == 0) {
+    HoistLoads.clear();
+    return false;
+  }
+
+  llvm::SmallVector<PartALoadCand, 4> Filtered;
+  for (uint32_t I = 0; I < HoistLoads.size(); ++I) {
+    if ((ProfitableMask & (1u << I)) != 0) {
+      Filtered.push_back(HoistLoads[I]);
+    }
+  }
+  HoistLoads = std::move(Filtered);
+  return !HoistLoads.empty();
+}
+
 bool tryVersionLoop(
     MFunction &Func, const WasmMemInfo &MemInfo, const PartALoopTopology &Topo,
     const PartALoopAnalysis &LA, const PartACountedExit &CE,
@@ -1764,7 +1999,7 @@ bool tryVersionLoop(
   // Filter candidate invariant linear loads for non-overlap guarded hoisting.
   llvm::SmallVector<PartALoadCand, 4> HoistLoads;
   if (EnableGuardedLoadHoist && LA.AllLinearStoresAffine &&
-      !LA.LoadCands.empty() && MemInfo.MemSizeVarIdx != kNoVar) {
+      !LA.LoadCands.empty()) {
     for (const PartALoadCand &LC : LA.LoadCands) {
       bool StaticAlias = false;
       for (const PartAStoreRec &St : LA.Stores) {
@@ -1790,6 +2025,12 @@ bool tryVersionLoop(
       if (!StaticAlias) {
         HoistLoads.push_back(LC);
       }
+    }
+  }
+
+  if (!MemInfo.UseSoftMemCheck) {
+    if (!filterProfitableGuardedLoads(Func, Topo, LA, HoistLoads)) {
+      return false;
     }
   }
 
@@ -1976,8 +2217,14 @@ bool tryVersionLoop(
       }
     }
 
-    MInstruction *MemSize64 = B.uextI32ToI64(B.dread(MemInfo.MemSizeVarIdx));
-    uint32_t MemSize64Var = B.makeTemp(&B.Ctx.I64Type, MemSize64);
+    uint32_t MemSize64Var = kNoVar;
+    if (MemInfo.MemSizeVarIdx != kNoVar) {
+      MInstruction *MemSize64 = B.uextI32ToI64(B.dread(MemInfo.MemSizeVarIdx));
+      MemSize64Var = B.makeTemp(&B.Ctx.I64Type, MemSize64);
+    } else {
+      MemSize64Var =
+          B.makeTemp(&B.Ctx.I64Type, B.loadInstanceI64(MemInfo.MemSizeOffset));
+    }
     llvm::SmallVector<std::pair<const PartALoadCand *, uint32_t>, 4>
         CheckedLoads;
 
@@ -2105,13 +2352,18 @@ bool runPartABoundsVersioning(
   if (Func.getNumBasicBlocks() < 2) {
     return false;
   }
-  const MBasicBlock *AllowedOOBBB =
-      getExceptionSetBB(Func, ErrorCode::OutOfBoundsMemory);
-  if (!AllowedOOBBB) {
+  WasmMemInfo MemInfo;
+  if (!findWasmLinearMemoryInfo(Func, MemInfo)) {
     return false;
   }
-  WasmMemInfo MemInfo;
-  if (!findWasmLinearMemoryInfo(Func, MemInfo) || !MemInfo.UseSoftMemCheck) {
+  if (!MemInfo.UseSoftMemCheck && !EnableGuardedLoadHoist) {
+    return false;
+  }
+  const MBasicBlock *AllowedOOBBB =
+      MemInfo.UseSoftMemCheck
+          ? getExceptionSetBB(Func, ErrorCode::OutOfBoundsMemory)
+          : nullptr;
+  if (MemInfo.UseSoftMemCheck && !AllowedOOBBB) {
     return false;
   }
   const uint32_t OrigNumBBs = Func.getNumBasicBlocks();
