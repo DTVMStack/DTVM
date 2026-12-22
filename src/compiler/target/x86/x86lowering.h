@@ -31,6 +31,8 @@ public:
 
   // ==================== Binary Expressions ====================
 
+  CgRegister lowerConstantDivRem64(CgRegister X, const llvm::APInt &Divisor,
+                                   Opcode Op);
   CgRegister lowerDivRemExpr(const MInstruction &LHS, const MInstruction &RHS,
                              const MType &Type, Opcode Opcode);
   /// Three-address LEA for i32 add/sub with a disp32 immediate.
