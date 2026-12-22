@@ -24,6 +24,14 @@
 
 namespace COMPILER {
 
+// Design reference:
+//   Wasmtime/Cranelift tracks fuel via a buffered accumulator flushed at
+//   control-flow boundaries. Because dWasm requires exact gas accounting and
+//   exact trap/partial-write ordering across every loop iteration, this pass
+//   instead proves an entry guard for K safe iterations (sufficient fuel,
+//   non-overflowing affine memory bounds, no early exit/trap) and falls back
+//   to the unmodified step-by-step metered loop otherwise.
+
 // Exact gas-metering loop batching pass for dWasm / gas-instrumented Wasm
 // functions.
 //

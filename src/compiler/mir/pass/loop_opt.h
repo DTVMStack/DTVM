@@ -21,6 +21,13 @@ namespace COMPILER {
 ///     `dassign` RHS computations into the loop preheader in deterministic RPO
 ///     and source order without crossing call/gas boundaries or trapping ops.
 /// Function-local, RTTI-free, deterministic, no shared mutable state.
+///
+/// Design references:
+///   - Preheader-guarded fast/slow loop versioning follows the general design
+///     of LLVM's `LoopVersioning` / `IndVarSimplify` bounds-check elimination,
+///     adapted to dMIR with explicit uint64 wraparound and MemSize guards.
+///   - Deterministic trap-safe scalar LICM follows LLVM's `LICM` invariant
+///     motion rules, restricted to pure non-trapping ops in RPO/source order.
 class MIRLoopOpt {
 public:
   explicit MIRLoopOpt(bool EnableGuardedLoadHoist = true)

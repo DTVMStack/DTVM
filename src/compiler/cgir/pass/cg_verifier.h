@@ -22,6 +22,12 @@
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/Support/raw_ostream.h"
 
+// Post-RA x86-64 CgIR verifier.
+// Design reference:
+//   Modeled after LLVM's `MachineVerifier` post-RA checks (CFG pred/succ
+//   consistency, no leftover vregs/PHIs/FrameIndices, reserved & callee-saved
+//   register discipline, forward def-before-use with call RegMask clobbers,
+//   and EFLAGS liveness).
 #include <algorithm>
 #include <queue>
 #include <string>

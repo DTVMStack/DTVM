@@ -129,6 +129,11 @@ private:
   uint32_t CurFuncLoopOrdinal = 0;
   std::vector<OSRLoopStubInfo> OSRStubs;
 
+  // Continuation-based loop OSR from Tier-0 Singlepass to Multipass Greedy.
+  // Design reference:
+  //   Daniele Cono D'Elia and Camil Demetrescu, "On-stack replacement,
+  //   distilled", PLDI 2018 (doi:10.1145/3192366.3192396).
+  //   Adapted to Wasm's structured control flow and statically typed locals.
   void onLoopHeader(uint32_t Estack) {
     const uint32_t LoopOrdinal = CurFuncLoopOrdinal++;
     static constexpr uint32_t MaxOSRFuncCodeSize = 40 * 1024;
