@@ -1038,15 +1038,78 @@ public:
     return Result;
   }
 
+  // Magnitude is a non-power of two in [3, INT32_MAX].
   template <WASMType Type, bool IsRem>
-  Operand tryEmitSignedPowerOfTwoDivRem(Operand Dividend, int32_t Divisor) {
+  Operand emitSignedReciprocal(Operand Dividend, uint32_t Magnitude,
+                               bool Negative) {
+    constexpr auto X64Type = getX64TypeFromWASMType<Type>();
+    constexpr bool Is32Bit = Type == WASMType::I32;
+    constexpr unsigned Bits = Is32Bit ? 32 : 64;
+    using Word = std::conditional_t<Is32Bit, uint32_t, uint64_t>;
+    using DoubleWord = std::conditional_t<Is32Bit, uint64_t, __uint128_t>;
+
+    // For S = 2^(Bits+s) and m = ceil(S/d), truncation is exact when
+    // m*d - S < 2^(s+1). Try a positive signed multiplier first. If it
+    // fails, doubling S guarantees the bound since d < 2^(s+2).
+    unsigned Shift = 30 - __builtin_clz(Magnitude);
+    const DoubleWord Scale = DoubleWord{1} << (Bits + Shift);
+    const Word Base = Scale / Magnitude;
+    const uint32_t Residual = Scale % Magnitude;
+    Word Magic = Base + 1;
+    if (Magnitude - Residual >= (uint32_t{1} << (Shift + 1))) {
+      Magic = 2 * Base + (2 * Residual >= Magnitude) + 1;
+      ++Shift;
+    }
+
+    const auto AX = X64Reg::getRegRef<X64Type>(X64::RAX);
+    const auto DX = X64Reg::getRegRef<X64Type>(X64::RDX);
+    const auto CX = X64Reg::getRegRef<X64Type>(X64::RCX);
+    mov<X64Type>(X64::RAX, Dividend);
+    _ mov(CX, AX);
+    if constexpr (Is32Bit) {
+      _ mov(DX, Magic);
+    } else {
+      _ movabs(DX, Magic);
+    }
+    _ imul(DX);
+    if (Magic >> (Bits - 1)) {
+      // Signed IMUL used m - 2^Bits. Restore x in the high half.
+      _ add(DX, CX);
+    }
+    if (Shift) {
+      _ sar(DX, Shift);
+    }
+    // The reciprocal is strictly above 1/d, so negative exact multiples
+    // also need the correction from floor to truncation toward zero.
+    if constexpr (IsRem) {
+      _ mov(AX, CX);
+    }
+    const auto Sign = IsRem ? AX : CX;
+    _ shr(Sign, Bits - 1);
+    _ add(DX, Sign);
+    if constexpr (IsRem) {
+      _ imul(DX, DX, Magnitude);
+      _ sub(CX, DX);
+    } else if (Negative) {
+      _ neg(DX);
+    }
+    Operand Result = getTempOperand(Type);
+    mov<X64Type>(Result, IsRem ? X64::RCX : X64::RDX);
+    return Result;
+  }
+
+  template <WASMType Type, bool IsRem>
+  Operand tryEmitSignedConstantDivRem(Operand Dividend, int32_t Divisor) {
     constexpr auto X64Type = getX64TypeFromWASMType<Type>();
     const uint32_t Magnitude =
         Divisor < 0 ? uint32_t{0} - static_cast<uint32_t>(Divisor)
                     : static_cast<uint32_t>(Divisor);
-    if (Magnitude == 0 || (Magnitude & (Magnitude - 1)) != 0 ||
-        (!IsRem && Divisor == -1)) {
+    if (Magnitude == 0 || (!IsRem && Divisor == -1)) {
       return {};
+    }
+    if ((Magnitude & (Magnitude - 1)) != 0) {
+      return emitSignedReciprocal<Type, IsRem>(Dividend, Magnitude,
+                                               Divisor < 0);
     }
     if (IsRem && Magnitude == 1) {
       return Operand(Type, 0);
@@ -1108,7 +1171,7 @@ public:
           Result = tryEmitUnsignedConstantDivRem<Type, IsRem>(LHS, Immediate);
         }
       } else {
-        Result = tryEmitSignedPowerOfTwoDivRem<Type, IsRem>(LHS, Immediate);
+        Result = tryEmitSignedConstantDivRem<Type, IsRem>(LHS, Immediate);
       }
       if (!Result.isNone()) {
         return Result;
