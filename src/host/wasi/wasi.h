@@ -4,6 +4,7 @@
 #ifndef ZEN_HOST_WASI_WASI_H
 #define ZEN_HOST_WASI_WASI_H
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,12 @@ struct WASIContext {
   char *env_buf;
   char **env_list;
   VNMIEnv *vnmi_env; // temporally, will be moved into wni
+  // Deterministic WASI virtual clock and SplitMix64 PRNG state
+  // (Steele, Lea, and Flood, OOPSLA 2014).
+  bool deterministic;
+  uint64_t det_base_time_ns;
+  uint64_t det_clock_tick;
+  uint64_t det_rng_state;
 };
 
 } // namespace zen::host

@@ -27,8 +27,12 @@ This module does not include: runtime instance management, JIT compilation, evmc
 ### 2. WASI Implementation
 
 - Based on Wasmtime’s sandboxed-system-primitives (SSP); types and functions from `wasmtime_ssp.h`
-- `WASIContext` holds `fd_table`, `fd_prestats`, `argv_environ_values`, `VNMIEnv*` as shared WASI state
-- WASI functions receive app addresses in Wasm linear memory; validated with `VALIDATE_APP_ADDR` and converted with `ADDR_APP_TO_NATIVE` before access
+- Exports all 46 `wasi_snapshot_preview1` functions (including `sock_accept`, which validates context/output/fd and returns `__WASI_EBADF` or `__WASI_ENOSYS`)
+- `WASIContext` holds `fd_table`, `fd_prestats`, `argv_environ_values`, `VNMIEnv*`, and per-instance deterministic virtual clock / SplitMix64 PRNG state
+- Preopen directory entries support Wasmtime-style `host::guest` mapping in `vnmi_init_ctx` (plain paths remain backward-compatible; empty components or extra `::` separators in the guest path fail initialization cleanly)
+- WASI functions receive app addresses in Wasm linear memory; validated via `hasMemory()` + `VALIDATE_APP_ADDR` (including full array byte sizes such as `nsubscriptions * sizeof(wasi_subscription_t)` / `sizeof(wasi_event_t)` in `poll_oneoff`) and converted with `ADDR_APP_TO_NATIVE` before access
+- Zero-length iovec calls skip `runtime_malloc(0)`, and empty `args_get`/`environ_get` return early after address validation to avoid SSP null-pointer `memcpy`
+- `fd_prestat_dir_name` validates name length before calling SSP so mismatched lengths return `__WASI_EINVAL` (28) rather than host POSIX `EINVAL` (22)
 - Memory via `vmenv->allocMem()` / `vmenv->freeMem()` using runtime allocator
 
 ### 3. env Module Variants
@@ -60,7 +64,7 @@ This module does not include: runtime instance management, JIT compilation, evmc
 
 | Dependent Module | Contract |
 |------------------|----------|
-| runtime | `Instance` (getWASIContext, getCustomData, getRuntime, setExceptionByHostapi, exit, validatedAppAddr, getNativeMemoryAddr, getMemoryOffset), `VNMIEnv`, `BuiltinModuleDesc`, `NativeFuncDesc` |
+| runtime | `Instance` (getWASIContext, getCustomData, getRuntime, setExceptionByHostapi, exit, hasMemory, validatedAppAddr, getNativeMemoryAddr, getMemoryOffset), `Runtime` (WASI args/envs/dirs/deterministic config), `VNMIEnv`, `BuiltinModuleDesc`, `NativeFuncDesc` |
 | common | `ErrorCode` (EnvAbort, WASIProcRaise, InstanceExit), `getErrorWithExtraMessage`, `TypedValue` |
 | utils | `zen::utils::toHex` |
 | wasmtime_ssp | `fd_table`, `fd_prestats`, `argv_environ_values`, `__wasi_*` types and `wasmtime_ssp_*` functions |
@@ -68,9 +72,10 @@ This module does not include: runtime instance management, JIT compilation, evmc
 
 ## Invariants and Permissions
 
-- **Address validation**: All pointers/offsets from Wasm must be validated with `VALIDATE_APP_ADDR(offset, size)` before access
-- **Determinism**: WASI/spectest/evmabimock should produce reproducible behavior for same input; random interface (random_get) by SSP implementation
-- **Context lifecycle**: Context allocated in `vnmi_init_ctx` must be fully freed in `vnmi_destroy_ctx`
+- **Address validation**: All pointers/offsets/arrays from Wasm must be validated with `hasMemory()` and `VALIDATE_APP_ADDR(offset, full_size)` with 64-bit overflow checks before access
+- **Determinism**: When `Runtime::setWASIDeterministic(true, ...)` is configured, `clock_res_get` returns fixed `1000` ns (valid clock IDs only, `__WASI_EINVAL` otherwise), `clock_time_get` advances a per-instance virtual clock (`BaseTimeNs + Tick++ * 1000`), and `random_get` fills bytes in little-endian order from per-instance SplitMix64 (Steele et al., OOPSLA 2014) with zero host entropy or wall-clock access
+- **Context lifecycle**: Context allocated in `vnmi_init_ctx` must be fully freed in `vnmi_destroy_ctx`; partial initialization failures close opened directory fds and free only initialized structures
+- **Known SSP caveats**: `sandboxed-system-primitives/src/posix.c` `validate_path()` compares `path_link`/`path_symlink` targets against `prestats[i].dir` (which holds the guest path when `host::guest` mapping is used), uses a raw `strncmp` prefix check, returns `true` for nonexistent symlink targets, and omits `path_put()` on some error returns
 - **EVMAbiMockContext**: With evmabimock, `Instance` must have `EVMAbiMockContext*` set to CustomData before invocation
 
 ## Error Codes
@@ -80,13 +85,17 @@ This module does not include: runtime instance management, JIT compilation, evmc
 | ErrorCode::EnvAbort | env, evmabimock | Host API abnormal termination with extra message |
 | ErrorCode::WASIProcRaise | wasi | Set when process receives signal |
 | ErrorCode::InstanceExit | wasi, evmabimock | proc_exit or finish causes instance exit |
-| wasi_errno_t -1 | wasi | Address validation failure or invalid context |
+| __WASI_EFAULT (21) | wasi | Address validation failure, overflowed array size, missing memory, or invalid context |
+| __WASI_EINVAL (28) | wasi | Invalid argument (e.g., `poll_oneoff` with `nsubscriptions == 0`, invalid clock ID, mismatched `fd_prestat_dir_name` length) |
+| __WASI_ENOMEM (48) | wasi | Host allocation failure in WASI wrapper |
+| __WASI_EOVERFLOW (61) | wasi | Count or byte-size overflow beyond `uint32_t` |
+| __WASI_ENOSYS (52) | wasi | Unimplemented API (`sock_accept` on a valid descriptor) |
 | __WASI_ESUCCESS (0) | wasi | Success |
 | __WASI_EBADF, etc. | wasmtime_ssp | Specific WASI errno; see wasmtime_ssp.h |
 
 ## Compatibility Strategy
 
-- **WASI**: Match wasi-libc / WASI snapshot preview1; type definitions and layout from wasi/api.h
+- **WASI**: Match wasi-libc / WASI snapshot preview1 (46 functions); type definitions and layout from wasi/api.h
 - **EVM ABI Mock**: Mocks EVM precompiled and blockchain environment; does not guarantee real-chain behavior; testing only
 - **ethash**: Keccak-256 implementation follows Ethereum/Ethash specification
 

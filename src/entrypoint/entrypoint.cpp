@@ -24,7 +24,10 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
                        const std::vector<TypedValue> &Args,
                        std::vector<TypedValue> &Results, SysMemPool *MPool,
                        bool SkipInstanceProcessing) {
-  uint64_t ArgvBuf[32] = {0};
+  // Keep calls up to 23 arguments on the stack: JIT traps unwind via
+  // siglongjmp, skipping MPool->deallocate below. Full trap-safe cleanup for
+  // heap-allocated ArgvNative (> 23 arguments) is tracked as a follow-up.
+  uint64_t ArgvBuf[64] = {0};
   uint64_t *ArgvNative = ArgvBuf;
 
   uint64_t ArgcNative = 1 + MaxFloatRegs * 2 + uint32_t(Args.size()) * 2;
