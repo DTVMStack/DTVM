@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Strict Wasm 1.0 MVP WAT generators for benchmarks/workloads.
+"""WAT generators for benchmarks/workloads.
 
 Every emitted module exports:
   - (memory (export "memory") 1)
   - (func (export "run") (param $iters i32) (result i64))
 
-No post-MVP instructions (0xFC bulk-memory/trunc_sat, 0xFD SIMD, 0xFE atomics,
-0xC0-0xC4 sign-extension, multi-value, reference-types) are emitted.
+All Wasm 1.0 MVP workloads emit zero post-MVP instructions (0xFC, 0xFD, 0xFE,
+0xC0-0xC4, multi-value, reference-types). The sole Wasm 2.0 workload
+(`wasm2_bulk_ops`) intentionally emits bulk-memory (memory.copy, memory.fill,
+memory.init, data.drop) and saturating float-to-int (trunc_sat) 0xFC opcodes.
 """
 
 from __future__ import annotations
@@ -22,6 +24,13 @@ from ref_algos import (
     BLAKE3_IV,
     BLAKE3_MSG_PERM,
     BLAKE3_ROOT,
+    CHACHA20_INIT_BUF,
+    CHACHA20_INIT_KEY,
+    CHACHA20_INIT_NONCE,
+    CHACHA20_SIGMA,
+    FE25519_INIT_A,
+    FE25519_INIT_B,
+    FE25519_MASK51,
     FNV1A_OFFSET,
     FNV1A_PRIME,
     KECCAK_RC,
@@ -31,6 +40,10 @@ from ref_algos import (
     SECP256K1_N0_INV,
     SHA256_IV,
     SHA256_K,
+    WASM2_F64_HEX_VALUES,
+    WASM2_SEED_BYTES,
+    WASM2_SEED_LEN,
+    _fe25519_from_int,
     json_byte_class,
     lz4_make_input,
     make_json_document,
@@ -1359,6 +1372,512 @@ def gen_coremark_mix_wat() -> str:
 """
 
 
+# ---------------------------------------------------------------------------
+# 8. chacha20_stream (RFC 8439 §2.1-2.4, strict Wasm 1.0 MVP)
+# ---------------------------------------------------------------------------
+
+
+def _chacha_qr_wat(a: int, b: int, c: int, d: int) -> str:
+    xa, xb, xc, xd = f"$x{a}", f"$x{b}", f"$x{c}", f"$x{d}"
+    return (
+        f"        (local.set {xa} (i32.add (local.get {xa}) (local.get {xb})))\n"
+        f"        (local.set {xd} (i32.rotl (i32.xor (local.get {xd}) (local.get {xa})) (i32.const 16)))\n"
+        f"        (local.set {xc} (i32.add (local.get {xc}) (local.get {xd})))\n"
+        f"        (local.set {xb} (i32.rotl (i32.xor (local.get {xb}) (local.get {xc})) (i32.const 12)))\n"
+        f"        (local.set {xa} (i32.add (local.get {xa}) (local.get {xb})))\n"
+        f"        (local.set {xd} (i32.rotl (i32.xor (local.get {xd}) (local.get {xa})) (i32.const 8)))\n"
+        f"        (local.set {xc} (i32.add (local.get {xc}) (local.get {xd})))\n"
+        f"        (local.set {xb} (i32.rotl (i32.xor (local.get {xb}) (local.get {xc})) (i32.const 7)))"
+    )
+
+
+def gen_chacha20_stream_wat() -> str:
+    # Memory map:
+    #   128..191  keystream output block out[0..15] (u32 LE)
+    #   256..287  working key[0..7] (u32 LE)
+    #   288..299  working nonce[0..2] (u32 LE)
+    #   512..575  working buffer buf[0..15] (u32 LE)
+    #   768..799  initial key (data)
+    #   800..811  initial nonce (data)
+    #   832..895  initial buf (data)
+    qr_body = "\n".join(
+        [
+            _chacha_qr_wat(0, 4, 8, 12),
+            _chacha_qr_wat(1, 5, 9, 13),
+            _chacha_qr_wat(2, 6, 10, 14),
+            _chacha_qr_wat(3, 7, 11, 15),
+            _chacha_qr_wat(0, 5, 10, 15),
+            _chacha_qr_wat(1, 6, 11, 12),
+            _chacha_qr_wat(2, 7, 8, 13),
+            _chacha_qr_wat(3, 4, 9, 14),
+        ]
+    )
+    add_store_lines: List[str] = []
+    for i in range(4):
+        add_store_lines.append(
+            f"    (i32.store (i32.const {128 + i * 4}) (i32.add (local.get $x{i}) {_i32c(CHACHA20_SIGMA[i])}))"
+        )
+    for i in range(8):
+        add_store_lines.append(
+            f"    (i32.store (i32.const {128 + (4 + i) * 4}) (i32.add (local.get $x{4 + i}) (i32.load (i32.const {256 + i * 4}))))"
+        )
+    add_store_lines.append(
+        "    (i32.store (i32.const 176) (i32.add (local.get $x12) (local.get $counter)))"
+    )
+    for i in range(3):
+        add_store_lines.append(
+            f"    (i32.store (i32.const {128 + (13 + i) * 4}) (i32.add (local.get $x{13 + i}) (i32.load (i32.const {288 + i * 4}))))"
+        )
+    add_store = "\n".join(add_store_lines)
+
+    return f""";; ChaCha20 quarter-round stream cipher (RFC 8439 §2.1-2.4, Wasm 1.0 MVP)
+;; Clean-room implementation; sigma constant derived from b"expand 32-byte k".
+(module
+  (memory (export "memory") 1)
+  (data (i32.const 768) "{_wat_escape_bytes(CHACHA20_INIT_KEY)}")
+  (data (i32.const 800) "{_wat_escape_bytes(CHACHA20_INIT_NONCE)}")
+  (data (i32.const 832) "{_wat_escape_bytes(CHACHA20_INIT_BUF)}")
+
+  (func $chacha20_block (param $counter i32)
+    (local $x0 i32) (local $x1 i32) (local $x2 i32) (local $x3 i32)
+    (local $x4 i32) (local $x5 i32) (local $x6 i32) (local $x7 i32)
+    (local $x8 i32) (local $x9 i32) (local $x10 i32) (local $x11 i32)
+    (local $x12 i32) (local $x13 i32) (local $x14 i32) (local $x15 i32)
+    (local $r i32)
+
+    (local.set $x0 {_i32c(CHACHA20_SIGMA[0])})
+    (local.set $x1 {_i32c(CHACHA20_SIGMA[1])})
+    (local.set $x2 {_i32c(CHACHA20_SIGMA[2])})
+    (local.set $x3 {_i32c(CHACHA20_SIGMA[3])})
+    (local.set $x4 (i32.load (i32.const 256)))
+    (local.set $x5 (i32.load (i32.const 260)))
+    (local.set $x6 (i32.load (i32.const 264)))
+    (local.set $x7 (i32.load (i32.const 268)))
+    (local.set $x8 (i32.load (i32.const 272)))
+    (local.set $x9 (i32.load (i32.const 276)))
+    (local.set $x10 (i32.load (i32.const 280)))
+    (local.set $x11 (i32.load (i32.const 284)))
+    (local.set $x12 (local.get $counter))
+    (local.set $x13 (i32.load (i32.const 288)))
+    (local.set $x14 (i32.load (i32.const 292)))
+    (local.set $x15 (i32.load (i32.const 296)))
+
+    (local.set $r (i32.const 0))
+    (loop $rounds
+{qr_body}
+      (local.set $r (i32.add (local.get $r) (i32.const 1)))
+      (br_if $rounds (i32.lt_u (local.get $r) (i32.const 10))))
+
+{add_store})
+
+  (func (export "run") (param $iters i32) (result i64)
+    (local $it i32) (local $j i32) (local $off i32)
+    (local $kaddr i32) (local $baddr i32) (local $h i64)
+
+    ;; Initialize working key (32 B), nonce (12 B), and buffer (64 B).
+    (local.set $j (i32.const 0))
+    (loop $init_k
+      (i32.store (i32.add (i32.const 256) (local.get $j)) (i32.load (i32.add (i32.const 768) (local.get $j))))
+      (local.set $j (i32.add (local.get $j) (i32.const 4)))
+      (br_if $init_k (i32.lt_u (local.get $j) (i32.const 32))))
+    (local.set $j (i32.const 0))
+    (loop $init_n
+      (i32.store (i32.add (i32.const 288) (local.get $j)) (i32.load (i32.add (i32.const 800) (local.get $j))))
+      (local.set $j (i32.add (local.get $j) (i32.const 4)))
+      (br_if $init_n (i32.lt_u (local.get $j) (i32.const 12))))
+    (local.set $j (i32.const 0))
+    (loop $init_b
+      (i32.store (i32.add (i32.const 512) (local.get $j)) (i32.load (i32.add (i32.const 832) (local.get $j))))
+      (local.set $j (i32.add (local.get $j) (i32.const 4)))
+      (br_if $init_b (i32.lt_u (local.get $j) (i32.const 64))))
+
+    (if (i32.gt_s (local.get $iters) (i32.const 0))
+      (then
+        (local.set $it (i32.const 0))
+        (loop $iter
+          (call $chacha20_block (i32.add (local.get $it) (i32.const 1)))
+          (local.set $j (i32.const 0))
+          (loop $xor_buf
+            (local.set $off (i32.shl (local.get $j) (i32.const 2)))
+            (i32.store
+              (i32.add (i32.const 512) (local.get $off))
+              (i32.xor
+                (i32.load (i32.add (i32.const 512) (local.get $off)))
+                (i32.load (i32.add (i32.const 128) (local.get $off)))))
+            (local.set $j (i32.add (local.get $j) (i32.const 1)))
+            (br_if $xor_buf (i32.lt_u (local.get $j) (i32.const 16))))
+          (local.set $kaddr (i32.add (i32.const 256) (i32.shl (i32.and (local.get $it) (i32.const 7)) (i32.const 2))))
+          (local.set $baddr (i32.add (i32.const 512) (i32.shl (i32.and (local.get $it) (i32.const 15)) (i32.const 2))))
+          (i32.store (local.get $kaddr) (i32.xor (i32.load (local.get $kaddr)) (i32.load (local.get $baddr))))
+          (local.set $it (i32.add (local.get $it) (i32.const 1)))
+          (br_if $iter (i32.lt_s (local.get $it) (local.get $iters))))))
+
+    ;; FNV-1a 64-bit digest over working buffer bytes 512..575.
+    (local.set $h {_i64c(FNV1A_OFFSET)})
+    (local.set $j (i32.const 0))
+    (loop $hash
+      (local.set $h
+        (i64.mul
+          (i64.xor (local.get $h) (i64.extend_i32_u (i32.load8_u (i32.add (i32.const 512) (local.get $j)))))
+          {_i64c(FNV1A_PRIME)}))
+      (local.set $j (i32.add (local.get $j) (i32.const 1)))
+      (br_if $hash (i32.lt_u (local.get $j) (i32.const 64))))
+    (local.get $h))
+)
+"""
+
+
+# ---------------------------------------------------------------------------
+# 9. fe25519_arith (RFC 7748 §5 / RFC 8032 §5.1, GF(2^255 - 19) 5x51-bit, MVP)
+# ---------------------------------------------------------------------------
+
+
+def _fe_mul51_add_wat(acc_lo: str, acc_hi: str, a_expr: str, b_expr: str) -> str:
+    return f"""    (local.set $ma {a_expr})
+    (local.set $mb {b_expr})
+    (local.set $a0 (i64.and (local.get $ma) (i64.const 4294967295)))
+    (local.set $a1 (i64.shr_u (local.get $ma) (i64.const 32)))
+    (local.set $b0 (i64.and (local.get $mb) (i64.const 4294967295)))
+    (local.set $b1 (i64.shr_u (local.get $mb) (i64.const 32)))
+    (local.set $p0 (i64.mul (local.get $a0) (local.get $b0)))
+    (local.set $p1 (i64.mul (local.get $a0) (local.get $b1)))
+    (local.set $p2 (i64.mul (local.get $a1) (local.get $b0)))
+    (local.set $p3 (i64.mul (local.get $a1) (local.get $b1)))
+    (local.set $mid
+      (i64.add
+        (i64.add (i64.shr_u (local.get $p0) (i64.const 32)) (i64.and (local.get $p1) (i64.const 4294967295)))
+        (i64.and (local.get $p2) (i64.const 4294967295))))
+    (local.set $plo
+      (i64.or
+        (i64.and (local.get $p0) (i64.const 4294967295))
+        (i64.shl (local.get $mid) (i64.const 32))))
+    (local.set $phi
+      (i64.add
+        (i64.add (i64.shr_u (local.get $mid) (i64.const 32)) (i64.shr_u (local.get $p1) (i64.const 32)))
+        (i64.add (i64.shr_u (local.get $p2) (i64.const 32)) (local.get $p3))))
+    (local.set $nlo (i64.add (local.get {acc_lo}) (local.get $plo)))
+    (local.set {acc_hi}
+      (i64.add
+        (i64.add (local.get {acc_hi}) (local.get $phi))
+        (i64.extend_i32_u (i64.lt_u (local.get $nlo) (local.get {acc_lo})))))
+    (local.set {acc_lo} (local.get $nlo))"""
+
+
+def gen_fe25519_arith_wat() -> str:
+    init_a = _fe25519_from_int(FE25519_INIT_A)
+    init_b = _fe25519_from_int(FE25519_INIT_B)
+    a_bytes = struct.pack("<5Q", *init_a)
+    b_bytes = struct.pack("<5Q", *init_b)
+    two_p0 = 2 * (FE25519_MASK51 - 18)
+    two_pn = 2 * FE25519_MASK51
+
+    # Memory map:
+    #   0..39    x[0..4] (i64 LE)
+    #   40..79   y[0..4]
+    #   80..119  t[0..4]
+    #   120..159 s[0..4]
+    #   160..199 small scalar fe[0..4]
+    #   256..295 initial x (data)
+    #   296..335 initial y (data)
+    groups = [
+        (("$a0l", "$b0l"), ("$a1l", "$b4_19"), ("$a2l", "$b3_19"), ("$a3l", "$b2_19"), ("$a4l", "$b1_19")),
+        (("$a0l", "$b1l"), ("$a1l", "$b0l"), ("$a2l", "$b4_19"), ("$a3l", "$b3_19"), ("$a4l", "$b2_19")),
+        (("$a0l", "$b2l"), ("$a1l", "$b1l"), ("$a2l", "$b0l"), ("$a3l", "$b4_19"), ("$a4l", "$b3_19")),
+        (("$a0l", "$b3l"), ("$a1l", "$b2l"), ("$a2l", "$b1l"), ("$a3l", "$b0l"), ("$a4l", "$b4_19")),
+        (("$a0l", "$b4l"), ("$a1l", "$b3l"), ("$a2l", "$b2l"), ("$a3l", "$b1l"), ("$a4l", "$b0l")),
+    ]
+    mul_accum_blocks: List[str] = []
+    for k, grp in enumerate(groups):
+        mul_accum_blocks.append(f"    (local.set $lo{k} (i64.const 0))\n    (local.set $hi{k} (i64.const 0))")
+        for x, y in grp:
+            mul_accum_blocks.append(_fe_mul51_add_wat(f"$lo{k}", f"$hi{k}", f"(local.get {x})", f"(local.get {y})"))
+    mul_accum = "\n".join(mul_accum_blocks)
+
+    return f""";; Curve25519 / Ed25519 GF(2^255 - 19) 5x51-bit limb arithmetic (RFC 7748 §5 / RFC 8032 §5.1)
+;; Strict Wasm 1.0 MVP; emulated unsigned 51x51->102-bit accumulate via 32-bit partial products.
+(module
+  (memory (export "memory") 1)
+  (data (i32.const 256) "{_wat_escape_bytes(a_bytes)}")
+  (data (i32.const 296) "{_wat_escape_bytes(b_bytes)}")
+
+  (func $fe_reduce (param $ptr i32)
+    (local $h0 i64) (local $h1 i64) (local $h2 i64) (local $h3 i64) (local $h4 i64)
+    (local $c i64) (local $q i64) (local $pass i32)
+    (local.set $h0 (i64.load (local.get $ptr)))
+    (local.set $h1 (i64.load (i32.add (local.get $ptr) (i32.const 8))))
+    (local.set $h2 (i64.load (i32.add (local.get $ptr) (i32.const 16))))
+    (local.set $h3 (i64.load (i32.add (local.get $ptr) (i32.const 24))))
+    (local.set $h4 (i64.load (i32.add (local.get $ptr) (i32.const 32))))
+
+    (local.set $pass (i32.const 0))
+    (loop $carry
+      (local.set $c (i64.shr_u (local.get $h0) (i64.const 51)))
+      (local.set $h0 (i64.and (local.get $h0) {_i64c(FE25519_MASK51)}))
+      (local.set $h1 (i64.add (local.get $h1) (local.get $c)))
+      (local.set $c (i64.shr_u (local.get $h1) (i64.const 51)))
+      (local.set $h1 (i64.and (local.get $h1) {_i64c(FE25519_MASK51)}))
+      (local.set $h2 (i64.add (local.get $h2) (local.get $c)))
+      (local.set $c (i64.shr_u (local.get $h2) (i64.const 51)))
+      (local.set $h2 (i64.and (local.get $h2) {_i64c(FE25519_MASK51)}))
+      (local.set $h3 (i64.add (local.get $h3) (local.get $c)))
+      (local.set $c (i64.shr_u (local.get $h3) (i64.const 51)))
+      (local.set $h3 (i64.and (local.get $h3) {_i64c(FE25519_MASK51)}))
+      (local.set $h4 (i64.add (local.get $h4) (local.get $c)))
+      (local.set $c (i64.shr_u (local.get $h4) (i64.const 51)))
+      (local.set $h4 (i64.and (local.get $h4) {_i64c(FE25519_MASK51)}))
+      (local.set $h0 (i64.add (local.get $h0) (i64.mul (local.get $c) (i64.const 19))))
+      (local.set $pass (i32.add (local.get $pass) (i32.const 1)))
+      (br_if $carry (i32.lt_u (local.get $pass) (i32.const 2))))
+
+    ;; Branchless canonical subtraction of p = 2^255 - 19 when h >= p.
+    (local.set $q (i64.shr_u (i64.add (local.get $h0) (i64.const 19)) (i64.const 51)))
+    (local.set $q (i64.shr_u (i64.add (local.get $h1) (local.get $q)) (i64.const 51)))
+    (local.set $q (i64.shr_u (i64.add (local.get $h2) (local.get $q)) (i64.const 51)))
+    (local.set $q (i64.shr_u (i64.add (local.get $h3) (local.get $q)) (i64.const 51)))
+    (local.set $q (i64.shr_u (i64.add (local.get $h4) (local.get $q)) (i64.const 51)))
+    (local.set $h0 (i64.add (local.get $h0) (i64.mul (local.get $q) (i64.const 19))))
+    (local.set $c (i64.shr_u (local.get $h0) (i64.const 51)))
+    (local.set $h0 (i64.and (local.get $h0) {_i64c(FE25519_MASK51)}))
+    (local.set $h1 (i64.add (local.get $h1) (local.get $c)))
+    (local.set $c (i64.shr_u (local.get $h1) (i64.const 51)))
+    (local.set $h1 (i64.and (local.get $h1) {_i64c(FE25519_MASK51)}))
+    (local.set $h2 (i64.add (local.get $h2) (local.get $c)))
+    (local.set $c (i64.shr_u (local.get $h2) (i64.const 51)))
+    (local.set $h2 (i64.and (local.get $h2) {_i64c(FE25519_MASK51)}))
+    (local.set $h3 (i64.add (local.get $h3) (local.get $c)))
+    (local.set $c (i64.shr_u (local.get $h3) (i64.const 51)))
+    (local.set $h3 (i64.and (local.get $h3) {_i64c(FE25519_MASK51)}))
+    (local.set $h4 (i64.and (i64.add (local.get $h4) (local.get $c)) {_i64c(FE25519_MASK51)}))
+
+    (i64.store (local.get $ptr) (local.get $h0))
+    (i64.store (i32.add (local.get $ptr) (i32.const 8)) (local.get $h1))
+    (i64.store (i32.add (local.get $ptr) (i32.const 16)) (local.get $h2))
+    (i64.store (i32.add (local.get $ptr) (i32.const 24)) (local.get $h3))
+    (i64.store (i32.add (local.get $ptr) (i32.const 32)) (local.get $h4)))
+
+  (func $fe_mul (param $dst i32) (param $ap i32) (param $bp i32)
+    (local $a0l i64) (local $a1l i64) (local $a2l i64) (local $a3l i64) (local $a4l i64)
+    (local $b0l i64) (local $b1l i64) (local $b2l i64) (local $b3l i64) (local $b4l i64)
+    (local $b1_19 i64) (local $b2_19 i64) (local $b3_19 i64) (local $b4_19 i64)
+    (local $lo0 i64) (local $hi0 i64) (local $lo1 i64) (local $hi1 i64)
+    (local $lo2 i64) (local $hi2 i64) (local $lo3 i64) (local $hi3 i64)
+    (local $lo4 i64) (local $hi4 i64)
+    (local $ma i64) (local $mb i64) (local $a0 i64) (local $a1 i64) (local $b0 i64) (local $b1 i64)
+    (local $p0 i64) (local $p1 i64) (local $p2 i64) (local $p3 i64)
+    (local $mid i64) (local $plo i64) (local $phi i64) (local $nlo i64) (local $c i64)
+    (local $r0 i64) (local $r1 i64) (local $r2 i64) (local $r3 i64) (local $r4 i64)
+
+    (local.set $a0l (i64.load (local.get $ap)))
+    (local.set $a1l (i64.load (i32.add (local.get $ap) (i32.const 8))))
+    (local.set $a2l (i64.load (i32.add (local.get $ap) (i32.const 16))))
+    (local.set $a3l (i64.load (i32.add (local.get $ap) (i32.const 24))))
+    (local.set $a4l (i64.load (i32.add (local.get $ap) (i32.const 32))))
+    (local.set $b0l (i64.load (local.get $bp)))
+    (local.set $b1l (i64.load (i32.add (local.get $bp) (i32.const 8))))
+    (local.set $b2l (i64.load (i32.add (local.get $bp) (i32.const 16))))
+    (local.set $b3l (i64.load (i32.add (local.get $bp) (i32.const 24))))
+    (local.set $b4l (i64.load (i32.add (local.get $bp) (i32.const 32))))
+    (local.set $b1_19 (i64.mul (local.get $b1l) (i64.const 19)))
+    (local.set $b2_19 (i64.mul (local.get $b2l) (i64.const 19)))
+    (local.set $b3_19 (i64.mul (local.get $b3l) (i64.const 19)))
+    (local.set $b4_19 (i64.mul (local.get $b4l) (i64.const 19)))
+
+{mul_accum}
+
+    (local.set $r0 (i64.and (local.get $lo0) {_i64c(FE25519_MASK51)}))
+    (local.set $c (i64.or (i64.shr_u (local.get $lo0) (i64.const 51)) (i64.shl (local.get $hi0) (i64.const 13))))
+
+    (local.set $nlo (i64.add (local.get $lo1) (local.get $c)))
+    (local.set $hi1 (i64.add (local.get $hi1) (i64.extend_i32_u (i64.lt_u (local.get $nlo) (local.get $c)))))
+    (local.set $r1 (i64.and (local.get $nlo) {_i64c(FE25519_MASK51)}))
+    (local.set $c (i64.or (i64.shr_u (local.get $nlo) (i64.const 51)) (i64.shl (local.get $hi1) (i64.const 13))))
+
+    (local.set $nlo (i64.add (local.get $lo2) (local.get $c)))
+    (local.set $hi2 (i64.add (local.get $hi2) (i64.extend_i32_u (i64.lt_u (local.get $nlo) (local.get $c)))))
+    (local.set $r2 (i64.and (local.get $nlo) {_i64c(FE25519_MASK51)}))
+    (local.set $c (i64.or (i64.shr_u (local.get $nlo) (i64.const 51)) (i64.shl (local.get $hi2) (i64.const 13))))
+
+    (local.set $nlo (i64.add (local.get $lo3) (local.get $c)))
+    (local.set $hi3 (i64.add (local.get $hi3) (i64.extend_i32_u (i64.lt_u (local.get $nlo) (local.get $c)))))
+    (local.set $r3 (i64.and (local.get $nlo) {_i64c(FE25519_MASK51)}))
+    (local.set $c (i64.or (i64.shr_u (local.get $nlo) (i64.const 51)) (i64.shl (local.get $hi3) (i64.const 13))))
+
+    (local.set $nlo (i64.add (local.get $lo4) (local.get $c)))
+    (local.set $hi4 (i64.add (local.get $hi4) (i64.extend_i32_u (i64.lt_u (local.get $nlo) (local.get $c)))))
+    (local.set $r4 (i64.and (local.get $nlo) {_i64c(FE25519_MASK51)}))
+    (local.set $c (i64.or (i64.shr_u (local.get $nlo) (i64.const 51)) (i64.shl (local.get $hi4) (i64.const 13))))
+
+    (local.set $r0 (i64.add (local.get $r0) (i64.mul (local.get $c) (i64.const 19))))
+    (i64.store (local.get $dst) (local.get $r0))
+    (i64.store (i32.add (local.get $dst) (i32.const 8)) (local.get $r1))
+    (i64.store (i32.add (local.get $dst) (i32.const 16)) (local.get $r2))
+    (i64.store (i32.add (local.get $dst) (i32.const 24)) (local.get $r3))
+    (i64.store (i32.add (local.get $dst) (i32.const 32)) (local.get $r4))
+    (call $fe_reduce (local.get $dst)))
+
+  (func $fe_add (param $dst i32) (param $ap i32) (param $bp i32)
+    (local $i i32)
+    (local.set $i (i32.const 0))
+    (loop $add_l
+      (i64.store
+        (i32.add (local.get $dst) (local.get $i))
+        (i64.add
+          (i64.load (i32.add (local.get $ap) (local.get $i)))
+          (i64.load (i32.add (local.get $bp) (local.get $i)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 8)))
+      (br_if $add_l (i32.lt_u (local.get $i) (i32.const 40))))
+    (call $fe_reduce (local.get $dst)))
+
+  (func $fe_sub (param $dst i32) (param $ap i32) (param $bp i32)
+    (i64.store (local.get $dst)
+      (i64.sub (i64.add (i64.load (local.get $ap)) {_i64c(two_p0)}) (i64.load (local.get $bp))))
+    (i64.store (i32.add (local.get $dst) (i32.const 8))
+      (i64.sub (i64.add (i64.load (i32.add (local.get $ap) (i32.const 8))) {_i64c(two_pn)}) (i64.load (i32.add (local.get $bp) (i32.const 8)))))
+    (i64.store (i32.add (local.get $dst) (i32.const 16))
+      (i64.sub (i64.add (i64.load (i32.add (local.get $ap) (i32.const 16))) {_i64c(two_pn)}) (i64.load (i32.add (local.get $bp) (i32.const 16)))))
+    (i64.store (i32.add (local.get $dst) (i32.const 24))
+      (i64.sub (i64.add (i64.load (i32.add (local.get $ap) (i32.const 24))) {_i64c(two_pn)}) (i64.load (i32.add (local.get $bp) (i32.const 24)))))
+    (i64.store (i32.add (local.get $dst) (i32.const 32))
+      (i64.sub (i64.add (i64.load (i32.add (local.get $ap) (i32.const 32))) {_i64c(two_pn)}) (i64.load (i32.add (local.get $bp) (i32.const 32)))))
+    (call $fe_reduce (local.get $dst)))
+
+  (func (export "run") (param $iters i32) (result i64)
+    (local $it i32) (local $i i32) (local $h i64)
+    ;; Copy initial x (0..39) and y (40..79) from data region.
+    (local.set $i (i32.const 0))
+    (loop $init
+      (i64.store (local.get $i) (i64.load (i32.add (i32.const 256) (local.get $i))))
+      (local.set $i (i32.add (local.get $i) (i32.const 8)))
+      (br_if $init (i32.lt_u (local.get $i) (i32.const 80))))
+    (i64.store (i32.const 168) (i64.const 0))
+    (i64.store (i32.const 176) (i64.const 0))
+    (i64.store (i32.const 184) (i64.const 0))
+    (i64.store (i32.const 192) (i64.const 0))
+
+    (if (i32.gt_s (local.get $iters) (i32.const 0))
+      (then
+        (local.set $it (i32.const 0))
+        (loop $iter
+          (call $fe_mul (i32.const 80) (i32.const 0) (i32.const 40))
+          (call $fe_mul (i32.const 120) (i32.const 0) (i32.const 0))
+          (call $fe_add (i32.const 0) (i32.const 80) (i32.const 120))
+          (call $fe_sub (i32.const 40) (i32.const 120) (i32.const 40))
+          (if (i32.eq (i32.and (local.get $it) (i32.const 3)) (i32.const 3))
+            (then
+              (call $fe_mul (i32.const 40) (i32.const 40) (i32.const 40)))
+            (else
+              (i64.store (i32.const 160) (i64.extend_i32_u (i32.add (local.get $it) (i32.const 9))))
+              (call $fe_mul (i32.const 40) (i32.const 40) (i32.const 160))))
+          (local.set $it (i32.add (local.get $it) (i32.const 1)))
+          (br_if $iter (i32.lt_s (local.get $it) (local.get $iters))))))
+
+    (call $fe_reduce (i32.const 0))
+    (call $fe_reduce (i32.const 40))
+    (local.set $h {_i64c(FNV1A_OFFSET)})
+    (local.set $i (i32.const 0))
+    (loop $hash
+      (local.set $h
+        (i64.mul
+          (i64.xor (local.get $h) (i64.extend_i32_u (i32.load8_u (local.get $i))))
+          {_i64c(FNV1A_PRIME)}))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $hash (i32.lt_u (local.get $i) (i32.const 80))))
+    (local.get $h))
+)
+"""
+
+
+# ---------------------------------------------------------------------------
+# 10. wasm2_bulk_ops (WebAssembly 2.0 bulk-memory + trunc_sat)
+# ---------------------------------------------------------------------------
+
+
+def gen_wasm2_bulk_ops_wat() -> str:
+    f64_bytes = struct.pack(f"<{len(WASM2_F64_HEX_VALUES)}Q", *WASM2_F64_HEX_VALUES)
+    n_f64 = len(WASM2_F64_HEX_VALUES)
+    return f""";; WebAssembly 2.0 bulk-memory + saturating float-to-int workload
+;; Exercises memory.init, data.drop, memory.fill, memory.copy (non-overlapping
+;; and overlapping forward/backward), and i32/i64.trunc_sat_f64_s/u.
+(module
+  (memory (export "memory") 1)
+  (data $seed "{_wat_escape_bytes(WASM2_SEED_BYTES)}")
+  (data $f64s "{_wat_escape_bytes(f64_bytes)}")
+
+  (func (export "run") (param $iters i32) (result i64)
+    (local $it i32) (local $idx i32) (local $off i32) (local $fill i32)
+    (local $fv f64) (local $v32s i32) (local $v32u i32) (local $v64s i64) (local $v64u i64)
+    (local $sat_acc i64) (local $b_idx i32) (local $h i64) (local $i i32)
+
+    ;; Load passive f64 table once and drop it (re-entrancy guarded at 3072).
+    (if (i32.eqz (i32.load (i32.const 3072)))
+      (then
+        (memory.init $f64s (i32.const 2048) (i32.const 0) (i32.const {len(f64_bytes)}))
+        (data.drop $f64s)
+        (i32.store (i32.const 3072) (i32.const 1))))
+
+    ;; Clear destination region so iters=0 is deterministic.
+    (memory.fill (i32.const 1024) (i32.const 0) (i32.const 1024))
+    (local.set $sat_acc (i64.const 0))
+
+    (if (i32.gt_s (local.get $iters) (i32.const 0))
+      (then
+        (local.set $it (i32.const 0))
+        (loop $iter
+          ;; 1. memory.init src <- passive $seed (1024 bytes)
+          (memory.init $seed (i32.const 0) (i32.const 0) (i32.const {WASM2_SEED_LEN}))
+          ;; 2. memory.fill dst with iteration-dependent pattern
+          (local.set $fill (i32.and (i32.add (i32.mul (local.get $it) (i32.const 17)) (i32.const 90)) (i32.const 255)))
+          (memory.fill (i32.const 1024) (local.get $fill) (i32.const 1024))
+          ;; 3. memory.copy non-overlapping: dst[0..512] <- src[(it&3)*64 .. +512]
+          (local.set $off (i32.shl (i32.and (local.get $it) (i32.const 3)) (i32.const 6)))
+          (memory.copy (i32.const 1024) (local.get $off) (i32.const 512))
+          ;; 4. memory.copy overlapping forward (dst > src): dst[19..531] <- dst[0..512]
+          (memory.copy (i32.const 1043) (i32.const 1024) (i32.const 512))
+          ;; 5. memory.copy overlapping backward (dst < src): dst[64..576] <- dst[77..589]
+          (memory.copy (i32.const 1088) (i32.const 1101) (i32.const 512))
+          ;; 6. memory.fill tail slice dst[896..1024]
+          (memory.fill (i32.const 1920) (i32.xor (local.get $fill) (i32.const 165)) (i32.const 128))
+
+          ;; 7. saturating float-to-int conversions over all {n_f64} IEEE-754 f64 values
+          (local.set $idx (i32.const 0))
+          (loop $sat_loop
+            (local.set $fv (f64.load (i32.add (i32.const 2048) (i32.shl (local.get $idx) (i32.const 3)))))
+            (local.set $v32s (i32.trunc_sat_f64_s (local.get $fv)))
+            (local.set $v32u (i32.trunc_sat_f64_u (local.get $fv)))
+            (local.set $v64s (i64.trunc_sat_f64_s (local.get $fv)))
+            (local.set $v64u (i64.trunc_sat_f64_u (local.get $fv)))
+            (local.set $sat_acc
+              (i64.add
+                (i64.add (i64.add (local.get $sat_acc) (local.get $v64s)) (local.get $v64u))
+                (i64.add
+                  (i64.extend_i32_u (i32.xor (local.get $v32s) (local.get $v32u)))
+                  (i64.extend_i32_u (local.get $idx)))))
+            (local.set $b_idx (i32.add (i32.const 1024) (i32.and (i32.add (local.get $it) (local.get $idx)) (i32.const 63))))
+            (i32.store8
+              (local.get $b_idx)
+              (i32.xor
+                (i32.load8_u (local.get $b_idx))
+                (i32.wrap_i64
+                  (i64.shr_u
+                    (local.get $sat_acc)
+                    (i64.extend_i32_u (i32.shl (i32.and (local.get $idx) (i32.const 7)) (i32.const 3)))))))
+            (local.set $idx (i32.add (local.get $idx) (i32.const 1)))
+            (br_if $sat_loop (i32.lt_u (local.get $idx) (i32.const {n_f64}))))
+
+          (local.set $it (i32.add (local.get $it) (i32.const 1)))
+          (br_if $iter (i32.lt_s (local.get $it) (local.get $iters))))))
+
+    (local.set $h {_i64c(FNV1A_OFFSET)})
+    (local.set $i (i32.const 1024))
+    (loop $hash
+      (local.set $h (i64.mul (i64.xor (local.get $h) (i64.load (local.get $i))) {_i64c(FNV1A_PRIME)}))
+      (local.set $i (i32.add (local.get $i) (i32.const 8)))
+      (br_if $hash (i32.lt_u (local.get $i) (i32.const 2048))))
+    (i64.xor (local.get $h) (local.get $sat_acc)))
+)
+"""
+
+
 WORKLOAD_GENERATORS: Dict[str, Callable[[], str]] = {
     "sha256": gen_sha256_wat,
     "keccak256": gen_keccak256_wat,
@@ -1367,4 +1886,7 @@ WORKLOAD_GENERATORS: Dict[str, Callable[[], str]] = {
     "lz4_roundtrip": gen_lz4_roundtrip_wat,
     "json_scanner": gen_json_scanner_wat,
     "coremark_mix": gen_coremark_mix_wat,
+    "chacha20_stream": gen_chacha20_stream_wat,
+    "fe25519_arith": gen_fe25519_arith_wat,
+    "wasm2_bulk_ops": gen_wasm2_bulk_ops_wat,
 }

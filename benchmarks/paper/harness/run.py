@@ -1495,6 +1495,13 @@ def selftest() -> int:
     md = markdown_table(fake_runs)
     assert "atax" in md and "same-wasm" in md
 
+    preset_names = available_presets(catalog)
+    parser = build_argparser(catalog)
+    for name in preset_names:
+        assert parser.parse_args(["--preset", name]).preset == name
+    assert "realworld" in preset_names
+    assert "wasm2" in preset_names
+
     print("selftest: ok")
     print(f"  cases={len(cases)} polybench="
           f"{sum(1 for c in cases if c['suite']=='polybench')} "
@@ -1502,14 +1509,21 @@ def selftest() -> int:
     return 0
 
 
-def build_argparser() -> argparse.ArgumentParser:
+def available_presets(catalog: Optional[Dict[str, Any]] = None) -> List[str]:
+    if catalog is None:
+        catalog = read_json(CATALOG_PATH)
+    presets = catalog.get("presets") or {}
+    return list(presets.keys())
+
+
+def build_argparser(catalog: Optional[Dict[str, Any]] = None) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="DTVM paper-bench harness (PolyBench/fib/overflow/WAPM vs Wasmtime)"
     )
     p.add_argument(
         "--preset",
         default="smoke",
-        choices=["smoke", "phase15", "polybench", "fib", "overflow", "wapm", "codegen", "idiom", "all"],
+        choices=available_presets(catalog),
     )
     p.add_argument("--cases", help="comma-separated case ids (overrides preset)")
     p.add_argument("--suites", help="comma-separated suite filter")
