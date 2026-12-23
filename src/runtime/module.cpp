@@ -135,7 +135,9 @@ Module::InstanceLayout::getGlobalTypeAndOffset(uint32_t GlobalIdx) const {
   };
 }
 
-Module::Module(Runtime *RT) : BaseModule(RT, ModuleType::WASM), Layout(*this) {
+Module::Module(Runtime *RT)
+    : BaseModule(RT, ModuleType::WASM), Layout(*this),
+      Features(RT->getConfig().Features) {
 #if defined(ZEN_ENABLE_CPU_EXCEPTION) && !defined(ZEN_ENABLE_SGX)
   UseWasmMemoryMap = !RT->getConfig().DisableWasmMemoryMap;
 #endif

@@ -296,6 +296,43 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
     case I64_EXTEND32_S:
       break;
 
+    case PREFIX_FC: {
+      uint32_t SubOp = 0;
+      Ip = readSafeLEBNumber(Ip, End, SubOp);
+      if (!Ip) {
+        return nullptr;
+      }
+      switch (static_cast<WasmFCOpcode>(SubOp)) {
+      case WasmFCOpcode::I32_TRUNC_SAT_F32_S:
+      case WasmFCOpcode::I32_TRUNC_SAT_F32_U:
+      case WasmFCOpcode::I32_TRUNC_SAT_F64_S:
+      case WasmFCOpcode::I32_TRUNC_SAT_F64_U:
+      case WasmFCOpcode::I64_TRUNC_SAT_F32_S:
+      case WasmFCOpcode::I64_TRUNC_SAT_F32_U:
+      case WasmFCOpcode::I64_TRUNC_SAT_F64_S:
+      case WasmFCOpcode::I64_TRUNC_SAT_F64_U:
+        break;
+      case WasmFCOpcode::MEMORY_INIT:
+      case WasmFCOpcode::MEMORY_COPY:
+      case WasmFCOpcode::TABLE_INIT:
+      case WasmFCOpcode::TABLE_COPY:
+        Ip = skipLEBNumber<uint32_t>(Ip, End);
+        Ip = skipLEBNumber<uint32_t>(Ip, End);
+        break;
+      case WasmFCOpcode::DATA_DROP:
+      case WasmFCOpcode::MEMORY_FILL:
+      case WasmFCOpcode::ELEM_DROP:
+        Ip = skipLEBNumber<uint32_t>(Ip, End);
+        break;
+      default:
+        return nullptr;
+      }
+      if (!Ip || Ip > End) {
+        return nullptr;
+      }
+      break;
+    }
+
     } // switch opcode
   }   // while ip < end
   return nullptr;
@@ -328,6 +365,8 @@ const char *getOpcodeString(uint8_t Opcode) {
     return TEXT;
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+  case PREFIX_FC:
+    return "prefix_fc";
   default:
     ZEN_UNREACHABLE();
   }

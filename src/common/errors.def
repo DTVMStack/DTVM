@@ -161,6 +161,9 @@ DEFINE_ERROR(Execution,     None,   CustomHostError,            "")
 
 DEFINE_ERROR(Unspecified,   None,   UnexpectedType,             "unexpected type")
 DEFINE_ERROR(Unspecified,   None,   MmapFailed,                 "failed to mmap(allocate execution memory)")
+DEFINE_ERROR(Load,          None,   DataCountRequired,          "data count section required")
+DEFINE_ERROR(Load,          None,   UnknownDataSegment,         "unknown data segment")
+DEFINE_ERROR(Load,          None,   UnknownElemSegment,         "unknown elem segment")
 
 #ifdef ZEN_ENABLE_EVM
 // EVM Error: About EVMFrame stack handling

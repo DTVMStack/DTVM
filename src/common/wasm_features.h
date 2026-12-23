@@ -1,0 +1,74 @@
+// Copyright (C) 2026 the DTVM authors. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef ZEN_COMMON_WASM_FEATURES_H
+#define ZEN_COMMON_WASM_FEATURES_H
+
+#include "common/defines.h"
+
+namespace zen::common {
+
+enum class WasmProfile : uint8_t {
+  // Strict deterministic Wasm 1.0 profile for dWasm contract execution.
+  DWasmStrict = 0,
+  // WebAssembly 1.0 MVP (+ sign-extension already enabled in DTVM).
+  Wasm1_0 = 1,
+  // Community default enabling implemented Wasm 2.0 core proposals.
+  CommunityDefault = 2,
+};
+
+// Centralized Wasm feature profile and gating flags, modeled after Wasmtime's
+// `wasmparser::WasmFeatures` and `wasmtime::Config` feature configuration.
+struct WasmFeatures {
+  bool SignExt = true;
+  bool NonTrappingFloatToInt = false;
+  bool BulkMemory = false;
+  bool MutableGlobals = false;
+
+  static constexpr WasmFeatures dwasmStrict() {
+    return WasmFeatures{true, false, false, false};
+  }
+
+  static constexpr WasmFeatures wasm1_0() {
+    return WasmFeatures{true, false, false, false};
+  }
+
+  static constexpr WasmFeatures communityDefault() {
+    return WasmFeatures{true, true, true, false};
+  }
+
+  static constexpr WasmFeatures defaultForBuild() {
+#ifdef ZEN_ENABLE_DWASM
+    return dwasmStrict();
+#else
+    return communityDefault();
+#endif
+  }
+
+  static constexpr WasmFeatures fromProfile(WasmProfile Profile) {
+    switch (Profile) {
+    case WasmProfile::DWasmStrict:
+      return dwasmStrict();
+    case WasmProfile::Wasm1_0:
+      return wasm1_0();
+    case WasmProfile::CommunityDefault:
+      return communityDefault();
+    }
+    return defaultForBuild();
+  }
+
+  constexpr bool operator==(const WasmFeatures &Other) const {
+    return SignExt == Other.SignExt &&
+           NonTrappingFloatToInt == Other.NonTrappingFloatToInt &&
+           BulkMemory == Other.BulkMemory &&
+           MutableGlobals == Other.MutableGlobals;
+  }
+
+  constexpr bool operator!=(const WasmFeatures &Other) const {
+    return !(*this == Other);
+  }
+};
+
+} // namespace zen::common
+
+#endif // ZEN_COMMON_WASM_FEATURES_H

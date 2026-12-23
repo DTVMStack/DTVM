@@ -221,3 +221,24 @@ DEFINE_WASM_OPCODE(SELECT_64,	0xc6,	"select_64")
 #endif
 
 #endif
+
+#ifdef DEFINE_WASM_FC_OPCODE
+
+// WebAssembly 2.0 0xFC prefix sub-opcodes (non-trapping float-to-int and bulk memory).
+DEFINE_WASM_FC_OPCODE(I32_TRUNC_SAT_F32_S, 0x00, "i32.trunc_sat_f32_s")
+DEFINE_WASM_FC_OPCODE(I32_TRUNC_SAT_F32_U, 0x01, "i32.trunc_sat_f32_u")
+DEFINE_WASM_FC_OPCODE(I32_TRUNC_SAT_F64_S, 0x02, "i32.trunc_sat_f64_s")
+DEFINE_WASM_FC_OPCODE(I32_TRUNC_SAT_F64_U, 0x03, "i32.trunc_sat_f64_u")
+DEFINE_WASM_FC_OPCODE(I64_TRUNC_SAT_F32_S, 0x04, "i64.trunc_sat_f32_s")
+DEFINE_WASM_FC_OPCODE(I64_TRUNC_SAT_F32_U, 0x05, "i64.trunc_sat_f32_u")
+DEFINE_WASM_FC_OPCODE(I64_TRUNC_SAT_F64_S, 0x06, "i64.trunc_sat_f64_s")
+DEFINE_WASM_FC_OPCODE(I64_TRUNC_SAT_F64_U, 0x07, "i64.trunc_sat_f64_u")
+DEFINE_WASM_FC_OPCODE(MEMORY_INIT,         0x08, "memory.init")
+DEFINE_WASM_FC_OPCODE(DATA_DROP,           0x09, "data.drop")
+DEFINE_WASM_FC_OPCODE(MEMORY_COPY,         0x0a, "memory.copy")
+DEFINE_WASM_FC_OPCODE(MEMORY_FILL,         0x0b, "memory.fill")
+DEFINE_WASM_FC_OPCODE(TABLE_INIT,          0x0c, "table.init")
+DEFINE_WASM_FC_OPCODE(ELEM_DROP,           0x0d, "elem.drop")
+DEFINE_WASM_FC_OPCODE(TABLE_COPY,          0x0e, "table.copy")
+
+#endif

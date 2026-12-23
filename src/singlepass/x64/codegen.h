@@ -1913,6 +1913,172 @@ public:
     return Ret;
   }
 
+  void handleMemoryInitImpl(uint32_t DataIdx, Operand Dst, Operand Src,
+                            Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 4,
+        .NumParamCells = 4,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32,
+                              WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    X64ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DataIdx), Dst, Src,
+                              Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { _ call(uintptr_t(Instance::memoryInitOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
+  void handleDataDropImpl(uint32_t DataIdx) {
+    static TypeEntry SigBuf = {
+        .NumParams = 1,
+        .NumParamCells = 1,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    X64ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DataIdx)};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { _ call(uintptr_t(Instance::dataDropOnJIT)); },
+        [this] { loadGasVal(); });
+  }
+
+  void handleMemoryCopyImpl(Operand Dst, Operand Src, Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 3,
+        .NumParamCells = 3,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    X64ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{Dst, Src, Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { _ call(uintptr_t(Instance::memoryCopyOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
+  void handleMemoryFillImpl(Operand Dst, Operand Val, Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 3,
+        .NumParamCells = 3,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    X64ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{Dst, Val, Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { _ call(uintptr_t(Instance::memoryFillOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
+  void handleTableInitImpl(uint32_t TableIdx, uint32_t ElemIdx, Operand Dst,
+                           Operand Src, Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 5,
+        .NumParamCells = 5,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32,
+                              WASMType::I32, WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    X64ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(TableIdx),
+                              handleConstImpl<WASMType::I32>(ElemIdx), Dst, Src,
+                              Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { _ call(uintptr_t(Instance::tableInitOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
+  void handleElemDropImpl(uint32_t ElemIdx) {
+    static TypeEntry SigBuf = {
+        .NumParams = 1,
+        .NumParamCells = 1,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    X64ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(ElemIdx)};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { _ call(uintptr_t(Instance::elemDropOnJIT)); },
+        [this] { loadGasVal(); });
+  }
+
+  void handleTableCopyImpl(uint32_t DstTableIdx, uint32_t SrcTableIdx,
+                           Operand Dst, Operand Src, Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 5,
+        .NumParamCells = 5,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32,
+                              WASMType::I32, WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    X64ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DstTableIdx),
+                              handleConstImpl<WASMType::I32>(SrcTableIdx), Dst,
+                              Src, Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { _ call(uintptr_t(Instance::tableCopyOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
   // select
   Operand handleSelectImpl(Operand Cond, Operand LHS, Operand RHS) {
     ZEN_ASSERT(LHS.getType() == RHS.getType());
@@ -2365,6 +2531,140 @@ private:
     auto TmpIReg2 = Layout.getScopedTempReg<X64DestType, ScopedTempReg2>();
     _ mov(TmpIReg2, 1UL << (getWASMTypeSize<DestType>() * CHAR_BIT - 1));
     _ add(RetReg, TmpIReg2);
+
+    _ bind(Finish);
+    if (!Ret.isReg()) {
+      ASM.mov<X64DestType>(Ret.getMem<X64DestType>(), RetReg);
+    }
+    return Ret;
+  }
+
+  template <WASMType DestType, WASMType SrcType, bool Sext>
+  Operand handleFloatToIntSatImpl(Operand Opnd) {
+    constexpr auto X64DestType = getX64TypeFromWASMType<DestType>();
+    constexpr auto X64SrcType = getX64TypeFromWASMType<SrcType>();
+    constexpr bool IsDestI64 = (DestType == WASMType::I64);
+    constexpr bool IsSrcF64 = (SrcType == WASMType::F64);
+    constexpr auto X64IntSrcType =
+        getX64TypeFromWASMType<FloatAttr<SrcType>::IntType>();
+
+    auto Ret = getTempOperand(DestType);
+    auto RetReg = Ret.isReg()
+                      ? Ret.getRegRef<X64DestType>()
+                      : Layout.getScopedTempReg<X64DestType, ScopedTempReg0>();
+    if (!Opnd.isReg()) {
+      auto RegNum = Layout.getScopedTemp<X64SrcType, ScopedTempReg0>();
+      mov<X64SrcType>(RegNum, Opnd);
+      Opnd = Operand(SrcType, RegNum, Operand::FLAG_NONE);
+    }
+    auto OpndReg = Opnd.getRegRef<X64SrcType>();
+    auto TmpFReg = Layout.getScopedTempReg<X64SrcType, ScopedTempReg1>();
+    auto TmpIReg = Layout.getScopedTempReg<X64IntSrcType, ScopedTempReg1>();
+
+    auto Finish = _ newLabel();
+    auto RetZero = _ newLabel();
+    auto RetMax = _ newLabel();
+
+    if constexpr (Sext) {
+      auto RetMin = _ newLabel();
+      // Exact IEEE-754 thresholds: -0x1p31/-0x1p63 and +0x1p31/+0x1p63.
+      constexpr uint64_t MinBits =
+          IsSrcF64 ? (IsDestI64 ? 0xc3e0000000000000ULL : 0xc1e0000000000000ULL)
+                   : (IsDestI64 ? 0xdf000000ULL : 0xcf000000ULL);
+      constexpr uint64_t MaxBits =
+          IsSrcF64 ? (IsDestI64 ? 0x43e0000000000000ULL : 0x41e0000000000000ULL)
+                   : (IsDestI64 ? 0x5f000000ULL : 0x4f000000ULL);
+
+      ASM.cmp<X64SrcType>(OpndReg, OpndReg);
+      _ jp(RetZero);
+
+      _ mov(TmpIReg, MinBits);
+      ASM.fmov(TmpFReg, TmpIReg);
+      ASM.cmp<X64SrcType>(OpndReg, TmpFReg);
+      _ jbe(RetMin);
+
+      _ mov(TmpIReg, MaxBits);
+      ASM.fmov(TmpFReg, TmpIReg);
+      ASM.cmp<X64SrcType>(OpndReg, TmpFReg);
+      _ jae(RetMax);
+
+      ConvertOpImpl<X64DestType, X64SrcType, true>::emit(ASM, RetReg, OpndReg);
+      _ jmp(Finish);
+
+      _ bind(RetZero);
+      _ xor_(RetReg, RetReg);
+      _ jmp(Finish);
+
+      _ bind(RetMin);
+      if constexpr (IsDestI64) {
+        _ mov(RetReg, static_cast<uint64_t>(INT64_MIN));
+      } else {
+        _ mov(RetReg, static_cast<uint32_t>(INT32_MIN));
+      }
+      _ jmp(Finish);
+
+      _ bind(RetMax);
+      if constexpr (IsDestI64) {
+        _ mov(RetReg, static_cast<uint64_t>(INT64_MAX));
+      } else {
+        _ mov(RetReg, static_cast<uint32_t>(INT32_MAX));
+      }
+    } else {
+      constexpr uint64_t MaxBits =
+          IsSrcF64 ? (IsDestI64 ? 0x43f0000000000000ULL : 0x41f0000000000000ULL)
+                   : (IsDestI64 ? 0x5f800000ULL : 0x4f800000ULL);
+
+      // ucomis{s,d}(x, 0.0) sets CF=1 or ZF=1 for NaN, negative, and +-0.0.
+      ASM.xor_<X64SrcType>(TmpFReg, TmpFReg);
+      ASM.cmp<X64SrcType>(OpndReg, TmpFReg);
+      _ jbe(RetZero);
+
+      _ mov(TmpIReg, MaxBits);
+      ASM.fmov(TmpFReg, TmpIReg);
+      ASM.cmp<X64SrcType>(OpndReg, TmpFReg);
+      _ jae(RetMax);
+
+      if constexpr (IsDestI64) {
+        constexpr uint64_t HalfBits =
+            IsSrcF64 ? 0x43e0000000000000ULL : 0x5f000000ULL;
+        auto LargePath = _ newLabel();
+        _ mov(TmpIReg, HalfBits);
+        ASM.fmov(TmpFReg, TmpIReg);
+        ASM.cmp<X64SrcType>(OpndReg, TmpFReg);
+        _ jae(LargePath);
+
+        ConvertOpImpl<X64::I64, X64SrcType, true>::emit(ASM, RetReg, OpndReg);
+        _ jmp(Finish);
+
+        _ bind(LargePath);
+        auto TmpFReg2 = Layout.getScopedTempReg<X64SrcType, ScopedTempReg0>();
+        if (OpndReg.id() != TmpFReg2.id()) {
+          ASM.mov<X64SrcType>(TmpFReg2, OpndReg);
+        }
+        ASM.sub<X64SrcType>(TmpFReg2, TmpFReg);
+        ConvertOpImpl<X64::I64, X64SrcType, true>::emit(ASM, RetReg, TmpFReg2);
+        auto TmpIReg2 = Layout.getScopedTempReg<X64::I64, ScopedTempReg2>();
+        _ mov(TmpIReg2, 0x8000000000000000ULL);
+        _ add(RetReg, TmpIReg2);
+        _ jmp(Finish);
+      } else {
+        // Use 64-bit signed cvtt so values in [2^31, 2^32) do not overflow.
+        ConvertOpImpl<X64::I64, X64SrcType, true>::emit(ASM, RetReg.r64(),
+                                                        OpndReg);
+        _ jmp(Finish);
+      }
+
+      _ bind(RetZero);
+      _ xor_(RetReg, RetReg);
+      _ jmp(Finish);
+
+      _ bind(RetMax);
+      if constexpr (IsDestI64) {
+        _ mov(RetReg, UINT64_MAX);
+      } else {
+        _ mov(RetReg, UINT32_MAX);
+      }
+    }
 
     _ bind(Finish);
     if (!Ret.isReg()) {

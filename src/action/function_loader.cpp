@@ -2085,6 +2085,192 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
       break;
     }
+    case PREFIX_FC: {
+      InterpWindowLen = 0;
+      uint32_t SubOp = readU32();
+      const auto &Features = Mod.getFeatures();
+      switch (static_cast<WasmFCOpcode>(SubOp)) {
+      case WasmFCOpcode::I32_TRUNC_SAT_F32_S:
+      case WasmFCOpcode::I32_TRUNC_SAT_F32_U:
+        if (!Features.NonTrappingFloatToInt) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:" + std::to_string(SubOp));
+        }
+        popAndPushValueType(1, WASMType::F32, WASMType::I32);
+        SummaryFloatOps += SummaryReachable;
+        break;
+      case WasmFCOpcode::I32_TRUNC_SAT_F64_S:
+      case WasmFCOpcode::I32_TRUNC_SAT_F64_U:
+        if (!Features.NonTrappingFloatToInt) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:" + std::to_string(SubOp));
+        }
+        popAndPushValueType(1, WASMType::F64, WASMType::I32);
+        SummaryFloatOps += SummaryReachable;
+        break;
+      case WasmFCOpcode::I64_TRUNC_SAT_F32_S:
+      case WasmFCOpcode::I64_TRUNC_SAT_F32_U:
+        if (!Features.NonTrappingFloatToInt) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:" + std::to_string(SubOp));
+        }
+        popAndPushValueType(1, WASMType::F32, WASMType::I64);
+        SummaryFloatOps += SummaryReachable;
+        break;
+      case WasmFCOpcode::I64_TRUNC_SAT_F64_S:
+      case WasmFCOpcode::I64_TRUNC_SAT_F64_U:
+        if (!Features.NonTrappingFloatToInt) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:" + std::to_string(SubOp));
+        }
+        popAndPushValueType(1, WASMType::F64, WASMType::I64);
+        SummaryFloatOps += SummaryReachable;
+        break;
+      case WasmFCOpcode::MEMORY_INIT: {
+        if (!Features.BulkMemory) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:memory.init");
+        }
+        if (!Mod.hasDataCount()) {
+          throw getError(ErrorCode::DataCountRequired);
+        }
+        uint32_t DataIdx = readU32();
+        if (DataIdx >= Mod.getDataCount()) {
+          throw getError(ErrorCode::UnknownDataSegment);
+        }
+        uint8_t MemIdx = to_underlying(readByte());
+        if (MemIdx != 0x00) {
+          throw getError(ErrorCode::ZeroFlagExpected);
+        }
+        if (!hasMemory()) {
+          throw getError(ErrorCode::UnknownMemory);
+        }
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        FuncCodeEntry.Stats |= Module::SF_memory;
+        SummaryMemCounters[2] += SummaryReachable;
+        if (SummaryReachable) {
+          SummaryFlags |= FunctionSummary::FS_has_memory_access;
+          ControlBlocks.back().LoopRegionFlags |= LRF_OTHER_MEM;
+        }
+        break;
+      }
+      case WasmFCOpcode::DATA_DROP: {
+        if (!Features.BulkMemory) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:data.drop");
+        }
+        if (!Mod.hasDataCount()) {
+          throw getError(ErrorCode::DataCountRequired);
+        }
+        uint32_t DataIdx = readU32();
+        if (DataIdx >= Mod.getDataCount()) {
+          throw getError(ErrorCode::UnknownDataSegment);
+        }
+        FuncCodeEntry.Stats |= Module::SF_memory;
+        break;
+      }
+      case WasmFCOpcode::MEMORY_COPY: {
+        if (!Features.BulkMemory) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:memory.copy");
+        }
+        uint8_t DstMem = to_underlying(readByte());
+        uint8_t SrcMem = to_underlying(readByte());
+        if (DstMem != 0x00 || SrcMem != 0x00) {
+          throw getError(ErrorCode::ZeroFlagExpected);
+        }
+        if (!hasMemory()) {
+          throw getError(ErrorCode::UnknownMemory);
+        }
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        FuncCodeEntry.Stats |= Module::SF_memory;
+        SummaryMemCounters[2] += SummaryReachable;
+        if (SummaryReachable) {
+          SummaryFlags |= FunctionSummary::FS_has_memory_access;
+          ControlBlocks.back().LoopRegionFlags |= LRF_OTHER_MEM;
+        }
+        break;
+      }
+      case WasmFCOpcode::MEMORY_FILL: {
+        if (!Features.BulkMemory) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:memory.fill");
+        }
+        uint8_t MemIdx = to_underlying(readByte());
+        if (MemIdx != 0x00) {
+          throw getError(ErrorCode::ZeroFlagExpected);
+        }
+        if (!hasMemory()) {
+          throw getError(ErrorCode::UnknownMemory);
+        }
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        FuncCodeEntry.Stats |= Module::SF_memory;
+        SummaryMemCounters[2] += SummaryReachable;
+        if (SummaryReachable) {
+          SummaryFlags |= FunctionSummary::FS_has_memory_access;
+          ControlBlocks.back().LoopRegionFlags |= LRF_OTHER_MEM;
+        }
+        break;
+      }
+      case WasmFCOpcode::TABLE_INIT: {
+        if (!Features.BulkMemory) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:table.init");
+        }
+        uint32_t ElemIdx = readU32();
+        uint32_t TableIdx = readU32();
+        if (ElemIdx >= Mod.getNumElementSegments()) {
+          throw getError(ErrorCode::UnknownElemSegment);
+        }
+        if (!Mod.isValidTable(TableIdx)) {
+          throw getError(ErrorCode::UnknownTable);
+        }
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        FuncCodeEntry.Stats |= Module::SF_table;
+        break;
+      }
+      case WasmFCOpcode::ELEM_DROP: {
+        if (!Features.BulkMemory) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:elem.drop");
+        }
+        uint32_t ElemIdx = readU32();
+        if (ElemIdx >= Mod.getNumElementSegments()) {
+          throw getError(ErrorCode::UnknownElemSegment);
+        }
+        FuncCodeEntry.Stats |= Module::SF_table;
+        break;
+      }
+      case WasmFCOpcode::TABLE_COPY: {
+        if (!Features.BulkMemory) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:table.copy");
+        }
+        uint32_t DstTable = readU32();
+        uint32_t SrcTable = readU32();
+        if (!Mod.isValidTable(DstTable) || !Mod.isValidTable(SrcTable)) {
+          throw getError(ErrorCode::UnknownTable);
+        }
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        popValueType(WASMType::I32);
+        FuncCodeEntry.Stats |= Module::SF_table;
+        break;
+      }
+      default:
+        throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                       "0xfc:" + std::to_string(SubOp));
+      }
+      break;
+    }
     default:
       throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                      getOpcodeHexString(Opcode));

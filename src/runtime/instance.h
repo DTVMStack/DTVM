@@ -173,6 +173,19 @@ public:
   bool __attribute__((noinline))
   validatedNativeAddr(uint8_t *NativeAddr, uint32_t Size);
 
+  // ==================== Bulk Memory / Table Methods ====================
+
+  ErrorCode memoryInit(uint32_t DataIdx, uint32_t Dst, uint32_t Src,
+                       uint32_t Len);
+  void dataDrop(uint32_t DataIdx);
+  ErrorCode memoryCopy(uint32_t Dst, uint32_t Src, uint32_t Len);
+  ErrorCode memoryFill(uint32_t Dst, uint32_t Val, uint32_t Len);
+  ErrorCode tableInit(uint32_t TableIdx, uint32_t ElemIdx, uint32_t Dst,
+                      uint32_t Src, uint32_t Len);
+  void elemDrop(uint32_t ElemIdx);
+  ErrorCode tableCopy(uint32_t DstTableIdx, uint32_t SrcTableIdx, uint32_t Dst,
+                      uint32_t Src, uint32_t Len);
+
   // ==================== Global Accessing Methods ====================
 
   uint8_t *getGlobalAddr(uint32_t GlobalIdx) {
@@ -223,6 +236,20 @@ public:
 #ifdef ZEN_ENABLE_JIT
   static int32_t growInstanceMemoryOnJIT(Instance *Inst,
                                          uint32_t GrowPagesDelta);
+  static void memoryInitOnJIT(Instance *Inst, uint32_t DataIdx, uint32_t Dst,
+                              uint32_t Src, uint32_t Len);
+  static void dataDropOnJIT(Instance *Inst, uint32_t DataIdx);
+  static void memoryCopyOnJIT(Instance *Inst, uint32_t Dst, uint32_t Src,
+                              uint32_t Len);
+  static void memoryFillOnJIT(Instance *Inst, uint32_t Dst, uint32_t Val,
+                              uint32_t Len);
+  static void tableInitOnJIT(Instance *Inst, uint32_t TableIdx,
+                             uint32_t ElemIdx, uint32_t Dst, uint32_t Src,
+                             uint32_t Len);
+  static void elemDropOnJIT(Instance *Inst, uint32_t ElemIdx);
+  static void tableCopyOnJIT(Instance *Inst, uint32_t DstTableIdx,
+                             uint32_t SrcTableIdx, uint32_t Dst, uint32_t Src,
+                             uint32_t Len);
 
   void setJITStackSize(uint64_t NewStackSize) { JITStackSize = NewStackSize; }
 
@@ -361,6 +388,8 @@ private:
       WasmMemoryDataType::WM_MEMORY_DATA_TYPE_MALLOC;
 
   bool DataSegsInited = false;
+  uint8_t *DataSegDropped = nullptr;
+  uint8_t *ElemSegDropped = nullptr;
 
 #ifdef ZEN_ENABLE_VIRTUAL_STACK
   // one instance maybe called by hostapi( instanceA -> hostapi -> instanceA )

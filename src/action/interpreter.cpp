@@ -11,6 +11,7 @@
 #include "utils/wasm.h"
 #include <bitset>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 
 namespace zen::action {
@@ -702,6 +703,38 @@ private:
         Ptr++;
         break;
       }
+      case PREFIX_FC: {
+        uint32_t SubOp = 0;
+        Ptr = readSafeLEBNumber(Ptr, End, SubOp);
+        switch (static_cast<WasmFCOpcode>(SubOp)) {
+        case WasmFCOpcode::I32_TRUNC_SAT_F32_S:
+        case WasmFCOpcode::I32_TRUNC_SAT_F32_U:
+        case WasmFCOpcode::I32_TRUNC_SAT_F64_S:
+        case WasmFCOpcode::I32_TRUNC_SAT_F64_U:
+        case WasmFCOpcode::I64_TRUNC_SAT_F32_S:
+        case WasmFCOpcode::I64_TRUNC_SAT_F32_U:
+        case WasmFCOpcode::I64_TRUNC_SAT_F64_S:
+        case WasmFCOpcode::I64_TRUNC_SAT_F64_U:
+          break;
+        case WasmFCOpcode::MEMORY_INIT:
+        case WasmFCOpcode::MEMORY_COPY:
+        case WasmFCOpcode::TABLE_INIT:
+        case WasmFCOpcode::TABLE_COPY:
+          Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+          Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+          break;
+        case WasmFCOpcode::DATA_DROP:
+        case WasmFCOpcode::MEMORY_FILL:
+        case WasmFCOpcode::ELEM_DROP:
+          Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+          break;
+        default:
+          ZEN_LOG_ERROR("unimplemented 0xfc sub-opcode : 0x%x", SubOp);
+          ZEN_ASSERT_TODO();
+          break;
+        }
+        break;
+      }
       default:
         ZEN_LOG_ERROR("unimplemented opcode : 0x%x", Opcode);
         ZEN_ASSERT_TODO();
@@ -1160,6 +1193,47 @@ private:
     return ValStackPtr;
   }
 
+  template <typename TargetType, typename SrcType, bool IsSigned>
+  [[gnu::noinline]] static uint32_t *truncateSat(InterpFrame *Frame,
+                                                 uint32_t *ValStackPtr) {
+    static_assert(sizeof(TargetType) == 4 || sizeof(TargetType) == 8);
+    using UnsignedT = std::make_unsigned_t<TargetType>;
+    auto Src = Frame->valuePop<SrcType>(ValStackPtr);
+    if constexpr (IsSigned) {
+      constexpr SrcType MinBound = sizeof(TargetType) == 4
+                                       ? static_cast<SrcType>(-0x1p31)
+                                       : static_cast<SrcType>(-0x1p63);
+      constexpr SrcType MaxBound = sizeof(TargetType) == 4
+                                       ? static_cast<SrcType>(0x1p31)
+                                       : static_cast<SrcType>(0x1p63);
+      TargetType Result;
+      if (ZEN_UNLIKELY(std::isnan(Src))) {
+        Result = 0;
+      } else if (ZEN_UNLIKELY(Src <= MinBound)) {
+        Result = std::numeric_limits<TargetType>::min();
+      } else if (ZEN_UNLIKELY(Src >= MaxBound)) {
+        Result = std::numeric_limits<TargetType>::max();
+      } else {
+        Result = static_cast<TargetType>(Src);
+      }
+      Frame->valuePush<TargetType>(ValStackPtr, Result);
+    } else {
+      constexpr SrcType MaxBound = sizeof(TargetType) == 4
+                                       ? static_cast<SrcType>(0x1p32)
+                                       : static_cast<SrcType>(0x1p64);
+      UnsignedT Result;
+      if (ZEN_UNLIKELY(!(Src > static_cast<SrcType>(0)))) {
+        Result = 0;
+      } else if (ZEN_UNLIKELY(Src >= MaxBound)) {
+        Result = std::numeric_limits<UnsignedT>::max();
+      } else {
+        Result = static_cast<UnsignedT>(Src);
+      }
+      Frame->valuePush<UnsignedT>(ValStackPtr, Result);
+    }
+    return ValStackPtr;
+  }
+
   template <typename TargetType, typename SrcType>
   [[gnu::always_inline]] static inline void convert(InterpFrame *Frame,
                                                     uint32_t *&ValStackPtr) {
@@ -1432,14 +1506,19 @@ __attribute__((optimize("no-reorder-blocks-and-partition")))
 #endif
 void BaseInterpreterImpl::interpret() {
 #ifdef ZEN_THREADED_WASM_INTERPRETER
+  static_assert(static_cast<uint8_t>(I64_GE_U_BR_IF) ==
+                static_cast<uint8_t>(UNUSED_0x12));
+  static_assert(PREFIX_FC == 0xfc);
   static_assert([] {
     constexpr uint8_t Values[] = {
 #define DEFINE_WASM_OPCODE(Name, Value, Text) Value,
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+#define ZEN_INTERP_OPCODE_TABLE_ONLY
 #define DEFINE_INTERP_OPCODE(Name, Value) Value,
 #include "action/interp_opcode.def"
 #undef DEFINE_INTERP_OPCODE
+#undef ZEN_INTERP_OPCODE_TABLE_ONLY
     };
     for (size_t I = 0; I < sizeof(Values); ++I) {
       if (Values[I] != I)
@@ -1448,18 +1527,26 @@ void BaseInterpreterImpl::interpret() {
     return true;
   }());
   const auto *Invalid = static_cast<const char *>(&&InvalidOpcode);
-  // opcode.def lists bytes in order. Reserved and trailing bytes have a zero
-  // offset and land on InvalidOpcode. Relative offsets need no relocations.
+  // opcode.def lists bytes in order. Reserved bytes land on InvalidOpcode
+  // except slot 0x12, which holds prepared opcode I64_GE_U_BR_IF so raw 0xfc
+  // dispatches to PREFIX_FC. Relative offsets need no relocations.
   static const int32_t OpcodeOffsets[256] = {
 #define DEFINE_INTERP_OPCODE(Name, Value)                                      \
   static_cast<int32_t>(static_cast<const char *>(&&Handle_##Name) -            \
                        static_cast<const char *>(&&InvalidOpcode)),
 #define DEFINE_WASM_OPCODE(Name, Value, Text) DEFINE_INTERP_OPCODE(Name, Value)
-#define DEFINE_WASM_RESERVED_OPCODE(Name, Value, Text) 0,
+#define DEFINE_WASM_RESERVED_OPCODE(Name, Value, Text)                         \
+  (static_cast<uint8_t>(Value) == static_cast<uint8_t>(I64_GE_U_BR_IF)         \
+       ? static_cast<int32_t>(                                                 \
+             static_cast<const char *>(&&Handle_I64_GE_U_BR_IF) -              \
+             static_cast<const char *>(&&InvalidOpcode))                       \
+       : 0),
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_RESERVED_OPCODE
 #undef DEFINE_WASM_OPCODE
+#define ZEN_INTERP_OPCODE_TABLE_ONLY
 #include "action/interp_opcode.def"
+#undef ZEN_INTERP_OPCODE_TABLE_ONLY
 #undef DEFINE_INTERP_OPCODE
   };
 #define SWITCH(Ip)
@@ -3024,6 +3111,116 @@ void BaseInterpreterImpl::interpret() {
           ValStackPtr = Frame->ValueStackPtr - ParamCells + RetCells;
           ControlStackPtr = Frame->CtrlStackPtr;
           LocalPtr = (uint32_t *)Frame->LocalPtr;
+        }
+        BREAK;
+      }
+      CASE(PREFIX_FC) : {
+        uint32_t SubOp = 0;
+        Ip = readFastLEB(Ip, IpEnd, SubOp);
+        switch (static_cast<WasmFCOpcode>(SubOp)) {
+        case WasmFCOpcode::I32_TRUNC_SAT_F32_S:
+          ValStackPtr = truncateSat<int32_t, float, true>(Frame, ValStackPtr);
+          break;
+        case WasmFCOpcode::I32_TRUNC_SAT_F32_U:
+          ValStackPtr = truncateSat<int32_t, float, false>(Frame, ValStackPtr);
+          break;
+        case WasmFCOpcode::I32_TRUNC_SAT_F64_S:
+          ValStackPtr = truncateSat<int32_t, double, true>(Frame, ValStackPtr);
+          break;
+        case WasmFCOpcode::I32_TRUNC_SAT_F64_U:
+          ValStackPtr = truncateSat<int32_t, double, false>(Frame, ValStackPtr);
+          break;
+        case WasmFCOpcode::I64_TRUNC_SAT_F32_S:
+          ValStackPtr = truncateSat<int64_t, float, true>(Frame, ValStackPtr);
+          break;
+        case WasmFCOpcode::I64_TRUNC_SAT_F32_U:
+          ValStackPtr = truncateSat<int64_t, float, false>(Frame, ValStackPtr);
+          break;
+        case WasmFCOpcode::I64_TRUNC_SAT_F64_S:
+          ValStackPtr = truncateSat<int64_t, double, true>(Frame, ValStackPtr);
+          break;
+        case WasmFCOpcode::I64_TRUNC_SAT_F64_U:
+          ValStackPtr = truncateSat<int64_t, double, false>(Frame, ValStackPtr);
+          break;
+        case WasmFCOpcode::MEMORY_INIT: {
+          uint32_t DataIdx = 0;
+          Ip = readFastLEB(Ip, IpEnd, DataIdx);
+          ++Ip; // memidx (0x00)
+          uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Src = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
+          ErrorCode Err = ModInst->memoryInit(DataIdx, Dst, Src, Len);
+          if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+            throwTrap(Err);
+          }
+          break;
+        }
+        case WasmFCOpcode::DATA_DROP: {
+          uint32_t DataIdx = 0;
+          Ip = readFastLEB(Ip, IpEnd, DataIdx);
+          ModInst->dataDrop(DataIdx);
+          break;
+        }
+        case WasmFCOpcode::MEMORY_COPY: {
+          Ip += 2; // dstmem (0x00), srcmem (0x00)
+          uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Src = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
+          ErrorCode Err = ModInst->memoryCopy(Dst, Src, Len);
+          if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+            throwTrap(Err);
+          }
+          break;
+        }
+        case WasmFCOpcode::MEMORY_FILL: {
+          ++Ip; // memidx (0x00)
+          uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Val = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
+          ErrorCode Err = ModInst->memoryFill(Dst, Val, Len);
+          if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+            throwTrap(Err);
+          }
+          break;
+        }
+        case WasmFCOpcode::TABLE_INIT: {
+          uint32_t ElemIdx = 0;
+          uint32_t TableIdx = 0;
+          Ip = readFastLEB(Ip, IpEnd, ElemIdx);
+          Ip = readFastLEB(Ip, IpEnd, TableIdx);
+          uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Src = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
+          ErrorCode Err = ModInst->tableInit(TableIdx, ElemIdx, Dst, Src, Len);
+          if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+            throwTrap(Err);
+          }
+          break;
+        }
+        case WasmFCOpcode::ELEM_DROP: {
+          uint32_t ElemIdx = 0;
+          Ip = readFastLEB(Ip, IpEnd, ElemIdx);
+          ModInst->elemDrop(ElemIdx);
+          break;
+        }
+        case WasmFCOpcode::TABLE_COPY: {
+          uint32_t DstTable = 0;
+          uint32_t SrcTable = 0;
+          Ip = readFastLEB(Ip, IpEnd, DstTable);
+          Ip = readFastLEB(Ip, IpEnd, SrcTable);
+          uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Src = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
+          ErrorCode Err = ModInst->tableCopy(DstTable, SrcTable, Dst, Src, Len);
+          if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+            throwTrap(Err);
+          }
+          break;
+        }
+        default:
+          ZEN_LOG_ERROR("unimplemented 0xfc sub-opcode: 0x%x", SubOp);
+          ZEN_ASSERT_TODO();
+          return;
         }
         BREAK;
       }

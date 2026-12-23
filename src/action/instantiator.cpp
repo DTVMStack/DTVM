@@ -171,6 +171,10 @@ void Instantiator::instantiateTables(Instance &Inst) {
 
   for (uint32_t I = 0; I < Mod.NumElementSegments; ++I) {
     const auto &Element = Mod.ElementTable[I];
+    if (Element.IsPassive) {
+      Inst.ElemSegDropped[I] = Element.IsDeclarative ? 1 : 0;
+      continue;
+    }
     TableInstance &TableInst = Inst.Tables[Element.TableIdx];
     uint32_t Offset = 0;
     if (Element.InitExprKind == GET_GLOBAL) {
@@ -191,8 +195,12 @@ void Instantiator::instantiateTables(Instance &Inst) {
 #endif
     }
 
-    std::memcpy(TableInst.Elements + Offset, Element.FuncIdxs,
-                NumFuncIdxs * sizeof(uint32_t));
+    if (NumFuncIdxs > 0) {
+      std::memcpy(TableInst.Elements + Offset, Element.FuncIdxs,
+                  NumFuncIdxs * sizeof(uint32_t));
+    }
+    // Active element segments are implicitly dropped upon instantiation.
+    Inst.ElemSegDropped[I] = 1;
   }
 }
 
@@ -208,12 +216,15 @@ static void checkAndUpdateMemPages(uint32_t VmMaxMemPages, uint32_t CurMemPages,
 }
 
 void Instantiator::initMemoryByDataSegments(Instance &Inst) {
-  if (Inst.DataSegsInited) {
-    return;
-  }
   const Module *Mod = Inst.Mod;
   for (uint32_t I = 0; I < Mod->NumDataSegments; ++I) {
     const auto &DataSeg = Mod->DataTable[I];
+    // Passive segments start available; active segments are implicitly dropped
+    // after instantiation (even when pre-filled from the shared mmap image).
+    Inst.DataSegDropped[I] = DataSeg.IsPassive ? 0 : 1;
+    if (DataSeg.IsPassive || Inst.DataSegsInited) {
+      continue;
+    }
     uint32_t MemIdx = DataSeg.MemIdx;
     // should checked if MemIndex is valid in loader
     MemoryInstance &MemInst = Inst.Memories[MemIdx];
@@ -235,7 +246,7 @@ void Instantiator::initMemoryByDataSegments(Instance &Inst) {
       throw getError(ErrorCode::DataSegmentDoesNotFit);
     }
 
-    if (MemInst.MemBase) {
+    if (MemInst.MemBase && DataSeg.Size > 0) {
       std::memcpy(MemInst.MemBase + Offset,
                   Mod->getWASMBytecode() + DataSeg.Offset, DataSeg.Size);
     }

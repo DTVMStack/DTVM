@@ -48,6 +48,9 @@ static bool hasOrderedImageSegments(const Module &Mod) {
   size_t End = 0;
   for (uint32_t I = 0; I < Mod.getNumDataSegments(); ++I) {
     const auto &Seg = *Mod.getDataEntry(I);
+    if (Seg.IsPassive) {
+      continue;
+    }
     size_t Offset = getImageSegmentOffset(Seg);
     if (Offset < End) {
       return false;
@@ -64,7 +67,7 @@ static bool writeOrderedMemoryImage(int Fd, const Module &Mod) {
   size_t BatchSize = 0;
   for (uint32_t I = 0; I < Mod.getNumDataSegments(); ++I) {
     const auto &Seg = *Mod.getDataEntry(I);
-    if (!Seg.Size) {
+    if (Seg.IsPassive || !Seg.Size) {
       continue;
     }
     const size_t Offset = getImageSegmentOffset(Seg);
@@ -102,6 +105,9 @@ static bool hasUsableInitialImage(const Module &Mod, size_t InitMemorySize) {
   bool HasData = false;
   for (size_t I = 0; I < Mod.getNumDataSegments(); I++) {
     const auto *Seg = Mod.getDataEntry(I);
+    if (Seg->IsPassive) {
+      continue;
+    }
     if (Seg->MemIdx != 0) {
       return false;
     }
@@ -169,6 +175,9 @@ WasmMemoryAllocator::WasmMemoryAllocator(Module *Mod, bool UseMmap)
   } else {
     for (uint32_t I = 0; Ready && I < Mod->getNumDataSegments(); ++I) {
       const auto &Seg = *Mod->getDataEntry(I);
+      if (Seg.IsPassive) {
+        continue;
+      }
       Ready = writeMemoryImageSegment(Fd, getImageSegmentOffset(Seg),
                                       Mod->getWASMBytecode() + Seg.Offset,
                                       Seg.Size);
