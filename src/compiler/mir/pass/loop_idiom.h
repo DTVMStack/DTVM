@@ -23,7 +23,8 @@ namespace COMPILER {
 ///     of LLVM's `LoopIdiomRecognize` pass (adapted here to dMIR with explicit
 ///     uint64 wraparound/bounds guards to preserve Wasm/dWasm trap semantics).
 ///   - Overlapping forward/backward copy direction and safe load-before-store
-///     considerations follow Wasmtime/Cranelift's memory-copy lowering strategy.
+///     considerations follow Wasmtime/Cranelift's memory-copy lowering
+///     strategy.
 class MIRLoopIdiom {
 public:
   void runOnMFunction(MFunction &Func);
