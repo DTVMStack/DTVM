@@ -17,7 +17,8 @@ function(PROCESS_SPEC_FILES SPEC_CATEGORY_DIR)
     set(OUTPUT_SPEC_JSON "${OUTPUT_SPEC_SUBDIR}/${SPEC_NAME}.json")
     set(WAST2JSON_FLAGS --disable-bulk-memory)
     if(CATEGORY STREQUAL "proposals")
-      set(WAST2JSON_FLAGS "")
+      # Avoid --enable-extended-const (wabt >=1.0.30); CI runs wabt 1.0.27.
+      set(WAST2JSON_FLAGS --no-check)
     endif()
     add_custom_command(
       OUTPUT ${OUTPUT_SPEC_JSON}

@@ -7,12 +7,110 @@
 #include "common/type.h"
 #include "runtime/instance.h"
 #include "utils/math.h"
+#include "utils/wasm.h"
 #include <algorithm>
+#include <array>
 
 namespace zen::action {
 
 using namespace common;
 using namespace runtime;
+
+static InitExpr evalConstExpr(const Module &Mod, const GlobalInstance *Globals,
+                              const uint8_t *GlobalVarData, uint8_t ExprKind,
+                              const InitExpr &Expr) {
+  if (ExprKind == GET_GLOBAL) {
+    const uint32_t GlobalIdx = Expr.GlobalIdx;
+    ZEN_ASSERT(GlobalIdx < Mod.getNumImportGlobals());
+    const GlobalInstance &FromGlobalInst = Globals[GlobalIdx];
+    const uint32_t Size = getWASMTypeSize(FromGlobalInst.Type);
+    InitExpr Result{};
+    ZEN_ASSERT(Size <= sizeof(Result));
+    std::memcpy(&Result, GlobalVarData + FromGlobalInst.Offset, Size);
+    return Result;
+  }
+  if (ExprKind != InitExprKindExtendedConst) {
+    return Expr;
+  }
+
+  const uint8_t *Ptr = Mod.getWASMBytecode() + Expr.Extended.Offset;
+  const uint8_t *End = Ptr + Expr.Extended.Len;
+  std::array<InitExpr, MaxExtendedConstStack> Stack{};
+  size_t StackLen = 0;
+
+  while (Ptr < End) {
+    const uint8_t Opcode = *Ptr++;
+    if (Opcode == END) {
+      break;
+    }
+    InitExpr Val{};
+    switch (Opcode) {
+    case I32_CONST:
+      Ptr = utils::readSafeLEBNumber(Ptr, End, Val.I32);
+      ZEN_ASSERT(StackLen < Stack.size());
+      Stack[StackLen++] = Val;
+      break;
+    case I64_CONST:
+      Ptr = utils::readSafeLEBNumber(Ptr, End, Val.I64);
+      ZEN_ASSERT(StackLen < Stack.size());
+      Stack[StackLen++] = Val;
+      break;
+    case F32_CONST:
+      Ptr = utils::readFixedNumber(Ptr, End, Val.F32);
+      ZEN_ASSERT(StackLen < Stack.size());
+      Stack[StackLen++] = Val;
+      break;
+    case F64_CONST:
+      Ptr = utils::readFixedNumber(Ptr, End, Val.F64);
+      ZEN_ASSERT(StackLen < Stack.size());
+      Stack[StackLen++] = Val;
+      break;
+    case GET_GLOBAL: {
+      uint32_t GlobalIdx = 0;
+      Ptr = utils::readSafeLEBNumber(Ptr, End, GlobalIdx);
+      ZEN_ASSERT(GlobalIdx < Mod.getNumImportGlobals());
+      const GlobalInstance &FromGlobalInst = Globals[GlobalIdx];
+      const uint32_t Size = getWASMTypeSize(FromGlobalInst.Type);
+      ZEN_ASSERT(Size <= sizeof(Val));
+      std::memcpy(&Val, GlobalVarData + FromGlobalInst.Offset, Size);
+      ZEN_ASSERT(StackLen < Stack.size());
+      Stack[StackLen++] = Val;
+      break;
+    }
+    case I32_ADD:
+    case I32_SUB:
+    case I32_MUL: {
+      ZEN_ASSERT(StackLen >= 2);
+      const uint32_t B = static_cast<uint32_t>(Stack[--StackLen].I32);
+      const uint32_t A = static_cast<uint32_t>(Stack[--StackLen].I32);
+      const uint32_t R = Opcode == I32_ADD   ? (A + B)
+                         : Opcode == I32_SUB ? (A - B)
+                                             : (A * B);
+      Val.I32 = static_cast<int32_t>(R);
+      Stack[StackLen++] = Val;
+      break;
+    }
+    case I64_ADD:
+    case I64_SUB:
+    case I64_MUL: {
+      ZEN_ASSERT(StackLen >= 2);
+      const uint64_t B = static_cast<uint64_t>(Stack[--StackLen].I64);
+      const uint64_t A = static_cast<uint64_t>(Stack[--StackLen].I64);
+      const uint64_t R = Opcode == I64_ADD   ? (A + B)
+                         : Opcode == I64_SUB ? (A - B)
+                                             : (A * B);
+      Val.I64 = static_cast<int64_t>(R);
+      Stack[StackLen++] = Val;
+      break;
+    }
+    default:
+      ZEN_UNREACHABLE();
+    }
+  }
+
+  ZEN_ASSERT(StackLen == 1);
+  return Stack[0];
+}
 
 void Instantiator::instantiateGlobals(Instance &Inst) {
   const Module &Mod = *Inst.Mod;
@@ -47,20 +145,11 @@ void Instantiator::instantiateGlobals(Instance &Inst) {
     GlobalInst.Type = Global.Type;
 
     uint8_t *GlobalPtr = Inst.GlobalVarData + Offset;
-    const auto &InitExpr = Global.InitExprVal;
-    switch (Global.InitExprKind) {
-    case GET_GLOBAL: {
-      const auto &FromGlobalInst = Mod.InternalGlobalTable[InitExpr.GlobalIdx];
-      // can move global validity to module validate session;
-      ZEN_ASSERT(Size <= sizeof(FromGlobalInst.InitExprVal));
-      std::memcpy(GlobalPtr, &FromGlobalInst.InitExprVal.I32, Size);
-      break;
-    }
-    default:
-      ZEN_ASSERT(Size <= sizeof(InitExpr));
-      std::memcpy(GlobalPtr, &InitExpr.I32, Size);
-      break;
-    }
+    const InitExpr Value =
+        evalConstExpr(Mod, Inst.Globals, Inst.GlobalVarData,
+                      Global.InitExprKind, Global.InitExprVal);
+    ZEN_ASSERT(Size <= sizeof(Value));
+    std::memcpy(GlobalPtr, &Value, Size);
     ++Idx;
   }
 }
@@ -176,18 +265,16 @@ void Instantiator::instantiateTables(Instance &Inst) {
       continue;
     }
     TableInstance &TableInst = Inst.Tables[Element.TableIdx];
-    uint32_t Offset = 0;
-    if (Element.InitExprKind == GET_GLOBAL) {
-      uint32_t GlobalIdx = Element.InitExprVal.GlobalIdx;
-      Offset = Inst.Globals[GlobalIdx].Offset;
-      Offset = *reinterpret_cast<uint32_t *>(Inst.GlobalVarData + Offset);
-    } else {
-      Offset = Element.InitExprVal.I32;
-    }
+    const uint32_t Offset = static_cast<uint32_t>(
+        evalConstExpr(Mod, Inst.Globals, Inst.GlobalVarData,
+                      Element.InitExprKind, Element.InitExprVal)
+            .I32);
 
     const uint32_t NumFuncIdxs = Element.NumFuncIdxs;
+    uint32_t ElemBoundary = 0;
     if (Offset > TableInst.CurSize ||
-        (Offset + NumFuncIdxs) > TableInst.CurSize) {
+        utils::addOverflow(Offset, NumFuncIdxs, ElemBoundary) ||
+        ElemBoundary > TableInst.CurSize) {
 #ifdef ZEN_ENABLE_DWASM
       throw getError(ErrorCode::DWasmModuleFormatInvalid);
 #else
@@ -229,15 +316,10 @@ void Instantiator::initMemoryByDataSegments(Instance &Inst) {
     // should checked if MemIndex is valid in loader
     MemoryInstance &MemInst = Inst.Memories[MemIdx];
 
-    uint32_t Offset = 0;
-
-    if (DataSeg.InitExprKind == GET_GLOBAL) {
-      uint32_t GlobalIdx = DataSeg.InitExprVal.GlobalIdx;
-      auto *InitExprPtr = Inst.GlobalVarData + Inst.Globals[GlobalIdx].Offset;
-      Offset = *reinterpret_cast<uint32_t *>(InitExprPtr);
-    } else {
-      Offset = DataSeg.InitExprVal.I32;
-    }
+    const uint32_t Offset = static_cast<uint32_t>(
+        evalConstExpr(*Mod, Inst.Globals, Inst.GlobalVarData,
+                      DataSeg.InitExprKind, DataSeg.InitExprVal)
+            .I32);
 
     uint32_t DataBoundary;
     if (Offset > MemInst.MemSize ||

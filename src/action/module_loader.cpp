@@ -126,57 +126,208 @@ ModuleLoader::GlobalType ModuleLoader::readGlobalType() {
   return {Type, MutableFlag == Byte(0x01)};
 }
 
+static uint8_t getConstOpcodeForType(WASMType Type) {
+  switch (Type) {
+  case WASMType::I32:
+    return I32_CONST;
+  case WASMType::I64:
+    return I64_CONST;
+  case WASMType::F32:
+    return F32_CONST;
+  case WASMType::F64:
+    return F64_CONST;
+  default:
+    ZEN_UNREACHABLE();
+  }
+}
+
 std::pair<uint8_t, runtime::InitExpr>
 ModuleLoader::readConstExpr(WASMType Type) {
-  uint8_t Opcode = to_underlying(readByte());
-  WASMType ActualType;
-  InitExpr ConstExpr;
-  switch (Opcode) {
-  case I32_CONST:
-    ActualType = WASMType::I32;
-    ConstExpr.I32 = readI32();
-    break;
-  case I64_CONST:
-    ActualType = WASMType::I64;
-    ConstExpr.I64 = readI64();
-    break;
-  case F32_CONST:
-    ActualType = WASMType::F32;
-    ConstExpr.F32 = readF32();
-    break;
-  case F64_CONST:
-    ActualType = WASMType::F64;
-    ConstExpr.F64 = readF64();
-    break;
-  case GET_GLOBAL: {
-    uint32_t GlobalIdx = readU32();
-    if (!Mod.isValidImportGlobal(GlobalIdx)) {
-      throw getError(ErrorCode::UnknownGlobal);
+  if (!Mod.getFeatures().ExtendedConst) {
+    uint8_t Opcode = to_underlying(readByte());
+    WASMType ActualType;
+    InitExpr ConstExpr{};
+    switch (Opcode) {
+    case I32_CONST:
+      ActualType = WASMType::I32;
+      ConstExpr.I32 = readI32();
+      break;
+    case I64_CONST:
+      ActualType = WASMType::I64;
+      ConstExpr.I64 = readI64();
+      break;
+    case F32_CONST:
+      ActualType = WASMType::F32;
+      ConstExpr.F32 = readF32();
+      break;
+    case F64_CONST:
+      ActualType = WASMType::F64;
+      ConstExpr.F64 = readF64();
+      break;
+    case GET_GLOBAL: {
+      uint32_t GlobalIdx = readU32();
+      if (!Mod.isValidImportGlobal(GlobalIdx)) {
+        throw getError(ErrorCode::UnknownGlobal);
+      }
+      const ImportGlobalEntry &Global = Mod.ImportGlobalTable[GlobalIdx];
+      // Ensure the global is immutable
+      if (Global.Mutable) {
+        throw getError(ErrorCode::ConstExprRequired);
+      }
+      ActualType = Global.Type;
+      ConstExpr.GlobalIdx = GlobalIdx;
+      break;
     }
-    const ImportGlobalEntry &Global = Mod.ImportGlobalTable[GlobalIdx];
-    // Ensure the global is immutable
-    if (Global.Mutable) {
-      throw getError(ErrorCode::ConstExprRequired);
+    default:
+      // TODO: Use more specific error code
+      throw getError(ErrorCode::TypeMismatchOrConstExprRequired);
     }
-    ActualType = Global.Type;
-    ConstExpr.GlobalIdx = GlobalIdx;
-    break;
-  }
-  default:
+
+    if (ActualType != Type) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+
     // TODO: Use more specific error code
-    throw getError(ErrorCode::TypeMismatchOrConstExprRequired);
+    if (to_underlying(readByte()) != END) {
+      throw getError(ErrorCode::TypeMismatchOrConstExprRequired);
+    }
+
+    return {Opcode, ConstExpr};
   }
 
-  if (ActualType != Type) {
+  // Wasm 3.0 extended constant expressions: bounded sequence of literals,
+  // immutable imported global.get, and i32/i64.{add,sub,mul} ending in END.
+  struct ConstStackItem {
+    WASMType Type;
+    InitExpr Val;
+  };
+  std::array<ConstStackItem, MaxExtendedConstStack> Stack{};
+  size_t StackLen = 0;
+  size_t OpCount = 0;
+  bool HasGlobalGet = false;
+  const Byte *ExprStart = Ptr;
+
+  auto PushItem = [&](WASMType ItemType, InitExpr Val) {
+    if (StackLen >= Stack.size()) {
+      throw getErrorWithExtraMessage(
+          ErrorCode::TypeMismatchOrConstExprRequired,
+          "extended const expression exceeds max stack depth");
+    }
+    Stack[StackLen++] = {ItemType, Val};
+  };
+
+  auto PopItem = [&](WASMType ExpectedType) -> InitExpr {
+    if (StackLen == 0) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+    ConstStackItem Item = Stack[--StackLen];
+    if (Item.Type != ExpectedType) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+    return Item.Val;
+  };
+
+  while (true) {
+    uint8_t Opcode = to_underlying(readByte());
+    if (Opcode == END) {
+      break;
+    }
+    if (++OpCount > MaxExtendedConstOps) {
+      throw getErrorWithExtraMessage(
+          ErrorCode::TypeMismatchOrConstExprRequired,
+          "extended const expression exceeds max instructions");
+    }
+
+    InitExpr Val{};
+    switch (Opcode) {
+    case I32_CONST:
+      Val.I32 = readI32();
+      PushItem(WASMType::I32, Val);
+      break;
+    case I64_CONST:
+      Val.I64 = readI64();
+      PushItem(WASMType::I64, Val);
+      break;
+    case F32_CONST:
+      Val.F32 = readF32();
+      PushItem(WASMType::F32, Val);
+      break;
+    case F64_CONST:
+      Val.F64 = readF64();
+      PushItem(WASMType::F64, Val);
+      break;
+    case GET_GLOBAL: {
+      uint32_t GlobalIdx = readU32();
+      if (!Mod.isValidImportGlobal(GlobalIdx)) {
+        throw getError(ErrorCode::UnknownGlobal);
+      }
+      const ImportGlobalEntry &Global = Mod.ImportGlobalTable[GlobalIdx];
+      // Ensure the global is immutable
+      if (Global.Mutable) {
+        throw getError(ErrorCode::ConstExprRequired);
+      }
+      HasGlobalGet = true;
+      Val.GlobalIdx = GlobalIdx;
+      PushItem(Global.Type, Val);
+      break;
+    }
+    case I32_ADD:
+    case I32_SUB:
+    case I32_MUL: {
+      InitExpr RHS = PopItem(WASMType::I32);
+      InitExpr LHS = PopItem(WASMType::I32);
+      if (!HasGlobalGet) {
+        uint32_t A = static_cast<uint32_t>(LHS.I32);
+        uint32_t B = static_cast<uint32_t>(RHS.I32);
+        uint32_t R = Opcode == I32_ADD   ? (A + B)
+                     : Opcode == I32_SUB ? (A - B)
+                                         : (A * B);
+        Val.I32 = static_cast<int32_t>(R);
+      }
+      PushItem(WASMType::I32, Val);
+      break;
+    }
+    case I64_ADD:
+    case I64_SUB:
+    case I64_MUL: {
+      InitExpr RHS = PopItem(WASMType::I64);
+      InitExpr LHS = PopItem(WASMType::I64);
+      if (!HasGlobalGet) {
+        uint64_t A = static_cast<uint64_t>(LHS.I64);
+        uint64_t B = static_cast<uint64_t>(RHS.I64);
+        uint64_t R = Opcode == I64_ADD   ? (A + B)
+                     : Opcode == I64_SUB ? (A - B)
+                                         : (A * B);
+        Val.I64 = static_cast<int64_t>(R);
+      }
+      PushItem(WASMType::I64, Val);
+      break;
+    }
+    default:
+      throw getError(ErrorCode::TypeMismatchOrConstExprRequired);
+    }
+  }
+
+  if (StackLen != 1 || Stack[0].Type != Type) {
     throw getError(ErrorCode::TypeMismatch);
   }
 
-  // TODO: Use more specific error code
-  if (to_underlying(readByte()) != END) {
-    throw getError(ErrorCode::TypeMismatchOrConstExprRequired);
+  if (!HasGlobalGet) {
+    return {getConstOpcodeForType(Type), Stack[0].Val};
+  }
+  if (OpCount == 1) {
+    return {GET_GLOBAL, Stack[0].Val};
   }
 
-  return {Opcode, ConstExpr};
+  const size_t ExprOffset = static_cast<size_t>(ExprStart - Start);
+  const size_t ExprLen = static_cast<size_t>(Ptr - ExprStart);
+  if (ExprOffset > UINT32_MAX || ExprLen > UINT32_MAX) {
+    throw getError(ErrorCode::ModuleSizeTooLarge);
+  }
+  InitExpr ExtendedExpr{};
+  ExtendedExpr.Extended = {static_cast<uint32_t>(ExprOffset),
+                           static_cast<uint32_t>(ExprLen)};
+  return {InitExprKindExtendedConst, ExtendedExpr};
 }
 
 const void *
@@ -584,7 +735,7 @@ void ModuleLoader::loadImportSection() {
       }
       case IMPORT_GLOBAL: {
         const auto [Type, Mutable] = readGlobalType();
-        if (Mutable) {
+        if (Mutable && !Mod.getFeatures().MutableGlobals) {
           throw getError(ErrorCode::InvalidMutability);
         }
         ImportGlobalTable.emplace_back(ModuleName, FieldName, Type, Mutable,

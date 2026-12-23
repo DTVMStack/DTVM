@@ -195,6 +195,12 @@ int main(int argc, char *argv[]) {
   bool DisableBulkMemory = false;
   bool EnableNonTrappingFpToInt = false;
   bool DisableNonTrappingFpToInt = false;
+  bool EnableMutableGlobals = false;
+  bool DisableMutableGlobals = false;
+  bool EnableExtendedConst = false;
+  bool DisableExtendedConst = false;
+  bool EnableTypedSelect = false;
+  bool DisableTypedSelect = false;
   bool EnableBenchmark = false;
   bool DeployMode = false;
   std::string ContractAddress;
@@ -397,6 +403,27 @@ int main(int argc, char *argv[]) {
         ->add_flag("--disable-nontrapping-fptoint", DisableNonTrappingFpToInt,
                    "Disable WebAssembly non-trapping float-to-int conversions")
         ->excludes(EnableNTFPOpt);
+    auto *EnableMGOpt =
+        CLIParser->add_flag("--enable-mutable-globals", EnableMutableGlobals,
+                            "Enable WebAssembly mutable-globals proposal");
+    CLIParser
+        ->add_flag("--disable-mutable-globals", DisableMutableGlobals,
+                   "Disable WebAssembly mutable-globals proposal")
+        ->excludes(EnableMGOpt);
+    auto *EnableECOpt =
+        CLIParser->add_flag("--enable-extended-const", EnableExtendedConst,
+                            "Enable WebAssembly extended-const proposal");
+    CLIParser
+        ->add_flag("--disable-extended-const", DisableExtendedConst,
+                   "Disable WebAssembly extended-const proposal")
+        ->excludes(EnableECOpt);
+    auto *EnableTSOpt =
+        CLIParser->add_flag("--enable-typed-select", EnableTypedSelect,
+                            "Enable WebAssembly typed select (0x1c)");
+    CLIParser
+        ->add_flag("--disable-typed-select", DisableTypedSelect,
+                   "Disable WebAssembly typed select (0x1c)")
+        ->excludes(EnableTSOpt);
     CLI11_PARSE(*CLIParser, argc, argv);
   } catch (const std::exception &E) {
     printf("failed to parse command line arguments: %s\n", E.what());
@@ -417,6 +444,24 @@ int main(int argc, char *argv[]) {
   }
   if (DisableNonTrappingFpToInt) {
     Config.Features.NonTrappingFloatToInt = false;
+  }
+  if (EnableMutableGlobals) {
+    Config.Features.MutableGlobals = true;
+  }
+  if (DisableMutableGlobals) {
+    Config.Features.MutableGlobals = false;
+  }
+  if (EnableExtendedConst) {
+    Config.Features.ExtendedConst = true;
+  }
+  if (DisableExtendedConst) {
+    Config.Features.ExtendedConst = false;
+  }
+  if (EnableTypedSelect) {
+    Config.Features.TypedSelect = true;
+  }
+  if (DisableTypedSelect) {
+    Config.Features.TypedSelect = false;
   }
 
   try {

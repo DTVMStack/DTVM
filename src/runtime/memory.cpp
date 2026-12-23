@@ -112,6 +112,9 @@ static bool hasUsableInitialImage(const Module &Mod, size_t InitMemorySize) {
       return false;
     }
     int64_t BaseOffset = 0;
+    // Skip the shared mmap image when any active segment offset requires
+    // instantiation-time evaluation (GET_GLOBAL or InitExprKindExtendedConst).
+    // Pure constant extended-const sequences fold to I32_CONST/I64_CONST.
     if (Seg->InitExprKind != Opcode::I32_CONST &&
         Seg->InitExprKind != Opcode::I64_CONST) {
       return false;

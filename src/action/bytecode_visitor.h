@@ -216,6 +216,17 @@ private:
         handleSelect();
         break;
 
+      case Opcode::SELECT_T: {
+        uint32_t NumTypes = 0;
+        Ip = readSafeLEBNumber(Ip, IpEnd, NumTypes);
+        ZEN_ASSERT(NumTypes == 1);
+        for (uint32_t I = 0; I < NumTypes; ++I) {
+          Ip++; // Skip valtype
+        }
+        handleSelect();
+        break;
+      }
+
       case Opcode::GET_LOCAL:
         Ip = readSafeLEBNumber(Ip, IpEnd, U32);
         handleGetLocal(U32);
