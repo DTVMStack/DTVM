@@ -3,11 +3,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic Optimuzz-style Wasm differential fuzzer & Wasm-R3 trace replay CLI.
 
-Generates seeded WebAssembly 1.0 MVP modules targeting DTVM optimization
-families (MIRPeephole, MIRLoopIdiom, X86CgLoopOpt, X86MCLowering,
-Tier0Singlepass, LazyPrivateTiering, PreparedInterpreter) and executes them
+Generates seeded WebAssembly 1.0 MVP modules (default) and WebAssembly 2.0 core
+proposal modules (--wasm2: 0xFC non-trapping trunc_sat and bulk-memory/table
+operations, DataCount, passive/declarative segments) targeting DTVM engines and
+optimization families (MIRPeephole, MIRLoopIdiom, X86CgLoopOpt, X86MCLowering,
+Tier0Singlepass, LazyPrivateTiering, PreparedInterpreter). Executes them
 differentially across DTVM modes (interp, singlepass, multipass, lazy, lazy-priv)
 and optionally Wasmtime (cranelift, winch).
+
+Generator design references:
+  - Optimuzz / stack-driven Wasm generation: Perényi & Midtgaard,
+    "Stack-Driven Program Generation for WebAssembly" (APLAS 2020)
+  - WebAssembly 2.0 Core Specification (nontrapping-float-to-int, bulk-memory)
+  - Wasmtime differential fuzzing conventions (oracle + trap parity)
 
 Supports Wasm-R3-style JSON trace recording (--record) and replay (--replay),
 plus automatic mismatch reporting/minimization with reproducing .wasm/.wat artifacts.
@@ -22,6 +30,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,7 +41,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 I32 = 0x7F
 I64 = 0x7E
+F32 = 0x7D
 F64 = 0x7C
+FUNCREF = 0x70
 VOID = 0x40
 
 DTVM_MODES: Dict[str, List[str]] = {
@@ -124,6 +135,13 @@ class WasmModuleBuilder:
         self.globals: List[Tuple[int, bool, int]] = []  # (valtype, mutable, init)
         self.init_pages = 1
         self.max_pages = 2
+        self.has_table = False
+        self.table_init_size = 0
+        self.table_max_size = 0
+        # Optional Wasm 2.0 extensions (left empty in Wasm 1.0 MVP mode).
+        self.elem_segments: List[Tuple[int, int, List[int]]] = []  # (flag, offset, func_idxs)
+        self.has_data_count = False
+        self.data_segments: List[Tuple[bool, int, bytes]] = []  # (is_passive, offset, payload)
 
     def add_global_i64(self, init_val: int = 0, mutable: bool = True) -> int:
         idx = len(self.globals)
@@ -161,6 +179,15 @@ class WasmModuleBuilder:
             fsec.extend(_u32_leb(i))
         out.extend(_section(3, bytes(fsec)))
 
+        # 4. Table section (optional)
+        if self.has_table:
+            tabsec = bytearray(_u32_leb(1))
+            tabsec.append(FUNCREF)
+            tabsec.append(0x01)
+            tabsec.extend(_u32_leb(self.table_init_size))
+            tabsec.extend(_u32_leb(self.table_max_size))
+            out.extend(_section(4, bytes(tabsec)))
+
         # 5. Memory section
         msec = bytearray(_u32_leb(1))
         msec.append(0x01)
@@ -193,6 +220,27 @@ class WasmModuleBuilder:
             esec.extend(_u32_leb(i))
         out.extend(_section(7, bytes(esec)))
 
+        # 9. Element section (optional: flag 0 active, flag 1 passive, flag 3 declarative)
+        if self.elem_segments:
+            elsec = bytearray(_u32_leb(len(self.elem_segments)))
+            for flag, offset, fidxs in self.elem_segments:
+                elsec.extend(_u32_leb(flag))
+                if flag == 0:
+                    elsec.append(0x41)
+                    elsec.extend(_s32_leb(offset))
+                    elsec.append(0x0B)
+                else:
+                    elsec.append(0x00)  # elemkind funcref
+                elsec.extend(_u32_leb(len(fidxs)))
+                for fidx in fidxs:
+                    elsec.extend(_u32_leb(fidx))
+            out.extend(_section(9, bytes(elsec)))
+
+        # 12. DataCount section (optional; precedes Code section per Wasm 2.0)
+        if self.has_data_count:
+            dcsec = bytearray(_u32_leb(len(self.data_segments)))
+            out.extend(_section(12, bytes(dcsec)))
+
         # 10. Code section
         csec = bytearray(_u32_leb(len(self.funcs)))
         for fn in self.funcs:
@@ -205,6 +253,22 @@ class WasmModuleBuilder:
             csec.extend(_u32_leb(len(code)))
             csec.extend(code)
         out.extend(_section(10, bytes(csec)))
+
+        # 11. Data section (optional: flag 0 active, flag 1 passive)
+        if self.data_segments:
+            dsec = bytearray(_u32_leb(len(self.data_segments)))
+            for is_passive, offset, payload in self.data_segments:
+                if is_passive:
+                    dsec.extend(_u32_leb(1))
+                else:
+                    dsec.extend(_u32_leb(0))
+                    dsec.append(0x41)
+                    dsec.extend(_s32_leb(offset))
+                    dsec.append(0x0B)
+                dsec.extend(_u32_leb(len(payload)))
+                dsec.extend(payload)
+            out.extend(_section(11, bytes(dsec)))
+
         return bytes(out)
 
 
@@ -216,6 +280,21 @@ def _i32_const(b: bytearray, v: int) -> None:
 def _i64_const(b: bytearray, v: int) -> None:
     b.append(0x42)
     b.extend(_s64_leb(v))
+
+
+def _f32_bits(b: bytearray, bits: int) -> None:
+    b.append(0x43)
+    b.extend(struct.pack("<I", bits & 0xFFFFFFFF))
+
+
+def _f64_bits(b: bytearray, bits: int) -> None:
+    b.append(0x44)
+    b.extend(struct.pack("<Q", bits & 0xFFFFFFFFFFFFFFFF))
+
+
+def _fc_op(b: bytearray, subop: int) -> None:
+    b.append(0xFC)
+    b.extend(_u32_leb(subop))
 
 
 def _lget(b: bytearray, idx: int) -> None:
@@ -881,13 +960,414 @@ def results_match(a: Dict[str, Any], b: Dict[str, Any], allow_trap: bool = False
     return tokens_equal(a["token"], b["token"])
 
 
+def generate_wasm2_module(
+    seed: int,
+    enable_trunc_sat: bool = True,
+    enable_mem_bulk: bool = True,
+    enable_data_init: bool = True,
+    enable_table_bulk: bool = True,
+) -> Tuple[bytes, List[Tuple[str, List[str]]]]:
+    """Deterministically generate a valid WebAssembly 2.0 core proposal module.
+
+    Follows Optimuzz / stack-driven generation (Perényi & Midtgaard, APLAS 2020)
+    and targets the WebAssembly 2.0 nontrapping-float-to-int and bulk-memory
+    specifications (0xFC 0x00..0x0E, DataCount, passive/declarative segments),
+    producing non-trapping differential executions across DTVM engines and
+    Wasmtime (plus guarded OOB/wraparound branches for compiler lowering).
+    """
+    rng = random.Random(seed)
+    mb = WasmModuleBuilder()
+    mb.init_pages = 1
+    mb.max_pages = 2
+    g_acc = mb.add_global_i64(0x243F6A8885A308D3, True)
+
+    # Func 0..2: table target callbacks with uniform (i32) -> i32 signature.
+    fn_addrs: List[int] = []
+    for k, op, cval in (
+        ("add", 0x6A, rng.randint(1, 31)),
+        ("xor", 0x73, rng.randint(1, 255)),
+        ("mul", 0x6C, rng.choice([3, 5, 7, 11])),
+    ):
+        fb = bytearray()
+        _lget(fb, 0)
+        _i32_const(fb, cval)
+        fb.append(op)
+        fn_addrs.append(mb.add_func(None, [I32], [I32], [], fb))
+
+    if enable_table_bulk:
+        mb.has_table = True
+        mb.table_init_size = 8
+        mb.table_max_size = 8
+        # Elem 0: active (auto-dropped at instantiation)
+        mb.elem_segments.append((0, 0, [fn_addrs[0], fn_addrs[1]]))
+        # Elem 1: passive (initialized, copied, dropped)
+        mb.elem_segments.append((1, 0, [fn_addrs[2], fn_addrs[0], fn_addrs[1]]))
+        # Elem 2: declarative (starts dropped)
+        mb.elem_segments.append((3, 0, [fn_addrs[0]]))
+
+    if enable_data_init:
+        mb.has_data_count = True
+        # Data 0: active at offset 0 (auto-dropped at instantiation)
+        active_payload = bytes((seed + i * 17) & 0xFF for i in range(8))
+        mb.data_segments.append((False, 0, active_payload))
+        # Data 1: passive 24-byte segment
+        passive_payload = bytes((seed * 7 + i * 29 + 3) & 0xFF for i in range(24))
+        mb.data_segments.append((True, 0, passive_payload))
+
+    # Exported run(a0, a1, a2, a3) -> i64
+    # Params: 0..3 i32. Locals: 4 i32 (tmp), 5 i64 (acc), 6 i32 (i)
+    b = bytearray()
+    _i64_const(b, seed & 0xFFFFFFFF)
+    _lset(b, 5)
+
+    # 1. All 8 non-trapping trunc_sat opcodes on edge IEEE-754 patterns + inputs
+    if enable_trunc_sat:
+        f32_edges = [
+            0x00000000,  # +0.0
+            0x80000000,  # -0.0
+            0x00000001,  # min +subnormal
+            0x80000001,  # min -subnormal
+            0x3F000000,  # 0.5
+            0xBF800000,  # -1.0
+            0x4F000000,  # 2^31
+            0xCF000000,  # -2^31
+            0x4F800000,  # 2^32
+            0x5F000000,  # 2^63
+            0xDF000000,  # -2^63
+            0x5F800000,  # 2^64
+            0x7F800000,  # +Inf
+            0xFF800000,  # -Inf
+            0x7FC00000,  # +qNaN
+            0xFFC00001,  # -qNaN payload
+            0x7F800001,  # +sNaN
+        ]
+        f64_edges = [
+            0x0000000000000000,  # +0.0
+            0x8000000000000000,  # -0.0
+            0x0000000000000001,  # min +subnormal
+            0xBFF0000000000000,  # -1.0
+            0x41DFFFFFFFE00000,  # 2^31 - 0.5
+            0x41E0000000000000,  # 2^31
+            0xC1E0000000000000,  # -2^31
+            0x41F0000000000000,  # 2^32
+            0x43DFFFFFFFFFFFFF,  # 0x1p63 - 1 ULP
+            0x43E0000000000000,  # 2^63
+            0xC3E0000000000000,  # -2^63
+            0x43F0000000000000,  # 2^64
+            0x7FF0000000000000,  # +Inf
+            0xFFF0000000000000,  # -Inf
+            0x7FF8000000000000,  # +qNaN
+            0xFFF8000000001234,  # -qNaN payload
+            0x7FF0000000000001,  # +sNaN
+        ]
+        for subop in (0x00, 0x01, 0x04, 0x05):  # f32 sources
+            bits = rng.choice(f32_edges)
+            _f32_bits(b, bits)
+            _fc_op(b, subop)
+            if subop in (0x00, 0x01):
+                b.append(0xAD)  # i64.extend_i32_u
+            _lget(b, 5)
+            b.append(0x7C)  # i64.add
+            _lset(b, 5)
+        for subop in (0x02, 0x03, 0x06, 0x07):  # f64 sources
+            bits = rng.choice(f64_edges)
+            _f64_bits(b, bits)
+            _fc_op(b, subop)
+            if subop in (0x02, 0x03):
+                b.append(0xAD)
+            _lget(b, 5)
+            b.append(0x85)  # i64.xor
+            _lset(b, 5)
+        # Dynamic input-derived float conversions -> trunc_sat
+        _lget(b, 0)
+        b.append(0xB2)  # f32.convert_i32_s
+        _fc_op(b, rng.choice([0x00, 0x01]))
+        b.append(0xAD)
+        _lget(b, 5)
+        b.append(0x7C)
+        _lset(b, 5)
+        _lget(b, 1)
+        b.append(0xB7)  # f64.convert_i32_s
+        _fc_op(b, rng.choice([0x06, 0x07]))
+        _lget(b, 5)
+        b.append(0x85)
+        _lset(b, 5)
+
+    # 2. memory.fill + overlapping forward/backward memory.copy + post-grow fill
+    if enable_mem_bulk:
+        fill_base = rng.randint(32, 128)
+        fill_len = rng.randint(16, 96)
+        fill_val = rng.randint(0, 0x1FFFF)  # exercises byte truncation
+        _i32_const(b, fill_base)
+        _i32_const(b, fill_val)
+        _i32_const(b, fill_len)
+        _fc_op(b, 0x0B)  # memory.fill 0
+        b.append(0x00)
+
+        # Overlapping forward copy (src < dst)
+        copy_len = rng.randint(8, 32)
+        src_f = 64
+        dst_f = src_f + rng.randint(1, 7)
+        _i32_const(b, dst_f)
+        _i32_const(b, src_f)
+        _i32_const(b, copy_len)
+        _fc_op(b, 0x0A)  # memory.copy 0 0
+        b.extend([0x00, 0x00])
+
+        # Overlapping backward copy (dst < src)
+        src_b = 96
+        dst_b = src_b - rng.randint(1, 7)
+        _i32_const(b, dst_b)
+        _i32_const(b, src_b)
+        _i32_const(b, copy_len)
+        _fc_op(b, 0x0A)
+        b.extend([0x00, 0x00])
+
+        # Identical copy and 0-len at exact end of page 0
+        _i32_const(b, 65536)
+        _i32_const(b, 65536)
+        _i32_const(b, 0)
+        _fc_op(b, 0x0A)
+        b.extend([0x00, 0x00])
+        _i32_const(b, 65536)
+        _i32_const(b, 0xAA)
+        _i32_const(b, 0)
+        _fc_op(b, 0x0B)
+        b.append(0x00)
+
+        # Guarded unreachable-at-runtime u32 wraparound bulk ops for JIT lowering
+        _i32_const(b, 0)
+        b.extend([0x04, VOID])
+        _i32_const(b, -1)
+        _i32_const(b, 0)
+        _i32_const(b, 2)
+        _fc_op(b, 0x0A)
+        b.extend([0x00, 0x00])
+        _i32_const(b, -1)
+        _i32_const(b, 1)
+        _i32_const(b, 2)
+        _fc_op(b, 0x0B)
+        b.append(0x00)
+        b.append(0x0B)  # end if
+
+        # Grow 1 page and fill across the 65536 boundary
+        _i32_const(b, 1)
+        b.extend([0x40, 0x00])
+        _i32_const(b, -1)
+        b.append(0x47)
+        b.extend([0x04, VOID])
+        _i32_const(b, 65520)
+        _i32_const(b, rng.randint(1, 255))
+        _i32_const(b, 32)
+        _fc_op(b, 0x0B)
+        b.append(0x00)
+        b.append(0x0B)
+
+    # 3. memory.init (active auto-drop 0-len + passive slice) + double data.drop
+    if enable_data_init:
+        _i32_const(b, 0)
+        _i32_const(b, 0)
+        _i32_const(b, 0)
+        _fc_op(b, 0x08)  # memory.init 0 0 (active auto-dropped, 0-len OK)
+        b.extend([0x00, 0x00])
+
+        src_off = rng.randint(0, 8)
+        init_len = rng.randint(4, 16)
+        dst_off = rng.randint(256, 320)
+        _i32_const(b, dst_off)
+        _i32_const(b, src_off)
+        _i32_const(b, init_len)
+        _fc_op(b, 0x08)  # memory.init 1 0
+        b.extend([0x01, 0x00])
+
+        # data.drop 1 twice (idempotent) then post-drop (0, 0, 0)
+        _fc_op(b, 0x09)
+        b.append(0x01)
+        _fc_op(b, 0x09)
+        b.append(0x01)
+        _i32_const(b, 0)
+        _i32_const(b, 0)
+        _i32_const(b, 0)
+        _fc_op(b, 0x08)
+        b.extend([0x01, 0x00])
+
+    # 4. table.init (active/declarative 0-len + passive slice), table.copy overlap,
+    #    call_indirect, double elem.drop, post-drop (0, 0, 0)
+    if enable_table_bulk:
+        # active elem 0 & declarative elem 2: 0-len init OK
+        for eidx in (0, 2):
+            _i32_const(b, 0)
+            _i32_const(b, 0)
+            _i32_const(b, 0)
+            _fc_op(b, 0x0C)  # table.init eidx 0
+            b.extend([eidx, 0x00])
+
+        # passive elem 1 -> table[2..5)
+        _i32_const(b, 2)
+        _i32_const(b, 0)
+        _i32_const(b, 3)
+        _fc_op(b, 0x0C)
+        b.extend([0x01, 0x00])
+
+        # overlapping forward then backward table.copy
+        _i32_const(b, 3)
+        _i32_const(b, 2)
+        _i32_const(b, 3)
+        _fc_op(b, 0x0E)  # table.copy 0 0
+        b.extend([0x00, 0x00])
+
+        _i32_const(b, 1)
+        _i32_const(b, 3)
+        _i32_const(b, 3)
+        _fc_op(b, 0x0E)
+        b.extend([0x00, 0x00])
+
+        # 0-len table.copy at exact table end (8)
+        _i32_const(b, 8)
+        _i32_const(b, 8)
+        _i32_const(b, 0)
+        _fc_op(b, 0x0E)
+        b.extend([0x00, 0x00])
+
+        # call_indirect over populated slots [0..5]
+        for slot in range(6):
+            _lget(b, slot % 4)
+            _i32_const(b, slot)
+            b.append(0x11)  # call_indirect type=fn_addrs[0] table=0
+            b.extend(_u32_leb(fn_addrs[0]))
+            b.append(0x00)
+            b.append(0xAD)
+            _lget(b, 5)
+            b.append(0x7C)
+            _lset(b, 5)
+
+        # elem.drop 1 twice (idempotent) + post-drop (0, 0, 0)
+        _fc_op(b, 0x0D)
+        b.append(0x01)
+        _fc_op(b, 0x0D)
+        b.append(0x01)
+        _i32_const(b, 0)
+        _i32_const(b, 0)
+        _i32_const(b, 0)
+        _fc_op(b, 0x0C)
+        b.extend([0x01, 0x00])
+
+    # Fold memory checksum [0..400) into acc
+    _i32_const(b, 0)
+    _lset(b, 6)
+    b.extend([0x02, VOID, 0x03, VOID])
+    _lget(b, 6)
+    _i32_const(b, 400)
+    b.append(0x4F)
+    b.extend([0x0D, 0x01])
+    _lget(b, 5)
+    _i64_const(b, 131)
+    b.append(0x7E)
+    _lget(b, 6)
+    _memop(b, 0x2D, 0, 0)
+    b.append(0xAD)
+    b.append(0x7C)
+    _lset(b, 5)
+    _lget(b, 6)
+    _i32_const(b, 1)
+    b.append(0x6A)
+    _lset(b, 6)
+    b.extend([0x0C, 0x00, 0x0B, 0x0B])
+
+    # Fold grown page edge if present
+    b.extend([0x3F, 0x00])
+    _i32_const(b, 1)
+    b.append(0x4B)  # pages > 1
+    b.extend([0x04, VOID])
+    _i32_const(b, 65520)
+    _memop(b, 0x2D, 0, 0)
+    b.append(0xAD)
+    _i32_const(b, 65551)
+    _memop(b, 0x2D, 0, 0)
+    b.append(0xAD)
+    b.append(0x7C)
+    _lget(b, 5)
+    b.append(0x85)
+    _lset(b, 5)
+    b.append(0x0B)
+
+    b.append(0x23)
+    b.extend(_u32_leb(g_acc))
+    _lget(b, 5)
+    b.append(0x85)
+    _ltee(b, 5)
+    b.append(0x24)
+    b.extend(_u32_leb(g_acc))
+    _lget(b, 5)
+
+    mb.add_func("run", [I32, I32, I32, I32], [I64], [(1, I32), (1, I64), (1, I32)], b)
+    args = [
+        str(rng.randint(-50000, 50000)),
+        str(rng.randint(-20000, 20000)),
+        str(rng.randint(-200, 200)),
+        str(rng.randint(0, 1000)),
+    ]
+    return mb.build(), [("run", args)]
+
+
 def minimize_mismatch(
     seed: int,
     engines: List[Tuple[str, Path]],
     tmp_dir: Path,
     allow_trap: bool = False,
+    wasm2: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Shrink failing generated module by disabling optimization families."""
+    """Shrink failing generated module by disabling optimization/proposal families."""
+    if wasm2:
+        w2_configs = [
+            (False, False, False, False),
+            (True, False, False, False),
+            (False, True, False, False),
+            (False, False, True, False),
+            (False, False, False, True),
+            (True, True, True, True),
+        ]
+        for tsat, mblk, dini, tblk in w2_configs:
+            wasm_bytes, calls = generate_wasm2_module(seed, tsat, mblk, dini, tblk)
+            wasm_path = tmp_dir / (
+                f"min_w2_seed_{seed}_{int(tsat)}{int(mblk)}{int(dini)}{int(tblk)}.wasm"
+            )
+            wasm_path.write_bytes(wasm_bytes)
+            for fn, args in calls:
+                outs = [run_engine_call(eng, bpath, wasm_path, fn, args) for eng, bpath in engines]
+                ref = outs[0]
+                bad_single = ref.get("load_error") or (not allow_trap and not ref["ok"])
+                mismatch_got = None if not bad_single else ref
+                if not bad_single:
+                    for got in outs[1:]:
+                        if not results_match(ref, got, allow_trap=allow_trap):
+                            mismatch_got = got
+                            break
+                if mismatch_got is not None:
+                    wat_path = wasm_path.with_suffix(".wat")
+                    if shutil.which("wasm2wat"):
+                        subprocess.run(
+                            ["wasm2wat", str(wasm_path), "-o", str(wat_path)],
+                            capture_output=True,
+                        )
+                    return {
+                        "seed": seed,
+                        "wasm2": True,
+                        "wasm": str(wasm_path),
+                        "wat": str(wat_path) if wat_path.is_file() else None,
+                        "flags": {
+                            "trunc_sat": tsat,
+                            "mem_bulk": mblk,
+                            "data_init": dini,
+                            "table_bulk": tblk,
+                        },
+                        "function": fn,
+                        "args": list(args),
+                        "ref": ref,
+                        "got": mismatch_got,
+                    }
+        return None
+
     configs = [
         (False, False, False, False, False, False),
         (True, False, False, False, False, False),
@@ -950,8 +1430,9 @@ def record_trace(
     dtvm: Path,
     ref_mode: str,
     out_path: Path,
+    wasm2: bool = False,
 ) -> Dict[str, Any]:
-    wasm_bytes, calls = generate_wasm_module(seed)
+    wasm_bytes, calls = generate_wasm2_module(seed) if wasm2 else generate_wasm_module(seed)
     with tempfile.TemporaryDirectory(prefix="wasm-r3-rec-") as td:
         wasm_path = Path(td) / f"seed_{seed}.wasm"
         wasm_path.write_bytes(wasm_bytes)
@@ -980,6 +1461,7 @@ def record_trace(
     trace = {
         "schema": "wasm-r3-trace-v1",
         "seed": seed,
+        "wasm2": wasm2,
         "wasm_b64": base64.b64encode(wasm_bytes).decode("ascii"),
         "events": events,
     }
@@ -1026,6 +1508,7 @@ def run_fuzz_rounds(
     engines: List[Tuple[str, Path]],
     artifact_dir: Optional[Path] = None,
     allow_trap: bool = False,
+    wasm2: bool = False,
 ) -> Tuple[int, List[Dict[str, Any]]]:
     mismatches: List[Dict[str, Any]] = []
     exec_count = 0
@@ -1033,7 +1516,7 @@ def run_fuzz_rounds(
         td_path = Path(td)
         for r in range(rounds):
             seed = base_seed + r
-            wasm_bytes, calls = generate_wasm_module(seed)
+            wasm_bytes, calls = generate_wasm2_module(seed) if wasm2 else generate_wasm_module(seed)
             wasm_path = td_path / f"fuzz_{seed}.wasm"
             wasm_path.write_bytes(wasm_bytes)
             for fn, args in calls:
@@ -1053,11 +1536,14 @@ def run_fuzz_rounds(
                 if failing_got is not None:
                     repro_dir = artifact_dir or Path(tempfile.mkdtemp(prefix="wasm-fuzz-repro-"))
                     repro_dir.mkdir(parents=True, exist_ok=True)
-                    min_info = minimize_mismatch(seed, engines, repro_dir, allow_trap=allow_trap)
+                    min_info = minimize_mismatch(
+                        seed, engines, repro_dir, allow_trap=allow_trap, wasm2=wasm2
+                    )
                     mismatches.append(
                         min_info
                         or {
                             "seed": seed,
+                            "wasm2": wasm2,
                             "function": fn,
                             "args": list(args),
                             "ref": ref,
@@ -1135,6 +1621,42 @@ class WasmDiffFuzzTests(unittest.TestCase):
                 proc = subprocess.run(["wasm-validate", str(p)], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, f"seed={seed}: {proc.stderr}")
 
+    def test_wasm2_generation_deterministic_and_valid(self) -> None:
+        w1, c1 = generate_wasm2_module(42)
+        w2, c2 = generate_wasm2_module(42)
+        self.assertEqual(w1, w2)
+        self.assertEqual(c1, c2)
+        self.assertEqual(w1[:8], b"\x00asm\x01\x00\x00\x00")
+        self.assertIn(b"\xfc", w1)
+        self.assertNotEqual(w1, generate_wasm2_module(43)[0])
+        if not shutil.which("wasm-validate"):
+            self.skipTest("wasm-validate not installed")
+        with tempfile.TemporaryDirectory() as td:
+            for seed in range(1, 21):
+                w, _ = generate_wasm2_module(seed)
+                p = Path(td) / f"wasm2_{seed}.wasm"
+                p.write_bytes(w)
+                proc = subprocess.run(["wasm-validate", str(p)], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"wasm2 seed={seed}: {proc.stderr}")
+
+    def test_wasm2_pattern_slices_pass_wasm_validate(self) -> None:
+        if not shutil.which("wasm-validate"):
+            self.skipTest("wasm-validate not installed")
+        with tempfile.TemporaryDirectory() as td:
+            for flags in (
+                (False, False, False, False),
+                (True, False, False, False),
+                (False, True, False, False),
+                (False, False, True, False),
+                (False, False, False, True),
+                (True, True, True, True),
+            ):
+                w, _ = generate_wasm2_module(19, *flags)
+                p = Path(td) / f"w2_{''.join(str(int(x)) for x in flags)}.wasm"
+                p.write_bytes(w)
+                proc = subprocess.run(["wasm-validate", str(p)], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"flags={flags}: {proc.stderr}")
+
     def test_token_equivalence_and_deterministic_raw_token(self) -> None:
         t_dtvm = parse_result_token("0xffffffffffffffff:i64\n")
         t_wt = parse_result_token("-1\n")
@@ -1183,6 +1705,31 @@ class WasmDiffFuzzTests(unittest.TestCase):
                 self.assertEqual(mismatches, [])
                 self.assertEqual(execs, 6)
 
+    def test_wasm2_mock_fuzz_and_minimization(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            good = Path(td) / "good.py"
+            bad = Path(td) / "bad.py"
+            good.write_text(f"#!{sys.executable}\nprint('0x1234:i64')\n", encoding="utf-8")
+            bad.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "print('0x5678:i64' if 'multipass' in sys.argv else '0x1234:i64')\n",
+                encoding="utf-8",
+            )
+            good.chmod(0o755)
+            bad.chmod(0o755)
+            trace_path = Path(td) / "w2_trace.json"
+            trace = record_trace(3, good, "interp", trace_path, wasm2=True)
+            self.assertTrue(trace["wasm2"])
+            ok, errs = replay_trace(trace_path, [("interp", good), ("multipass", good)])
+            self.assertTrue(ok, errs)
+            execs, mismatches = run_fuzz_rounds(
+                1, 7, [("interp", good), ("multipass", bad)], artifact_dir=Path(td) / "repro", wasm2=True
+            )
+            self.assertEqual(execs, 2)
+            self.assertEqual(len(mismatches), 1)
+            self.assertTrue(mismatches[0]["wasm2"])
+            self.assertTrue(Path(mismatches[0]["wasm"]).is_file())
+
     def test_load_error_and_unexpected_failure_never_vacuously_pass(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bad_load = Path(td) / "bad_load.py"
@@ -1227,6 +1774,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Optimuzz-style Wasm differential fuzzer & Wasm-R3 trace CLI")
     ap.add_argument("--rounds", type=int, default=30, help="number of deterministic fuzz rounds")
     ap.add_argument("--seed", type=int, default=1, help="initial PRNG seed")
+    ap.add_argument("--wasm2", action="store_true", help="generate Wasm 2.0 (0xFC bulk-memory & trunc_sat) modules")
     ap.add_argument("--dtvm", help="path to dtvm executable")
     ap.add_argument(
         "--modes",
@@ -1254,7 +1802,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     req_modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     with tempfile.TemporaryDirectory(prefix="wasm-diff-probe-") as td:
         probe = Path(td) / "probe.wasm"
-        probe.write_bytes(generate_wasm_module(args.seed)[0])
+        probe_bytes = generate_wasm2_module(args.seed)[0] if args.wasm2 else generate_wasm_module(args.seed)[0]
+        probe.write_bytes(probe_bytes)
         active_modes = detect_supported_dtvm_modes(dtvm, req_modes, probe)
 
     if not active_modes:
@@ -1286,8 +1835,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.record:
         trace_path = Path(args.record)
-        record_trace(args.seed, dtvm, active_modes[0], trace_path)
-        print(f"Recorded Wasm-R3 trace (seed={args.seed}) to {trace_path}")
+        record_trace(args.seed, dtvm, active_modes[0], trace_path, wasm2=args.wasm2)
+        print(f"Recorded Wasm-R3 trace (seed={args.seed}, wasm2={args.wasm2}) to {trace_path}")
 
     if args.replay:
         ok, errs = replay_trace(Path(args.replay), engines)
@@ -1300,14 +1849,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
     repro_dir = Path(args.repro_dir) if args.repro_dir else None
-    execs, mismatches = run_fuzz_rounds(args.rounds, args.seed, engines, repro_dir)
+    execs, mismatches = run_fuzz_rounds(args.rounds, args.seed, engines, repro_dir, wasm2=args.wasm2)
     if mismatches:
         for mm in mismatches:
             print(f"MISMATCH: {json.dumps(mm, default=str)}", file=sys.stderr)
         return 1
 
+    label = "wasm2" if args.wasm2 else "wasm1"
     print(
-        f"[wasm_diff_fuzz] PASS: {args.rounds} rounds ({execs} executions) across "
+        f"[wasm_diff_fuzz] PASS ({label}): {args.rounds} rounds ({execs} executions) across "
         f"{[e for e, _ in engines]} with 0 mismatches."
     )
     return 0
