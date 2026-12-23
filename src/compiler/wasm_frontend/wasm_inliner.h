@@ -25,9 +25,10 @@ class Variable;
 // Design reference:
 //   Inspired by the Wasmtime/Cranelift Wasm-level function inliner design
 //   (Nick Fitzgerald, "A Function Inliner for Wasmtime and Cranelift",
-//   Bytecode Alliance Blog, Nov 2025, https://fitzgen.com/2025/11/19/inliner.html).
-//   Adapted to DTVM's single-pass `FunctionMirBuilder` with strict static
-//   callee-size, caller-budget, depth, and recursion-cycle bounds.
+//   Bytecode Alliance Blog, Nov 2025,
+//   https://fitzgen.com/2025/11/19/inliner.html). Adapted to DTVM's single-pass
+//   `FunctionMirBuilder` with strict static callee-size, caller-budget, depth,
+//   and recursion-cycle bounds.
 class WasmInliner {
 public:
   static constexpr uint32_t MaxCalleeCodeSize = 64;
