@@ -480,6 +480,37 @@ if(ZEN_ENABLE_SPEC_TEST)
   add_test(NAME mempoolTests COMMAND mempoolTests)
   add_test(NAME cAPITests COMMAND cAPITests)
 
+  if(ZEN_ENABLE_BUILTIN_WASI)
+    add_executable(wasiTests wasi_tests.cpp)
+    target_include_directories(
+      wasiTests PRIVATE ${googletest_SOURCE_DIR}/googletest/include
+    )
+    if(ZEN_TEST_ENABLE_ASAN)
+      target_compile_options(wasiTests PRIVATE -fsanitize=address)
+      if(ZEN_BUILD_PLATFORM_DARWIN)
+        target_link_libraries(
+          wasiTests
+          PRIVATE dtvmcore gtest_main Threads::Threads -fsanitize=address
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      else()
+        target_link_libraries(
+          wasiTests
+          PRIVATE dtvmcore gtest_main Threads::Threads -fsanitize=address
+                  -static-libasan
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      endif()
+    else()
+      target_link_libraries(
+        wasiTests
+        PRIVATE dtvmcore gtest_main Threads::Threads
+        PUBLIC ${GTEST_BOTH_LIBRARIES}
+      )
+    endif()
+    add_test(NAME wasiTests COMMAND wasiTests)
+  endif()
+
   if(NOT ZEN_ENABLE_EVM)
     add_executable(wasmOptDiffTests wasm_opt_diff_tests.cpp)
     target_include_directories(

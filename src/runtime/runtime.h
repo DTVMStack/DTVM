@@ -309,6 +309,23 @@ public:
     dirs_count = _dirs_count;
     return const_cast<const char **>(_dirs_list);
   }
+
+  /// Enable deterministic WASI virtual clock and PRNG mode (SplitMix64).
+  /// \warning not thread-safe
+  void setWASIDeterministic(bool Enabled,
+                            uint64_t BaseTimeNs = 1700000000000000000ULL,
+                            uint64_t RandomSeed = 0x5A454E5741534931ULL) {
+    _wasi_deterministic = Enabled;
+    _wasi_det_base_time_ns = BaseTimeNs;
+    _wasi_det_random_seed = RandomSeed;
+  }
+  bool isWASIDeterministic() const { return _wasi_deterministic; }
+  uint64_t getWASIDeterministicBaseTimeNs() const {
+    return _wasi_det_base_time_ns;
+  }
+  uint64_t getWASIDeterministicRandomSeed() const {
+    return _wasi_det_random_seed;
+  }
 #endif
 
   /// \warning not thread-safe
@@ -411,6 +428,10 @@ private:
   char *_dirs_buf = nullptr;
   char **_dirs_list = nullptr;
   uint32_t _dirs_count = 0;
+
+  bool _wasi_deterministic = false;
+  uint64_t _wasi_det_base_time_ns = 1700000000000000000ULL;
+  uint64_t _wasi_det_random_seed = 0x5A454E5741534931ULL;
 #endif
 
   // _vm_max_memory_pages is the max-allowed linear memory pages count
