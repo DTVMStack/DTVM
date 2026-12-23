@@ -251,7 +251,7 @@ const FunctionLoader::ControlBlock &FunctionLoader::checkBranch() {
 }
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-static constexpr uint32_t MinIntLoopLocalDepth = 3;
+static constexpr uint32_t MinIntLoopLocalDepth = 2;
 #endif
 
 namespace {
