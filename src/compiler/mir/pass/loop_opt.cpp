@@ -33,6 +33,7 @@ constexpr uint32_t kNoVar = ~0u;
 constexpr size_t kMaxPartALoopStmts = 256;
 constexpr uint32_t kMaxStepMag = 65536;
 constexpr uint32_t kMaxGuardedLoadHoist = 4;
+constexpr uint32_t kMaxPromotedStores = 2;
 constexpr size_t kMaxLICMLoopBlocks = 16;
 constexpr size_t kMaxLICMLoopStmts = 256;
 constexpr uint32_t kMaxLICMHoistsPerLoop = 16;
@@ -323,7 +324,15 @@ bool isInstanceFieldBase(const MInstruction *Base) {
 }
 
 // ============================================================================
-// Part A: Counted Affine Loop Bounds-Check Versioning + Guarded Load Hoisting
+// Part A: Counted Affine Loop Bounds-Check Versioning, Guarded Load Hoisting,
+//         Invariant Store Sinking (Pattern A), and Load-Modify-Store Register
+//         Promotion (Pattern B)
+//
+// Design references:
+//   - Carr & Kennedy (SPE 1994, scalar replacement / register promotion)
+//   - LLVM LoopVersioning / LICM register promotion, adapted to Wasm flat
+//     linear memory with exact uint64 non-overlap, wraparound, and MemSize
+//     preheader guards.
 // ============================================================================
 
 struct AffineI32 {
@@ -689,12 +698,46 @@ struct PartACheckRec {
   uint32_t BoundaryVar = kNoVar;
 };
 
+bool rangesOverlapU64(uint64_t A0, uint64_t AW, uint64_t B0, uint64_t BW) {
+  return (A0 + AW) > B0 && (B0 + BW) > A0;
+}
+
+bool isScalarPromotableType(const MType *Ty) {
+  return Ty && (Ty->isI32() || Ty->isI64() || Ty->isF32() || Ty->isF64());
+}
+
 struct PartAStoreRec {
+  const StoreInstruction *Inst = nullptr;
   AffineI32 Addr;
   uint64_t MemArgOff = 0;
   uint32_t Width = 0;
   uint32_t BlockPos = 0;
+  uint32_t MemOpSeq = 0;
+  int64_t Step = 0;
   bool IsLinear = false;
+  bool AffineValid = false;
+};
+
+struct PartALoadRec {
+  const LoadInstruction *Inst = nullptr;
+  AffineI32 Addr;
+  uint64_t MemArgOff = 0;
+  uint32_t Width = 0;
+  uint32_t BlockPos = 0;
+  uint32_t MemOpSeq = 0;
+  int64_t Step = 0;
+  bool AffineValid = false;
+};
+
+struct PartAPromotedStore {
+  const StoreInstruction *Inst = nullptr;
+  AffineI32 Addr;
+  uint64_t MemArgOff = 0;
+  uint32_t Width = 0;
+  uint32_t BlockPos = 0;
+  MType *ValType = nullptr;
+  llvm::SmallVector<const LoadInstruction *, 2> MatchedLoads;
+  bool IsLoadModifyStore = false; // true = Pattern B, false = Pattern A
 };
 
 struct PartALoadCand {
@@ -713,8 +756,11 @@ struct PartALoopAnalysis {
   llvm::SmallVector<const CmpInstruction *, 16> HeaderCmpDef;
   llvm::SmallVector<PartACheckRec, 8> Checks;
   llvm::SmallVector<PartAStoreRec, 8> Stores;
+  llvm::SmallVector<PartALoadRec, 8> Loads;
   llvm::SmallVector<PartALoadCand, 4> LoadCands;
   bool AllLinearStoresAffine = true;
+  bool AllLinearLoadsAffine = true;
+  bool HasStorePromoteCand = false;
 
   bool affineDependsOnlyOnIVsAndInvariants(const AffineI32 &A) const {
     if (!A.Valid) {
@@ -908,6 +954,11 @@ bool analyzePartALoop(MFunction &Func, const PartALoopTopology &Topo,
   }
   LA.HeaderCmpDef.assign(NumVars, nullptr);
 
+  const uint32_t TargetStoreBlockPos =
+      (Topo.Shape == PartALoopShape::PreTest2) ? 1u : 0u;
+  uint32_t NextMemOpSeq = 0;
+  llvm::SmallPtrSet<const LoadInstruction *, 8> SeenLoads;
+
   auto InspectLoadsInExpr = [&](auto &&Self, const MInstruction *Inst,
                                 uint32_t BlockPos) -> void {
     if (!Inst) {
@@ -923,20 +974,28 @@ bool analyzePartALoop(MFunction &Func, const PartALoopTopology &Topo,
     if (!matchLinearMemBase(Ld->getBase(), MemInfo.MemBaseVarIdx, HighDelta)) {
       return;
     }
-    AffineI32 Addr = Ld->getIndex()
-                         ? EvalAffine(EvalAffine, Ld->getIndex(), Env)
-                         : AffineI32::makeConst(0);
-    int64_t Step = 0;
-    if (!Addr.Valid || !LA.computeAffineStep(Addr, Step) || Step != 0) {
+    if (!SeenLoads.insert(Ld).second) {
       return;
     }
-    uint64_t MemArgOff = HighDelta + static_cast<uint32_t>(Ld->getOffset());
-    uint32_t Width = Ld->getSrcType()->getNumBytes();
-    if (Width == 0 || MemArgOff + Width > kMaxSafeMemEndOff) {
+    PartALoadRec LRec;
+    LRec.Inst = Ld;
+    LRec.BlockPos = BlockPos;
+    LRec.MemOpSeq = NextMemOpSeq++;
+    LRec.MemArgOff = HighDelta + static_cast<uint32_t>(Ld->getOffset());
+    LRec.Width = Ld->getSrcType()->getNumBytes();
+    LRec.Addr = Ld->getIndex() ? EvalAffine(EvalAffine, Ld->getIndex(), Env)
+                               : AffineI32::makeConst(0);
+    if (!LRec.Addr.Valid || !LA.computeAffineStep(LRec.Addr, LRec.Step) ||
+        LRec.Width == 0 || LRec.MemArgOff + LRec.Width > kMaxSafeMemEndOff) {
+      LA.AllLinearLoadsAffine = false;
+      LA.Loads.push_back(LRec);
       return;
     }
-    if (LA.LoadCands.size() < kMaxGuardedLoadHoist) {
-      LA.LoadCands.push_back({Ld, Addr, MemArgOff, Width, BlockPos});
+    LRec.AffineValid = true;
+    LA.Loads.push_back(LRec);
+    if (LRec.Step == 0 && LA.LoadCands.size() < kMaxGuardedLoadHoist) {
+      LA.LoadCands.push_back(
+          {Ld, LRec.Addr, LRec.MemArgOff, LRec.Width, BlockPos});
     }
   };
 
@@ -964,20 +1023,28 @@ bool analyzePartALoop(MFunction &Func, const PartALoopTopology &Topo,
         if (matchLinearMemBase(St->getBase(), MemInfo.MemBaseVarIdx,
                                HighDelta)) {
           PartAStoreRec SRec;
+          SRec.Inst = St;
           SRec.IsLinear = true;
           SRec.BlockPos = BlockPos;
+          SRec.MemOpSeq = NextMemOpSeq++;
           SRec.MemArgOff = HighDelta + static_cast<uint32_t>(St->getOffset());
-          SRec.Width = St->getValue()->getType()->getNumBytes();
+          MType *ValTy = St->getValue()->getType();
+          SRec.Width = ValTy->getNumBytes();
           SRec.Addr = St->getIndex()
                           ? EvalAffine(EvalAffine, St->getIndex(), Env)
                           : AffineI32::makeConst(0);
-          int64_t Step = 0;
-          if (!SRec.Addr.Valid || !LA.computeAffineStep(SRec.Addr, Step) ||
+          if (!SRec.Addr.Valid || !LA.computeAffineStep(SRec.Addr, SRec.Step) ||
               SRec.Width == 0 ||
               SRec.MemArgOff + SRec.Width > kMaxSafeMemEndOff) {
             LA.AllLinearStoresAffine = false;
           } else {
+            SRec.AffineValid = true;
             LA.Stores.push_back(SRec);
+            if (SRec.Step == 0 && BlockPos == TargetStoreBlockPos &&
+                isScalarPromotableType(ValTy) &&
+                (SRec.Width == 4 || SRec.Width == 8)) {
+              LA.HasStorePromoteCand = true;
+            }
           }
         }
       } else if (const auto *Chk =
@@ -1027,10 +1094,14 @@ bool analyzePartALoop(MFunction &Func, const PartALoopTopology &Topo,
     }
   }
 
+  const bool CanPromoteStores = LA.AllLinearStoresAffine &&
+                                LA.AllLinearLoadsAffine &&
+                                LA.HasStorePromoteCand;
   if (MemInfo.UseSoftMemCheck) {
-    return !LA.Checks.empty();
+    return !LA.Checks.empty() || CanPromoteStores;
   }
-  return LA.AllLinearStoresAffine && !LA.LoadCands.empty();
+  return (LA.AllLinearStoresAffine && !LA.LoadCands.empty()) ||
+         CanPromoteStores;
 }
 
 void unwrapPartACondCmp(
@@ -1310,6 +1381,18 @@ struct PartAMIRBuilder {
 
   MInstruction *constI32(uint32_t V) { return constInt(&Ctx.I32Type, V); }
   MInstruction *constI64(uint64_t V) { return constInt(&Ctx.I64Type, V); }
+
+  MInstruction *constZero(MType *Ty) {
+    if (Ty->isF32()) {
+      MConstantFloat *C = MConstantFloat::get(Ctx, *Ty, 0.0f);
+      return Func.createInstruction<ConstantInstruction>(false, *CurBB, Ty, *C);
+    }
+    if (Ty->isF64()) {
+      MConstantFloat *C = MConstantFloat::get(Ctx, *Ty, 0.0);
+      return Func.createInstruction<ConstantInstruction>(false, *CurBB, Ty, *C);
+    }
+    return constInt(Ty, 0);
+  }
 
   MInstruction *dread(uint32_t VarIdx) {
     return Func.createInstruction<DreadInstruction>(
@@ -1650,7 +1733,8 @@ void redirectPredecessorsToGuard(MFunction &Func, MBasicBlock *HeaderBB,
 MInstruction *cloneLoopExpr(
     MFunction &F, MBasicBlock &DestBB, const MInstruction *Orig,
     llvm::DenseMap<const MInstruction *, MInstruction *> &Memo,
-    const llvm::DenseMap<const MInstruction *, uint32_t> &HoistedLoadVars) {
+    const llvm::DenseMap<const MInstruction *, uint32_t> &HoistedLoadVars,
+    const llvm::DenseMap<uint32_t, uint32_t> &LocalVarRemap) {
   if (!Orig) {
     return nullptr;
   }
@@ -1672,13 +1756,17 @@ MInstruction *cloneLoopExpr(
   }
   case MInstruction::DREAD: {
     const auto *Dr = llvm::cast<DreadInstruction>(Orig);
+    uint32_t VarIdx = Dr->getVarIdx();
+    if (auto RIt = LocalVarRemap.find(VarIdx); RIt != LocalVarRemap.end()) {
+      VarIdx = RIt->second;
+    }
     Res = F.createInstruction<DreadInstruction>(false, DestBB, Orig->getType(),
-                                                Dr->getVarIdx());
+                                                VarIdx);
     break;
   }
   case MInstruction::UNARY: {
-    MInstruction *Op0 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo, HoistedLoadVars);
+    MInstruction *Op0 = cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
     if (Orig->getOpcode() == OP_not) {
       Res = F.createInstruction<NotInstruction>(false, DestBB, Orig->getType(),
                                                 Op0);
@@ -1689,49 +1777,50 @@ MInstruction *cloneLoopExpr(
     break;
   }
   case MInstruction::BINARY: {
-    MInstruction *Op0 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo, HoistedLoadVars);
-    MInstruction *Op1 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<1>(), Memo, HoistedLoadVars);
+    MInstruction *Op0 = cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
+    MInstruction *Op1 = cloneLoopExpr(F, DestBB, Orig->getOperand<1>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
     Res = F.createInstruction<BinaryInstruction>(
         false, DestBB, Orig->getOpcode(), Orig->getType(), Op0, Op1);
     break;
   }
   case MInstruction::CONVERSION: {
-    MInstruction *Op0 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo, HoistedLoadVars);
+    MInstruction *Op0 = cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
     Res = F.createInstruction<ConversionInstruction>(
         false, DestBB, Orig->getOpcode(), Orig->getType(), Op0);
     break;
   }
   case MInstruction::CMP: {
     const auto *Cmp = llvm::cast<CmpInstruction>(Orig);
-    MInstruction *Op0 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo, HoistedLoadVars);
-    MInstruction *Op1 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<1>(), Memo, HoistedLoadVars);
+    MInstruction *Op0 = cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
+    MInstruction *Op1 = cloneLoopExpr(F, DestBB, Orig->getOperand<1>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
     Res = F.createInstruction<CmpInstruction>(
         false, DestBB, Cmp->getPredicate(), Orig->getType(), Op0, Op1);
     break;
   }
   case MInstruction::SELECT: {
-    MInstruction *Op0 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo, HoistedLoadVars);
-    MInstruction *Op1 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<1>(), Memo, HoistedLoadVars);
-    MInstruction *Op2 =
-        cloneLoopExpr(F, DestBB, Orig->getOperand<2>(), Memo, HoistedLoadVars);
+    MInstruction *Op0 = cloneLoopExpr(F, DestBB, Orig->getOperand<0>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
+    MInstruction *Op1 = cloneLoopExpr(F, DestBB, Orig->getOperand<1>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
+    MInstruction *Op2 = cloneLoopExpr(F, DestBB, Orig->getOperand<2>(), Memo,
+                                      HoistedLoadVars, LocalVarRemap);
     Res = F.createInstruction<SelectInstruction>(false, DestBB, Orig->getType(),
                                                  Op0, Op1, Op2);
     break;
   }
   case MInstruction::LOAD: {
     const auto *L = llvm::cast<LoadInstruction>(Orig);
-    MInstruction *Base =
-        cloneLoopExpr(F, DestBB, L->getBase(), Memo, HoistedLoadVars);
-    MInstruction *Idx = L->getIndex() ? cloneLoopExpr(F, DestBB, L->getIndex(),
-                                                      Memo, HoistedLoadVars)
-                                      : nullptr;
+    MInstruction *Base = cloneLoopExpr(F, DestBB, L->getBase(), Memo,
+                                       HoistedLoadVars, LocalVarRemap);
+    MInstruction *Idx = L->getIndex()
+                            ? cloneLoopExpr(F, DestBB, L->getIndex(), Memo,
+                                            HoistedLoadVars, LocalVarRemap)
+                            : nullptr;
     Res = F.createInstruction<LoadInstruction>(
         false, DestBB, L->getDestType(), L->getSrcType(), Base, L->getScale(),
         Idx, L->getOffset(), L->getSext());
@@ -1968,6 +2057,106 @@ bool filterProfitableGuardedLoads(
   return !HoistLoads.empty();
 }
 
+void collectPromotedStores(const PartALoopTopology &Topo,
+                           const PartALoopAnalysis &LA, bool AllowPureStoreSink,
+                           llvm::SmallVectorImpl<PartAPromotedStore> &Out) {
+  Out.clear();
+  if (!Topo.ExitBB->phis().empty()) {
+    return;
+  }
+  if (!LA.AllLinearStoresAffine || !LA.AllLinearLoadsAffine ||
+      !LA.HasStorePromoteCand) {
+    return;
+  }
+  const uint32_t TargetBlockPos =
+      (Topo.Shape == PartALoopShape::PreTest2) ? 1u : 0u;
+
+  for (const PartAStoreRec &S : LA.Stores) {
+    if (Out.size() >= kMaxPromotedStores) {
+      break;
+    }
+    if (!S.IsLinear || !S.AffineValid || S.Step != 0 ||
+        S.BlockPos != TargetBlockPos) {
+      continue;
+    }
+    MType *ValTy = S.Inst->getValue()->getType();
+    if (!isScalarPromotableType(ValTy) || (S.Width != 4 && S.Width != 8) ||
+        S.Width != ValTy->getNumBytes()) {
+      continue;
+    }
+
+    // Reject if any other linear store is non-affine or statically aliases S.
+    bool AliasRejected = false;
+    for (const PartAStoreRec &O : LA.Stores) {
+      if (O.Inst == S.Inst || !O.IsLinear) {
+        continue;
+      }
+      if (!O.AffineValid) {
+        AliasRejected = true;
+        break;
+      }
+      if (O.Step == 0 && O.Addr == S.Addr &&
+          rangesOverlapU64(O.MemArgOff, O.Width, S.MemArgOff, S.Width)) {
+        AliasRejected = true;
+        break;
+      }
+    }
+    if (AliasRejected) {
+      continue;
+    }
+
+    // Partition matching invariant loads at the exact same address and scalar
+    // type into Pattern B (load-modify-store promotion). Any non-matching load
+    // that is non-affine or statically overlaps S rejects promotion.
+    // Because all non-matching affine loads and stores receive exact uint64
+    // non-overlap guards in GuardBB, no intervening op can alias S on the fast
+    // path.
+    llvm::SmallVector<const LoadInstruction *, 2> MatchedLoads;
+    for (const PartALoadRec &L : LA.Loads) {
+      if (!L.AffineValid) {
+        AliasRejected = true;
+        break;
+      }
+      const bool ExactAddr = (L.Step == 0 && L.Addr == S.Addr &&
+                              L.MemArgOff == S.MemArgOff && L.Width == S.Width);
+      const bool ExactType =
+          (L.Inst->getDestType()->getKind() == ValTy->getKind() &&
+           L.Inst->getSrcType()->getKind() == ValTy->getKind() &&
+           !L.Inst->getSext());
+      if (ExactAddr && ExactType && L.BlockPos == S.BlockPos) {
+        MatchedLoads.push_back(L.Inst);
+        continue;
+      }
+      if (L.Step == 0 && L.Addr == S.Addr &&
+          rangesOverlapU64(L.MemArgOff, L.Width, S.MemArgOff, S.Width)) {
+        AliasRejected = true;
+        break;
+      }
+    }
+    if (AliasRejected) {
+      continue;
+    }
+    // Profitability gate: in Guarded mode (no soft bounds checks), pure store
+    // sinking (Pattern A) is hidden by the x86 store buffer / FP add latency
+    // while versioning adds foreground compile cost, so only promote Pattern B
+    // (load-modify-store), which breaks the store-to-load forwarding stall.
+    if (!AllowPureStoreSink && MatchedLoads.empty()) {
+      continue;
+    }
+
+    PartAPromotedStore PS;
+    PS.Inst = S.Inst;
+    PS.Addr = S.Addr;
+    PS.MemArgOff = S.MemArgOff;
+    PS.Width = S.Width;
+    PS.BlockPos = S.BlockPos;
+    PS.ValType = ValTy;
+    PS.IsLoadModifyStore = !MatchedLoads.empty();
+    PS.MatchedLoads = std::move(MatchedLoads);
+    Out.push_back(std::move(PS));
+  }
+}
+
 bool tryVersionLoop(
     MFunction &Func, const WasmMemInfo &MemInfo, const PartALoopTopology &Topo,
     const PartALoopAnalysis &LA, const PartACountedExit &CE,
@@ -1996,11 +2185,31 @@ bool tryVersionLoop(
     }
   }
 
+  // Collect Pattern A (invariant store sinking, SoftMemCheck only) and
+  // Pattern B (load-modify-store accumulator register promotion, both modes).
+  llvm::SmallVector<PartAPromotedStore, 2> PromotedStores;
+  llvm::SmallPtrSet<const StoreInstruction *, 4> PromotedStoreSet;
+  llvm::SmallPtrSet<const LoadInstruction *, 4> PromotedLoadSet;
+  if (EnableGuardedLoadHoist || MemInfo.UseSoftMemCheck) {
+    collectPromotedStores(Topo, LA,
+                          /*AllowPureStoreSink=*/MemInfo.UseSoftMemCheck,
+                          PromotedStores);
+    for (const PartAPromotedStore &PS : PromotedStores) {
+      PromotedStoreSet.insert(PS.Inst);
+      for (const LoadInstruction *ML : PS.MatchedLoads) {
+        PromotedLoadSet.insert(ML);
+      }
+    }
+  }
+
   // Filter candidate invariant linear loads for non-overlap guarded hoisting.
   llvm::SmallVector<PartALoadCand, 4> HoistLoads;
   if (EnableGuardedLoadHoist && LA.AllLinearStoresAffine &&
       !LA.LoadCands.empty()) {
     for (const PartALoadCand &LC : LA.LoadCands) {
+      if (PromotedLoadSet.contains(LC.Inst)) {
+        continue;
+      }
       bool StaticAlias = false;
       for (const PartAStoreRec &St : LA.Stores) {
         if (!St.IsLinear) {
@@ -2029,9 +2238,12 @@ bool tryVersionLoop(
   }
 
   if (!MemInfo.UseSoftMemCheck) {
-    if (!filterProfitableGuardedLoads(Func, Topo, LA, HoistLoads)) {
+    (void)filterProfitableGuardedLoads(Func, Topo, LA, HoistLoads);
+    if (HoistLoads.empty() && PromotedStores.empty()) {
       return false;
     }
+  } else if (LA.Checks.empty() && PromotedStores.empty()) {
+    return false;
   }
 
   MBasicBlock *GuardBB = Func.createBasicBlock();
@@ -2039,11 +2251,16 @@ bool tryVersionLoop(
   MBasicBlock *FastBodyBB = (Topo.Shape == PartALoopShape::PreTest2)
                                 ? Func.createBasicBlock()
                                 : nullptr;
+  MBasicBlock *FastExitBB =
+      !PromotedStores.empty() ? Func.createBasicBlock() : nullptr;
 
   Func.appendBlock(GuardBB);
   Func.appendBlock(FastHeaderBB);
   if (FastBodyBB) {
     Func.appendBlock(FastBodyBB);
+  }
+  if (FastExitBB) {
+    Func.appendBlock(FastExitBB);
   }
 
   redirectPredecessorsToGuard(Func, Topo.HeaderBB, GuardBB, ExternalPreds);
@@ -2070,6 +2287,23 @@ bool tryVersionLoop(
       return B.makeTemp(&B.Ctx.I64Type, B.constI64(A.Const));
     }
     return B.makeTemp(&B.Ctx.I64Type, B.uextI32ToI64(B.emitAffineI32(A)));
+  };
+
+  auto EmitLinearBaseAndOffset =
+      [&](PartAMIRBuilder &Builder, uint64_t MemArgOff,
+          MType *ElemTy) -> std::pair<MInstruction *, int32_t> {
+    MInstruction *MemBase = Builder.dread(MemInfo.MemBaseVarIdx);
+    uint64_t Offset = MemArgOff;
+    if (Offset > INT32_MAX) {
+      constexpr uint64_t Delta = uint64_t(INT32_MAX) + 1ULL;
+      MemBase = Builder.bin(OP_add, &Builder.Ctx.I64Type, MemBase,
+                            Builder.constI64(Delta));
+      Offset -= Delta;
+    }
+    MPointerType *PtrTy = MPointerType::create(Builder.Ctx, *ElemTy);
+    MInstruction *BasePtr = Func.createInstruction<ConversionInstruction>(
+        false, *Builder.CurBB, OP_inttoptr, PtrTy, MemBase);
+    return {BasePtr, static_cast<int32_t>(Offset)};
   };
 
   // Emit exact 64-bit bounds and 32-bit wraparound checks for all DedupChecks.
@@ -2143,79 +2377,24 @@ bool tryVersionLoop(
     }
   }
 
-  // Non-overlap guarded invariant linear load hoisting.
+  // Non-overlap guarded invariant load hoisting and store sinking/promotion.
   llvm::DenseMap<const MInstruction *, uint32_t> HoistedLoadVars;
-  if (!HoistLoads.empty()) {
-    struct StoreRangeVars {
-      uint32_t MinVar;
-      uint32_t MaxVar;
+  llvm::DenseMap<const StoreInstruction *, uint32_t> PromotedStoreVars;
+  if (!HoistLoads.empty() || !PromotedStores.empty()) {
+    struct RangeVars {
+      uint32_t MinVar = kNoVar;
+      uint32_t MaxVar = kNoVar;
+      uint32_t Addr0Var = kNoVar;
     };
-    llvm::SmallVector<StoreRangeVars, 4> StoreRanges;
-
-    for (const PartAStoreRec &St : LA.Stores) {
-      if (!St.IsLinear) {
-        continue;
-      }
-      int64_t Stride = 0;
-      bool Ok = LA.computeAffineStep(St.Addr, Stride);
-      ZEN_ASSERT(Ok);
-      (void)Ok;
-
-      const bool UseFullIters =
-          (Topo.Shape == PartALoopShape::PreTest2 && St.BlockPos == 0);
-      uint32_t Addr0Var = EmitAddr0U64(St.Addr);
-      if (Stride == 0) {
-        uint32_t MinVar =
-            (St.MemArgOff == 0)
-                ? Addr0Var
-                : B.makeTemp(&B.Ctx.I64Type,
-                             B.bin(OP_add, &B.Ctx.I64Type, B.dread(Addr0Var),
-                                   B.constI64(St.MemArgOff)));
-        uint32_t MaxVar = B.makeTemp(
-            &B.Ctx.I64Type, B.bin(OP_add, &B.Ctx.I64Type, B.dread(MinVar),
-                                  B.constI64(St.Width)));
-        StoreRanges.push_back({MinVar, MaxVar});
-      } else if (Stride > 0) {
-        uint32_t CountVar = UseFullIters ? ItersVar : GetItersMinus1Var();
-        MInstruction *Span =
-            B.emitScaleMul(B.dread(CountVar), static_cast<uint64_t>(Stride));
-        uint32_t MaxAddrVar =
-            B.makeTemp(&B.Ctx.I64Type,
-                       B.bin(OP_add, &B.Ctx.I64Type, B.dread(Addr0Var), Span));
-        B.brIfFallthrough(B.cmp(CmpInstruction::ICMP_UGT, B.dread(MaxAddrVar),
-                                B.constI64(0xffffffffULL)),
-                          Topo.HeaderBB);
-        uint32_t MinVar =
-            (St.MemArgOff == 0)
-                ? Addr0Var
-                : B.makeTemp(&B.Ctx.I64Type,
-                             B.bin(OP_add, &B.Ctx.I64Type, B.dread(Addr0Var),
-                                   B.constI64(St.MemArgOff)));
-        uint32_t MaxVar = B.makeTemp(
-            &B.Ctx.I64Type, B.bin(OP_add, &B.Ctx.I64Type, B.dread(MaxAddrVar),
-                                  B.constI64(St.MemArgOff + St.Width)));
-        StoreRanges.push_back({MinVar, MaxVar});
-      } else {
-        uint32_t CountVar = UseFullIters ? ItersVar : GetItersMinus1Var();
-        MInstruction *Span =
-            B.emitScaleMul(B.dread(CountVar), static_cast<uint64_t>(-Stride));
-        uint32_t SpanVar = B.makeTemp(&B.Ctx.I64Type, Span);
-        B.brIfFallthrough(B.cmp(CmpInstruction::ICMP_ULT, B.dread(Addr0Var),
-                                B.dread(SpanVar)),
-                          Topo.HeaderBB);
-        MInstruction *MinAddr =
-            B.bin(OP_sub, &B.Ctx.I64Type, B.dread(Addr0Var), B.dread(SpanVar));
-        uint32_t MinVar = B.makeTemp(
-            &B.Ctx.I64Type, (St.MemArgOff == 0)
-                                ? MinAddr
-                                : B.bin(OP_add, &B.Ctx.I64Type, MinAddr,
-                                        B.constI64(St.MemArgOff)));
-        uint32_t MaxVar = B.makeTemp(
-            &B.Ctx.I64Type, B.bin(OP_add, &B.Ctx.I64Type, B.dread(Addr0Var),
-                                  B.constI64(St.MemArgOff + St.Width)));
-        StoreRanges.push_back({MinVar, MaxVar});
-      }
-    }
+    struct CachedRange {
+      AffineI32 Addr;
+      uint64_t MemArgOff = 0;
+      uint32_t Width = 0;
+      bool UseFullIters = false;
+      bool CheckedMemSize = false;
+      RangeVars Vars;
+    };
+    llvm::SmallVector<CachedRange, 12> RangeCache;
 
     uint32_t MemSize64Var = kNoVar;
     if (MemInfo.MemSizeVarIdx != kNoVar) {
@@ -2225,63 +2404,311 @@ bool tryVersionLoop(
       MemSize64Var =
           B.makeTemp(&B.Ctx.I64Type, B.loadInstanceI64(MemInfo.MemSizeOffset));
     }
+
+    auto GetOrEmitRange = [&](const AffineI32 &Addr, uint64_t MemArgOff,
+                              uint32_t Width, uint32_t BlockPos, int64_t Stride,
+                              bool CheckMemSize) -> RangeVars {
+      const bool UseFullIters =
+          (Topo.Shape == PartALoopShape::PreTest2 && BlockPos == 0);
+      for (CachedRange &Entry : RangeCache) {
+        if (Entry.Addr == Addr && Entry.MemArgOff == MemArgOff &&
+            Entry.Width == Width && Entry.UseFullIters == UseFullIters) {
+          if (CheckMemSize && !Entry.CheckedMemSize) {
+            B.brIfFallthrough(B.cmp(CmpInstruction::ICMP_UGT,
+                                    B.dread(Entry.Vars.MaxVar),
+                                    B.dread(MemSize64Var)),
+                              Topo.HeaderBB);
+            Entry.CheckedMemSize = true;
+          }
+          return Entry.Vars;
+        }
+      }
+
+      RangeVars RV;
+      RV.Addr0Var = EmitAddr0U64(Addr);
+      if (Stride == 0) {
+        RV.MinVar =
+            (MemArgOff == 0)
+                ? RV.Addr0Var
+                : B.makeTemp(&B.Ctx.I64Type,
+                             B.bin(OP_add, &B.Ctx.I64Type, B.dread(RV.Addr0Var),
+                                   B.constI64(MemArgOff)));
+        RV.MaxVar = B.makeTemp(&B.Ctx.I64Type,
+                               B.bin(OP_add, &B.Ctx.I64Type, B.dread(RV.MinVar),
+                                     B.constI64(Width)));
+      } else if (Stride > 0) {
+        uint32_t CountVar = UseFullIters ? ItersVar : GetItersMinus1Var();
+        MInstruction *Span =
+            B.emitScaleMul(B.dread(CountVar), static_cast<uint64_t>(Stride));
+        uint32_t MaxAddrVar =
+            B.makeTemp(&B.Ctx.I64Type, B.bin(OP_add, &B.Ctx.I64Type,
+                                             B.dread(RV.Addr0Var), Span));
+        B.brIfFallthrough(B.cmp(CmpInstruction::ICMP_UGT, B.dread(MaxAddrVar),
+                                B.constI64(0xffffffffULL)),
+                          Topo.HeaderBB);
+        RV.MinVar =
+            (MemArgOff == 0)
+                ? RV.Addr0Var
+                : B.makeTemp(&B.Ctx.I64Type,
+                             B.bin(OP_add, &B.Ctx.I64Type, B.dread(RV.Addr0Var),
+                                   B.constI64(MemArgOff)));
+        RV.MaxVar = B.makeTemp(
+            &B.Ctx.I64Type, B.bin(OP_add, &B.Ctx.I64Type, B.dread(MaxAddrVar),
+                                  B.constI64(MemArgOff + Width)));
+      } else {
+        uint32_t CountVar = UseFullIters ? ItersVar : GetItersMinus1Var();
+        MInstruction *Span =
+            B.emitScaleMul(B.dread(CountVar), static_cast<uint64_t>(-Stride));
+        uint32_t SpanVar = B.makeTemp(&B.Ctx.I64Type, Span);
+        B.brIfFallthrough(B.cmp(CmpInstruction::ICMP_ULT, B.dread(RV.Addr0Var),
+                                B.dread(SpanVar)),
+                          Topo.HeaderBB);
+        MInstruction *MinAddr = B.bin(OP_sub, &B.Ctx.I64Type,
+                                      B.dread(RV.Addr0Var), B.dread(SpanVar));
+        RV.MinVar = (MemArgOff == 0)
+                        ? B.makeTemp(&B.Ctx.I64Type, MinAddr)
+                        : B.makeTemp(&B.Ctx.I64Type,
+                                     B.bin(OP_add, &B.Ctx.I64Type, MinAddr,
+                                           B.constI64(MemArgOff)));
+        RV.MaxVar = B.makeTemp(
+            &B.Ctx.I64Type, B.bin(OP_add, &B.Ctx.I64Type, B.dread(RV.Addr0Var),
+                                  B.constI64(MemArgOff + Width)));
+      }
+      if (CheckMemSize) {
+        B.brIfFallthrough(B.cmp(CmpInstruction::ICMP_UGT, B.dread(RV.MaxVar),
+                                B.dread(MemSize64Var)),
+                          Topo.HeaderBB);
+      }
+      RangeCache.push_back(
+          {Addr, MemArgOff, Width, UseFullIters, CheckMemSize, RV});
+      return RV;
+    };
+
+    struct DisjointPair {
+      uint32_t MinA, MaxA, MinB, MaxB;
+    };
+    llvm::SmallVector<DisjointPair, 12> CheckedDisjoint;
+    auto EmitDisjointGuard = [&](const RangeVars &A, const RangeVars &BVars) {
+      uint32_t MinA = A.MinVar, MaxA = A.MaxVar;
+      uint32_t MinB = BVars.MinVar, MaxB = BVars.MaxVar;
+      if (MinA > MinB || (MinA == MinB && MaxA > MaxB)) {
+        std::swap(MinA, MinB);
+        std::swap(MaxA, MaxB);
+      }
+      for (const DisjointPair &P : CheckedDisjoint) {
+        if (P.MinA == MinA && P.MaxA == MaxA && P.MinB == MinB &&
+            P.MaxB == MaxB) {
+          return;
+        }
+      }
+      CheckedDisjoint.push_back({MinA, MaxA, MinB, MaxB});
+      MInstruction *C1 =
+          B.cmp(CmpInstruction::ICMP_UGT, B.dread(MaxA), B.dread(MinB));
+      MInstruction *C2 =
+          B.cmp(CmpInstruction::ICMP_UGT, B.dread(MaxB), B.dread(MinA));
+      B.brIfFallthrough(B.bin(OP_and, &B.Ctx.I8Type, C1, C2), Topo.HeaderBB);
+    };
+
     llvm::SmallVector<std::pair<const PartALoadCand *, uint32_t>, 4>
         CheckedLoads;
-
-    for (const PartALoadCand &LC : HoistLoads) {
-      uint32_t LdAddr0Var = EmitAddr0U64(LC.Addr);
-      uint32_t LdStartVar =
-          (LC.MemArgOff == 0)
-              ? LdAddr0Var
-              : B.makeTemp(&B.Ctx.I64Type,
-                           B.bin(OP_add, &B.Ctx.I64Type, B.dread(LdAddr0Var),
-                                 B.constI64(LC.MemArgOff)));
-      uint32_t LdEndVar = B.makeTemp(
-          &B.Ctx.I64Type, B.bin(OP_add, &B.Ctx.I64Type, B.dread(LdStartVar),
-                                B.constI64(LC.Width)));
-      B.brIfFallthrough(B.cmp(CmpInstruction::ICMP_UGT, B.dread(LdEndVar),
-                              B.dread(MemSize64Var)),
-                        Topo.HeaderBB);
-      for (const StoreRangeVars &SR : StoreRanges) {
-        MInstruction *C1 = B.cmp(CmpInstruction::ICMP_UGT, B.dread(LdEndVar),
-                                 B.dread(SR.MinVar));
-        MInstruction *C2 = B.cmp(CmpInstruction::ICMP_UGT, B.dread(SR.MaxVar),
-                                 B.dread(LdStartVar));
-        B.brIfFallthrough(B.bin(OP_and, &B.Ctx.I8Type, C1, C2), Topo.HeaderBB);
+    if (!HoistLoads.empty()) {
+      llvm::SmallVector<RangeVars, 4> StoreRanges;
+      for (const PartAStoreRec &St : LA.Stores) {
+        if (!St.IsLinear) {
+          continue;
+        }
+        StoreRanges.push_back(GetOrEmitRange(
+            St.Addr, St.MemArgOff, St.Width, St.BlockPos, St.Step,
+            /*CheckMemSize=*/!PromotedStores.empty()));
       }
-      CheckedLoads.push_back({&LC, LdAddr0Var});
+      for (const PartALoadCand &LC : HoistLoads) {
+        RangeVars LdRV = GetOrEmitRange(LC.Addr, LC.MemArgOff, LC.Width,
+                                        LC.BlockPos, 0, /*CheckMemSize=*/true);
+        for (const RangeVars &SR : StoreRanges) {
+          EmitDisjointGuard(LdRV, SR);
+        }
+        CheckedLoads.push_back({&LC, LdRV.Addr0Var});
+      }
+    }
+
+    llvm::SmallVector<RangeVars, 2> PSRanges;
+    if (!PromotedStores.empty()) {
+      for (const PartAPromotedStore &PS : PromotedStores) {
+        PSRanges.push_back(GetOrEmitRange(PS.Addr, PS.MemArgOff, PS.Width,
+                                          PS.BlockPos, 0,
+                                          /*CheckMemSize=*/true));
+      }
+      // Every other linear store and load must stay within MemSize64
+      // (preventing OOB traps before FastExitBB in Guarded mode) and not
+      // overlap any promoted store range.
+      llvm::SmallVector<RangeVars, 8> OtherRanges;
+      auto AddOtherRange = [&](const RangeVars &RV) {
+        for (const RangeVars &Existing : OtherRanges) {
+          if (Existing.MinVar == RV.MinVar && Existing.MaxVar == RV.MaxVar) {
+            return;
+          }
+        }
+        OtherRanges.push_back(RV);
+      };
+      for (const PartAStoreRec &St : LA.Stores) {
+        if (!St.IsLinear || PromotedStoreSet.contains(St.Inst)) {
+          continue;
+        }
+        AddOtherRange(GetOrEmitRange(St.Addr, St.MemArgOff, St.Width,
+                                     St.BlockPos, St.Step,
+                                     /*CheckMemSize=*/true));
+      }
+      for (const PartALoadRec &Ld : LA.Loads) {
+        if (PromotedLoadSet.contains(Ld.Inst)) {
+          continue;
+        }
+        AddOtherRange(GetOrEmitRange(Ld.Addr, Ld.MemArgOff, Ld.Width,
+                                     Ld.BlockPos, Ld.Step,
+                                     /*CheckMemSize=*/true));
+      }
+      for (size_t I = 0; I < PSRanges.size(); ++I) {
+        for (size_t J = I + 1; J < PSRanges.size(); ++J) {
+          EmitDisjointGuard(PSRanges[I], PSRanges[J]);
+        }
+        for (const RangeVars &OR : OtherRanges) {
+          EmitDisjointGuard(PSRanges[I], OR);
+        }
+      }
     }
 
     // All bounds & non-overlap checks passed: perform the invariant scalar
     // loads once in GuardBB right before branching to FastHeaderBB.
     for (auto [LCPtr, LdAddr0Var] : CheckedLoads) {
       const LoadInstruction *OrigLd = LCPtr->Inst;
-      MInstruction *MemBase = B.dread(MemInfo.MemBaseVarIdx);
-      uint64_t Offset = LCPtr->MemArgOff;
-      if (Offset > INT32_MAX) {
-        constexpr uint64_t Delta = uint64_t(INT32_MAX) + 1ULL;
-        MemBase = B.bin(OP_add, &B.Ctx.I64Type, MemBase, B.constI64(Delta));
-        Offset -= Delta;
-      }
-      MPointerType *PtrTy = MPointerType::create(B.Ctx, *OrigLd->getSrcType());
-      MInstruction *BasePtr = Func.createInstruction<ConversionInstruction>(
-          false, *GuardBB, OP_inttoptr, PtrTy, MemBase);
-      MInstruction *IdxExpr = nullptr;
-      if (OrigLd->getIndex()) {
-        IdxExpr = Func.createInstruction<ConversionInstruction>(
-            false, *GuardBB, OP_trunc, &B.Ctx.I32Type, B.dread(LdAddr0Var));
-      }
+      auto [BasePtr, Offset] =
+          EmitLinearBaseAndOffset(B, LCPtr->MemArgOff, OrigLd->getSrcType());
+      MInstruction *IdxExpr =
+          OrigLd->getIndex() ? B.dread(LdAddr0Var) : nullptr;
       MInstruction *NewLd = Func.createInstruction<LoadInstruction>(
           false, *GuardBB, OrigLd->getDestType(), OrigLd->getSrcType(), BasePtr,
-          1u, IdxExpr, static_cast<int32_t>(Offset), OrigLd->getSext());
+          1u, IdxExpr, Offset, OrigLd->getSext());
       uint32_t HoistVar = B.makeTemp(OrigLd->getDestType(), NewLd);
       HoistedLoadVars[OrigLd] = HoistVar;
+    }
+
+    // Initialize promoted store accumulator variables after all guards pass.
+    llvm::SmallVector<uint32_t, 2> PromotedAccVars;
+    for (size_t I = 0; I < PromotedStores.size(); ++I) {
+      const PartAPromotedStore &PS = PromotedStores[I];
+      uint32_t AccVar = kNoVar;
+      if (PS.IsLoadModifyStore) {
+        // Pattern B: load initial accumulator value once after all guards pass.
+        auto [BasePtr, Offset] =
+            EmitLinearBaseAndOffset(B, PS.MemArgOff, PS.ValType);
+        MInstruction *IdxExpr =
+            PS.Inst->getIndex() ? B.dread(PSRanges[I].Addr0Var) : nullptr;
+        MInstruction *InitLd = Func.createInstruction<LoadInstruction>(
+            false, *GuardBB, PS.ValType, PS.ValType, BasePtr, 1u, IdxExpr,
+            Offset, /*Sext=*/false);
+        AccVar = B.makeTemp(PS.ValType, InitLd);
+        for (const LoadInstruction *ML : PS.MatchedLoads) {
+          HoistedLoadVars[ML] = AccVar;
+        }
+      } else {
+        // Pattern A: fresh accumulator written on every fast-loop iteration.
+        // For PreTest2, emit zero-init in GuardBB so static CFG dominance holds
+        // for FastExitBB (runtime TripCount >= 1 always overwrites it).
+        AccVar = Func.createVariable(PS.ValType)->getVarIdx();
+        if (Topo.Shape == PartALoopShape::PreTest2) {
+          B.dassign(AccVar, B.constZero(PS.ValType));
+        }
+      }
+      PromotedStoreVars[PS.Inst] = AccVar;
+      PromotedAccVars.push_back(AccVar);
+    }
+
+    // Emit one final store per promoted accumulator in FastExitBB.
+    if (FastExitBB) {
+      PartAMIRBuilder BExit(Func, FastExitBB);
+      for (size_t I = 0; I < PromotedStores.size(); ++I) {
+        const PartAPromotedStore &PS = PromotedStores[I];
+        auto [BasePtr, Offset] =
+            EmitLinearBaseAndOffset(BExit, PS.MemArgOff, PS.ValType);
+        MInstruction *IdxExpr =
+            PS.Inst->getIndex() ? BExit.dread(PSRanges[I].Addr0Var) : nullptr;
+        Func.createInstruction<StoreInstruction>(
+            true, *FastExitBB, &BExit.Ctx.VoidType,
+            BExit.dread(PromotedAccVars[I]), BasePtr, 1u, IdxExpr, Offset);
+      }
+      BExit.br(Topo.ExitBB);
     }
   }
 
   B.br(FastHeaderBB);
 
+  uint32_t ProtectedVar = kNoVar;
+#ifdef ZEN_ENABLE_EVM_GAS_REGISTER
+  ProtectedVar = Func.getGasRegisterVarIdx();
+#endif
+
   auto CloneBlock = [&](MBasicBlock *SrcBB, MBasicBlock *DstBB) {
+    // Privatize strictly block-local dead-in/dead-out temporaries (such as
+    // Wasm `protectUnsafeValue` load temps) to fresh variable indices in the
+    // cloned fast loop so each temp retains a single def/use and downstream
+    // `X86CgPeephole::foldScalarLoad` can still fold `mulsd`/`addsd` mem ops.
+    const uint32_t OrigNumVars = Func.getNumVariables();
+    llvm::BitVector ReadOutside(OrigNumVars, false);
+    llvm::BitVector ReadInSrc(OrigNumVars, false);
+    llvm::BitVector WrittenInSrc(OrigNumVars, false);
+    llvm::BitVector ReadBeforeWriteInSrc(OrigNumVars, false);
+    llvm::BitVector TmpReads(OrigNumVars, false);
+    for (const MBasicBlock *OtherBB : Func) {
+      if (OtherBB == SrcBB) {
+        continue;
+      }
+      for (const MInstruction *Stmt : *OtherBB) {
+        if (const auto *Phi = llvm::dyn_cast<PhiInstruction>(Stmt)) {
+          for (size_t J = 0; J < Phi->getNumIncoming(); ++J) {
+            collectReadVarsInExpr(Phi->getIncomingValue(J), ReadOutside);
+          }
+        } else {
+          collectReadVarsInExpr(Stmt, ReadOutside);
+        }
+      }
+    }
+    for (const MInstruction *Stmt : *SrcBB) {
+      TmpReads.reset();
+      if (const auto *DA = llvm::dyn_cast<DassignInstruction>(Stmt)) {
+        collectReadVarsInExpr(DA->getOperand<0>(), TmpReads);
+        for (int V = TmpReads.find_first(); V >= 0; V = TmpReads.find_next(V)) {
+          const uint32_t UV = static_cast<uint32_t>(V);
+          ReadInSrc.set(UV);
+          if (!WrittenInSrc[UV]) {
+            ReadBeforeWriteInSrc.set(UV);
+          }
+        }
+        if (DA->getVarIdx() < OrigNumVars) {
+          WrittenInSrc.set(DA->getVarIdx());
+        }
+      } else {
+        collectReadVarsInExpr(Stmt, TmpReads);
+        for (int V = TmpReads.find_first(); V >= 0; V = TmpReads.find_next(V)) {
+          const uint32_t UV = static_cast<uint32_t>(V);
+          ReadInSrc.set(UV);
+          if (!WrittenInSrc[UV]) {
+            ReadBeforeWriteInSrc.set(UV);
+          }
+        }
+      }
+    }
+    llvm::DenseMap<uint32_t, uint32_t> LocalVarRemap;
+    for (uint32_t V = 1; V < OrigNumVars; ++V) {
+      if (V == MemInfo.MemBaseVarIdx || V == MemInfo.MemSizeVarIdx ||
+          V == ProtectedVar) {
+        continue;
+      }
+      if (WrittenInSrc[V] && ReadInSrc[V] && !ReadBeforeWriteInSrc[V] &&
+          !ReadOutside[V]) {
+        LocalVarRemap[V] =
+            Func.createVariable(Func.getVariableType(V))->getVarIdx();
+      }
+    }
+
     llvm::DenseMap<const MInstruction *, MInstruction *> Memo;
     for (const MInstruction *Stmt : *SrcBB) {
       if (llvm::isa<WasmCheckMemoryAccessInstruction>(Stmt)) {
@@ -2289,30 +2716,44 @@ bool tryVersionLoop(
       }
       if (const auto *DA = llvm::dyn_cast<DassignInstruction>(Stmt)) {
         MInstruction *Val = cloneLoopExpr(Func, *DstBB, DA->getOperand<0>(),
-                                          Memo, HoistedLoadVars);
+                                          Memo, HoistedLoadVars, LocalVarRemap);
+        uint32_t DstVar = DA->getVarIdx();
+        if (auto RIt = LocalVarRemap.find(DstVar); RIt != LocalVarRemap.end()) {
+          DstVar = RIt->second;
+        }
         Func.createInstruction<DassignInstruction>(
-            true, *DstBB, &B.Ctx.VoidType, Val, DA->getVarIdx());
+            true, *DstBB, &B.Ctx.VoidType, Val, DstVar);
       } else if (const auto *St = llvm::dyn_cast<StoreInstruction>(Stmt)) {
-        MInstruction *Val =
-            cloneLoopExpr(Func, *DstBB, St->getValue(), Memo, HoistedLoadVars);
-        MInstruction *Base =
-            cloneLoopExpr(Func, *DstBB, St->getBase(), Memo, HoistedLoadVars);
-        MInstruction *Idx = St->getIndex()
-                                ? cloneLoopExpr(Func, *DstBB, St->getIndex(),
-                                                Memo, HoistedLoadVars)
-                                : nullptr;
+        MInstruction *Val = cloneLoopExpr(Func, *DstBB, St->getValue(), Memo,
+                                          HoistedLoadVars, LocalVarRemap);
+        if (auto PIt = PromotedStoreVars.find(St);
+            PIt != PromotedStoreVars.end()) {
+          Func.createInstruction<DassignInstruction>(
+              true, *DstBB, &B.Ctx.VoidType, Val, PIt->second);
+          continue;
+        }
+        MInstruction *Base = cloneLoopExpr(Func, *DstBB, St->getBase(), Memo,
+                                           HoistedLoadVars, LocalVarRemap);
+        MInstruction *Idx =
+            St->getIndex() ? cloneLoopExpr(Func, *DstBB, St->getIndex(), Memo,
+                                           HoistedLoadVars, LocalVarRemap)
+                           : nullptr;
         Func.createInstruction<StoreInstruction>(true, *DstBB, St->getType(),
                                                  Val, Base, St->getScale(), Idx,
                                                  St->getOffset());
       } else if (const auto *BrIf = llvm::dyn_cast<BrIfInstruction>(Stmt)) {
-        MInstruction *Cond = cloneLoopExpr(Func, *DstBB, BrIf->getOperand<0>(),
-                                           Memo, HoistedLoadVars);
+        MInstruction *Cond =
+            cloneLoopExpr(Func, *DstBB, BrIf->getOperand<0>(), Memo,
+                          HoistedLoadVars, LocalVarRemap);
         auto RemapTarget = [&](MBasicBlock *T) -> MBasicBlock * {
           if (T == Topo.HeaderBB) {
             return FastHeaderBB;
           }
           if (Topo.BodyBB && T == Topo.BodyBB) {
             return FastBodyBB;
+          }
+          if (FastExitBB && T == Topo.ExitBB) {
+            return FastExitBB;
           }
           return T;
         };
@@ -2329,6 +2770,9 @@ bool tryVersionLoop(
       } else if (const auto *Br = llvm::dyn_cast<BrInstruction>(Stmt)) {
         MBasicBlock *T = Br->getTargetBlock();
         MBasicBlock *NewT = (T == Topo.HeaderBB) ? FastHeaderBB : T;
+        if (FastExitBB && T == Topo.ExitBB) {
+          NewT = FastExitBB;
+        }
         Func.createInstruction<BrInstruction>(true, *DstBB, B.Ctx, NewT);
         PartAMIRBuilder::addUniqueSucc(DstBB, NewT);
       } else {

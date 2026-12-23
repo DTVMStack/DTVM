@@ -17,7 +17,11 @@ namespace COMPILER {
 ///     Optionally hoists non-overlapping invariant linear-memory scalar loads
 ///     under the preheader guard (in Guarded mode without soft bounds checks,
 ///     strictly gated on feeding downstream loop-invariant pure arithmetic so
-///     LICM eliminates per-iteration work).
+///     LICM eliminates per-iteration work), sinks unconditional invariant
+///     scalar linear-memory stores to a dedicated `FastExitBB` (Pattern A,
+///     SoftMemCheck mode where loops are already versioned), and promotes
+///     invariant load-modify-store scalar accumulators into register-allocated
+///     loop variables (Pattern B, both modes).
 ///  2. Part B — Deterministic Trap-Safe dMIR Scalar LICM:
 ///     hoists pure, non-trapping loop-invariant expressions and pure invariant
 ///     `dassign` RHS computations into the loop preheader in deterministic RPO
@@ -28,6 +32,11 @@ namespace COMPILER {
 ///   - Preheader-guarded fast/slow loop versioning follows the general design
 ///     of LLVM's `LoopVersioning` / `IndVarSimplify` bounds-check elimination,
 ///     adapted to dMIR with explicit uint64 wraparound and MemSize guards.
+///   - Invariant store sinking (Pattern A) and load-modify-store accumulator
+///     register promotion (Pattern B) follow Carr & Kennedy (SPE 1994, scalar
+///     replacement / register promotion) and LLVM `LoopVersioning`/`LICM`
+///     register promotion, adapted to Wasm flat linear memory with exact uint64
+///     non-overlap and bounds guards.
 ///   - Deterministic trap-safe scalar LICM follows LLVM's `LICM` invariant
 ///     motion rules, restricted to pure non-trapping ops in RPO/source order.
 class MIRLoopOpt {

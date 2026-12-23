@@ -9,11 +9,13 @@
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/opcode.h"
 #include "compiler/mir/pass/dead_basicblock_elim.h"
+#include "compiler/mir/pass/loop_opt.h"
 #include "compiler/mir/pass/peephole.h"
 #include "compiler/mir/pass/verifier.h"
 #include "compiler/mir/pointer.h"
 #include "compiler/mir/type.h"
 #include "compiler/utils/magic_div.h"
+#include "runtime/instance.h"
 #include "runtime/isolation.h"
 #include "runtime/module.h"
 #include "runtime/runtime.h"
@@ -29,12 +31,15 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <string>
 #include <thread>
@@ -2829,4 +2834,1013 @@ TEST(MIRValueOptLitmus, PhiIncomingAfterMidBlockBrIfAndRedefKeepsPriorAssign) {
   EXPECT_TRUE(Verifier.verify());
   const std::string Dump = dumpFunc(B.F);
   EXPECT_NE(Dump.find("$1 = const.i32 10"), std::string::npos) << Dump;
+}
+
+namespace {
+
+struct WasmMemLoopOpts {
+  bool SoftMemCheck = false;
+  bool PreTest = false;
+  bool PatternB = false;
+  bool TwoStores = false;
+  bool StoreInHeader = false;
+  bool MismatchLoadType = false;
+  bool AliasStore = false;
+  bool NonAffineLoad = false;
+  bool ExitPhi = false;
+  bool NarrowI8Store = false;
+  bool CancelIVAddr = false;
+};
+
+struct WasmMemLoopBuild {
+  CompileContext Ctx;
+  MModule Mod;
+  MFunction F;
+  MType *I32 = &CompileContext::I32Type;
+  MType *I64 = &CompileContext::I64Type;
+  MType *F64 = &CompileContext::F64Type;
+  MType *I8 = &CompileContext::I8Type;
+  MBasicBlock *EntryBB = nullptr;
+  MBasicBlock *HeaderBB = nullptr;
+  MBasicBlock *BodyBB = nullptr;
+  MBasicBlock *ExitBB = nullptr;
+  MBasicBlock *OobBB = nullptr;
+  uint32_t MemBaseVar = 0;
+  uint32_t MemSizeVar = 0;
+  uint32_t IVar = 0;
+  uint32_t JVar = 0;
+  uint32_t AccVar = 0;
+
+  explicit WasmMemLoopBuild(const WasmMemLoopOpts &Opts) : Mod(Ctx), F(Ctx, 0) {
+    MPointerType *InstPtrTy = MPointerType::create(Ctx, Ctx.VoidType);
+    // Params: (0: inst*, 1: out/q1, 2: a/q2, 3: n, 4: b)
+    MFunctionType *FT =
+        MFunctionType::create(Ctx, *F64, {InstPtrTy, I32, I32, I32, I32});
+    Mod.addFuncType(FT);
+    F.setFunctionType(FT);
+
+    auto CInt = [&](MBasicBlock &BB, MType *Ty, uint64_t V) -> MInstruction * {
+      return F.createInstruction<ConstantInstruction>(
+          false, BB, Ty, *MConstantInt::get(Ctx, *Ty, V));
+    };
+    auto CF64 = [&](MBasicBlock &BB, double V) -> MInstruction * {
+      return F.createInstruction<ConstantInstruction>(
+          false, BB, F64, *MConstantFloat::get(Ctx, *F64, V));
+    };
+    auto Dread = [&](MBasicBlock &BB, uint32_t V) -> MInstruction * {
+      return F.createInstruction<DreadInstruction>(false, BB,
+                                                   F.getVariableType(V), V);
+    };
+    auto Dassign = [&](MBasicBlock &BB, uint32_t V, MInstruction *Val) {
+      F.createInstruction<DassignInstruction>(true, BB, &Ctx.VoidType, Val, V);
+    };
+    auto Bin = [&](MBasicBlock &BB, Opcode Op, MType *Ty, MInstruction *L,
+                   MInstruction *R) -> MInstruction * {
+      return F.createInstruction<BinaryInstruction>(false, BB, Op, Ty, L, R);
+    };
+    auto Cmp = [&](MBasicBlock &BB, CmpInstruction::Predicate P,
+                   MInstruction *L, MInstruction *R) -> MInstruction * {
+      return F.createInstruction<CmpInstruction>(false, BB, P, I8, L, R);
+    };
+    auto MemBasePtr = [&](MBasicBlock &BB, MType *ElemTy) -> MInstruction * {
+      MPointerType *PtrTy = MPointerType::create(Ctx, *ElemTy);
+      return F.createInstruction<ConversionInstruction>(
+          false, BB, OP_inttoptr, PtrTy, Dread(BB, MemBaseVar));
+    };
+    auto EmitCheck = [&](MBasicBlock &BB, MInstruction *Addr, uint32_t Sz) {
+      if (!Opts.SoftMemCheck) {
+        return;
+      }
+      F.createInstruction<WasmCheckMemoryAccessInstruction>(
+          true, BB, Ctx, Addr, 0ULL, Sz, Dread(BB, MemSizeVar));
+      if (std::find(BB.successors().begin(), BB.successors().end(), OobBB) ==
+          BB.successors().end()) {
+        BB.addSuccessor(OobBB);
+      }
+    };
+    auto LoadMem = [&](MBasicBlock &BB, MType *DstTy, MType *SrcTy,
+                       MInstruction *Addr, int32_t Off = 0) -> MInstruction * {
+      return F.createInstruction<LoadInstruction>(
+          false, BB, DstTy, SrcTy, MemBasePtr(BB, SrcTy), 1u, Addr, Off, false);
+    };
+    auto StoreMem = [&](MBasicBlock &BB, MInstruction *Val, MInstruction *Addr,
+                        int32_t Off = 0) {
+      F.createInstruction<StoreInstruction>(true, BB, &Ctx.VoidType, Val,
+                                            MemBasePtr(BB, Val->getType()), 1u,
+                                            Addr, Off);
+    };
+
+    MemBaseVar = F.createVariable(I64)->getVarIdx();
+    if (Opts.SoftMemCheck) {
+      MemSizeVar = F.createVariable(I32)->getVarIdx();
+    }
+    IVar = F.createVariable(I32)->getVarIdx();
+    JVar = F.createVariable(I32)->getVarIdx();
+    AccVar = F.createVariable(F64)->getVarIdx();
+
+    EntryBB = F.createBasicBlock();
+    HeaderBB = F.createBasicBlock();
+    if (Opts.PreTest) {
+      BodyBB = F.createBasicBlock();
+    }
+    ExitBB = F.createBasicBlock();
+    if (Opts.SoftMemCheck) {
+      OobBB = F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+    }
+    F.appendBlock(EntryBB);
+    F.appendBlock(HeaderBB);
+    if (BodyBB) {
+      F.appendBlock(BodyBB);
+    }
+    F.appendBlock(ExitBB);
+    if (OobBB) {
+      F.appendBlock(OobBB);
+    }
+
+    // Wasm prologue matching findWasmLinearMemoryInfo().
+    F.createInstruction<WasmVisitStackGuardInstruction>(true, *EntryBB, Ctx);
+    constexpr int32_t MemBaseOff =
+        static_cast<int32_t>(sizeof(zen::runtime::Instance) +
+                             offsetof(zen::runtime::MemoryInstance, MemBase));
+    constexpr int32_t MemSizeOff =
+        static_cast<int32_t>(sizeof(zen::runtime::Instance) +
+                             offsetof(zen::runtime::MemoryInstance, MemSize));
+    auto *I64PtrTy = MPointerType::create(Ctx, *I64);
+    Dassign(*EntryBB, MemBaseVar,
+            F.createInstruction<LoadInstruction>(
+                false, *EntryBB, I64, I64,
+                F.createInstruction<DreadInstruction>(false, *EntryBB, I64PtrTy,
+                                                      0u),
+                1u, nullptr, MemBaseOff, false));
+    if (Opts.SoftMemCheck) {
+      auto *I32PtrTy = MPointerType::create(Ctx, *I32);
+      Dassign(*EntryBB, MemSizeVar,
+              F.createInstruction<LoadInstruction>(
+                  false, *EntryBB, I32, I32,
+                  F.createInstruction<DreadInstruction>(false, *EntryBB,
+                                                        I32PtrTy, 0u),
+                  1u, nullptr, MemSizeOff, false));
+    }
+    Dassign(*EntryBB, IVar, CInt(*EntryBB, I32, 0));
+    Dassign(*EntryBB, JVar, CInt(*EntryBB, I32, 0));
+    Dassign(*EntryBB, AccVar, CF64(*EntryBB, 0.0));
+    F.createInstruction<BrInstruction>(true, *EntryBB, Ctx, HeaderBB);
+    EntryBB->addSuccessor(HeaderBB);
+
+    auto EmitLoopBody = [&](MBasicBlock &BB) {
+      MInstruction *ArrIdx =
+          Bin(BB, OP_add, I32, Dread(BB, Opts.TwoStores ? 4u : 2u),
+              Bin(BB, OP_shl, I32, Dread(BB, IVar), CInt(BB, I32, 3)));
+      if (Opts.NonAffineLoad) {
+        EmitCheck(BB, ArrIdx, 4);
+        ArrIdx = LoadMem(BB, I32, I32, ArrIdx);
+      }
+      EmitCheck(BB, ArrIdx, 8);
+      uint32_t ValVar = F.createVariable(F64)->getVarIdx();
+      Dassign(BB, ValVar, LoadMem(BB, F64, F64, ArrIdx));
+
+      MInstruction *InvAddr =
+          Opts.CancelIVAddr
+              ? Bin(BB, OP_add, I32, Dread(BB, 1),
+                    Bin(BB, OP_sub, I32, Dread(BB, IVar), Dread(BB, JVar)))
+              : Dread(BB, 1);
+
+      if (Opts.PatternB) {
+        EmitCheck(BB, InvAddr, 8);
+        uint32_t QVar = F.createVariable(F64)->getVarIdx();
+        Dassign(BB, QVar, LoadMem(BB, F64, F64, InvAddr));
+        Dassign(BB, QVar,
+                Bin(BB, OP_add, F64, Dread(BB, QVar), Dread(BB, ValVar)));
+        StoreMem(BB, Dread(BB, QVar), InvAddr);
+        if (Opts.TwoStores) {
+          MInstruction *InvAddr2 = Dread(BB, 2);
+          EmitCheck(BB, InvAddr2, 8);
+          uint32_t Q2Var = F.createVariable(F64)->getVarIdx();
+          Dassign(BB, Q2Var, LoadMem(BB, F64, F64, InvAddr2));
+          Dassign(BB, Q2Var,
+                  Bin(BB, OP_add, F64, Dread(BB, Q2Var), Dread(BB, ValVar)));
+          StoreMem(BB, Dread(BB, Q2Var), InvAddr2);
+        }
+      } else {
+        if (Opts.MismatchLoadType) {
+          EmitCheck(BB, InvAddr, 8);
+          uint32_t RawVar = F.createVariable(I64)->getVarIdx();
+          Dassign(BB, RawVar, LoadMem(BB, I64, I64, InvAddr));
+          (void)RawVar;
+        }
+        Dassign(BB, AccVar,
+                Bin(BB, OP_add, F64, Dread(BB, AccVar), Dread(BB, ValVar)));
+        if (Opts.NarrowI8Store) {
+          EmitCheck(BB, InvAddr, 1);
+          StoreMem(BB,
+                   F.createInstruction<ConversionInstruction>(
+                       false, BB, OP_trunc, I8, Dread(BB, IVar)),
+                   InvAddr);
+        } else {
+          EmitCheck(BB, InvAddr, 8);
+          StoreMem(BB, Dread(BB, AccVar), InvAddr);
+        }
+        if (Opts.AliasStore) {
+          EmitCheck(BB, InvAddr, 8);
+          StoreMem(BB, Dread(BB, AccVar), InvAddr);
+        }
+      }
+
+      Dassign(BB, IVar,
+              Bin(BB, OP_add, I32, Dread(BB, IVar), CInt(BB, I32, 1)));
+      if (Opts.CancelIVAddr) {
+        Dassign(BB, JVar,
+                Bin(BB, OP_add, I32, Dread(BB, JVar), CInt(BB, I32, 1)));
+      }
+    };
+
+    if (Opts.PreTest) {
+      if (Opts.StoreInHeader) {
+        EmitCheck(*HeaderBB, Dread(*HeaderBB, 1), 8);
+        StoreMem(*HeaderBB, Dread(*HeaderBB, AccVar), Dread(*HeaderBB, 1));
+      }
+      MInstruction *Cond = Cmp(*HeaderBB, CmpInstruction::ICMP_ULT,
+                               Dread(*HeaderBB, IVar), Dread(*HeaderBB, 3));
+      F.createInstruction<BrIfInstruction>(true, *HeaderBB, Ctx, Cond, BodyBB,
+                                           ExitBB);
+      HeaderBB->addSuccessor(BodyBB);
+      HeaderBB->addSuccessor(ExitBB);
+      if (!Opts.StoreInHeader) {
+        EmitLoopBody(*BodyBB);
+      } else {
+        Dassign(*BodyBB, IVar,
+                Bin(*BodyBB, OP_add, I32, Dread(*BodyBB, IVar),
+                    CInt(*BodyBB, I32, 1)));
+      }
+      F.createInstruction<BrInstruction>(true, *BodyBB, Ctx, HeaderBB);
+      BodyBB->addSuccessor(HeaderBB);
+    } else {
+      EmitLoopBody(*HeaderBB);
+      MInstruction *Cond = Cmp(*HeaderBB, CmpInstruction::ICMP_ULT,
+                               Dread(*HeaderBB, IVar), Dread(*HeaderBB, 3));
+      F.createInstruction<BrIfInstruction>(true, *HeaderBB, Ctx, Cond, HeaderBB,
+                                           ExitBB);
+      HeaderBB->addSuccessor(HeaderBB);
+      HeaderBB->addSuccessor(ExitBB);
+    }
+
+    if (Opts.ExitPhi) {
+      PhiInstruction::Incoming Incs[1] = {{HeaderBB, Dread(*ExitBB, AccVar)}};
+      auto *Phi = F.createInstruction<PhiInstruction>(true, *ExitBB, F64, Incs);
+      F.createInstruction<ReturnInstruction>(true, *ExitBB, F64, Phi);
+    } else {
+      F.createInstruction<ReturnInstruction>(true, *ExitBB, F64,
+                                             Dread(*ExitBB, AccVar));
+    }
+  }
+
+  ~WasmMemLoopBuild() { finishLitmus(F); }
+};
+
+size_t countStores(const MBasicBlock &BB) {
+  size_t N = 0;
+  for (const MInstruction *S : BB) {
+    if (llvm::isa<StoreInstruction>(S)) {
+      ++N;
+    }
+  }
+  return N;
+}
+
+size_t countLoadsInBlock(const MBasicBlock &BB) {
+  size_t N = 0;
+  std::function<void(const MInstruction *)> Walk =
+      [&](const MInstruction *Inst) {
+        if (!Inst) {
+          return;
+        }
+        if (llvm::isa<LoadInstruction>(Inst)) {
+          ++N;
+        }
+        for (OperandNum I = 0; I < Inst->getNumOperands(); ++I) {
+          Walk(Inst->getOperand(I));
+        }
+      };
+  for (const MInstruction *S : BB) {
+    Walk(S);
+  }
+  return N;
+}
+
+size_t countChecks(const MBasicBlock &BB) {
+  size_t N = 0;
+  for (const MInstruction *S : BB) {
+    if (llvm::isa<WasmCheckMemoryAccessInstruction>(S)) {
+      ++N;
+    }
+  }
+  return N;
+}
+
+void appendULEB(std::vector<uint8_t> &Out, uint32_t V) {
+  do {
+    uint8_t B = static_cast<uint8_t>(V & 0x7Fu);
+    V >>= 7;
+    if (V != 0) {
+      B |= 0x80u;
+    }
+    Out.push_back(B);
+  } while (V != 0);
+}
+
+void appendSLEB(std::vector<uint8_t> &Out, int32_t V) {
+  bool More = true;
+  while (More) {
+    uint8_t B = static_cast<uint8_t>(V & 0x7F);
+    V >>= 7;
+    if ((V == 0 && (B & 0x40) == 0) || (V == -1 && (B & 0x40) != 0)) {
+      More = false;
+    } else {
+      B |= 0x80;
+    }
+    Out.push_back(B);
+  }
+}
+
+void appendSection(std::vector<uint8_t> &Out, uint8_t Id,
+                   const std::vector<uint8_t> &Body) {
+  Out.push_back(Id);
+  appendULEB(Out, static_cast<uint32_t>(Body.size()));
+  Out.insert(Out.end(), Body.begin(), Body.end());
+}
+
+void appendStr(std::vector<uint8_t> &Out, const char *S) {
+  const uint32_t Len = static_cast<uint32_t>(std::strlen(S));
+  appendULEB(Out, Len);
+  Out.insert(Out.end(), S, S + Len);
+}
+
+void appendMemOp(std::vector<uint8_t> &B, uint8_t Op, uint32_t Align,
+                 uint32_t Off = 0) {
+  B.push_back(Op);
+  appendULEB(B, Align);
+  appendULEB(B, Off);
+}
+
+void appendLocalOp(std::vector<uint8_t> &B, uint8_t Op, uint32_t Idx) {
+  B.push_back(Op);
+  appendULEB(B, Idx);
+}
+
+void appendI32Const(std::vector<uint8_t> &B, int32_t V) {
+  B.push_back(0x41);
+  appendSLEB(B, V);
+}
+
+std::vector<uint8_t> buildStorePromoteTestWasm() {
+  constexpr uint8_t kI32 = 0x7F, kI64 = 0x7E, kF64 = 0x7C;
+  constexpr uint8_t kVoid = 0x40;
+  constexpr uint8_t kBlock = 0x02, kLoop = 0x03, kEnd = 0x0B, kBrIf = 0x0D;
+  constexpr uint8_t kGet = 0x20, kTee = 0x22;
+  constexpr uint8_t kI32Load = 0x28, kF32Load = 0x2A, kF64Load = 0x2B;
+  constexpr uint8_t kI32Store = 0x36, kI64Store = 0x37, kF32Store = 0x38,
+                    kF64Store = 0x39;
+  constexpr uint8_t kI32LtU = 0x49, kI32GeU = 0x4F;
+  constexpr uint8_t kI32Add = 0x6A, kI32Shl = 0x74, kI64Add = 0x7C;
+  constexpr uint8_t kF32Add = 0x92, kF64Add = 0xA0;
+  constexpr uint8_t kI64ExtI32S = 0xAC, kI64ExtI32U = 0xAD;
+  constexpr uint8_t kI32ReintF32 = 0xBC, kI64ReintF64 = 0xBD;
+
+  std::vector<uint8_t> Wasm = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+
+  // Type section:
+  // 0: (i32, i32, i32) -> i64
+  // 1: (i32, i32, i32, i32, i32) -> i64
+  // 2: (i32, i32, i32, i32) -> i64
+  // 3: (i32, i32, i32) -> i32
+  std::vector<uint8_t> TypeSec;
+  appendULEB(TypeSec, 4);
+  TypeSec.insert(TypeSec.end(), {0x60, 3, kI32, kI32, kI32, 1, kI64});
+  TypeSec.insert(TypeSec.end(),
+                 {0x60, 5, kI32, kI32, kI32, kI32, kI32, 1, kI64});
+  TypeSec.insert(TypeSec.end(), {0x60, 4, kI32, kI32, kI32, kI32, 1, kI64});
+  TypeSec.insert(TypeSec.end(), {0x60, 3, kI32, kI32, kI32, 1, kI32});
+  appendSection(Wasm, 1, TypeSec);
+
+  // Function section (6 functions).
+  std::vector<uint8_t> FuncSec;
+  appendULEB(FuncSec, 6);
+  FuncSec.insert(FuncSec.end(), {0, 0, 0, 1, 2, 3});
+  appendSection(Wasm, 3, FuncSec);
+
+  // Memory section: 1 page min, 1 page max.
+  std::vector<uint8_t> MemSec;
+  appendULEB(MemSec, 1);
+  MemSec.push_back(0x01);
+  appendULEB(MemSec, 1);
+  appendULEB(MemSec, 1);
+  appendSection(Wasm, 5, MemSec);
+
+  // Export section.
+  std::vector<uint8_t> ExpSec;
+  appendULEB(ExpSec, 6);
+  const char *Names[6] = {"pattern_a_post",   "pattern_a_pre",
+                          "pattern_b_single", "pattern_b_two",
+                          "pattern_a_i32i64", "pattern_b_f32"};
+  for (uint32_t I = 0; I < 6; ++I) {
+    appendStr(ExpSec, Names[I]);
+    ExpSec.push_back(0x00);
+    appendULEB(ExpSec, I);
+  }
+  appendSection(Wasm, 7, ExpSec);
+
+  auto FinishBody = [](const std::vector<uint8_t> &Locals,
+                       const std::vector<uint8_t> &Code) {
+    std::vector<uint8_t> Body;
+    Body.insert(Body.end(), Locals.begin(), Locals.end());
+    Body.insert(Body.end(), Code.begin(), Code.end());
+    std::vector<uint8_t> Wrapped;
+    appendULEB(Wrapped, static_cast<uint32_t>(Body.size()));
+    Wrapped.insert(Wrapped.end(), Body.begin(), Body.end());
+    return Wrapped;
+  };
+
+  std::vector<uint8_t> CodeSec;
+  appendULEB(CodeSec, 6);
+
+  // 0: pattern_a_post(out, a, n) -> i64
+  {
+    std::vector<uint8_t> B;
+    B.push_back(kLoop);
+    B.push_back(kVoid);
+    appendLocalOp(B, kGet, 0);
+    appendLocalOp(B, kGet, 4);
+    appendLocalOp(B, kGet, 1);
+    appendLocalOp(B, kGet, 3);
+    appendI32Const(B, 3);
+    B.push_back(kI32Shl);
+    B.push_back(kI32Add);
+    appendMemOp(B, kF64Load, 3);
+    B.push_back(kF64Add);
+    appendLocalOp(B, kTee, 4);
+    appendMemOp(B, kF64Store, 3);
+    appendLocalOp(B, kGet, 3);
+    appendI32Const(B, 1);
+    B.push_back(kI32Add);
+    appendLocalOp(B, kTee, 3);
+    appendLocalOp(B, kGet, 2);
+    B.push_back(kI32LtU);
+    B.push_back(kBrIf);
+    appendULEB(B, 0);
+    B.push_back(kEnd);
+    appendLocalOp(B, kGet, 4);
+    B.push_back(kI64ReintF64);
+    B.push_back(kEnd);
+    auto W = FinishBody({2, 1, kI32, 1, kF64}, B);
+    CodeSec.insert(CodeSec.end(), W.begin(), W.end());
+  }
+
+  // 1: pattern_a_pre(out, a, n) -> i64 (0-trip safe)
+  {
+    std::vector<uint8_t> B;
+    B.push_back(kBlock);
+    B.push_back(kVoid);
+    appendLocalOp(B, kGet, 3);
+    appendLocalOp(B, kGet, 2);
+    B.push_back(kI32GeU);
+    B.push_back(kBrIf);
+    appendULEB(B, 0);
+    B.push_back(kLoop);
+    B.push_back(kVoid);
+    appendLocalOp(B, kGet, 0);
+    appendLocalOp(B, kGet, 4);
+    appendLocalOp(B, kGet, 1);
+    appendLocalOp(B, kGet, 3);
+    appendI32Const(B, 3);
+    B.push_back(kI32Shl);
+    B.push_back(kI32Add);
+    appendMemOp(B, kF64Load, 3);
+    B.push_back(kF64Add);
+    appendLocalOp(B, kTee, 4);
+    appendMemOp(B, kF64Store, 3);
+    appendLocalOp(B, kGet, 3);
+    appendI32Const(B, 1);
+    B.push_back(kI32Add);
+    appendLocalOp(B, kTee, 3);
+    appendLocalOp(B, kGet, 2);
+    B.push_back(kI32LtU);
+    B.push_back(kBrIf);
+    appendULEB(B, 0);
+    B.push_back(kEnd);
+    B.push_back(kEnd);
+    appendLocalOp(B, kGet, 4);
+    B.push_back(kI64ReintF64);
+    B.push_back(kEnd);
+    auto W = FinishBody({2, 1, kI32, 1, kF64}, B);
+    CodeSec.insert(CodeSec.end(), W.begin(), W.end());
+  }
+
+  // 2: pattern_b_single(q, a, n) -> i64
+  {
+    std::vector<uint8_t> B;
+    B.push_back(kLoop);
+    B.push_back(kVoid);
+    appendLocalOp(B, kGet, 0);
+    appendLocalOp(B, kGet, 0);
+    appendMemOp(B, kF64Load, 3);
+    appendLocalOp(B, kGet, 1);
+    appendLocalOp(B, kGet, 3);
+    appendI32Const(B, 3);
+    B.push_back(kI32Shl);
+    B.push_back(kI32Add);
+    appendMemOp(B, kF64Load, 3);
+    B.push_back(kF64Add);
+    appendMemOp(B, kF64Store, 3);
+    appendLocalOp(B, kGet, 3);
+    appendI32Const(B, 1);
+    B.push_back(kI32Add);
+    appendLocalOp(B, kTee, 3);
+    appendLocalOp(B, kGet, 2);
+    B.push_back(kI32LtU);
+    B.push_back(kBrIf);
+    appendULEB(B, 0);
+    B.push_back(kEnd);
+    appendLocalOp(B, kGet, 0);
+    appendMemOp(B, kF64Load, 3);
+    B.push_back(kI64ReintF64);
+    B.push_back(kEnd);
+    auto W = FinishBody({1, 1, kI32}, B);
+    CodeSec.insert(CodeSec.end(), W.begin(), W.end());
+  }
+
+  // 3: pattern_b_two(q1, q2, a, b, n) -> i64
+  {
+    std::vector<uint8_t> B;
+    B.push_back(kLoop);
+    B.push_back(kVoid);
+    appendLocalOp(B, kGet, 0);
+    appendLocalOp(B, kGet, 0);
+    appendMemOp(B, kF64Load, 3);
+    appendLocalOp(B, kGet, 2);
+    appendLocalOp(B, kGet, 5);
+    appendI32Const(B, 3);
+    B.push_back(kI32Shl);
+    B.push_back(kI32Add);
+    appendMemOp(B, kF64Load, 3);
+    B.push_back(kF64Add);
+    appendMemOp(B, kF64Store, 3);
+    appendLocalOp(B, kGet, 1);
+    appendLocalOp(B, kGet, 1);
+    appendMemOp(B, kF64Load, 3);
+    appendLocalOp(B, kGet, 3);
+    appendLocalOp(B, kGet, 5);
+    appendI32Const(B, 3);
+    B.push_back(kI32Shl);
+    B.push_back(kI32Add);
+    appendMemOp(B, kF64Load, 3);
+    B.push_back(kF64Add);
+    appendMemOp(B, kF64Store, 3);
+    appendLocalOp(B, kGet, 5);
+    appendI32Const(B, 1);
+    B.push_back(kI32Add);
+    appendLocalOp(B, kTee, 5);
+    appendLocalOp(B, kGet, 4);
+    B.push_back(kI32LtU);
+    B.push_back(kBrIf);
+    appendULEB(B, 0);
+    B.push_back(kEnd);
+    appendLocalOp(B, kGet, 0);
+    appendMemOp(B, kF64Load, 3);
+    appendLocalOp(B, kGet, 1);
+    appendMemOp(B, kF64Load, 3);
+    B.push_back(kF64Add);
+    B.push_back(kI64ReintF64);
+    B.push_back(kEnd);
+    auto W = FinishBody({1, 1, kI32}, B);
+    CodeSec.insert(CodeSec.end(), W.begin(), W.end());
+  }
+
+  // 4: pattern_a_i32i64(out32, out64, a, n) -> i64
+  {
+    std::vector<uint8_t> B;
+    B.push_back(kLoop);
+    B.push_back(kVoid);
+    appendLocalOp(B, kGet, 0);
+    appendLocalOp(B, kGet, 5);
+    appendLocalOp(B, kGet, 2);
+    appendLocalOp(B, kGet, 4);
+    appendI32Const(B, 2);
+    B.push_back(kI32Shl);
+    B.push_back(kI32Add);
+    appendMemOp(B, kI32Load, 2);
+    B.push_back(kI32Add);
+    appendLocalOp(B, kTee, 5);
+    appendMemOp(B, kI32Store, 2);
+    appendLocalOp(B, kGet, 1);
+    appendLocalOp(B, kGet, 6);
+    appendLocalOp(B, kGet, 2);
+    appendLocalOp(B, kGet, 4);
+    appendI32Const(B, 2);
+    B.push_back(kI32Shl);
+    B.push_back(kI32Add);
+    appendMemOp(B, kI32Load, 2);
+    B.push_back(kI64ExtI32S);
+    B.push_back(kI64Add);
+    appendLocalOp(B, kTee, 6);
+    appendMemOp(B, kI64Store, 3);
+    appendLocalOp(B, kGet, 4);
+    appendI32Const(B, 1);
+    B.push_back(kI32Add);
+    appendLocalOp(B, kTee, 4);
+    appendLocalOp(B, kGet, 3);
+    B.push_back(kI32LtU);
+    B.push_back(kBrIf);
+    appendULEB(B, 0);
+    B.push_back(kEnd);
+    appendLocalOp(B, kGet, 6);
+    appendLocalOp(B, kGet, 5);
+    B.push_back(kI64ExtI32U);
+    B.push_back(kI64Add);
+    B.push_back(kEnd);
+    auto W = FinishBody({2, 2, kI32, 1, kI64}, B);
+    CodeSec.insert(CodeSec.end(), W.begin(), W.end());
+  }
+
+  // 5: pattern_b_f32(q, a, n) -> i32
+  {
+    std::vector<uint8_t> B;
+    B.push_back(kLoop);
+    B.push_back(kVoid);
+    appendLocalOp(B, kGet, 0);
+    appendLocalOp(B, kGet, 0);
+    appendMemOp(B, kF32Load, 2);
+    appendLocalOp(B, kGet, 1);
+    appendLocalOp(B, kGet, 3);
+    appendI32Const(B, 2);
+    B.push_back(kI32Shl);
+    B.push_back(kI32Add);
+    appendMemOp(B, kF32Load, 2);
+    B.push_back(kF32Add);
+    appendMemOp(B, kF32Store, 2);
+    appendLocalOp(B, kGet, 3);
+    appendI32Const(B, 1);
+    B.push_back(kI32Add);
+    appendLocalOp(B, kTee, 3);
+    appendLocalOp(B, kGet, 2);
+    B.push_back(kI32LtU);
+    B.push_back(kBrIf);
+    appendULEB(B, 0);
+    B.push_back(kEnd);
+    appendLocalOp(B, kGet, 0);
+    appendMemOp(B, kF32Load, 2);
+    B.push_back(kI32ReintF32);
+    B.push_back(kEnd);
+    auto W = FinishBody({1, 1, kI32}, B);
+    CodeSec.insert(CodeSec.end(), W.begin(), W.end());
+  }
+
+  appendSection(Wasm, 10, CodeSec);
+  return Wasm;
+}
+
+} // namespace
+
+TEST(MIRLoopOptStorePromote, PatternAAndBStructureAndRejections) {
+  // Pattern A, PostTest1, SoftMemCheck mode: sinks store to FastExitBB.
+  {
+    WasmMemLoopOpts Opts;
+    Opts.SoftMemCheck = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    EXPECT_TRUE(Pass.runOnMFunction(B.F));
+    MVerifier Verifier(B.Mod, B.F, llvm::errs());
+    EXPECT_TRUE(Verifier.verify()) << dumpFunc(B.F);
+    // Entry(0), Header(1), Exit(2), Oob(3), Guard(4), FastH(5), FastExit(6)
+    ASSERT_EQ(B.F.getNumBasicBlocks(), 7u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(5)), 0u) << dumpFunc(B.F);
+    EXPECT_EQ(countChecks(*B.F.getBasicBlock(5)), 0u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(6)), 1u) << dumpFunc(B.F);
+  }
+
+  // Pattern A, PostTest1, Guarded mode: gated off by profitability check.
+  {
+    WasmMemLoopOpts Opts;
+    WasmMemLoopBuild B(Opts);
+    EXPECT_FALSE(MIRLoopOpt().runOnMFunction(B.F)) << dumpFunc(B.F);
+  }
+
+  // Pattern B, PostTest1, SoftMemCheck mode: loads once in GuardBB, strips
+  // loop load/store/checks, writes back once in FastExitBB.
+  {
+    WasmMemLoopOpts Opts;
+    Opts.SoftMemCheck = true;
+    Opts.PatternB = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    EXPECT_TRUE(Pass.runOnMFunction(B.F));
+    MVerifier Verifier(B.Mod, B.F, llvm::errs());
+    EXPECT_TRUE(Verifier.verify()) << dumpFunc(B.F);
+    // Entry(0), Header(1), Exit(2), Oob(3), Guard(4), FastH(5), FastExit(6)
+    ASSERT_EQ(B.F.getNumBasicBlocks(), 7u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(5)), 0u) << dumpFunc(B.F);
+    EXPECT_EQ(countChecks(*B.F.getBasicBlock(5)), 0u) << dumpFunc(B.F);
+    EXPECT_EQ(countLoadsInBlock(*B.F.getBasicBlock(5)), 1u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(6)), 1u) << dumpFunc(B.F);
+  }
+
+  // Pattern B, 2 promoted stores (gesummv shape, kMaxPromotedStores = 2).
+  {
+    WasmMemLoopOpts Opts;
+    Opts.PatternB = true;
+    Opts.TwoStores = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    EXPECT_TRUE(Pass.runOnMFunction(B.F));
+    MVerifier Verifier(B.Mod, B.F, llvm::errs());
+    EXPECT_TRUE(Verifier.verify()) << dumpFunc(B.F);
+    ASSERT_EQ(B.F.getNumBasicBlocks(), 6u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(4)), 0u) << dumpFunc(B.F);
+    EXPECT_EQ(countLoadsInBlock(*B.F.getBasicBlock(4)), 1u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(5)), 2u) << dumpFunc(B.F);
+  }
+
+  // Pattern A, PreTest2, SoftMemCheck, store in BodyBB: sinks store to
+  // FastExitBB and emits zero-init in GuardBB for static dominance.
+  {
+    WasmMemLoopOpts Opts;
+    Opts.SoftMemCheck = true;
+    Opts.PreTest = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    EXPECT_TRUE(Pass.runOnMFunction(B.F));
+    MVerifier Verifier(B.Mod, B.F, llvm::errs());
+    EXPECT_TRUE(Verifier.verify()) << dumpFunc(B.F);
+    // Entry(0), Header(1), Body(2), Exit(3), Oob(4), Guard(5), FastH(6),
+    // FastB(7), FastExit(8)
+    ASSERT_EQ(B.F.getNumBasicBlocks(), 9u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(7)), 0u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(8)), 1u) << dumpFunc(B.F);
+  }
+
+  // Cancelling IV invariant address (i - j, Step == 0): verifies cleanly and
+  // reuses GuardBB-computed address in FastExitBB.
+  {
+    WasmMemLoopOpts Opts;
+    Opts.PatternB = true;
+    Opts.CancelIVAddr = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    EXPECT_TRUE(Pass.runOnMFunction(B.F));
+    MVerifier Verifier(B.Mod, B.F, llvm::errs());
+    EXPECT_TRUE(Verifier.verify()) << dumpFunc(B.F);
+    ASSERT_EQ(B.F.getNumBasicBlocks(), 6u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(4)), 0u) << dumpFunc(B.F);
+    EXPECT_EQ(countStores(*B.F.getBasicBlock(5)), 1u) << dumpFunc(B.F);
+  }
+
+  // Rejections: store in PreTest2 HeaderBB, mismatch load type, aliasing store,
+  // non-affine load, ExitBB PHI, narrow i8 store, and EnableGuarded=false.
+  {
+    WasmMemLoopOpts Opts;
+    Opts.SoftMemCheck = true;
+    Opts.PreTest = true;
+    Opts.StoreInHeader = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    (void)Pass.runOnMFunction(B.F);
+    // Bounds versioning may add Guard+FastH+FastB (3 blocks), never FastExit.
+    EXPECT_LE(B.F.getNumBasicBlocks(), 8u) << dumpFunc(B.F);
+  }
+  {
+    WasmMemLoopOpts Opts;
+    Opts.SoftMemCheck = true;
+    Opts.MismatchLoadType = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    (void)Pass.runOnMFunction(B.F);
+    EXPECT_LE(B.F.getNumBasicBlocks(), 6u) << dumpFunc(B.F);
+    if (B.F.getNumBasicBlocks() == 6u) {
+      EXPECT_EQ(countStores(*B.F.getBasicBlock(5)), 1u) << dumpFunc(B.F);
+    }
+  }
+  {
+    WasmMemLoopOpts Opts;
+    Opts.SoftMemCheck = true;
+    Opts.AliasStore = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    (void)Pass.runOnMFunction(B.F);
+    EXPECT_LE(B.F.getNumBasicBlocks(), 6u) << dumpFunc(B.F);
+    if (B.F.getNumBasicBlocks() == 6u) {
+      EXPECT_EQ(countStores(*B.F.getBasicBlock(5)), 2u) << dumpFunc(B.F);
+    }
+  }
+  {
+    WasmMemLoopOpts Opts;
+    Opts.PatternB = true;
+    Opts.NonAffineLoad = true;
+    WasmMemLoopBuild B(Opts);
+    EXPECT_FALSE(MIRLoopOpt().runOnMFunction(B.F)) << dumpFunc(B.F);
+  }
+  {
+    WasmMemLoopOpts Opts;
+    Opts.PatternB = true;
+    Opts.ExitPhi = true;
+    WasmMemLoopBuild B(Opts);
+    EXPECT_FALSE(MIRLoopOpt().runOnMFunction(B.F)) << dumpFunc(B.F);
+  }
+  {
+    WasmMemLoopOpts Opts;
+    Opts.SoftMemCheck = true;
+    Opts.NarrowI8Store = true;
+    WasmMemLoopBuild B(Opts);
+    MIRLoopOpt Pass;
+    (void)Pass.runOnMFunction(B.F);
+    EXPECT_LE(B.F.getNumBasicBlocks(), 6u) << dumpFunc(B.F);
+    if (B.F.getNumBasicBlocks() == 6u) {
+      EXPECT_EQ(countStores(*B.F.getBasicBlock(5)), 1u) << dumpFunc(B.F);
+    }
+  }
+  {
+    WasmMemLoopOpts Opts;
+    Opts.PatternB = true;
+    WasmMemLoopBuild B(Opts);
+    EXPECT_FALSE(
+        MIRLoopOpt(/*EnableGuardedLoadHoist=*/false).runOnMFunction(B.F))
+        << dumpFunc(B.F);
+  }
+}
+
+TEST(MIRLoopOptStorePromoteWasm, RuntimeParityGuardedAndSoftMemCheck) {
+  const auto Wasm = buildStorePromoteTestWasm();
+
+  struct EngineCfg {
+    const char *Name;
+    RunMode Mode;
+    bool SoftMem;
+    bool Lazy;
+    bool FastRA;
+  };
+  std::vector<EngineCfg> Engines = {
+      {"interp", RunMode::InterpMode, false, false, false},
+  };
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+  Engines.push_back(
+      {"mp-eager-guarded", RunMode::MultipassMode, false, false, false});
+  Engines.push_back(
+      {"mp-lazy-guarded", RunMode::MultipassMode, false, true, false});
+  Engines.push_back(
+      {"mp-eager-soft", RunMode::MultipassMode, true, false, false});
+  Engines.push_back(
+      {"mp-lazy-soft", RunMode::MultipassMode, true, true, false});
+  Engines.push_back(
+      {"mp-eager-fastr-guarded", RunMode::MultipassMode, false, false, true});
+  Engines.push_back(
+      {"mp-eager-fastr-soft", RunMode::MultipassMode, true, false, true});
+#endif
+
+  struct Outcome {
+    bool Trapped = false;
+    ErrorCode ErrCode = ErrorCode::NoError;
+    uint64_t RetBits = 0;
+    std::array<uint8_t, 512> HeadMem{};
+    std::array<uint8_t, 64> TailMem{};
+  };
+
+  auto RunAll = [&](const EngineCfg &EC) -> std::vector<Outcome> {
+    RuntimeConfig Cfg;
+    Cfg.Mode = EC.Mode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.DisableWasmMemoryMap = EC.SoftMem;
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+    Cfg.DisableMultipassMultithread = true;
+    Cfg.EnableMultipassLazy = EC.Lazy;
+    Cfg.DisableMultipassGreedyRA = EC.FastRA;
+#endif
+    auto RT = Runtime::newRuntime(Cfg);
+    EXPECT_NE(RT, nullptr) << EC.Name;
+    auto Mod = RT->loadModule("store_promote", Wasm.data(), Wasm.size());
+    EXPECT_TRUE(Mod) << EC.Name;
+    auto *Iso = RT->createManagedIsolation();
+    auto InstRet = Iso->createInstance(**Mod);
+    EXPECT_TRUE(InstRet) << EC.Name;
+    Instance *Inst = *InstRet;
+
+    auto Seed = [&]() {
+      auto &Mem = Inst->getDefaultMemoryInst();
+      std::memset(Mem.MemBase, 0, Mem.MemSize);
+      for (int I = 0; I < 32; ++I) {
+        double D = 1.25 * static_cast<double>(I + 1);
+        std::memcpy(Mem.MemBase + 128 + I * 8, &D, 8);
+        double D2 = -0.5 * static_cast<double>(I + 3);
+        std::memcpy(Mem.MemBase + 256 + I * 8, &D2, 8);
+        int32_t V32 = (I + 1) * 7;
+        std::memcpy(Mem.MemBase + 384 + I * 4, &V32, 4);
+        float F = 0.75f * static_cast<float>(I + 2);
+        std::memcpy(Mem.MemBase + 448 + I * 4, &F, 4);
+      }
+      double InitQ1 = 10.5, InitQ2 = -3.25;
+      std::memcpy(Mem.MemBase + 16, &InitQ1, 8);
+      std::memcpy(Mem.MemBase + 32, &InitQ2, 8);
+      float InitF = 2.5f;
+      std::memcpy(Mem.MemBase + 48, &InitF, 4);
+    };
+
+    auto Exec = [&](const char *Fn,
+                    std::initializer_list<int32_t> Args) -> Outcome {
+      Inst->clearError();
+      Seed();
+      std::vector<TypedValue> Params;
+      for (int32_t A : Args) {
+        Params.emplace_back(UntypedValue(A), WASMType::I32);
+      }
+      uint32_t FuncIdx = 0;
+      EXPECT_TRUE((*Mod)->getExportFunc(Fn, FuncIdx)) << EC.Name << " " << Fn;
+      std::vector<TypedValue> Results;
+      const bool Ok = RT->callWasmFunction(*Inst, FuncIdx, Params, Results);
+      Outcome O;
+      if (!Ok || Inst->hasError()) {
+        O.Trapped = true;
+        O.ErrCode = Inst->getError().getCode();
+      } else if (!Results.empty()) {
+        if (Results[0].Type == WASMType::I64) {
+          O.RetBits = static_cast<uint64_t>(Results[0].Value.I64);
+        } else {
+          O.RetBits = static_cast<uint32_t>(Results[0].Value.I32);
+        }
+      }
+      auto &Mem = Inst->getDefaultMemoryInst();
+      std::memcpy(O.HeadMem.data(), Mem.MemBase, O.HeadMem.size());
+      std::memcpy(O.TailMem.data(),
+                  Mem.MemBase + Mem.MemSize - O.TailMem.size(),
+                  O.TailMem.size());
+      return O;
+    };
+
+    std::vector<Outcome> Out;
+    // Pattern A post-tested: disjoint, adjacent left/right, exact overlap,
+    // last-element overlap, partial overlap, OOB trap partial write.
+    for (int32_t OutOff : {16, 120, 192, 128, 184, 132}) {
+      Out.push_back(Exec("pattern_a_post", {OutOff, 128, 8}));
+    }
+    Out.push_back(Exec("pattern_a_post", {16, 65536 - 24, 5}));
+
+    // Pattern A pre-tested: disjoint, zero-trip (in-bounds & OOB out), overlap.
+    Out.push_back(Exec("pattern_a_pre", {16, 128, 8}));
+    Out.push_back(Exec("pattern_a_pre", {16, 128, 0}));
+    Out.push_back(Exec("pattern_a_pre", {65532, 128, 0}));
+    Out.push_back(Exec("pattern_a_pre", {128, 128, 8}));
+    Out.push_back(Exec("pattern_a_pre", {16, 65536 - 24, 5}));
+
+    // Pattern B single f64: disjoint, adjacent, overlap, partial, OOB trap.
+    for (int32_t QOff : {16, 120, 192, 128, 184, 132}) {
+      Out.push_back(Exec("pattern_b_single", {QOff, 128, 8}));
+    }
+    Out.push_back(Exec("pattern_b_single", {16, 65536 - 24, 5}));
+
+    // Pattern B two f64 (gesummv shape): disjoint, q1==q2, partial q1/q2,
+    // cross-array overlap, OOB trap.
+    Out.push_back(Exec("pattern_b_two", {16, 32, 128, 256, 8}));
+    Out.push_back(Exec("pattern_b_two", {16, 16, 128, 256, 8}));
+    Out.push_back(Exec("pattern_b_two", {16, 20, 128, 256, 8}));
+    Out.push_back(Exec("pattern_b_two", {256, 128, 128, 256, 8}));
+    Out.push_back(Exec("pattern_b_two", {16, 32, 128, 65536 - 24, 5}));
+
+    // Pattern A i32 + i64: disjoint, out32/out64 overlap, array overlap.
+    Out.push_back(Exec("pattern_a_i32i64", {16, 32, 384, 8}));
+    Out.push_back(Exec("pattern_a_i32i64", {16, 16, 384, 8}));
+    Out.push_back(Exec("pattern_a_i32i64", {384, 32, 384, 8}));
+
+    // Pattern B f32: disjoint, overlap, OOB trap.
+    Out.push_back(Exec("pattern_b_f32", {48, 448, 8}));
+    Out.push_back(Exec("pattern_b_f32", {448, 448, 8}));
+    Out.push_back(Exec("pattern_b_f32", {48, 65536 - 12, 5}));
+
+    return Out;
+  };
+
+  const auto Ref = RunAll(Engines[0]);
+  const ErrorCode OobCode =
+      zen::common::getError(ErrorCode::OutOfBoundsMemory).getCode();
+  // Verify the OOB test cases actually trapped with OutOfBoundsMemory.
+  for (size_t Idx : {6u, 11u, 18u, 23u, 29u}) {
+    ASSERT_TRUE(Ref[Idx].Trapped) << "case=" << Idx;
+    ASSERT_EQ(Ref[Idx].ErrCode, OobCode) << "case=" << Idx;
+  }
+  // Verify zero-trip OOB out did NOT trap.
+  ASSERT_FALSE(Ref[9].Trapped);
+
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got = RunAll(Engines[E]);
+    ASSERT_EQ(Got.size(), Ref.size()) << Engines[E].Name;
+    for (size_t I = 0; I < Ref.size(); ++I) {
+      EXPECT_EQ(Got[I].Trapped, Ref[I].Trapped)
+          << Engines[E].Name << " case=" << I;
+      EXPECT_EQ(Got[I].ErrCode, Ref[I].ErrCode)
+          << Engines[E].Name << " case=" << I;
+      EXPECT_EQ(Got[I].RetBits, Ref[I].RetBits)
+          << Engines[E].Name << " case=" << I;
+      EXPECT_EQ(Got[I].HeadMem, Ref[I].HeadMem)
+          << Engines[E].Name << " head mem case=" << I;
+      EXPECT_EQ(Got[I].TailMem, Ref[I].TailMem)
+          << Engines[E].Name << " tail mem case=" << I;
+    }
+  }
 }
