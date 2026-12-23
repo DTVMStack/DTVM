@@ -44,7 +44,14 @@ enum Opcode {
 #define DEFINE_WASM_OPCODE(NAME, OPCODE, TEXT) NAME = OPCODE,
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+  PREFIX_FC = 0xfc,
 }; // Opcode
+
+enum class WasmFCOpcode : uint32_t {
+#define DEFINE_WASM_FC_OPCODE(NAME, OPCODE, TEXT) NAME = OPCODE,
+#include "common/wasm_defs/opcode.def"
+#undef DEFINE_WASM_FC_OPCODE
+}; // WasmFCOpcode
 
 enum LabelType {
   LABEL_BLOCK,

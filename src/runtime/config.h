@@ -5,6 +5,7 @@
 #define ZEN_RUNTIME_CONFIG_H
 
 #include "common/defines.h"
+#include "common/wasm_features.h"
 #include "utils/logging.h"
 
 namespace zen::runtime {
@@ -16,6 +17,8 @@ struct RuntimeConfig {
   common::InputFormat Format = common::InputFormat::WASM;
   // Run mode
   common::RunMode Mode = common::RunMode::SinglepassMode;
+  // Centralized WebAssembly feature gating profile (modeled after Wasmtime).
+  common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
   // Disable mmap to allocate wasm memory
   bool DisableWasmMemoryMap = false;
   // Enable benchmark
@@ -87,6 +90,19 @@ struct RuntimeConfig {
 #endif // ZEN_ENABLE_MULTIPASS_JIT
 
   bool validate() {
+#ifdef ZEN_ENABLE_DWASM
+    if (Features.NonTrappingFloatToInt || Features.BulkMemory ||
+        Features.MutableGlobals) {
+      ZEN_LOG_FATAL("dWasm requires strict deterministic Wasm 1.0 profile; "
+                    "non-trapping-fptoint, bulk-memory, and mutable-globals "
+                    "cannot be enabled");
+      return false;
+    }
+#endif
+    if (Features.MutableGlobals) {
+      ZEN_LOG_FATAL("mutable-globals feature is not yet supported");
+      return false;
+    }
     // some cli options have relations
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
     if (EnableGdbTracingHook && !DisableMultipassMultithread) {

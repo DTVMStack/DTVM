@@ -7,6 +7,7 @@
 #include "common/const_string_pool.h"
 #include "common/enums.h"
 #include "common/errors.h"
+#include "common/wasm_features.h"
 #include "runtime/memory.h"
 #include "runtime/object.h"
 #include <array>
@@ -248,6 +249,8 @@ struct ExportEntry {
 struct ElemEntry {
   uint32_t TableIdx;
   uint8_t InitExprKind;
+  bool IsPassive;
+  bool IsDeclarative;
   InitExpr InitExprVal;
   uint32_t NumFuncIdxs;
   uint32_t *FuncIdxs;
@@ -335,6 +338,7 @@ struct DataEntry {
   uint32_t Size;
   uint32_t Offset;
   uint8_t InitExprKind;
+  bool IsPassive;
   InitExpr InitExprVal;
 };
 
@@ -381,6 +385,9 @@ class Module final : public BaseModule<Module> {
     size_t TracesSize = 0;
 #endif // ZEN_ENABLE_DUMP_CALL_STACK
 #endif // ZEN_ENABLE_JIT
+
+    size_t DataSegDroppedSize = 0;
+    size_t ElemSegDroppedSize = 0;
 
     size_t ExceptionOffset = 0;
 
@@ -452,7 +459,15 @@ public:
     return NumImportGlobals + NumInternalGlobals;
   }
 
+  uint32_t getNumElementSegments() const { return NumElementSegments; }
+
   uint32_t getNumDataSegments() const { return NumDataSegments; }
+
+  uint32_t getDataCount() const { return DataCount; }
+
+  bool hasDataCount() const { return DataCount != -1u; }
+
+  const common::WasmFeatures &getFeatures() const { return Features; }
 
   // ==================== Validating Methods ====================
 
@@ -549,6 +564,11 @@ public:
   DataEntry *getDataEntry(uint32_t DataSegIdx) const {
     ZEN_ASSERT(DataSegIdx < NumDataSegments);
     return DataTable + DataSegIdx;
+  }
+
+  ElemEntry *getElemEntry(uint32_t ElemSegIdx) const {
+    ZEN_ASSERT(ElemSegIdx < NumElementSegments);
+    return ElementTable + ElemSegIdx;
   }
 
   // ==================== Layout Methods ====================
@@ -834,6 +854,8 @@ private:
   InstanceLayout Layout;
 
   // ==================== Platform Feature Members ====================
+
+  common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
 
   uint32_t GasFuncIdx = -1u;
 

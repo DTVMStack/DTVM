@@ -585,6 +585,33 @@ public:
     return self().handleMemoryGrowImpl(Op);
   }
 
+  void handleMemoryInit(uint32_t DataIdx, Operand Dst, Operand Src,
+                        Operand Len) {
+    self().handleMemoryInitImpl(DataIdx, Dst, Src, Len);
+  }
+
+  void handleDataDrop(uint32_t DataIdx) { self().handleDataDropImpl(DataIdx); }
+
+  void handleMemoryCopy(Operand Dst, Operand Src, Operand Len) {
+    self().handleMemoryCopyImpl(Dst, Src, Len);
+  }
+
+  void handleMemoryFill(Operand Dst, Operand Val, Operand Len) {
+    self().handleMemoryFillImpl(Dst, Val, Len);
+  }
+
+  void handleTableInit(uint32_t TableIdx, uint32_t ElemIdx, Operand Dst,
+                       Operand Src, Operand Len) {
+    self().handleTableInitImpl(TableIdx, ElemIdx, Dst, Src, Len);
+  }
+
+  void handleElemDrop(uint32_t ElemIdx) { self().handleElemDropImpl(ElemIdx); }
+
+  void handleTableCopy(uint32_t DstTableIdx, uint32_t SrcTableIdx, Operand Dst,
+                       Operand Src, Operand Len) {
+    self().handleTableCopyImpl(DstTableIdx, SrcTableIdx, Dst, Src, Len);
+  }
+
   // ==================== Numeric Instruction Handlers ====================
 
   template <WASMType Ty>
@@ -672,6 +699,11 @@ public:
   template <WASMType DestType, WASMType SrcType, bool Sext>
   Operand handleFloatToInt(Operand Op) {
     return self().template handleFloatToIntImpl<DestType, SrcType, Sext>(Op);
+  }
+
+  template <WASMType DestType, WASMType SrcType, bool Sext>
+  Operand handleFloatToIntSat(Operand Op) {
+    return self().template handleFloatToIntSatImpl<DestType, SrcType, Sext>(Op);
   }
 
   // Extend from SrcType (smaller) to DestType (larger) with the same type kind

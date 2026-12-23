@@ -710,6 +710,24 @@ public:
     return Ret;
   }
 
+  template <WASMType DestType, WASMType SrcType, bool Sext>
+  Operand handleFloatToIntSatImpl(Operand Op) {
+    // AArch64 FCVTZS/FCVTZU already match Wasm 2.0 saturating truncation
+    // semantics for NaN, +-0.0, +-Inf, and out-of-range inputs.
+    constexpr auto A64DstType = getA64TypeFromWASMType<DestType>();
+    constexpr auto A64SrcType = getA64TypeFromWASMType<SrcType>();
+
+    auto SrcRegNum = toReg<A64SrcType, ScopedTempReg0>(Op);
+    auto SrcReg = A64Reg::getRegRef<A64SrcType>(SrcRegNum);
+    auto DstRegNum = Layout.getScopedTemp<A64DstType, ScopedTempReg1>();
+    auto DstReg = A64Reg::getRegRef<A64DstType>(DstRegNum);
+    ConvertOpImpl<A64DstType, A64SrcType, Sext>::emit(ASM, DstReg, SrcReg);
+
+    auto Ret = getTempOperand(DestType);
+    mov<A64DstType>(Ret, DstRegNum);
+    return Ret;
+  }
+
   // extend from SrcType to DestType in same type kind (integer or
   // floating-point)
   template <WASMType DestType, WASMType SrcType, bool Sext>
@@ -1239,6 +1257,172 @@ public:
     auto Ret = getTempOperand(WASMType::I32);
     mov<A64::I32>(Ret, TmpReg);
     return Ret;
+  }
+
+  void handleMemoryInitImpl(uint32_t DataIdx, Operand Dst, Operand Src,
+                            Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 4,
+        .NumParamCells = 4,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32,
+                              WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DataIdx), Dst, Src,
+                              Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { callAbsolute(uintptr_t(Instance::memoryInitOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
+  void handleDataDropImpl(uint32_t DataIdx) {
+    static TypeEntry SigBuf = {
+        .NumParams = 1,
+        .NumParamCells = 1,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DataIdx)};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { callAbsolute(uintptr_t(Instance::dataDropOnJIT)); },
+        [this] { loadGasVal(); });
+  }
+
+  void handleMemoryCopyImpl(Operand Dst, Operand Src, Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 3,
+        .NumParamCells = 3,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{Dst, Src, Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { callAbsolute(uintptr_t(Instance::memoryCopyOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
+  void handleMemoryFillImpl(Operand Dst, Operand Val, Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 3,
+        .NumParamCells = 3,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{Dst, Val, Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { callAbsolute(uintptr_t(Instance::memoryFillOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
+  void handleTableInitImpl(uint32_t TableIdx, uint32_t ElemIdx, Operand Dst,
+                           Operand Src, Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 5,
+        .NumParamCells = 5,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32,
+                              WASMType::I32, WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(TableIdx),
+                              handleConstImpl<WASMType::I32>(ElemIdx), Dst, Src,
+                              Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { callAbsolute(uintptr_t(Instance::tableInitOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
+  }
+
+  void handleElemDropImpl(uint32_t ElemIdx) {
+    static TypeEntry SigBuf = {
+        .NumParams = 1,
+        .NumParamCells = 1,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(ElemIdx)};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { callAbsolute(uintptr_t(Instance::elemDropOnJIT)); },
+        [this] { loadGasVal(); });
+  }
+
+  void handleTableCopyImpl(uint32_t DstTableIdx, uint32_t SrcTableIdx,
+                           Operand Dst, Operand Src, Operand Len) {
+    static TypeEntry SigBuf = {
+        .NumParams = 5,
+        .NumParamCells = 5,
+        .NumReturns = 0,
+        .NumReturnCells = 0,
+        .ReturnTypes = {},
+        {
+            .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32,
+                              WASMType::I32, WASMType::I32},
+        },
+        .SmallestTypeIdx = uint32_t(-1),
+    };
+    ArgumentInfo ArgInfo(&SigBuf);
+    std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DstTableIdx),
+                              handleConstImpl<WASMType::I32>(SrcTableIdx), Dst,
+                              Src, Len};
+    emitCall(
+        ArgInfo, Args, [this] { saveGasVal(); },
+        [this] { callAbsolute(uintptr_t(Instance::tableCopyOnJIT)); },
+        [this] {
+          loadGasVal();
+          checkCallException(true);
+        });
   }
 
   // select

@@ -13,6 +13,7 @@
 #endif // ZEN_ENABLE_EVM
 #include <cstring>
 #include <map>
+#include <optional>
 #include <unistd.h>
 
 #ifdef ZEN_ENABLE_BUILTIN_WASI
@@ -189,6 +190,11 @@ int main(int argc, char *argv[]) {
   uint32_t NumExtraExecutions = 0;
   uint32_t NumExtraRuntimeRuns = 0;
   RuntimeConfig Config;
+  std::optional<WasmProfile> SelectedWasmProfile;
+  bool EnableBulkMemory = false;
+  bool DisableBulkMemory = false;
+  bool EnableNonTrappingFpToInt = false;
+  bool DisableNonTrappingFpToInt = false;
   bool EnableBenchmark = false;
   bool DeployMode = false;
   std::string ContractAddress;
@@ -209,6 +215,11 @@ int main(int argc, char *argv[]) {
       {"singlepass", RunMode::SinglepassMode},
 #endif // ZEN_ENABLE_EVM
       {"multipass", RunMode::MultipassMode},
+  };
+  const std::unordered_map<std::string, WasmProfile> WasmProfileMap = {
+      {"dwasm-strict", WasmProfile::DWasmStrict},
+      {"wasm-1.0", WasmProfile::Wasm1_0},
+      {"community", WasmProfile::CommunityDefault},
   };
   const std::unordered_map<std::string, LoggerLevel> LogMap = {
       {"trace", LoggerLevel::Trace}, {"debug", LoggerLevel::Debug},
@@ -367,10 +378,45 @@ int main(int argc, char *argv[]) {
     CLIParser->add_option("--blob-base-fee", BlobBaseFee,
                           "Blob base fee as hex string (e.g., 0x01)");
 #endif // ZEN_ENABLE_EVM
+    CLIParser
+        ->add_option(
+            "--wasm-profile", SelectedWasmProfile,
+            "WebAssembly feature profile (dwasm-strict, wasm-1.0, community)")
+        ->transform(CLI::CheckedTransformer(WasmProfileMap, CLI::ignore_case));
+    auto *EnableBMOpt =
+        CLIParser->add_flag("--enable-bulk-memory", EnableBulkMemory,
+                            "Enable WebAssembly bulk-memory proposal");
+    CLIParser
+        ->add_flag("--disable-bulk-memory", DisableBulkMemory,
+                   "Disable WebAssembly bulk-memory proposal")
+        ->excludes(EnableBMOpt);
+    auto *EnableNTFPOpt = CLIParser->add_flag(
+        "--enable-nontrapping-fptoint", EnableNonTrappingFpToInt,
+        "Enable WebAssembly non-trapping float-to-int conversions");
+    CLIParser
+        ->add_flag("--disable-nontrapping-fptoint", DisableNonTrappingFpToInt,
+                   "Disable WebAssembly non-trapping float-to-int conversions")
+        ->excludes(EnableNTFPOpt);
     CLI11_PARSE(*CLIParser, argc, argv);
   } catch (const std::exception &E) {
     printf("failed to parse command line arguments: %s\n", E.what());
     return exitMain(EXIT_FAILURE);
+  }
+
+  if (SelectedWasmProfile.has_value()) {
+    Config.Features = WasmFeatures::fromProfile(*SelectedWasmProfile);
+  }
+  if (EnableBulkMemory) {
+    Config.Features.BulkMemory = true;
+  }
+  if (DisableBulkMemory) {
+    Config.Features.BulkMemory = false;
+  }
+  if (EnableNonTrappingFpToInt) {
+    Config.Features.NonTrappingFloatToInt = true;
+  }
+  if (DisableNonTrappingFpToInt) {
+    Config.Features.NonTrappingFloatToInt = false;
   }
 
   try {

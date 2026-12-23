@@ -756,6 +756,86 @@ private:
         handleIntExtend<WASMType::I64, WASMType::I32, true>();
         break;
 
+      case Opcode::PREFIX_FC: {
+        uint32_t SubOp = 0;
+        Ip = readSafeLEBNumber(Ip, IpEnd, SubOp);
+        switch (static_cast<common::WasmFCOpcode>(SubOp)) {
+        case common::WasmFCOpcode::I32_TRUNC_SAT_F32_S:
+          handleFloatToIntSat<WASMType::I32, WASMType::F32, true>();
+          break;
+        case common::WasmFCOpcode::I32_TRUNC_SAT_F32_U:
+          handleFloatToIntSat<WASMType::I32, WASMType::F32, false>();
+          break;
+        case common::WasmFCOpcode::I32_TRUNC_SAT_F64_S:
+          handleFloatToIntSat<WASMType::I32, WASMType::F64, true>();
+          break;
+        case common::WasmFCOpcode::I32_TRUNC_SAT_F64_U:
+          handleFloatToIntSat<WASMType::I32, WASMType::F64, false>();
+          break;
+        case common::WasmFCOpcode::I64_TRUNC_SAT_F32_S:
+          handleFloatToIntSat<WASMType::I64, WASMType::F32, true>();
+          break;
+        case common::WasmFCOpcode::I64_TRUNC_SAT_F32_U:
+          handleFloatToIntSat<WASMType::I64, WASMType::F32, false>();
+          break;
+        case common::WasmFCOpcode::I64_TRUNC_SAT_F64_S:
+          handleFloatToIntSat<WASMType::I64, WASMType::F64, true>();
+          break;
+        case common::WasmFCOpcode::I64_TRUNC_SAT_F64_U:
+          handleFloatToIntSat<WASMType::I64, WASMType::F64, false>();
+          break;
+        case common::WasmFCOpcode::MEMORY_INIT: {
+          uint32_t DataIdx = 0;
+          Ip = readSafeLEBNumber(Ip, IpEnd, DataIdx);
+          Ip++; // memidx (0x00)
+          handleMemoryInit(DataIdx);
+          break;
+        }
+        case common::WasmFCOpcode::DATA_DROP: {
+          uint32_t DataIdx = 0;
+          Ip = readSafeLEBNumber(Ip, IpEnd, DataIdx);
+          handleDataDrop(DataIdx);
+          break;
+        }
+        case common::WasmFCOpcode::MEMORY_COPY: {
+          Ip += 2; // dstmem (0x00), srcmem (0x00)
+          handleMemoryCopy();
+          break;
+        }
+        case common::WasmFCOpcode::MEMORY_FILL: {
+          Ip++; // memidx (0x00)
+          handleMemoryFill();
+          break;
+        }
+        case common::WasmFCOpcode::TABLE_INIT: {
+          uint32_t ElemIdx = 0;
+          uint32_t TableIdx = 0;
+          Ip = readSafeLEBNumber(Ip, IpEnd, ElemIdx);
+          Ip = readSafeLEBNumber(Ip, IpEnd, TableIdx);
+          handleTableInit(TableIdx, ElemIdx);
+          break;
+        }
+        case common::WasmFCOpcode::ELEM_DROP: {
+          uint32_t ElemIdx = 0;
+          Ip = readSafeLEBNumber(Ip, IpEnd, ElemIdx);
+          handleElemDrop(ElemIdx);
+          break;
+        }
+        case common::WasmFCOpcode::TABLE_COPY: {
+          uint32_t DstTableIdx = 0;
+          uint32_t SrcTableIdx = 0;
+          Ip = readSafeLEBNumber(Ip, IpEnd, DstTableIdx);
+          Ip = readSafeLEBNumber(Ip, IpEnd, SrcTableIdx);
+          handleTableCopy(DstTableIdx, SrcTableIdx);
+          break;
+        }
+        default:
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:" + std::to_string(SubOp));
+        }
+        break;
+      }
+
       default:
         throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                        std::to_string(Opcode));
@@ -1041,6 +1121,45 @@ private:
     push(Result);
   }
 
+  void handleMemoryInit(uint32_t DataIdx) {
+    Operand Len = pop();
+    Operand Src = pop();
+    Operand Dst = pop();
+    Builder.handleMemoryInit(DataIdx, Dst, Src, Len);
+  }
+
+  void handleDataDrop(uint32_t DataIdx) { Builder.handleDataDrop(DataIdx); }
+
+  void handleMemoryCopy() {
+    Operand Len = pop();
+    Operand Src = pop();
+    Operand Dst = pop();
+    Builder.handleMemoryCopy(Dst, Src, Len);
+  }
+
+  void handleMemoryFill() {
+    Operand Len = pop();
+    Operand Val = pop();
+    Operand Dst = pop();
+    Builder.handleMemoryFill(Dst, Val, Len);
+  }
+
+  void handleTableInit(uint32_t TableIdx, uint32_t ElemIdx) {
+    Operand Len = pop();
+    Operand Src = pop();
+    Operand Dst = pop();
+    Builder.handleTableInit(TableIdx, ElemIdx, Dst, Src, Len);
+  }
+
+  void handleElemDrop(uint32_t ElemIdx) { Builder.handleElemDrop(ElemIdx); }
+
+  void handleTableCopy(uint32_t DstTableIdx, uint32_t SrcTableIdx) {
+    Operand Len = pop();
+    Operand Src = pop();
+    Operand Dst = pop();
+    Builder.handleTableCopy(DstTableIdx, SrcTableIdx, Dst, Src, Len);
+  }
+
   // ==================== Numeric Instruction Handlers ====================
 
   template <WASMType Ty> void handleConst(typename WASMTypeAttr<Ty>::Type Val) {
@@ -1194,6 +1313,19 @@ private:
     ZEN_ASSERT(Opnd.getType() == SrcType);
     Operand Result =
         Builder.template handleFloatToInt<DestType, SrcType, Sext>(Opnd);
+    ZEN_ASSERT(Result.getType() == DestType);
+    push(Result);
+  }
+
+  // Non-trapping saturating float to integer conversion
+  template <WASMType DestType, WASMType SrcType, bool Sext>
+  void handleFloatToIntSat() {
+    ZEN_STATIC_ASSERT(isWASMTypeInteger<DestType>() &&
+                      isWASMTypeFloat<SrcType>());
+    Operand Opnd = pop();
+    ZEN_ASSERT(Opnd.getType() == SrcType);
+    Operand Result =
+        Builder.template handleFloatToIntSat<DestType, SrcType, Sext>(Opnd);
     ZEN_ASSERT(Result.getType() == DestType);
     push(Result);
   }

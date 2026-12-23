@@ -1074,6 +1074,92 @@ FunctionMirBuilder::Operand FunctionMirBuilder::handleMemoryGrow(Operand Opnd) {
   return Operand(PrevNumPages, WASMType::I32);
 }
 
+void FunctionMirBuilder::emitBulkMemoryVoidCall(
+    uint64_t FuncAddr, std::initializer_list<MInstruction *> ExtraArgs,
+    bool CanTrap) {
+  CompileVector<MInstruction *> CallArgs(Ctx.MemPool);
+  CallArgs.reserve(1 + ExtraArgs.size());
+  CallArgs.push_back(InstanceAddr);
+  for (MInstruction *Arg : ExtraArgs) {
+    CallArgs.push_back(Arg);
+  }
+  MInstruction *CalleeAddr = createIntConstInstruction(&Ctx.I64Type, FuncAddr);
+  createInstruction<ICallInstruction>(true, &Ctx.VoidType, CalleeAddr,
+                                      CallArgs);
+  if (CanTrap) {
+    checkCallException(true);
+  }
+}
+
+void FunctionMirBuilder::handleMemoryInit(uint32_t DataIdx, Operand Dst,
+                                          Operand Src, Operand Len) {
+  MInstruction *DataIdxInst = createIntConstInstruction(&Ctx.I32Type, DataIdx);
+  MInstruction *DstInst = extractOperand(Dst);
+  MInstruction *SrcInst = extractOperand(Src);
+  MInstruction *LenInst = extractOperand(Len);
+  emitBulkMemoryVoidCall(uint64_t(Instance::memoryInitOnJIT),
+                         {DataIdxInst, DstInst, SrcInst, LenInst}, true);
+}
+
+void FunctionMirBuilder::handleDataDrop(uint32_t DataIdx) {
+  MInstruction *DataIdxInst = createIntConstInstruction(&Ctx.I32Type, DataIdx);
+  emitBulkMemoryVoidCall(uint64_t(Instance::dataDropOnJIT), {DataIdxInst},
+                         false);
+}
+
+void FunctionMirBuilder::handleMemoryCopy(Operand Dst, Operand Src,
+                                          Operand Len) {
+  MInstruction *DstInst = extractOperand(Dst);
+  MInstruction *SrcInst = extractOperand(Src);
+  MInstruction *LenInst = extractOperand(Len);
+  emitBulkMemoryVoidCall(uint64_t(Instance::memoryCopyOnJIT),
+                         {DstInst, SrcInst, LenInst}, true);
+}
+
+void FunctionMirBuilder::handleMemoryFill(Operand Dst, Operand Val,
+                                          Operand Len) {
+  MInstruction *DstInst = extractOperand(Dst);
+  MInstruction *ValInst = extractOperand(Val);
+  MInstruction *LenInst = extractOperand(Len);
+  emitBulkMemoryVoidCall(uint64_t(Instance::memoryFillOnJIT),
+                         {DstInst, ValInst, LenInst}, true);
+}
+
+void FunctionMirBuilder::handleTableInit(uint32_t TableIdx, uint32_t ElemIdx,
+                                         Operand Dst, Operand Src,
+                                         Operand Len) {
+  MInstruction *TableIdxInst =
+      createIntConstInstruction(&Ctx.I32Type, TableIdx);
+  MInstruction *ElemIdxInst = createIntConstInstruction(&Ctx.I32Type, ElemIdx);
+  MInstruction *DstInst = extractOperand(Dst);
+  MInstruction *SrcInst = extractOperand(Src);
+  MInstruction *LenInst = extractOperand(Len);
+  emitBulkMemoryVoidCall(uint64_t(Instance::tableInitOnJIT),
+                         {TableIdxInst, ElemIdxInst, DstInst, SrcInst, LenInst},
+                         true);
+}
+
+void FunctionMirBuilder::handleElemDrop(uint32_t ElemIdx) {
+  MInstruction *ElemIdxInst = createIntConstInstruction(&Ctx.I32Type, ElemIdx);
+  emitBulkMemoryVoidCall(uint64_t(Instance::elemDropOnJIT), {ElemIdxInst},
+                         false);
+}
+
+void FunctionMirBuilder::handleTableCopy(uint32_t DstTableIdx,
+                                         uint32_t SrcTableIdx, Operand Dst,
+                                         Operand Src, Operand Len) {
+  MInstruction *DstTableInst =
+      createIntConstInstruction(&Ctx.I32Type, DstTableIdx);
+  MInstruction *SrcTableInst =
+      createIntConstInstruction(&Ctx.I32Type, SrcTableIdx);
+  MInstruction *DstInst = extractOperand(Dst);
+  MInstruction *SrcInst = extractOperand(Src);
+  MInstruction *LenInst = extractOperand(Len);
+  emitBulkMemoryVoidCall(
+      uint64_t(Instance::tableCopyOnJIT),
+      {DstTableInst, SrcTableInst, DstInst, SrcInst, LenInst}, true);
+}
+
 std::tuple<MInstruction *, MInstruction *, int32_t>
 FunctionMirBuilder::getMemoryLocation(MInstruction *Base, uint32_t Offset,
                                       MType *Type) {

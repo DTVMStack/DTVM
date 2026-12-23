@@ -11,6 +11,7 @@
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/opcode.h"
 #include "compiler/mir/pointer.h"
+#include <initializer_list>
 
 namespace COMPILER {
 
@@ -321,6 +322,20 @@ public:
 
   Operand handleMemoryGrow(Operand Opnd);
 
+  void handleMemoryInit(uint32_t DataIdx, Operand Dst, Operand Src,
+                        Operand Len);
+  void handleDataDrop(uint32_t DataIdx);
+  void handleMemoryCopy(Operand Dst, Operand Src, Operand Len);
+  void handleMemoryFill(Operand Dst, Operand Val, Operand Len);
+  void handleTableInit(uint32_t TableIdx, uint32_t ElemIdx, Operand Dst,
+                       Operand Src, Operand Len);
+  void handleElemDrop(uint32_t ElemIdx);
+  void handleTableCopy(uint32_t DstTableIdx, uint32_t SrcTableIdx, Operand Dst,
+                       Operand Src, Operand Len);
+  void emitBulkMemoryVoidCall(uint64_t FuncAddr,
+                              std::initializer_list<MInstruction *> ExtraArgs,
+                              bool CanTrap);
+
   // ==================== Numeric Instruction Handlers ====================
 
   template <WASMType Ty>
@@ -565,6 +580,144 @@ public:
     addUniqueSuccessor(NaNBB);
     addUniqueSuccessor(IntOverflowBB);
     MInstruction *Ret = makeReusableValue(CVTRet, DestMType);
+    return Operand(Ret, DestType);
+  }
+
+  template <WASMType DestType, WASMType SrcType, bool Sext>
+  Operand handleFloatToIntSat(Operand Opnd) {
+    // Emit explicit MIR control-flow guarding OP_wasm_fptosi/OP_wasm_fptoui
+    // strictly inside the non-trapping range so no new MIR opcodes or helper
+    // calls are required.
+    constexpr Opcode CVTOpc = Sext ? OP_wasm_fptosi : OP_wasm_fptoui;
+    constexpr bool IsDestI64 = (DestType == WASMType::I64);
+    using SrcFloat =
+        std::conditional_t<SrcType == WASMType::F64, double, float>;
+
+    MType *DestMType = Ctx.getMIRTypeFromWASMType(DestType);
+    MType *SrcMType = Ctx.getMIRTypeFromWASMType(SrcType);
+    MInstruction *SrcRaw = extractOperand(Opnd);
+    Variable *SrcVar = CurFunc->createVariable(SrcMType);
+    createInstruction<DassignInstruction>(true, &Ctx.VoidType, SrcRaw,
+                                          SrcVar->getVarIdx());
+
+    Variable *ResVar = CurFunc->createVariable(DestMType);
+    auto LoadSrc = [&]() -> MInstruction * {
+      return createInstruction<DreadInstruction>(false, SrcMType,
+                                                 SrcVar->getVarIdx());
+    };
+    auto MakeFloatConst = [&](SrcFloat Val) -> MInstruction * {
+      return extractOperand(handleConst<SrcType>(Val));
+    };
+
+    MBasicBlock *ZeroBB = createBasicBlock();
+    MBasicBlock *MaxBB = createBasicBlock();
+    MBasicBlock *ConvertBB = createBasicBlock();
+    MBasicBlock *EndBB = createBasicBlock();
+
+    if constexpr (Sext) {
+      constexpr SrcFloat MinBound = IsDestI64 ? static_cast<SrcFloat>(-0x1p63)
+                                              : static_cast<SrcFloat>(-0x1p31);
+      constexpr SrcFloat MaxBound = IsDestI64 ? static_cast<SrcFloat>(0x1p63)
+                                              : static_cast<SrcFloat>(0x1p31);
+      constexpr uint64_t DestMin =
+          IsDestI64 ? static_cast<uint64_t>(INT64_MIN)
+                    : static_cast<uint64_t>(static_cast<uint32_t>(INT32_MIN));
+      constexpr uint64_t DestMax =
+          IsDestI64 ? static_cast<uint64_t>(INT64_MAX)
+                    : static_cast<uint64_t>(static_cast<uint32_t>(INT32_MAX));
+
+      MBasicBlock *CheckMinBB = createBasicBlock();
+      MBasicBlock *CheckMaxBB = createBasicBlock();
+      MBasicBlock *MinBB = createBasicBlock();
+
+      MInstruction *IsNaN = createInstruction<CmpInstruction>(
+          false, CmpInstruction::FCMP_UNO, &Ctx.I8Type, LoadSrc(), LoadSrc());
+      createInstruction<BrIfInstruction>(true, Ctx, IsNaN, ZeroBB, CheckMinBB);
+      addSuccessor(ZeroBB);
+      addSuccessor(CheckMinBB);
+
+      setInsertBlock(CheckMinBB);
+      MInstruction *IsLow = createInstruction<CmpInstruction>(
+          false, CmpInstruction::FCMP_OLE, &Ctx.I8Type, LoadSrc(),
+          MakeFloatConst(MinBound));
+      createInstruction<BrIfInstruction>(true, Ctx, IsLow, MinBB, CheckMaxBB);
+      addSuccessor(MinBB);
+      addSuccessor(CheckMaxBB);
+
+      setInsertBlock(CheckMaxBB);
+      MInstruction *IsHigh = createInstruction<CmpInstruction>(
+          false, CmpInstruction::FCMP_OGE, &Ctx.I8Type, LoadSrc(),
+          MakeFloatConst(MaxBound));
+      createInstruction<BrIfInstruction>(true, Ctx, IsHigh, MaxBB, ConvertBB);
+      addSuccessor(MaxBB);
+      addSuccessor(ConvertBB);
+
+      setInsertBlock(MinBB);
+      createInstruction<DassignInstruction>(
+          true, &Ctx.VoidType, createIntConstInstruction(DestMType, DestMin),
+          ResVar->getVarIdx());
+      createInstruction<BrInstruction>(true, Ctx, EndBB);
+      addSuccessor(EndBB);
+
+      setInsertBlock(MaxBB);
+      createInstruction<DassignInstruction>(
+          true, &Ctx.VoidType, createIntConstInstruction(DestMType, DestMax),
+          ResVar->getVarIdx());
+      createInstruction<BrInstruction>(true, Ctx, EndBB);
+      addSuccessor(EndBB);
+    } else {
+      constexpr SrcFloat MaxBound = IsDestI64 ? static_cast<SrcFloat>(0x1p64)
+                                              : static_cast<SrcFloat>(0x1p32);
+      constexpr uint64_t DestUMax = IsDestI64 ? UINT64_MAX : UINT32_MAX;
+
+      MBasicBlock *CheckMaxBB = createBasicBlock();
+
+      // FCMP_ULE(x, 0.0) matches NaN, negative values, and +-0.0.
+      MInstruction *IsNonPosOrNaN = createInstruction<CmpInstruction>(
+          false, CmpInstruction::FCMP_ULE, &Ctx.I8Type, LoadSrc(),
+          MakeFloatConst(static_cast<SrcFloat>(0)));
+      createInstruction<BrIfInstruction>(true, Ctx, IsNonPosOrNaN, ZeroBB,
+                                         CheckMaxBB);
+      addSuccessor(ZeroBB);
+      addSuccessor(CheckMaxBB);
+
+      setInsertBlock(CheckMaxBB);
+      MInstruction *IsHigh = createInstruction<CmpInstruction>(
+          false, CmpInstruction::FCMP_OGE, &Ctx.I8Type, LoadSrc(),
+          MakeFloatConst(MaxBound));
+      createInstruction<BrIfInstruction>(true, Ctx, IsHigh, MaxBB, ConvertBB);
+      addSuccessor(MaxBB);
+      addSuccessor(ConvertBB);
+
+      setInsertBlock(MaxBB);
+      createInstruction<DassignInstruction>(
+          true, &Ctx.VoidType, createIntConstInstruction(DestMType, DestUMax),
+          ResVar->getVarIdx());
+      createInstruction<BrInstruction>(true, Ctx, EndBB);
+      addSuccessor(EndBB);
+    }
+
+    setInsertBlock(ZeroBB);
+    createInstruction<DassignInstruction>(
+        true, &Ctx.VoidType, createIntConstInstruction(DestMType, 0),
+        ResVar->getVarIdx());
+    createInstruction<BrInstruction>(true, Ctx, EndBB);
+    addSuccessor(EndBB);
+
+    setInsertBlock(ConvertBB);
+    MInstruction *CVTRet = createInstruction<ConversionInstruction>(
+        false, CVTOpc, DestMType, LoadSrc());
+    createInstruction<DassignInstruction>(true, &Ctx.VoidType, CVTRet,
+                                          ResVar->getVarIdx());
+    addUniqueSuccessor(
+        getOrCreateExceptionSetBB(ErrorCode::InvalidConversionToInteger));
+    addUniqueSuccessor(getOrCreateExceptionSetBB(ErrorCode::IntegerOverflow));
+    createInstruction<BrInstruction>(true, Ctx, EndBB);
+    addSuccessor(EndBB);
+
+    setInsertBlock(EndBB);
+    MInstruction *Ret = createInstruction<DreadInstruction>(
+        false, DestMType, ResVar->getVarIdx());
     return Operand(Ret, DestType);
   }
 

@@ -15,10 +15,14 @@ function(PROCESS_SPEC_FILES SPEC_CATEGORY_DIR)
     get_filename_component(SPEC_NAME ${SPEC_FILE_PATH} NAME_WE)
     set(OUTPUT_SPEC_SUBDIR "${CMAKE_BINARY_DIR}/wast/${CATEGORY}/${SPEC_NAME}")
     set(OUTPUT_SPEC_JSON "${OUTPUT_SPEC_SUBDIR}/${SPEC_NAME}.json")
+    set(WAST2JSON_FLAGS --disable-bulk-memory)
+    if(CATEGORY STREQUAL "proposals")
+      set(WAST2JSON_FLAGS "")
+    endif()
     add_custom_command(
       OUTPUT ${OUTPUT_SPEC_JSON}
       COMMAND mkdir -vp ${OUTPUT_SPEC_SUBDIR}
-      COMMAND wast2json --disable-bulk-memory -o ${OUTPUT_SPEC_JSON}
+      COMMAND wast2json ${WAST2JSON_FLAGS} -o ${OUTPUT_SPEC_JSON}
               ${SPEC_FILE_PATH}
       DEPENDS ${SPEC_FILE_PATH}
       VERBATIM

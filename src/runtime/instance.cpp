@@ -83,6 +83,10 @@ void Module::InstanceLayout::compute() {
 #endif // ZEN_ENABLE_DUMP_CALL_STACK
 #endif // ZEN_ENABLE_JIT
 
+  DataSegDroppedSize = ZEN_ALIGN(Mod.NumDataSegments, Alignment);
+  ElemSegDroppedSize = ZEN_ALIGN(Mod.NumElementSegments, Alignment);
+  TotalSize += DataSegDroppedSize + ElemSegDroppedSize;
+
   ExceptionOffset = offsetof(Instance, Err.ErrCode);
   GasOffset = offsetof(Instance, Gas);
 
@@ -94,6 +98,16 @@ void Module::InstanceLayout::compute() {
 
 InstanceUniquePtr Instance::newInstance(Isolation &Iso, const Module &Mod,
                                         uint64_t GasLimit) {
+  static_assert(offsetof(Instance, GlobalVarData) == 0x40,
+                "callNative.S assumes Instance::GlobalVarData at 0x40");
+  static_assert(offsetof(Instance, Memories) == 0x50,
+                "callNative.S assumes Instance::Memories at 0x50");
+#ifdef ZEN_ENABLE_JIT
+  static_assert(offsetof(Instance, JITStackSize) == 0x68,
+                "callNative.S assumes Instance::JITStackSize at 0x68");
+  static_assert(offsetof(Instance, JITStackBoundary) == 0x70,
+                "callNative.S assumes Instance::JITStackBoundary at 0x70");
+#endif
 #ifdef ZEN_ENABLE_CPU_EXCEPTION
   [[maybe_unused]] static bool _ =
       common::traphandler::initPlatformTrapHandler();
@@ -120,17 +134,26 @@ InstanceUniquePtr Instance::newInstance(Isolation &Iso, const Module &Mod,
       (uintptr_t)Inst->Tables + Layout.TableInstancesSize +
       Layout.TableElemsSize);
 
+  uintptr_t TailPtr =
+      reinterpret_cast<uintptr_t>(Inst->Memories) + Layout.MemoryInstancesSize;
 #ifdef ZEN_ENABLE_JIT
-  Inst->JITFuncPtrs = reinterpret_cast<uintptr_t *>((uintptr_t)Inst->Memories +
-                                                    Layout.MemoryInstancesSize);
-  Inst->FuncTypeIdxs = reinterpret_cast<uint32_t *>(
-      (uintptr_t)Inst->JITFuncPtrs + Layout.FuncPtrsSize);
+  Inst->JITFuncPtrs = reinterpret_cast<uintptr_t *>(TailPtr);
+  TailPtr += Layout.FuncPtrsSize;
+  Inst->FuncTypeIdxs = reinterpret_cast<uint32_t *>(TailPtr);
+  TailPtr += Layout.FuncTypeIndexesSize;
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
-  Inst->Traces = reinterpret_cast<int32_t *>((uintptr_t)Inst->FuncTypeIdxs +
-                                             Layout.FuncTypeIndexesSize);
+  Inst->Traces = reinterpret_cast<int32_t *>(TailPtr);
+  TailPtr += Layout.TracesSize;
 #endif // ZEN_ENABLE_DUMP_CALL_STACK
-
 #endif // ZEN_ENABLE_JIT
+
+  Inst->DataSegDropped = Layout.DataSegDroppedSize
+                             ? reinterpret_cast<uint8_t *>(TailPtr)
+                             : nullptr;
+  TailPtr += Layout.DataSegDroppedSize;
+  Inst->ElemSegDropped = Layout.ElemSegDroppedSize
+                             ? reinterpret_cast<uint8_t *>(TailPtr)
+                             : nullptr;
 
   Inst->setGas(GasLimit);
 
@@ -257,6 +280,97 @@ bool Instance::validatedNativeAddr(uint8_t *NativeAddr, uint32_t Size) {
   return Valid;
 }
 
+// ==================== Bulk Memory / Table Methods ====================
+
+ErrorCode Instance::memoryInit(uint32_t DataIdx, uint32_t Dst, uint32_t Src,
+                               uint32_t Len) {
+  ZEN_ASSERT(DataIdx < Mod->getNumDataSegments());
+  ZEN_ASSERT(NumTotalMemories > 0);
+  const DataEntry &Seg = *Mod->getDataEntry(DataIdx);
+  const uint64_t SrcSize = DataSegDropped[DataIdx] ? 0ULL : uint64_t(Seg.Size);
+  MemoryInstance &Mem = Memories[0];
+  if (uint64_t(Src) + uint64_t(Len) > SrcSize ||
+      uint64_t(Dst) + uint64_t(Len) > Mem.MemSize) {
+    return ErrorCode::OutOfBoundsMemory;
+  }
+  if (Len > 0) {
+    std::memcpy(Mem.MemBase + Dst, Mod->getWASMBytecode() + Seg.Offset + Src,
+                Len);
+  }
+  return ErrorCode::NoError;
+}
+
+void Instance::dataDrop(uint32_t DataIdx) {
+  ZEN_ASSERT(DataIdx < Mod->getNumDataSegments());
+  DataSegDropped[DataIdx] = 1;
+}
+
+ErrorCode Instance::memoryCopy(uint32_t Dst, uint32_t Src, uint32_t Len) {
+  ZEN_ASSERT(NumTotalMemories > 0);
+  MemoryInstance &Mem = Memories[0];
+  if (uint64_t(Src) + uint64_t(Len) > Mem.MemSize ||
+      uint64_t(Dst) + uint64_t(Len) > Mem.MemSize) {
+    return ErrorCode::OutOfBoundsMemory;
+  }
+  if (Len > 0) {
+    std::memmove(Mem.MemBase + Dst, Mem.MemBase + Src, Len);
+  }
+  return ErrorCode::NoError;
+}
+
+ErrorCode Instance::memoryFill(uint32_t Dst, uint32_t Val, uint32_t Len) {
+  ZEN_ASSERT(NumTotalMemories > 0);
+  MemoryInstance &Mem = Memories[0];
+  if (uint64_t(Dst) + uint64_t(Len) > Mem.MemSize) {
+    return ErrorCode::OutOfBoundsMemory;
+  }
+  if (Len > 0) {
+    std::memset(Mem.MemBase + Dst, static_cast<uint8_t>(Val), Len);
+  }
+  return ErrorCode::NoError;
+}
+
+ErrorCode Instance::tableInit(uint32_t TableIdx, uint32_t ElemIdx, uint32_t Dst,
+                              uint32_t Src, uint32_t Len) {
+  ZEN_ASSERT(TableIdx < NumTotalTables);
+  ZEN_ASSERT(ElemIdx < Mod->getNumElementSegments());
+  const ElemEntry &Seg = *Mod->getElemEntry(ElemIdx);
+  const uint64_t SrcSize =
+      ElemSegDropped[ElemIdx] ? 0ULL : uint64_t(Seg.NumFuncIdxs);
+  TableInstance &Table = Tables[TableIdx];
+  if (uint64_t(Src) + uint64_t(Len) > SrcSize ||
+      uint64_t(Dst) + uint64_t(Len) > uint64_t(Table.CurSize)) {
+    return ErrorCode::UndefinedElement;
+  }
+  if (Len > 0) {
+    std::memcpy(Table.Elements + Dst, Seg.FuncIdxs + Src,
+                size_t(Len) * sizeof(uint32_t));
+  }
+  return ErrorCode::NoError;
+}
+
+void Instance::elemDrop(uint32_t ElemIdx) {
+  ZEN_ASSERT(ElemIdx < Mod->getNumElementSegments());
+  ElemSegDropped[ElemIdx] = 1;
+}
+
+ErrorCode Instance::tableCopy(uint32_t DstTableIdx, uint32_t SrcTableIdx,
+                              uint32_t Dst, uint32_t Src, uint32_t Len) {
+  ZEN_ASSERT(DstTableIdx < NumTotalTables);
+  ZEN_ASSERT(SrcTableIdx < NumTotalTables);
+  TableInstance &DstTable = Tables[DstTableIdx];
+  TableInstance &SrcTable = Tables[SrcTableIdx];
+  if (uint64_t(Src) + uint64_t(Len) > uint64_t(SrcTable.CurSize) ||
+      uint64_t(Dst) + uint64_t(Len) > uint64_t(DstTable.CurSize)) {
+    return ErrorCode::UndefinedElement;
+  }
+  if (Len > 0) {
+    std::memmove(DstTable.Elements + Dst, SrcTable.Elements + Src,
+                 size_t(Len) * sizeof(uint32_t));
+  }
+  return ErrorCode::NoError;
+}
+
 // ==================== Error/Exception Methods ====================
 
 void Instance::setExecutionError(const Error &NewErr, uint32_t IgnoredDepth,
@@ -302,6 +416,56 @@ int32_t Instance::growInstanceMemoryOnJIT(Instance *Inst,
     return static_cast<int32_t>(PrevNumPages);
   }
   return -1;
+}
+
+void Instance::memoryInitOnJIT(Instance *Inst, uint32_t DataIdx, uint32_t Dst,
+                               uint32_t Src, uint32_t Len) {
+  ErrorCode Err = Inst->memoryInit(DataIdx, Dst, Src, Len);
+  if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+    triggerInstanceExceptionOnJIT(Inst, Err);
+  }
+}
+
+void Instance::dataDropOnJIT(Instance *Inst, uint32_t DataIdx) {
+  Inst->dataDrop(DataIdx);
+}
+
+void Instance::memoryCopyOnJIT(Instance *Inst, uint32_t Dst, uint32_t Src,
+                               uint32_t Len) {
+  ErrorCode Err = Inst->memoryCopy(Dst, Src, Len);
+  if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+    triggerInstanceExceptionOnJIT(Inst, Err);
+  }
+}
+
+void Instance::memoryFillOnJIT(Instance *Inst, uint32_t Dst, uint32_t Val,
+                               uint32_t Len) {
+  ErrorCode Err = Inst->memoryFill(Dst, Val, Len);
+  if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+    triggerInstanceExceptionOnJIT(Inst, Err);
+  }
+}
+
+void Instance::tableInitOnJIT(Instance *Inst, uint32_t TableIdx,
+                              uint32_t ElemIdx, uint32_t Dst, uint32_t Src,
+                              uint32_t Len) {
+  ErrorCode Err = Inst->tableInit(TableIdx, ElemIdx, Dst, Src, Len);
+  if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+    triggerInstanceExceptionOnJIT(Inst, Err);
+  }
+}
+
+void Instance::elemDropOnJIT(Instance *Inst, uint32_t ElemIdx) {
+  Inst->elemDrop(ElemIdx);
+}
+
+void Instance::tableCopyOnJIT(Instance *Inst, uint32_t DstTableIdx,
+                              uint32_t SrcTableIdx, uint32_t Dst, uint32_t Src,
+                              uint32_t Len) {
+  ErrorCode Err = Inst->tableCopy(DstTableIdx, SrcTableIdx, Dst, Src, Len);
+  if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+    triggerInstanceExceptionOnJIT(Inst, Err);
+  }
 }
 
 void Instance::setInstanceExceptionOnJIT(Instance *Inst,

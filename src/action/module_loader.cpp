@@ -382,6 +382,11 @@ void ModuleLoader::loadModuleBody() {
     throw getError(ErrorCode::FuncCodeInconsistent);
   }
 
+  // Check data count consistency even when the Data section itself is omitted.
+  if (Mod.DataCount != -1u && Mod.NumDataSegments != Mod.DataCount) {
+    throw getError(ErrorCode::DataSegAndDataCountInconsistent);
+  }
+
   ZEN_ASSERT(Ptr == End);
 }
 
@@ -850,14 +855,52 @@ void ModuleLoader::loadElementSection() {
     throw getError(ErrorCode::TooManyElemSegments);
   }
 
+  const bool BulkMemory = Mod.getFeatures().BulkMemory;
   ElemEntry *Entry = Mod.initElemTable(NumElemSegments);
   for (uint32_t I = 0; I < NumElemSegments; ++I) {
-    uint32_t TableIdx = readU32();
-    if (!Mod.isValidTable(TableIdx)) {
+    uint32_t Flag = readU32();
+    if (Flag != 0 && !BulkMemory) {
       throw getError(ErrorCode::UnknownTable);
     }
 
-    const auto [ExprKind, Expr] = readConstExpr(WASMType::I32);
+    uint32_t TableIdx = 0;
+    uint8_t ExprKind = 0;
+    InitExpr Expr{};
+    bool IsPassive = false;
+    bool IsDeclarative = false;
+
+    if (Flag == 0) {
+      if (!Mod.isValidTable(0)) {
+        throw getError(ErrorCode::UnknownTable);
+      }
+      std::tie(ExprKind, Expr) = readConstExpr(WASMType::I32);
+    } else if (Flag == 1) {
+      IsPassive = true;
+      uint8_t ElemKind = to_underlying(readByte());
+      if (ElemKind != 0x00) {
+        throw getError(ErrorCode::InvalidType);
+      }
+    } else if (Flag == 2) {
+      TableIdx = readU32();
+      if (!Mod.isValidTable(TableIdx)) {
+        throw getError(ErrorCode::UnknownTable);
+      }
+      std::tie(ExprKind, Expr) = readConstExpr(WASMType::I32);
+      uint8_t ElemKind = to_underlying(readByte());
+      if (ElemKind != 0x00) {
+        throw getError(ErrorCode::InvalidType);
+      }
+    } else if (Flag == 3) {
+      IsPassive = true;
+      IsDeclarative = true;
+      uint8_t ElemKind = to_underlying(readByte());
+      if (ElemKind != 0x00) {
+        throw getError(ErrorCode::InvalidType);
+      }
+    } else {
+      throw getErrorWithExtraMessage(ErrorCode::InvalidType,
+                                     "unsupported elem segment flag");
+    }
 
     uint32_t NumFuncIdxs = readU32();
     // Set the field `NumFuncIdxs` and `FuncIdxs` implicitly
@@ -872,13 +915,21 @@ void ModuleLoader::loadElementSection() {
 
     Entry->TableIdx = TableIdx;
     Entry->InitExprKind = ExprKind;
+    Entry->IsPassive = IsPassive;
+    Entry->IsDeclarative = IsDeclarative;
     Entry->InitExprVal = Expr;
 
     ++Entry;
   }
 }
 
-void ModuleLoader::loadDataCountSection() { Mod.DataCount = readU32(); }
+void ModuleLoader::loadDataCountSection() {
+  if (!Mod.getFeatures().BulkMemory) {
+    throw getErrorWithExtraMessage(ErrorCode::InvalidSectionId,
+                                   "bulk-memory feature disabled");
+  }
+  Mod.DataCount = readU32();
+}
 
 void ModuleLoader::loadCodeSection() {
   uint32_t NumCodes = readU32();
@@ -1029,15 +1080,37 @@ void ModuleLoader::loadDataSection() {
     throw getError(ErrorCode::DataSegAndDataCountInconsistent);
   }
 
+  const bool BulkMemory = Mod.getFeatures().BulkMemory;
   uint32_t TotalDataSize = 0;
   DataEntry *Entry = Mod.initDataTable(NumDataSegments);
   for (uint32_t I = 0; I < NumDataSegments; ++I) {
-    uint32_t MemIdx = readU32();
-    if (!Mod.isValidMem(MemIdx)) {
+    uint32_t Flag = readU32();
+    if (Flag != 0 && !BulkMemory) {
       throw getError(ErrorCode::UnknownMemory);
     }
 
-    const auto [ExprKind, Expr] = readConstExpr(WASMType::I32);
+    uint32_t MemIdx = 0;
+    uint8_t ExprKind = 0;
+    InitExpr Expr{};
+    bool IsPassive = false;
+
+    if (Flag == 0) {
+      if (!Mod.isValidMem(0)) {
+        throw getError(ErrorCode::UnknownMemory);
+      }
+      std::tie(ExprKind, Expr) = readConstExpr(WASMType::I32);
+    } else if (Flag == 1) {
+      IsPassive = true;
+    } else if (Flag == 2) {
+      MemIdx = readU32();
+      if (!Mod.isValidMem(MemIdx)) {
+        throw getError(ErrorCode::UnknownMemory);
+      }
+      std::tie(ExprKind, Expr) = readConstExpr(WASMType::I32);
+    } else {
+      throw getErrorWithExtraMessage(ErrorCode::UnknownMemory,
+                                     "unsupported data segment flag");
+    }
 
     uint32_t DataSegmentSize = readU32();
     if (DataSegmentSize > PresetMaxDataSegmentSize ||
@@ -1054,6 +1127,7 @@ void ModuleLoader::loadDataSection() {
     Entry->Size = DataSegmentSize;
     Entry->Offset = DataPtrOffset;
     Entry->InitExprKind = ExprKind;
+    Entry->IsPassive = IsPassive;
     Entry->InitExprVal = Expr;
 
     ++Entry;
