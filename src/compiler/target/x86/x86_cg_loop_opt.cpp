@@ -60,6 +60,26 @@ bool loopContainsCallOrInlineAsm(const CgLoop &L) {
   return false;
 }
 
+// Design reference: CVE-2026-156171 (Wasmtime before 51.0.1 fuel metering
+// bypass via Cranelift LICM). Reject hoisting from any loop containing (or
+// nested inside a loop containing) a GasLimitExceeded check edge so loop work
+// is never speculatively moved ahead of a gas charge.
+bool loopContainsGasCheck(const CgLoop &L, const CgBasicBlock *GasExceedMBB) {
+  if (!GasExceedMBB) {
+    return false;
+  }
+  const CgLoop *Root = &L;
+  while (Root->getParentLoop()) {
+    Root = Root->getParentLoop();
+  }
+  for (const CgBasicBlock *BB : Root->getBlocks()) {
+    if (BB == GasExceedMBB || BB->isSuccessor(GasExceedMBB)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Register resolveLoopInvariantReg(Register Reg, const CgLoop &L,
                                  const CgBasicBlock *Preheader,
                                  const CgDominatorTree &DomTree,
@@ -239,6 +259,24 @@ void X86CgLoopOpt::hoistLoopInvariants(CgFunction &MF) {
     if (loopContainsCallOrInlineAsm(*L)) {
       continue;
     }
+    // Check 1 (CVE-2026-156171): skip gas-metered loops (and loops enclosed
+    // by one) so no loop work executes speculatively before gas is charged.
+    if (loopContainsGasCheck(*L, MF.getGasExceedMBB())) {
+      continue;
+    }
+
+    // Check 2 (CVE-2026-156171): collect all backedge latch blocks inside L
+    // and only hoist from blocks that dominate every latch, preventing
+    // hoisting out of conditionally executed or never-taken branches.
+    SmallVector<const CgBasicBlock *, 4> Latches;
+    for (const CgBasicBlock *Pred : Header->predecessors()) {
+      if (L->contains(Pred)) {
+        Latches.push_back(Pred);
+      }
+    }
+    if (Latches.empty()) {
+      continue;
+    }
 
     CgBasicBlock *Preheader = L->getLoopPreheader();
     if (!Preheader) {
@@ -283,6 +321,16 @@ void X86CgLoopOpt::hoistLoopInvariants(CgFunction &MF) {
     DeadCopyCandidates.clear();
     DeadCopySeen.clear();
     for (CgBasicBlock *BB : LoopBlocks) {
+      bool DominatesAllLatches = true;
+      for (const CgBasicBlock *LatchBB : Latches) {
+        if (!DomTree.dominates(BB, LatchBB)) {
+          DominatesAllLatches = false;
+          break;
+        }
+      }
+      if (!DominatesAllLatches) {
+        continue;
+      }
       for (auto It = BB->begin(), End = BB->end(); It != End;) {
         auto CurIt = It++;
         CgInstruction &MI = *CurIt;

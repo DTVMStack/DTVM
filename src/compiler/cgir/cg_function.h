@@ -176,6 +176,9 @@ public:
   unsigned getCalleeSavedFrameSize() const { return CalleeSavedFrameSize; }
   void setCalleeSavedFrameSize(unsigned bytes) { CalleeSavedFrameSize = bytes; }
 
+  const CgBasicBlock *getGasExceedMBB() const { return GasExceedMBB; }
+  void setGasExceedMBB(const CgBasicBlock *BB) { GasExceedMBB = BB; }
+
   llvm::MCContext &getMCContext() const { return Ctx.getMCContext(); }
   const llvm::TargetMachine &getTarget() const {
     return Ctx.getTargetMachine();
@@ -223,6 +226,9 @@ private:
   /// CalleeSavedFrameSize - Size of the callee-saved register portion of the
   /// stack frame in bytes.
   unsigned CalleeSavedFrameSize = 0;
+
+  /// Lowered basic block for ErrorCode::GasLimitExceeded, when present.
+  const CgBasicBlock *GasExceedMBB = nullptr;
 
   // pass related
 public:

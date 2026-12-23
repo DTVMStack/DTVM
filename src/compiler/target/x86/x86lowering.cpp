@@ -85,6 +85,16 @@ X86CgLowering::X86CgLowering(CgFunction &MF, bool UseFastRA)
   }
 
   lower();
+
+  const auto &ExceptionSetBBs = _mir_func.getExceptionSetBBs();
+  if (auto GasIt = ExceptionSetBBs.find(ErrorCode::GasLimitExceeded);
+      GasIt != ExceptionSetBBs.end() && GasIt->second != nullptr &&
+      _mir_func.containsBasicBlock(GasIt->second)) {
+    const uint32_t GasBBIdx = GasIt->second->getIdx();
+    if (GasBBIdx < BBMap.size()) {
+      MF.setGasExceedMBB(BBMap[GasBBIdx]);
+    }
+  }
 #ifdef ZEN_ENABLE_MULTIPASS_JIT_LOGGING
   llvm::dbgs() << "\n########## CgIR Dump After Lowering (Instruction "
                   "Selection) ##########\n\n";

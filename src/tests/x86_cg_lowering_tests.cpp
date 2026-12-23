@@ -3,6 +3,8 @@
 
 #include "compiler/cgir/cg_basic_block.h"
 #include "compiler/cgir/cg_function.h"
+#include "compiler/cgir/pass/cg_dominators.h"
+#include "compiler/cgir/pass/cg_loop_info.h"
 #include "compiler/context.h"
 #include "compiler/mir/basic_block.h"
 #include "compiler/mir/constants.h"
@@ -11,6 +13,7 @@
 #include "compiler/mir/pass/peephole.h"
 #include "compiler/mir/variable.h"
 #include "compiler/target/x86/scalar_avx_policy.h"
+#include "compiler/target/x86/x86_cg_loop_opt.h"
 #include "compiler/target/x86/x86_cg_peephole.h"
 #include "compiler/target/x86/x86lowering.h"
 
@@ -1582,4 +1585,320 @@ TEST(X86CgLowering, DefersWideIntegerLiteralsToRegisterAndStackArguments) {
     }
     finishLitmus(F);
   }
+}
+
+namespace {
+
+bool blockContainsMov64ri(const CgBasicBlock &BB, uint64_t Imm) {
+  for (const CgInstruction &MI : BB) {
+    if (MI.getOpcode() == X86::MOV64ri && MI.getNumOperands() >= 2 &&
+        MI.getOperand(1).isImm() &&
+        static_cast<uint64_t>(MI.getOperand(1).getImm()) == Imm) {
+      return true;
+    }
+  }
+  return false;
+}
+
+CgRegister emitMov64riWithUse(CgFunction &MF, CgBasicBlock &BB, uint64_t Imm) {
+  const auto &TII = MF.getTargetInstrInfo();
+  CgRegister R = MF.getRegInfo().createVirtualRegister(&X86::GR64RegClass);
+  SmallVector<CgOperand, 2> Ops{
+      CgOperand::createRegOperand(R, true),
+      CgOperand::createImmOperand(static_cast<int64_t>(Imm)),
+  };
+  MF.createCgInstruction(BB, TII.get(X86::MOV64ri), Ops);
+  CgRegister UseR = MF.getRegInfo().createVirtualRegister(&X86::GR64RegClass);
+  MF.createCgInstruction(BB, TII.get(TargetOpcode::COPY), R, UseR);
+  return R;
+}
+
+void emitCondBr(CgFunction &MF, CgBasicBlock &BB, CgBasicBlock *Target,
+                X86::CondCode CC) {
+  const auto &TII = MF.getTargetInstrInfo();
+  SmallVector<CgOperand, 2> Ops{
+      CgOperand::createMBB(Target),
+      CgOperand::createImmOperand(CC),
+  };
+  MF.createCgInstruction(BB, TII.get(X86::JCC_1), Ops);
+  BB.addSuccessorWithoutProb(Target);
+}
+
+void emitUncondBr(CgFunction &MF, CgBasicBlock &BB, CgBasicBlock *Target) {
+  const auto &TII = MF.getTargetInstrInfo();
+  SmallVector<CgOperand, 1> Ops{CgOperand::createMBB(Target)};
+  MF.createCgInstruction(BB, TII.get(X86::JMP_1), Ops);
+  BB.addSuccessorWithoutProb(Target);
+}
+
+void emitRet(CgFunction &MF, CgBasicBlock &BB) {
+  const auto &TII = MF.getTargetInstrInfo();
+  SmallVector<CgOperand, 0> Ops;
+  MF.createCgInstruction(BB, TII.get(X86::RET64), Ops);
+}
+
+void runCgLoopOpt(CgFunction &MF) {
+  CgDominatorTree DomTree(MF);
+  CgLoopInfo Loops(MF);
+  X86CgLoopOpt LoopOpt(MF);
+}
+
+} // namespace
+
+// Design reference: CVE-2026-156171 (Wasmtime before 51.0.1 fuel metering
+// bypass via Cranelift LICM).
+TEST(X86CgLowering, CgLoopOptSkipsNeverTakenAndGasMeteredLoops) {
+  // (a1) Loop containing a never-taken conditional branch (diamond):
+  //      Preheader -> Header -> {NeverTaken, Latch}, NeverTaken -> Latch,
+  //      Latch -> Header, Header -> Exit.
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *MIRBB = F.createBasicBlock();
+    F.appendBlock(MIRBB);
+
+    CgFunction MF(Ctx, F);
+    CgBasicBlock *Preheader = MF.createCgBasicBlock();
+    CgBasicBlock *Header = MF.createCgBasicBlock();
+    CgBasicBlock *NeverTaken = MF.createCgBasicBlock();
+    CgBasicBlock *Latch = MF.createCgBasicBlock();
+    CgBasicBlock *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Preheader);
+    MF.appendCgBasicBlock(Header);
+    MF.appendCgBasicBlock(NeverTaken);
+    MF.appendCgBasicBlock(Latch);
+    MF.appendCgBasicBlock(Exit);
+
+    constexpr uint64_t NeverTakenImm = 0x123456789abcdef1ULL;
+    constexpr uint64_t HeaderImm = 0x1122334455667788ULL;
+
+    emitUncondBr(MF, *Preheader, Header);
+    emitMov64riWithUse(MF, *Header, HeaderImm);
+    emitCondBr(MF, *Header, Exit, X86::COND_E);
+    emitCondBr(MF, *Header, NeverTaken, X86::COND_NE);
+    emitUncondBr(MF, *Header, Latch);
+    emitMov64riWithUse(MF, *NeverTaken, NeverTakenImm);
+    emitUncondBr(MF, *NeverTaken, Latch);
+    emitUncondBr(MF, *Latch, Header);
+    emitRet(MF, *Exit);
+
+    runCgLoopOpt(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_FALSE(blockContainsMov64ri(*Preheader, NeverTakenImm)) << Dump;
+    EXPECT_TRUE(blockContainsMov64ri(*NeverTaken, NeverTakenImm)) << Dump;
+    EXPECT_TRUE(blockContainsMov64ri(*Preheader, HeaderImm)) << Dump;
+    finishLitmus(F);
+  }
+
+  // (a2) Two-latch loop: neither latch dominates the other, so neither may
+  //      hoist its invariant MOV64ri into Preheader.
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *MIRBB = F.createBasicBlock();
+    F.appendBlock(MIRBB);
+
+    CgFunction MF(Ctx, F);
+    CgBasicBlock *Preheader = MF.createCgBasicBlock();
+    CgBasicBlock *Header = MF.createCgBasicBlock();
+    CgBasicBlock *LatchA = MF.createCgBasicBlock();
+    CgBasicBlock *LatchB = MF.createCgBasicBlock();
+    CgBasicBlock *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Preheader);
+    MF.appendCgBasicBlock(Header);
+    MF.appendCgBasicBlock(LatchA);
+    MF.appendCgBasicBlock(LatchB);
+    MF.appendCgBasicBlock(Exit);
+
+    constexpr uint64_t LatchAImm = 0xaaaa1111bbbb2222ULL;
+    constexpr uint64_t LatchBImm = 0xcccc3333dddd4444ULL;
+
+    emitUncondBr(MF, *Preheader, Header);
+    emitCondBr(MF, *Header, Exit, X86::COND_E);
+    emitCondBr(MF, *Header, LatchA, X86::COND_NE);
+    emitUncondBr(MF, *Header, LatchB);
+    emitMov64riWithUse(MF, *LatchA, LatchAImm);
+    emitUncondBr(MF, *LatchA, Header);
+    emitMov64riWithUse(MF, *LatchB, LatchBImm);
+    emitUncondBr(MF, *LatchB, Header);
+    emitRet(MF, *Exit);
+
+    runCgLoopOpt(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_FALSE(blockContainsMov64ri(*Preheader, LatchAImm)) << Dump;
+    EXPECT_FALSE(blockContainsMov64ri(*Preheader, LatchBImm)) << Dump;
+    EXPECT_TRUE(blockContainsMov64ri(*LatchA, LatchAImm)) << Dump;
+    EXPECT_TRUE(blockContainsMov64ri(*LatchB, LatchBImm)) << Dump;
+    finishLitmus(F);
+  }
+
+  // (b1) Gas-metered loop: hoisting from Header and Body must be completely
+  //      suppressed when any block in the loop branches to GasExceedMBB.
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *MIRBB = F.createBasicBlock();
+    F.appendBlock(MIRBB);
+
+    CgFunction MF(Ctx, F);
+    CgBasicBlock *Preheader = MF.createCgBasicBlock();
+    CgBasicBlock *Header = MF.createCgBasicBlock();
+    CgBasicBlock *Body = MF.createCgBasicBlock();
+    CgBasicBlock *Exit = MF.createCgBasicBlock();
+    CgBasicBlock *GasExceed = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Preheader);
+    MF.appendCgBasicBlock(Header);
+    MF.appendCgBasicBlock(Body);
+    MF.appendCgBasicBlock(Exit);
+    MF.appendCgBasicBlock(GasExceed);
+    MF.setGasExceedMBB(GasExceed);
+
+    constexpr uint64_t GasHeaderImm = 0x2468ace13579bdf0ULL;
+    constexpr uint64_t GasBodyImm = 0x9988776655443322ULL;
+
+    emitUncondBr(MF, *Preheader, Header);
+    emitMov64riWithUse(MF, *Header, GasHeaderImm);
+    emitCondBr(MF, *Header, GasExceed, X86::COND_B);
+    emitCondBr(MF, *Header, Exit, X86::COND_E);
+    emitUncondBr(MF, *Header, Body);
+    emitMov64riWithUse(MF, *Body, GasBodyImm);
+    emitUncondBr(MF, *Body, Header);
+    emitRet(MF, *Exit);
+    emitRet(MF, *GasExceed);
+
+    runCgLoopOpt(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_FALSE(blockContainsMov64ri(*Preheader, GasHeaderImm)) << Dump;
+    EXPECT_FALSE(blockContainsMov64ri(*Preheader, GasBodyImm)) << Dump;
+    EXPECT_TRUE(blockContainsMov64ri(*Header, GasHeaderImm)) << Dump;
+    EXPECT_TRUE(blockContainsMov64ri(*Body, GasBodyImm)) << Dump;
+    finishLitmus(F);
+  }
+
+  // (b2) Inner loop nested inside an outer loop whose latch checks gas:
+  //      enclosing loop gas check suppresses inner-loop hoisting too.
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *MIRBB = F.createBasicBlock();
+    F.appendBlock(MIRBB);
+
+    CgFunction MF(Ctx, F);
+    CgBasicBlock *OuterPre = MF.createCgBasicBlock();
+    CgBasicBlock *OuterHdr = MF.createCgBasicBlock();
+    CgBasicBlock *InnerPre = MF.createCgBasicBlock();
+    CgBasicBlock *InnerHdr = MF.createCgBasicBlock();
+    CgBasicBlock *OuterLatch = MF.createCgBasicBlock();
+    CgBasicBlock *Exit = MF.createCgBasicBlock();
+    CgBasicBlock *GasExceed = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(OuterPre);
+    MF.appendCgBasicBlock(OuterHdr);
+    MF.appendCgBasicBlock(InnerPre);
+    MF.appendCgBasicBlock(InnerHdr);
+    MF.appendCgBasicBlock(OuterLatch);
+    MF.appendCgBasicBlock(Exit);
+    MF.appendCgBasicBlock(GasExceed);
+    MF.setGasExceedMBB(GasExceed);
+
+    constexpr uint64_t InnerImm = 0x55aa55aa12341234ULL;
+
+    emitUncondBr(MF, *OuterPre, OuterHdr);
+    emitCondBr(MF, *OuterHdr, Exit, X86::COND_E);
+    emitUncondBr(MF, *OuterHdr, InnerPre);
+    emitUncondBr(MF, *InnerPre, InnerHdr);
+    emitMov64riWithUse(MF, *InnerHdr, InnerImm);
+    emitCondBr(MF, *InnerHdr, InnerHdr, X86::COND_NE);
+    emitUncondBr(MF, *InnerHdr, OuterLatch);
+    emitCondBr(MF, *OuterLatch, GasExceed, X86::COND_B);
+    emitUncondBr(MF, *OuterLatch, OuterHdr);
+    emitRet(MF, *Exit);
+    emitRet(MF, *GasExceed);
+
+    runCgLoopOpt(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_FALSE(blockContainsMov64ri(*InnerPre, InnerImm)) << Dump;
+    EXPECT_FALSE(blockContainsMov64ri(*OuterPre, InnerImm)) << Dump;
+    EXPECT_TRUE(blockContainsMov64ri(*InnerHdr, InnerImm)) << Dump;
+    finishLitmus(F);
+  }
+
+  // (c) Unconditional non-gas loop: hoisting from both Header and sole latch
+  //     Body MUST still succeed.
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *MIRBB = F.createBasicBlock();
+    F.appendBlock(MIRBB);
+
+    CgFunction MF(Ctx, F);
+    CgBasicBlock *Preheader = MF.createCgBasicBlock();
+    CgBasicBlock *Header = MF.createCgBasicBlock();
+    CgBasicBlock *Body = MF.createCgBasicBlock();
+    CgBasicBlock *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Preheader);
+    MF.appendCgBasicBlock(Header);
+    MF.appendCgBasicBlock(Body);
+    MF.appendCgBasicBlock(Exit);
+
+    constexpr uint64_t HeaderImm = 0x0fedcba987654321ULL;
+    constexpr uint64_t BodyImm = 0x0123456789abcdefULL;
+
+    emitUncondBr(MF, *Preheader, Header);
+    emitMov64riWithUse(MF, *Header, HeaderImm);
+    emitCondBr(MF, *Header, Exit, X86::COND_E);
+    emitUncondBr(MF, *Header, Body);
+    emitMov64riWithUse(MF, *Body, BodyImm);
+    emitUncondBr(MF, *Body, Header);
+    emitRet(MF, *Exit);
+
+    runCgLoopOpt(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_TRUE(blockContainsMov64ri(*Preheader, HeaderImm)) << Dump;
+    EXPECT_TRUE(blockContainsMov64ri(*Preheader, BodyImm)) << Dump;
+    EXPECT_FALSE(blockContainsMov64ri(*Header, HeaderImm)) << Dump;
+    EXPECT_FALSE(blockContainsMov64ri(*Body, BodyImm)) << Dump;
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, X86CgLoweringPopulatesGasExceedMBBFromMIR) {
+  CompileContext Ctx;
+  Ctx.initialize();
+  MFunction F(Ctx, 0);
+  MType *I32 = &CompileContext::I32Type;
+  F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32}));
+  MBasicBlock *Entry = F.createBasicBlock();
+  MBasicBlock *GasExceed =
+      F.getOrCreateExceptionSetBB(ErrorCode::GasLimitExceeded);
+  F.appendBlock(Entry);
+  F.appendBlock(GasExceed);
+
+  auto *Param = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+  auto *Cmp = F.createInstruction<CmpInstruction>(
+      false, *Entry, CmpInstruction::ICMP_ULT, I32, Param,
+      makeInt(F, *Entry, I32, 17));
+  F.createInstruction<BrIfInstruction>(true, *Entry, Ctx, Cmp, GasExceed);
+  Entry->addSuccessor(GasExceed);
+  retImm(F, *Entry, I32, 1);
+  retImm(F, *GasExceed, I32, 0);
+
+  CgFunction MF(Ctx, F);
+  X86CgLowering Lowering(MF);
+  EXPECT_NE(MF.getGasExceedMBB(), nullptr);
+  finishLitmus(F);
 }

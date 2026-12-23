@@ -1168,3 +1168,310 @@ TEST(MIROptDiff, CountedLoopMemoryOptAndCgVerifier) {
     finishLitmus(Func);
   }
 }
+
+namespace {
+
+// Structure-aware nested-loop + never-taken branch + gas-metered loop kernel
+// inspired by CLIR (arXiv:2606.26977) and CVE-2026-156171:
+//   (i64 outer_n, i64 inner_n, i32 flag, i32 step_cost, i64 mem_ptr,
+//    i32 mem_bytes) -> i64
+// Memory layout at mem_ptr:
+//   [0..7]:   remaining gas (uint64)
+//   [8..15]:  accumulated state written after each completed inner iteration
+//   [16..23]: sentinel written only inside the conditionally taken branch
+// When GasLimitExceeded triggers, returns -0x77777777LL without modifying
+// remaining gas or subsequent state.
+void buildNestedGasNeverTakenFunc(CompileContext &Ctx, MModule &Mod,
+                                  MFunction &F, bool WithGasCheck) {
+  MType *I32 = &CompileContext::I32Type;
+  MType *I64 = &CompileContext::I64Type;
+  MPointerType *VoidPtr = MPointerType::create(Ctx, Ctx.VoidType);
+
+  MFunctionType *FT =
+      MFunctionType::create(Ctx, *I64, {I64, I64, I32, I32, I64, I32});
+  Mod.addFuncType(FT);
+  F.setFunctionType(FT);
+
+  auto cInt = [&](MBasicBlock &BB, MType *Ty, uint64_t V) -> MInstruction * {
+    return F.createInstruction<ConstantInstruction>(
+        false, BB, Ty, *MConstantInt::get(Ctx, *Ty, V));
+  };
+  auto dread = [&](MBasicBlock &BB, uint32_t VarIdx) -> MInstruction * {
+    return F.createInstruction<DreadInstruction>(
+        false, BB, F.getVariableType(VarIdx), VarIdx);
+  };
+  auto dassign = [&](MBasicBlock &BB, uint32_t VarIdx, MInstruction *Val) {
+    F.createInstruction<DassignInstruction>(true, BB, &Ctx.VoidType, Val,
+                                            VarIdx);
+  };
+  auto bin = [&](MBasicBlock &BB, Opcode Op, MType *Ty, MInstruction *L,
+                 MInstruction *R) -> MInstruction * {
+    return F.createInstruction<BinaryInstruction>(false, BB, Op, Ty, L, R);
+  };
+  auto conv = [&](MBasicBlock &BB, Opcode Op, MType *Ty,
+                  MInstruction *Val) -> MInstruction * {
+    return F.createInstruction<ConversionInstruction>(false, BB, Op, Ty, Val);
+  };
+  auto icmp = [&](MBasicBlock &BB, CmpInstruction::Predicate Pred,
+                  MInstruction *L, MInstruction *R) -> MInstruction * {
+    return F.createInstruction<CmpInstruction>(false, BB, Pred, I32, L, R);
+  };
+
+  Variable *VOi = F.createVariable(I64);
+  Variable *VIi = F.createVariable(I64);
+  Variable *VAcc = F.createVariable(I64);
+  Variable *VPtr = F.createVariable(VoidPtr);
+
+  MBasicBlock *EntryBB = F.createBasicBlock();
+  MBasicBlock *OuterHdr = F.createBasicBlock();
+  MBasicBlock *OuterGasBB = WithGasCheck ? F.createBasicBlock() : nullptr;
+  MBasicBlock *InnerPre = F.createBasicBlock();
+  MBasicBlock *InnerHdr = F.createBasicBlock();
+  MBasicBlock *InnerBody = F.createBasicBlock();
+  MBasicBlock *NeverTakenBB = F.createBasicBlock();
+  MBasicBlock *InnerLatch = F.createBasicBlock();
+  MBasicBlock *OuterLatch = F.createBasicBlock();
+  MBasicBlock *ExitBB = F.createBasicBlock();
+  MBasicBlock *GasExceedBB =
+      WithGasCheck ? F.getOrCreateExceptionSetBB(ErrorCode::GasLimitExceeded)
+                   : nullptr;
+
+  F.appendBlock(EntryBB);
+  F.appendBlock(OuterHdr);
+  if (WithGasCheck) {
+    F.appendBlock(OuterGasBB);
+  }
+  F.appendBlock(InnerPre);
+  F.appendBlock(InnerHdr);
+  F.appendBlock(InnerBody);
+  F.appendBlock(NeverTakenBB);
+  F.appendBlock(InnerLatch);
+  F.appendBlock(OuterLatch);
+  F.appendBlock(ExitBB);
+  if (WithGasCheck) {
+    F.appendBlock(GasExceedBB);
+  }
+
+  dassign(*EntryBB, VOi->getVarIdx(), cInt(*EntryBB, I64, 0));
+  dassign(*EntryBB, VAcc->getVarIdx(), cInt(*EntryBB, I64, 0));
+  dassign(*EntryBB, VPtr->getVarIdx(),
+          conv(*EntryBB, OP_inttoptr, VoidPtr, dread(*EntryBB, 4)));
+  F.createInstruction<BrInstruction>(true, *EntryBB, Ctx, OuterHdr);
+  EntryBB->addSuccessor(OuterHdr);
+
+  // OuterHdr: if (oi <u outer_n) goto (OuterGasBB or InnerPre) else ExitBB
+  MInstruction *OuterCond =
+      icmp(*OuterHdr, CmpInstruction::ICMP_ULT,
+           dread(*OuterHdr, VOi->getVarIdx()), dread(*OuterHdr, 0));
+  MBasicBlock *OuterNext = WithGasCheck ? OuterGasBB : InnerPre;
+  F.createInstruction<BrIfInstruction>(true, *OuterHdr, Ctx, OuterCond,
+                                       OuterNext, ExitBB);
+  OuterHdr->addSuccessor(OuterNext);
+  OuterHdr->addSuccessor(ExitBB);
+
+  if (WithGasCheck) {
+    MInstruction *GasLeft = F.createInstruction<LoadInstruction>(
+        false, *OuterGasBB, I64, dread(*OuterGasBB, VPtr->getVarIdx()), 1,
+        cInt(*OuterGasBB, I64, 0), 0);
+    MInstruction *StepCost =
+        conv(*OuterGasBB, OP_uext, I64, dread(*OuterGasBB, 3));
+    MInstruction *Oog =
+        icmp(*OuterGasBB, CmpInstruction::ICMP_ULT, GasLeft, StepCost);
+    F.createInstruction<BrIfInstruction>(true, *OuterGasBB, Ctx, Oog,
+                                         GasExceedBB);
+    OuterGasBB->addSuccessor(GasExceedBB);
+    MInstruction *NewGas = bin(*OuterGasBB, OP_sub, I64, GasLeft, StepCost);
+    F.createInstruction<StoreInstruction>(true, *OuterGasBB, I64, NewGas,
+                                          dread(*OuterGasBB, VPtr->getVarIdx()),
+                                          1, cInt(*OuterGasBB, I64, 0), 0);
+    F.createInstruction<BrInstruction>(true, *OuterGasBB, Ctx, InnerPre);
+    OuterGasBB->addSuccessor(InnerPre);
+  }
+
+  // InnerPre: ii = 0
+  dassign(*InnerPre, VIi->getVarIdx(), cInt(*InnerPre, I64, 0));
+  F.createInstruction<BrInstruction>(true, *InnerPre, Ctx, InnerHdr);
+  InnerPre->addSuccessor(InnerHdr);
+
+  // InnerHdr: if (ii <u inner_n) goto InnerBody else OuterLatch
+  MInstruction *InnerCond =
+      icmp(*InnerHdr, CmpInstruction::ICMP_ULT,
+           dread(*InnerHdr, VIi->getVarIdx()), dread(*InnerHdr, 1));
+  F.createInstruction<BrIfInstruction>(true, *InnerHdr, Ctx, InnerCond,
+                                       InnerBody, OuterLatch);
+  InnerHdr->addSuccessor(InnerBody);
+  InnerHdr->addSuccessor(OuterLatch);
+
+  // InnerBody: invariant arithmetic + conditional branch to NeverTakenBB.
+  // flag == 0: never taken; flag == 1: always taken; flag == 2: odd ii only.
+  MInstruction *BaseTerm =
+      bin(*InnerBody, OP_xor, I64, cInt(*InnerBody, I64, 0x2468ace13579bdf0ULL),
+          dread(*InnerBody, 1));
+  dassign(*InnerBody, VAcc->getVarIdx(),
+          bin(*InnerBody, OP_add, I64, dread(*InnerBody, VAcc->getVarIdx()),
+              BaseTerm));
+  MInstruction *TakeBranch =
+      icmp(*InnerBody, CmpInstruction::ICMP_EQ,
+           bin(*InnerBody, OP_and, I32, dread(*InnerBody, 2),
+               cInt(*InnerBody, I32, 1)),
+           cInt(*InnerBody, I32, 1));
+  MInstruction *AltCond = icmp(*InnerBody, CmpInstruction::ICMP_EQ,
+                               dread(*InnerBody, 2), cInt(*InnerBody, I32, 2));
+  MInstruction *OddBit =
+      conv(*InnerBody, OP_trunc, I32,
+           bin(*InnerBody, OP_and, I64, dread(*InnerBody, VIi->getVarIdx()),
+               cInt(*InnerBody, I64, 1)));
+  MInstruction *BranchCond = F.createInstruction<SelectInstruction>(
+      false, *InnerBody, I32, AltCond, OddBit, TakeBranch);
+  F.createInstruction<BrIfInstruction>(true, *InnerBody, Ctx, BranchCond,
+                                       NeverTakenBB, InnerLatch);
+  InnerBody->addSuccessor(NeverTakenBB);
+  InnerBody->addSuccessor(InnerLatch);
+
+  // NeverTakenBB: loop-invariant wide constant + memory sentinel write.
+  MInstruction *InvVal = bin(*NeverTakenBB, OP_add, I64,
+                             cInt(*NeverTakenBB, I64, 0x123456789abcdef1ULL),
+                             dread(*NeverTakenBB, 0));
+  F.createInstruction<StoreInstruction>(true, *NeverTakenBB, I64, InvVal,
+                                        dread(*NeverTakenBB, VPtr->getVarIdx()),
+                                        1, cInt(*NeverTakenBB, I64, 16), 0);
+  dassign(*NeverTakenBB, VAcc->getVarIdx(),
+          bin(*NeverTakenBB, OP_xor, I64,
+              dread(*NeverTakenBB, VAcc->getVarIdx()), InvVal));
+  F.createInstruction<BrInstruction>(true, *NeverTakenBB, Ctx, InnerLatch);
+  NeverTakenBB->addSuccessor(InnerLatch);
+
+  // InnerLatch: persist acc to [8], ii += 1
+  F.createInstruction<StoreInstruction>(
+      true, *InnerLatch, I64, dread(*InnerLatch, VAcc->getVarIdx()),
+      dread(*InnerLatch, VPtr->getVarIdx()), 1, cInt(*InnerLatch, I64, 8), 0);
+  dassign(*InnerLatch, VIi->getVarIdx(),
+          bin(*InnerLatch, OP_add, I64, dread(*InnerLatch, VIi->getVarIdx()),
+              cInt(*InnerLatch, I64, 1)));
+  F.createInstruction<BrInstruction>(true, *InnerLatch, Ctx, InnerHdr);
+  InnerLatch->addSuccessor(InnerHdr);
+
+  // OuterLatch: oi += 1
+  dassign(*OuterLatch, VOi->getVarIdx(),
+          bin(*OuterLatch, OP_add, I64, dread(*OuterLatch, VOi->getVarIdx()),
+              cInt(*OuterLatch, I64, 1)));
+  F.createInstruction<BrInstruction>(true, *OuterLatch, Ctx, OuterHdr);
+  OuterLatch->addSuccessor(OuterHdr);
+
+  F.createInstruction<ReturnInstruction>(true, *ExitBB, I64,
+                                         dread(*ExitBB, VAcc->getVarIdx()));
+  if (WithGasCheck) {
+    F.createInstruction<ReturnInstruction>(
+        true, *GasExceedBB, I64,
+        cInt(*GasExceedBB, I64, static_cast<uint64_t>(-0x77777777LL)));
+  }
+}
+
+} // namespace
+
+TEST(MIROptDiff, NestedLoopNeverTakenBranchAndGasMeteredLicmDiff) {
+  struct Variant {
+    bool Peephole;
+    bool FastRA;
+    const char *Name;
+  };
+  const Variant Variants[] = {
+      {false, false, "unopt+greedy"},
+      {false, true, "unopt+fast"},
+      {true, false, "peephole+greedy"},
+      {true, true, "peephole+fast"},
+  };
+
+  struct Case {
+    int64_t OuterN;
+    int64_t InnerN;
+    int32_t Flag;
+    int32_t StepCost;
+    uint64_t InitGas;
+  };
+  const Case Cases[] = {
+      {0, 4, 0, 17, 0},   // 0 outer trips at gas=0
+      {3, 0, 0, 17, 51},  // 0 inner trips, exact outer gas boundary
+      {3, 4, 0, 17, 0},   // gas=0 immediate trap before inner work
+      {3, 4, 0, 17, 50},  // 1 gas short of 3rd outer iter
+      {3, 4, 0, 17, 51},  // exact boundary, never-taken branch
+      {3, 4, 1, 17, 100}, // branch taken every inner iter
+      {3, 5, 2, 17, 100}, // branch taken on odd inner iters only
+      {2, 3, 2, 1, 1},    // traps on 2nd outer iter with partial state in [8]
+  };
+
+  for (bool WithGas : {true, false}) {
+    std::vector<std::pair<int64_t, std::array<uint8_t, 32>>> RefOutputs;
+    std::vector<uint8_t> FirstOptGreedyCode;
+
+    for (size_t V = 0; V < 4; ++V) {
+      CodeMemPool CodePool;
+      CompileContext Ctx;
+      Ctx.CodeMPool = &CodePool;
+      MModule Mod(Ctx);
+      MFunction Func(Ctx, 0);
+      buildNestedGasNeverTakenFunc(Ctx, Mod, Func, WithGas);
+
+      DirectMIRHarness::CompileOutput Out;
+      DirectMIRHarness::compileWithOptions(Ctx, Mod, Func, Variants[V].Peephole,
+                                           Variants[V].FastRA, Out);
+      ASSERT_TRUE(Out.VerifyMIRPreOk)
+          << "withGas=" << WithGas << " " << Variants[V].Name << ": "
+          << Out.VerifyErr;
+      ASSERT_TRUE(Out.VerifyMIRPostOk)
+          << "withGas=" << WithGas << " " << Variants[V].Name << ": "
+          << Out.VerifyErr;
+      ASSERT_TRUE(Out.VerifyCgOk) << "withGas=" << WithGas << " "
+                                  << Variants[V].Name << ": " << Out.VerifyErr;
+      ASSERT_FALSE(Out.CodeBytes.empty()) << Variants[V].Name;
+
+      if (Variants[V].Peephole && !Variants[V].FastRA) {
+        FirstOptGreedyCode = Out.CodeBytes;
+      }
+
+      for (size_t CI = 0; CI < sizeof(Cases) / sizeof(Cases[0]); ++CI) {
+        const Case &C = Cases[CI];
+        std::array<uint8_t, 32> Mem{};
+        std::memcpy(Mem.data(), &C.InitGas, sizeof(C.InitGas));
+        CodeMemPool Pool;
+        int64_t Res =
+            executeCompiled(Pool, Out, C.OuterN, C.InnerN, C.Flag, C.StepCost,
+                            Mem.data(), static_cast<uint32_t>(Mem.size()));
+        if (V == 0) {
+          RefOutputs.emplace_back(Res, Mem);
+        } else {
+          EXPECT_EQ(Res, RefOutputs[CI].first)
+              << "withGas=" << WithGas << " " << Variants[V].Name
+              << " case=" << CI;
+          EXPECT_EQ(Mem, RefOutputs[CI].second)
+              << "withGas=" << WithGas << " " << Variants[V].Name
+              << " mem mismatch case=" << CI;
+        }
+        if (WithGas && C.OuterN == 3 && C.InnerN == 4 && C.InitGas == 0) {
+          EXPECT_EQ(Res, -0x77777777LL);
+          uint64_t State = 0;
+          uint64_t Sent = 0;
+          std::memcpy(&State, Mem.data() + 8, sizeof(State));
+          std::memcpy(&Sent, Mem.data() + 16, sizeof(Sent));
+          EXPECT_EQ(State, 0ULL);
+          EXPECT_EQ(Sent, 0ULL);
+        }
+      }
+      finishLitmus(Func);
+    }
+
+    // Determinism check: repeated peephole+greedy compile matches
+    // byte-for-byte.
+    CodeMemPool CodePool;
+    CompileContext Ctx;
+    Ctx.CodeMPool = &CodePool;
+    MModule Mod(Ctx);
+    MFunction Func(Ctx, 0);
+    buildNestedGasNeverTakenFunc(Ctx, Mod, Func, WithGas);
+    DirectMIRHarness::CompileOutput Out2;
+    DirectMIRHarness::compileWithOptions(Ctx, Mod, Func, true, false, Out2);
+    ASSERT_TRUE(Out2.VerifyCgOk) << Out2.VerifyErr;
+    EXPECT_EQ(Out2.CodeBytes, FirstOptGreedyCode);
+    finishLitmus(Func);
+  }
+}
