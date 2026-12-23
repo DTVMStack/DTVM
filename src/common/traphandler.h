@@ -14,6 +14,7 @@
 #include <vector>
 
 #ifdef ZEN_ENABLE_CPU_EXCEPTION
+#include "common/mem_pool.h"
 #include <csetjmp>
 #include <csignal>
 #endif // ZEN_ENABLE_CPU_EXCEPTION
@@ -46,6 +47,11 @@ class CallThreadState {
 
   typedef void (*SigActionHandlerType)(int, siginfo_t *, void *);
 
+  struct PendingNativeArgvEntry {
+    void *Ptr = nullptr;
+    SysMemPool *Pool = nullptr;
+  };
+
 public:
   CallThreadState(runtime::Instance *Inst, sigjmp_buf *Env, void *FrameAddr,
                   void *PC = nullptr)
@@ -61,8 +67,9 @@ public:
   }
 
   ~CallThreadState() {
-    currentThreadStateOrUpdate(Parent, Parent == nullptr);
     stopHandler();
+    releasePendingNativeArgv();
+    currentThreadStateOrUpdate(Parent, Parent == nullptr);
     // because thread local current reset to nullptr when root tls exit
     // so restart parent when child exit is safe
     if (Parent) {
@@ -86,6 +93,53 @@ public:
   void restartHandler() { Handling = true; }
 
   void jmpToMarked(int Signum) { siglongjmp(*JmpBuf, Signum); }
+
+  // Register a heap-allocated ArgvNative buffer owned by this call frame so
+  // siglongjmp unwinding can free it without leaking. Uses inline single-slot
+  // storage for the common case and an overflow vector for nested calls
+  // sharing the same CallThreadState (e.g. JIT -> host -> interpreter).
+  void setPendingNativeArgv(void *Ptr, SysMemPool *Pool) {
+    if (!Ptr || !Pool) {
+      return;
+    }
+    if (!PendingNativeArgv) {
+      PendingNativeArgv = Ptr;
+      PendingNativeArgvPool = Pool;
+    } else {
+      PendingNativeArgvOverflow.push_back({Ptr, Pool});
+    }
+  }
+
+  void clearPendingNativeArgv(void *Ptr) {
+    if (!Ptr) {
+      return;
+    }
+    if (!PendingNativeArgvOverflow.empty()) {
+      ZEN_ASSERT(PendingNativeArgvOverflow.back().Ptr == Ptr);
+      PendingNativeArgvOverflow.pop_back();
+    } else {
+      ZEN_ASSERT(PendingNativeArgv == Ptr);
+      PendingNativeArgv = nullptr;
+      PendingNativeArgvPool = nullptr;
+    }
+  }
+
+  void releasePendingNativeArgv() {
+    while (!PendingNativeArgvOverflow.empty()) {
+      PendingNativeArgvEntry Entry = PendingNativeArgvOverflow.back();
+      PendingNativeArgvOverflow.pop_back();
+      if (Entry.Ptr && Entry.Pool) {
+        Entry.Pool->deallocate(Entry.Ptr);
+      }
+    }
+    if (PendingNativeArgv && PendingNativeArgvPool) {
+      void *Ptr = PendingNativeArgv;
+      SysMemPool *Pool = PendingNativeArgvPool;
+      PendingNativeArgv = nullptr;
+      PendingNativeArgvPool = nullptr;
+      Pool->deallocate(Ptr);
+    }
+  }
 
   void setTrapFrameAddr(void *Addr, void *PC, void *FaultingAddress,
                         uint32_t NumIgnoredFrames) {
@@ -145,6 +199,9 @@ private:
   void *FaultingAddress = nullptr;
   // saved value from gas register when trap
   uint64_t CurGasRegisterValue = 0;
+  void *PendingNativeArgv = nullptr;
+  SysMemPool *PendingNativeArgvPool = nullptr;
+  std::vector<PendingNativeArgvEntry> PendingNativeArgvOverflow;
   std::vector<void *> Traces;
 };
 
