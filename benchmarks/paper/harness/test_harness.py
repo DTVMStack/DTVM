@@ -699,6 +699,59 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("| bench | fairness |", md)
         self.assertIn("skip", md)
 
+    def test_realworld_preset_and_dry_run(self):
+        expected = [
+            "sha256",
+            "keccak256",
+            "blake3_compress",
+            "u256_mulmod",
+            "lz4_roundtrip",
+            "json_scanner",
+            "coremark_mix",
+        ]
+        cases = self.select("realworld", "dev")
+        self.assertEqual([c["id"] for c in cases], expected)
+        for case in cases:
+            self.assertEqual(case["suite"], "realworld")
+            self.assertEqual(case["fairness"], "same-wasm")
+            self.assertEqual(case["runtimes"], ["dtvm", "wasmtime"])
+            self.assertEqual(case["kind"], "reactor")
+            self.assertEqual(case["function"], "run")
+            self.assertTrue(harness.wasm_looks_valid(harness.paper_join(case["wasm"])), case["wasm"])
+
+        import ci_wasm_perf
+
+        ci_buf = io.StringIO()
+        with contextlib.redirect_stdout(ci_buf):
+            ci_rc = ci_wasm_perf.main([
+                "--base", "/fake/base",
+                "--cand", "/fake/cand",
+                "--preset", "realworld",
+                "--dry-run",
+            ])
+        self.assertEqual(ci_rc, 0)
+        for cid in expected:
+            self.assertIn(f"| {cid} |", ci_buf.getvalue())
+
+        with tempfile.TemporaryDirectory() as out:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(harness, "find_wasmtime", return_value=Path("/fake/wasmtime")), \
+                        patch.object(harness, "resolve_dtvm", return_value=Path("/fake/dtvm")):
+                    code = harness.main([
+                        "--preset", "all",
+                        "--suites", "realworld",
+                        "--runtimes", "dtvm,wasmtime",
+                        "--dtvm-modes", "singlepass,multipass-G-ST",
+                        "--dry-run", "--out", out,
+                    ])
+            self.assertEqual(code, 0)
+            payload = json.loads((Path(out) / "commands.json").read_text())
+            self.assertEqual(len(payload["commands"]), len(expected) * 3)
+            for entry in payload["commands"]:
+                if entry["runtime"] == "wasmtime":
+                    self.assertIn("--invoke", entry["command"])
+                    self.assertNotIn("--", entry["command"])
+
 
 if __name__ == "__main__":
     unittest.main()

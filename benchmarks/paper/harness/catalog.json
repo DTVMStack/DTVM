@@ -328,6 +328,76 @@
       "dirs": ["."],
       "args": ["parallel-small.png"],
       "fairness": "same-wasm"
+    },
+    {
+      "id": "sha256",
+      "suite": "realworld",
+      "wasm": "../workloads/sha256.wasm",
+      "kind": "reactor",
+      "function": "run",
+      "args": ["5000"],
+      "fairness": "same-wasm",
+      "runtimes": ["dtvm", "wasmtime"]
+    },
+    {
+      "id": "keccak256",
+      "suite": "realworld",
+      "wasm": "../workloads/keccak256.wasm",
+      "kind": "reactor",
+      "function": "run",
+      "args": ["4000"],
+      "fairness": "same-wasm",
+      "runtimes": ["dtvm", "wasmtime"]
+    },
+    {
+      "id": "blake3_compress",
+      "suite": "realworld",
+      "wasm": "../workloads/blake3_compress.wasm",
+      "kind": "reactor",
+      "function": "run",
+      "args": ["3000"],
+      "fairness": "same-wasm",
+      "runtimes": ["dtvm", "wasmtime"]
+    },
+    {
+      "id": "u256_mulmod",
+      "suite": "realworld",
+      "wasm": "../workloads/u256_mulmod.wasm",
+      "kind": "reactor",
+      "function": "run",
+      "args": ["5000"],
+      "fairness": "same-wasm",
+      "runtimes": ["dtvm", "wasmtime"]
+    },
+    {
+      "id": "lz4_roundtrip",
+      "suite": "realworld",
+      "wasm": "../workloads/lz4_roundtrip.wasm",
+      "kind": "reactor",
+      "function": "run",
+      "args": ["250"],
+      "fairness": "same-wasm",
+      "runtimes": ["dtvm", "wasmtime"]
+    },
+    {
+      "id": "json_scanner",
+      "suite": "realworld",
+      "wasm": "../workloads/json_scanner.wasm",
+      "kind": "reactor",
+      "function": "run",
+      "args": ["1500"],
+      "fairness": "same-wasm",
+      "runtimes": ["dtvm", "wasmtime"]
+    },
+    {
+      "id": "coremark_mix",
+      "suite": "realworld",
+      "wasm": "../workloads/coremark_mix.wasm",
+      "kind": "reactor",
+      "function": "run",
+      "args": ["200"],
+      "fairness": "same-wasm",
+      "runtimes": ["dtvm", "wasmtime"]
     }
   ],
   "presets": {
@@ -352,6 +422,15 @@
     "wapm": "wapm",
     "codegen": ["wide_compare_dev"],
     "idiom": ["atax", "jacobi-2d", "figlet", "wide_compare_dev"],
+    "realworld": [
+      "sha256",
+      "keccak256",
+      "blake3_compress",
+      "u256_mulmod",
+      "lz4_roundtrip",
+      "json_scanner",
+      "coremark_mix"
+    ],
     "all": "all"
   }
 }
