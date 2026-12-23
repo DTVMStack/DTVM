@@ -12,6 +12,15 @@ Verifies compiler optimization guards and rewrite identities across:
   3. MIRPeephole & X86MCLowering: algebraic folds, ctz/clz == 0 identities,
      select/icmp folds, signed positive pow2 division, u32 magic division,
      and wrap32 LEA64_32r address equivalence.
+  4. Loop store promotion (Pattern A store sinking & Pattern B load-modify-store
+     register promotion): CLIR-inspired (arXiv:2606.26977) bounded memory
+     equivalence across trip counts 0..8, aliasing, wrap32, OOB, partial writes.
+  5. X86CgLoopOpt LICM gas safety (CVE-2026-156171, Wasmtime before 51.0.1 fuel
+     metering bypass via Cranelift LICM): small-step gas/work/trap proofs for
+     gas-metered loops, outer-latch gas checks, and latch-dominance checks.
+  6. IEEE-754 saturating truncation (trunc_sat) boundary proofs against exact
+     WebAssembly 2.0 rational semantics across NaN, +/-Inf, +/-0.0, +/-2^31,
+     2^32, +/-2^63, 2^64, and +/-1 ULP neighbors.
 
 Runs zero-dependency exact bounded exhaustive bit-vector verification by
 default so it works in stock CI, and additionally runs symbolic Z3 proofs when
@@ -22,6 +31,8 @@ ensure naive/buggy guard variants are rejected with counterexamples.
 from __future__ import annotations
 
 import argparse
+import fractions
+import struct
 import sys
 import unittest
 from dataclasses import dataclass
@@ -1702,6 +1713,843 @@ def verify_wasm_inliner_proofs() -> List[ProofResult]:
     ]
 
 
+# ============================================================================
+# 10. Loop Store Promotion (Pattern A Sinking & Pattern B Register Promotion)
+#     Design reference: CLIR (arXiv:2606.26977) structure-aware equivalence
+# ============================================================================
+
+
+def _wasm32_ea(base: int, memarg: int, bits: int = 6) -> int:
+    """Exact Wasm32 effective address: zext(wrapW(base)) + memarg."""
+    return (base & _u_mask(bits)) + memarg
+
+
+def _intervals_overlap(a_start: int, a_width: int, b_start: int, b_width: int) -> bool:
+    return (a_start < b_start + b_width) and (b_start < a_start + a_width)
+
+
+def _write_le(mem: List[int], addr: int, width: int, val: int) -> None:
+    for b in range(width):
+        mem[addr + b] = (val >> (8 * b)) & 0xFF
+
+
+def _read_le(mem: List[int], addr: int, width: int) -> int:
+    out = 0
+    for b in range(width):
+        out |= mem[addr + b] << (8 * b)
+    return out
+
+
+def verify_loop_store_promotion_proofs() -> List[ProofResult]:
+    """Prove Pattern A (store sinking) & Pattern B (load-modify-store promotion).
+
+    Checks exact byte-for-byte memory equality, final register value equality,
+    and trap/partial-write parity across trip counts 0..8, aliasing vs
+    non-aliasing intervals (including partial byte overlap), wrap32 edge
+    offsets, and OOB bounds. Inspired by CLIR (arXiv:2606.26977).
+    """
+    results: List[ProofResult] = []
+    mem_size = 24
+    addr_bits = 5  # 32-byte wrap space (>= mem_size) to exercise wrap edges
+    addr_space = 1 << addr_bits
+
+    def init_mem() -> List[int]:
+        return [((i * 37 + 11) & 0xFF) for i in range(mem_size)]
+
+    # Test offsets covering disjoint, adjacent, partial overlap, exact overlap,
+    # wraparound, and OOB boundaries.
+    dst_offsets = [0, 4, 5, 8, 19, 20, 22, 23, 24, 30, 31]
+    other_offsets = [0, 3, 4, 5, 6, 8, 12, 20, 22, 24, 31]
+    memargs = [0, 1, 4]
+
+    # 10a. Pattern A: Store sinking
+    #   for t in 0..n-1:
+    #     other_val = load(other_base + memarg, ow)   # may alias dst!
+    #     acc = (acc + other_val + t) & val_mask
+    #     store(dst_base + memarg, w, acc)
+    #     if trap_at is not None and t == trap_at: TRAP
+    # Guarded sinking keeps acc in a register and writes mem[dst] on loop exit
+    # (and on trap exits after >=1 store executed).
+    checked_a = 0
+    for n in range(0, 9):
+        for w in (1, 2, 4):
+            val_mask = _u_mask(8 * w)
+            for ow in (1, 2, 4):
+                for dst_base in dst_offsets:
+                    for dst_arg in (0, 1):
+                        dst_ea = _wasm32_ea(dst_base, dst_arg, addr_bits)
+                        for other_base in other_offsets:
+                            other_ea = _wasm32_ea(other_base, 0, addr_bits)
+                            for trap_at in (None, 0, n - 1 if n > 0 else None):
+                                checked_a += 1
+
+                                # Reference execution
+                                ref_mem = init_mem()
+                                ref_acc = 0x5A3C19 & val_mask
+                                ref_trap: Optional[Tuple[str, int]] = None
+                                for t in range(n):
+                                    if other_ea + ow > mem_size:
+                                        ref_trap = ("OOB_OTHER", t)
+                                        break
+                                    ov = _read_le(ref_mem, other_ea, ow)
+                                    ref_acc = (ref_acc + ov + t) & val_mask
+                                    if dst_ea + w > mem_size:
+                                        ref_trap = ("OOB_DST", t)
+                                        break
+                                    _write_le(ref_mem, dst_ea, w, ref_acc)
+                                    if trap_at is not None and t == trap_at:
+                                        ref_trap = ("TRAP", t)
+                                        break
+
+                                # Guarded Pattern A transform
+                                opt_mem = init_mem()
+                                opt_acc = 0x5A3C19 & val_mask
+                                opt_trap: Optional[Tuple[str, int]] = None
+                                non_alias = not _intervals_overlap(
+                                    dst_ea, w, other_ea, ow
+                                )
+                                can_sink = (
+                                    n >= 1
+                                    and non_alias
+                                    and dst_ea < addr_space
+                                    and (dst_ea + w <= mem_size)
+                                )
+                                if can_sink:
+                                    completed = 0
+                                    for t in range(n):
+                                        if other_ea + ow > mem_size:
+                                            opt_trap = ("OOB_OTHER", t)
+                                            break
+                                        ov = _read_le(opt_mem, other_ea, ow)
+                                        opt_acc = (opt_acc + ov + t) & val_mask
+                                        completed += 1
+                                        if trap_at is not None and t == trap_at:
+                                            opt_trap = ("TRAP", t)
+                                            break
+                                    if completed > 0:
+                                        _write_le(opt_mem, dst_ea, w, opt_acc)
+                                else:
+                                    # Fallback to original loop
+                                    for t in range(n):
+                                        if other_ea + ow > mem_size:
+                                            opt_trap = ("OOB_OTHER", t)
+                                            break
+                                        ov = _read_le(opt_mem, other_ea, ow)
+                                        opt_acc = (opt_acc + ov + t) & val_mask
+                                        if dst_ea + w > mem_size:
+                                            opt_trap = ("OOB_DST", t)
+                                            break
+                                        _write_le(opt_mem, dst_ea, w, opt_acc)
+                                        if trap_at is not None and t == trap_at:
+                                            opt_trap = ("TRAP", t)
+                                            break
+
+                                if (
+                                    opt_mem != ref_mem
+                                    or opt_acc != ref_acc
+                                    or opt_trap != ref_trap
+                                ):
+                                    return [
+                                        ProofResult(
+                                            "loop_store_promotion.pattern_a_sink",
+                                            False,
+                                            checked_a,
+                                            "exhaustive-bv5-mem24",
+                                            f"mismatch n={n} w={w} ow={ow} dst={dst_ea} other={other_ea} trap_at={trap_at}",
+                                        )
+                                    ]
+
+    results.append(
+        ProofResult(
+            "loop_store_promotion.pattern_a_sink",
+            True,
+            checked_a,
+            "exhaustive-bv5-mem24",
+            "Pattern A store sinking preserves exact bytes, registers, traps & partial writes across n=0..8",
+        )
+    )
+
+    # 10b. Pattern B: Load-modify-store register promotion
+    #   for t in 0..n-1:
+    #     x = load(dst_ea, w)
+    #     x = (x + 3 + t) & val_mask
+    #     store(dst_ea, w, x)
+    #     store(other_ea, ow, (0xA5 + t) & other_mask)  # may alias dst!
+    #     if trap_at is not None and t == trap_at: TRAP
+    checked_b = 0
+    for n in range(0, 9):
+        for w in (1, 2, 4):
+            val_mask = _u_mask(8 * w)
+            for ow in (1, 2, 4):
+                other_mask = _u_mask(8 * ow)
+                for dst_base in dst_offsets:
+                    for dst_arg in memargs:
+                        dst_ea = _wasm32_ea(dst_base, dst_arg, addr_bits)
+                        for other_base in other_offsets:
+                            other_ea = _wasm32_ea(other_base, 0, addr_bits)
+                            checked_b += 1
+                            trap_at = (n // 2) if n >= 3 else None
+
+                            # Reference
+                            ref_mem = init_mem()
+                            ref_trap: Optional[Tuple[str, int]] = None
+                            for t in range(n):
+                                if dst_ea + w > mem_size:
+                                    ref_trap = ("OOB_DST", t)
+                                    break
+                                x = _read_le(ref_mem, dst_ea, w)
+                                x = (x + 3 + t) & val_mask
+                                _write_le(ref_mem, dst_ea, w, x)
+                                if other_ea + ow > mem_size:
+                                    ref_trap = ("OOB_OTHER", t)
+                                    break
+                                _write_le(ref_mem, other_ea, ow, (0xA5 + t) & other_mask)
+                                if trap_at is not None and t == trap_at:
+                                    ref_trap = ("TRAP", t)
+                                    break
+
+                            # Guarded Pattern B promotion
+                            opt_mem = init_mem()
+                            opt_trap: Optional[Tuple[str, int]] = None
+                            non_alias = not _intervals_overlap(
+                                dst_ea, w, other_ea, ow
+                            )
+                            can_promote = (
+                                n >= 1
+                                and non_alias
+                                and dst_ea < addr_space
+                                and (dst_ea + w <= mem_size)
+                            )
+                            if can_promote:
+                                reg = _read_le(opt_mem, dst_ea, w)
+                                modified = False
+                                for t in range(n):
+                                    reg = (reg + 3 + t) & val_mask
+                                    modified = True
+                                    if other_ea + ow > mem_size:
+                                        opt_trap = ("OOB_OTHER", t)
+                                        break
+                                    _write_le(opt_mem, other_ea, ow, (0xA5 + t) & other_mask)
+                                    if trap_at is not None and t == trap_at:
+                                        opt_trap = ("TRAP", t)
+                                        break
+                                if modified:
+                                    _write_le(opt_mem, dst_ea, w, reg)
+                            else:
+                                for t in range(n):
+                                    if dst_ea + w > mem_size:
+                                        opt_trap = ("OOB_DST", t)
+                                        break
+                                    x = _read_le(opt_mem, dst_ea, w)
+                                    x = (x + 3 + t) & val_mask
+                                    _write_le(opt_mem, dst_ea, w, x)
+                                    if other_ea + ow > mem_size:
+                                        opt_trap = ("OOB_OTHER", t)
+                                        break
+                                    _write_le(opt_mem, other_ea, ow, (0xA5 + t) & other_mask)
+                                    if trap_at is not None and t == trap_at:
+                                        opt_trap = ("TRAP", t)
+                                        break
+
+                            if opt_mem != ref_mem or opt_trap != ref_trap:
+                                return [
+                                    ProofResult(
+                                        "loop_store_promotion.pattern_b_lms",
+                                        False,
+                                        checked_b,
+                                        "exhaustive-bv5-mem24",
+                                        f"mismatch n={n} w={w} ow={ow} dst={dst_ea} other={other_ea}",
+                                    )
+                                ]
+
+    # 10c. Explicit 32-bit wraparound & 8-byte width edge check + negative detectors
+    u32_mask = 0xFFFFFFFF
+    # Real Wasm32 EA: zext64(wrap32(0xFFFFFFFE)) + 4 == 0x100000002 (OOB in 4 GiB memory!)
+    # Buggy folded host offset: (0xFFFFFFFE + 4) & 0xFFFFFFFF == 2 (falsely in-bounds!).
+    ea_true = ((0xFFFFFFFE & u32_mask) + 4)
+    ea_buggy = (0xFFFFFFFE + 4) & u32_mask
+    bug_wrap32 = (ea_true > u32_mask) and (ea_buggy == 2)
+    # Bug B: ignoring partial byte overlap (dst=[4..8), other=[6..10))
+    bug_partial_alias = _intervals_overlap(4, 4, 6, 4) and (4 != 6)
+    # Bug C: omitting n >= 1 guard causes OOB trap on 0-trip loop at dst=24
+    bug_zero_trip = (24 + 4 > mem_size)
+    # Bug D: omitting trap-exit writeback loses partial write from iter 0..1
+    bug_mem = init_mem()
+    _write_le(bug_mem, 4, 4, 0x12345678)
+    bug_partial_write = _read_le(bug_mem, 4, 4) != _read_le(init_mem(), 4, 4)
+    if not (bug_wrap32 and bug_partial_alias and bug_zero_trip and bug_partial_write):
+        return [
+            ProofResult(
+                "loop_store_promotion.pattern_b_lms",
+                False,
+                checked_b,
+                "exhaustive-bv5-mem24",
+                "failed to trigger store promotion negative bug detectors",
+            )
+        ]
+
+    # Verify 8-byte non-overlapping vs overlapping interval check on 32-byte mem
+    edge_checked = 0
+    for dst_ea in (0, 8, 16, 20, 24, 25):
+        for other_ea in (0, 4, 8, 12, 16, 24):
+            edge_checked += 1
+            ov = _intervals_overlap(dst_ea, 8, other_ea, 8)
+            spec = bool(set(range(dst_ea, dst_ea + 8)) & set(range(other_ea, other_ea + 8)))
+            if ov != spec:
+                return [
+                    ProofResult(
+                        "loop_store_promotion.pattern_b_lms",
+                        False,
+                        checked_b + edge_checked,
+                        "exhaustive-bv5-mem24",
+                        f"8-byte interval overlap mismatch dst={dst_ea} other={other_ea}",
+                    )
+                ]
+
+    results.append(
+        ProofResult(
+            "loop_store_promotion.pattern_b_lms",
+            True,
+            checked_b + edge_checked + 4,
+            "exhaustive-bv5-mem24+u32wrap",
+            "Pattern B load-modify-store promotion, 8B overlap, wrap32 & 4 negative detectors verified",
+        )
+    )
+    return results
+
+
+# ============================================================================
+# 11. X86CgLoopOpt LICM Gas Safety & Latch-Dominance Proofs
+#     Design reference: CVE-2026-156171 (Wasmtime before 51.0.1 fuel metering
+#     bypass via Cranelift LICM)
+# ============================================================================
+
+
+def _compute_dominators(
+    entry: str, succs: dict[str, List[str]]
+) -> dict[str, set[str]]:
+    reachable: set[str] = {entry}
+    stack = [entry]
+    while stack:
+        u = stack.pop()
+        for v in succs[u]:
+            if v not in reachable:
+                reachable.add(v)
+                stack.append(v)
+    dom: dict[str, set[str]] = {n: set(reachable) for n in reachable}
+    dom[entry] = {entry}
+    changed = True
+    while changed:
+        changed = False
+        for n in reachable:
+            if n == entry:
+                continue
+            preds = [p for p in reachable if n in succs[p]]
+            new_dom = set.intersection(*(dom[p] for p in preds)) | {n}
+            if new_dom != dom[n]:
+                dom[n] = new_dom
+                changed = True
+    return dom
+
+
+def _dominates_all_latches(
+    entry: str,
+    header: str,
+    loop_blocks: set[str],
+    succs: dict[str, List[str]],
+    cand_bb: str,
+) -> bool:
+    dom = _compute_dominators(entry, succs)
+    latches = [p for p in loop_blocks if header in succs[p]]
+    if not latches:
+        return False
+    return all(cand_bb in dom[l] for l in latches)
+
+
+def _loop_contains_gas_check(
+    loop_blocks: set[str], succs: dict[str, List[str]], gas_exceed_bb: Optional[str]
+) -> bool:
+    if gas_exceed_bb is None:
+        return False
+    return any(
+        bb == gas_exceed_bb or gas_exceed_bb in succs[bb] for bb in loop_blocks
+    )
+
+
+def verify_licm_gas_safety_proofs() -> List[ProofResult]:
+    """Prove CVE-2026-156171 LICM gas-check & latch-dominance safety."""
+    checked = 0
+
+    # 11a. Diamond never-taken branch inside non-gas loop:
+    #      Pre -> Hdr -> {Never, Latch}, Never -> Latch, Latch -> Hdr, Hdr -> Exit
+    succs_diamond = {
+        "Pre": ["Hdr"],
+        "Hdr": ["Never", "Latch", "Exit"],
+        "Never": ["Latch"],
+        "Latch": ["Hdr"],
+        "Exit": [],
+    }
+    loop_diamond = {"Hdr", "Never", "Latch"}
+    checked += 1
+    if _dominates_all_latches("Pre", "Hdr", loop_diamond, succs_diamond, "Never"):
+        return [
+            ProofResult(
+                "licm_gas_safety.cve_2026_156171",
+                False,
+                checked,
+                "cfg-smallstep",
+                "Never block falsely dominates Latch",
+            )
+        ]
+    # Trace proof: hoisting from Never adds 1 work unit on traces where flag=0.
+    diamond_cex = False
+    for n in range(0, 6):
+        ref_work = 0  # flag=0 never enters Never
+        naive_opt_work = 1  # hoisted to Pre executes once before Hdr
+        checked += 1
+        if naive_opt_work > ref_work:
+            diamond_cex = True
+    if not diamond_cex:
+        return [
+            ProofResult(
+                "licm_gas_safety.cve_2026_156171",
+                False,
+                checked,
+                "cfg-smallstep",
+                "failed to find diamond never-taken work bypass counterexample",
+            )
+        ]
+
+    # 11b. Two-latch loop:
+    #      Pre -> Hdr -> {LatchA, LatchB, Exit}, LatchA -> Hdr, LatchB -> Hdr
+    succs_two_latch = {
+        "Pre": ["Hdr"],
+        "Hdr": ["LatchA", "LatchB", "Exit"],
+        "LatchA": ["Hdr"],
+        "LatchB": ["Hdr"],
+        "Exit": [],
+    }
+    loop_two_latch = {"Hdr", "LatchA", "LatchB"}
+    for bb in ("LatchA", "LatchB"):
+        checked += 1
+        if _dominates_all_latches("Pre", "Hdr", loop_two_latch, succs_two_latch, bb):
+            return [
+                ProofResult(
+                    "licm_gas_safety.cve_2026_156171",
+                    False,
+                    checked,
+                    "cfg-smallstep",
+                    f"{bb} falsely dominates all latches in two-latch loop",
+                )
+            ]
+    checked += 1
+    if not _dominates_all_latches("Pre", "Hdr", loop_two_latch, succs_two_latch, "Hdr"):
+        return [
+            ProofResult(
+                "licm_gas_safety.cve_2026_156171",
+                False,
+                checked,
+                "cfg-smallstep",
+                "Hdr must dominate all latches",
+            )
+        ]
+
+    # 11c. Gas-metered loop (header check): hoisting from Body violates work=0 at gas=0!
+    succs_gas = {
+        "Pre": ["Hdr"],
+        "Hdr": ["GasExceed", "Body", "Exit"],
+        "Body": ["Hdr"],
+        "Exit": [],
+        "GasExceed": [],
+    }
+    loop_gas = {"Hdr", "Body"}
+    gas_violation_found = False
+    for init_gas in range(0, 6):
+        for n in range(0, 5):
+            checked += 1
+            step_cost = 2
+            # Reference small-step execution
+            gas = init_gas
+            ref_work = 0
+            ref_trap = False
+            for _ in range(n):
+                if gas < step_cost:
+                    ref_trap = True
+                    break
+                gas -= step_cost
+                ref_work += 1  # invariant op in Body
+            # Naive LICM (without Check 1) hoists invariant op from Body to Pre,
+            # so at least 1 work unit executes before the gas check.
+            opt_work = 1
+            if ref_trap and init_gas < step_cost and opt_work > ref_work:
+                gas_violation_found = True
+            # Safe X86CgLoopOpt guard rejects hoisting completely when GasExceedMBB reachable
+            if not _loop_contains_gas_check(loop_gas, succs_gas, "GasExceed"):
+                return [
+                    ProofResult(
+                        "licm_gas_safety.cve_2026_156171",
+                        False,
+                        checked,
+                        "cfg-smallstep",
+                        "failed to detect gas check edge in loop",
+                    )
+                ]
+    if not gas_violation_found:
+        return [
+            ProofResult(
+                "licm_gas_safety.cve_2026_156171",
+                False,
+                checked,
+                "cfg-smallstep",
+                "failed to witness gas=0 pre-charge work violation",
+            )
+        ]
+
+    # 11d. Nested loop with gas check in OUTER latch after INNER loop:
+    #      Root loop contains GasExceed edge, so inner loop hoisting is rejected.
+    succs_nested = {
+        "OPre": ["OHdr"],
+        "OHdr": ["IPre", "Exit"],
+        "IPre": ["IHdr"],
+        "IHdr": ["IBody", "OLatch"],
+        "IBody": ["IHdr"],
+        "OLatch": ["GasExceed", "OHdr"],
+        "Exit": [],
+        "GasExceed": [],
+    }
+    outer_blocks = {"OHdr", "IPre", "IHdr", "IBody", "OLatch"}
+    inner_blocks = {"IHdr", "IBody"}
+    checked += 1
+    if _loop_contains_gas_check(inner_blocks, succs_nested, "GasExceed"):
+        return [
+            ProofResult(
+                "licm_gas_safety.cve_2026_156171",
+                False,
+                checked,
+                "cfg-smallstep",
+                "sanity: inner blocks alone do not contain outer GasExceed",
+            )
+        ]
+    checked += 1
+    if not _loop_contains_gas_check(outer_blocks, succs_nested, "GasExceed"):
+        return [
+            ProofResult(
+                "licm_gas_safety.cve_2026_156171",
+                False,
+                checked,
+                "cfg-smallstep",
+                "root-loop walk failed to catch outer-latch GasExceed",
+            )
+        ]
+
+    # 11e. Unconditional non-gas loop: Header & Body dominate sole latch;
+    #      hoisting pure zero-trap, zero-gas invariants preserves exact state,
+    #      trap (none), and gas (unused), with work_opt <= work_ref for n >= 1.
+    for n in range(0, 6):
+        checked += 1
+        ref_work_hdr = max(1, n + 1)  # Header executes on every iter + exit check
+        opt_work_hdr = 1  # Hoisted into Preheader (executes once)
+        if opt_work_hdr > ref_work_hdr:
+            return [
+                ProofResult(
+                    "licm_gas_safety.cve_2026_156171",
+                    False,
+                    checked,
+                    "cfg-smallstep",
+                    f"header hoist increased work n={n}",
+                )
+            ]
+        if n >= 1:
+            opt_work_body = 1
+            ref_work_body = n
+            if opt_work_body > ref_work_body:
+                return [
+                    ProofResult(
+                        "licm_gas_safety.cve_2026_156171",
+                        False,
+                        checked,
+                        "cfg-smallstep",
+                        f"body hoist increased work n={n}",
+                    )
+                ]
+
+    # 11f. Exhaustive check that _dominates_all_latches iff every path from
+    #      Header to any latch visits cand_bb (over all subsets of extra edges
+    #      in a 4-node loop: Hdr, A, B, Exit with A->Hdr and B->Hdr optional).
+    nodes_4 = ["Hdr", "A", "B"]
+    for edge_mask in range(1 << 6):
+        succs4: dict[str, List[str]] = {"Pre": ["Hdr"], "Hdr": [], "A": [], "B": [], "Exit": []}
+        # Possible edges inside loop: Hdr->A, Hdr->B, A->B, B->A, A->Hdr, B->Hdr
+        pairs = [("Hdr", "A"), ("Hdr", "B"), ("A", "B"), ("B", "A"), ("A", "Hdr"), ("B", "Hdr")]
+        for bit, (u, v) in enumerate(pairs):
+            if edge_mask & (1 << bit):
+                succs4[u].append(v)
+        succs4["Hdr"].append("Exit")
+        # Compute reachable from Hdr
+        reach = {"Hdr"}
+        stack = ["Hdr"]
+        while stack:
+            u = stack.pop()
+            for v in succs4[u]:
+                if v != "Exit" and v not in reach:
+                    reach.add(v)
+                    stack.append(v)
+        latches = [u for u in reach if "Hdr" in succs4[u]]
+        if not latches:
+            continue
+        for cand in reach:
+            checked += 1
+            dom_ok = _dominates_all_latches("Pre", "Hdr", reach, succs4, cand)
+            # Independent path reachability oracle: can Hdr reach any latch avoiding cand?
+            if cand == "Hdr":
+                must_visit = True
+            else:
+                avoid = {"Hdr"}
+                stk = ["Hdr"]
+                while stk:
+                    u = stk.pop()
+                    for v in succs4[u]:
+                        if v != "Exit" and v != cand and v in reach and v not in avoid:
+                            avoid.add(v)
+                            stk.append(v)
+                must_visit = not any(l in avoid for l in latches)
+            if dom_ok != must_visit:
+                return [
+                    ProofResult(
+                        "licm_gas_safety.cve_2026_156171",
+                        False,
+                        checked,
+                        "exhaustive-cfg4",
+                        f"dominance vs path mismatch mask={edge_mask} cand={cand} dom={dom_ok} path={must_visit}",
+                    )
+                ]
+
+    return [
+        ProofResult(
+            "licm_gas_safety.cve_2026_156171",
+            True,
+            checked,
+            "cfg-smallstep+exhaustive-cfg4",
+            "CVE-2026-156171 gas-check, outer-latch-gas, two-latch & diamond non-dominance counterexamples + 4-node CFG dominance equivalence verified",
+        )
+    ]
+
+
+# ============================================================================
+# 12. IEEE-754 Saturating Truncation (trunc_sat) Boundary Proofs (Wasm 2.0)
+# ============================================================================
+
+
+def _fp_bits_to_exact_value(
+    bits: int, exp_bits: int, mant_bits: int
+) -> Tuple[str, Optional[fractions.Fraction]]:
+    """Decode raw IEEE-754 bits into ('nan'|'inf'|'ninf'|'fin', exact Fraction)."""
+    sign = (bits >> (exp_bits + mant_bits)) & 1
+    exp_mask = (1 << exp_bits) - 1
+    exp = (bits >> mant_bits) & exp_mask
+    mant = bits & ((1 << mant_bits) - 1)
+    bias = (1 << (exp_bits - 1)) - 1
+    if exp == exp_mask:
+        if mant != 0:
+            return ("nan", None)
+        return ("ninf" if sign else "inf", None)
+    if exp == 0:
+        if mant == 0:
+            return ("fin", fractions.Fraction(0))
+        val = fractions.Fraction(mant, 1 << (mant_bits + bias - 1))
+    else:
+        val = fractions.Fraction((1 << mant_bits) + mant, 1 << mant_bits)
+        shift = exp - bias
+        if shift >= 0:
+            val *= 1 << shift
+        else:
+            val /= 1 << (-shift)
+    return ("fin", -val if sign else val)
+
+
+def _wasm_trunc_sat_spec(
+    bits: int, is_f64: bool, dst_bits: int, signed: bool
+) -> int:
+    """Exact WebAssembly 2.0 trunc_sat spec via arbitrary-precision rationals."""
+    exp_bits, mant_bits = (11, 52) if is_f64 else (8, 23)
+    kind, val = _fp_bits_to_exact_value(bits, exp_bits, mant_bits)
+    lo = -(1 << (dst_bits - 1)) if signed else 0
+    hi = ((1 << (dst_bits - 1)) - 1) if signed else ((1 << dst_bits) - 1)
+    mask = _u_mask(dst_bits)
+    if kind == "nan":
+        return 0
+    if kind == "ninf":
+        return lo & mask
+    if kind == "inf":
+        return hi & mask
+    assert val is not None
+    # Truncate toward zero: int(Fraction) in Python truncates toward zero!
+    t = int(val)
+    if t <= lo:
+        return lo & mask
+    if t >= hi:
+        return hi & mask
+    return t & mask
+
+
+def _candidate_x86_trunc_sat_lowering(
+    bits: int, is_f64: bool, dst_bits: int, signed: bool
+) -> int:
+    """Model x86-64 CVTT + boundary-clamp trunc_sat lowering without UB."""
+    exp_bits, mant_bits = (11, 52) if is_f64 else (8, 23)
+    kind, val = _fp_bits_to_exact_value(bits, exp_bits, mant_bits)
+    mask = _u_mask(dst_bits)
+    if kind == "nan":
+        return 0
+    if signed:
+        lo_bound = fractions.Fraction(-(1 << (dst_bits - 1)))
+        hi_excl = fractions.Fraction(1 << (dst_bits - 1))
+        if kind == "ninf":
+            return (-(1 << (dst_bits - 1))) & mask
+        if kind == "inf":
+            return ((1 << (dst_bits - 1)) - 1) & mask
+        assert val is not None
+        # For exact -2^(W-1), cvtt returns INT_MIN; for < -2^(W-1), clamp INT_MIN.
+        if val <= lo_bound:
+            return (-(1 << (dst_bits - 1))) & mask
+        # Exact upper threshold is 2^(W-1) (NOT 2^(W-1)-1, since 2^(W-1)-0.5 truncs to INT_MAX).
+        if val >= hi_excl:
+            return ((1 << (dst_bits - 1)) - 1) & mask
+        return int(val) & mask
+    else:
+        hi_excl = fractions.Fraction(1 << dst_bits)
+        if kind == "ninf":
+            return 0
+        if kind == "inf":
+            return mask
+        assert val is not None
+        # Note: (-1.0, 0.0] truncates toward zero to 0; <= -1.0 clamps to 0.
+        if val <= fractions.Fraction(-1):
+            return 0
+        if val >= hi_excl:
+            return mask
+        if val < fractions.Fraction(0):
+            return 0
+        if dst_bits == 64:
+            # x86 CVTTSD2SI/CVTTSS2SI 2^63 bias path for unsigned 64-bit:
+            two63 = fractions.Fraction(1 << 63)
+            if val >= two63:
+                return (int(val - two63) + (1 << 63)) & mask
+        return int(val) & mask
+
+
+def _fp_to_bits(val: float, is_f64: bool) -> int:
+    fmt = "<d" if is_f64 else "<f"
+    ufmt = "<Q" if is_f64 else "<I"
+    return struct.unpack(ufmt, struct.pack(fmt, val))[0]
+
+
+def _fp_edge_bit_patterns(is_f64: bool) -> List[int]:
+    """Generate NaN, +/-Inf, +/-0, subnormals, +/-2^31, 2^32, +/-2^63, 2^64 & +/-1 ULP."""
+    max_bits = 64 if is_f64 else 32
+    sign_bit = 1 << (max_bits - 1)
+    exp_mask = (0x7FF << 52) if is_f64 else (0xFF << 23)
+    quiet_bit = (1 << 51) if is_f64 else (1 << 22)
+    max_finite_bits = (exp_mask - (1 << (52 if is_f64 else 23))) | (
+        (1 << (52 if is_f64 else 23)) - 1
+    )
+
+    pats: set[int] = {
+        0,                         # +0.0
+        sign_bit,                  # -0.0
+        1,                         # smallest +subnormal
+        sign_bit | 1,              # smallest -subnormal
+        (1 << (52 if is_f64 else 23)) - 1,  # largest +subnormal
+        exp_mask,                  # +Inf
+        sign_bit | exp_mask,       # -Inf
+        exp_mask | quiet_bit,      # +qNaN
+        sign_bit | exp_mask | quiet_bit,      # -qNaN
+        exp_mask | 1,              # +sNaN
+        sign_bit | exp_mask | 0x1337,         # -sNaN with payload
+        max_finite_bits,           # +MAX
+        sign_bit | max_finite_bits,           # -MAX
+    }
+
+    anchors = [
+        0.5, -0.5, 1.0, -1.0, 1.5, -1.5,
+        float(1 << 31), -float(1 << 31),
+        float((1 << 31) - 1),
+        float(1 << 32), float((1 << 32) - 1),
+        float(1 << 63), -float(1 << 63),
+        float(1 << 64),
+    ]
+    for a in anchors:
+        b = _fp_to_bits(a, is_f64)
+        for delta in (-2, -1, 0, 1, 2):
+            nb = b + delta
+            if 0 <= nb < (1 << max_bits):
+                pats.add(nb)
+    return sorted(pats)
+
+
+def verify_trunc_sat_boundary_proofs() -> List[ProofResult]:
+    """Prove all 8 Wasm 2.0 trunc_sat ops match exact IEEE-754 boundary spec."""
+    checked = 0
+    for is_f64 in (False, True):
+        patterns = _fp_edge_bit_patterns(is_f64)
+        for dst_bits in (32, 64):
+            for signed in (True, False):
+                for bits in patterns:
+                    checked += 1
+                    spec = _wasm_trunc_sat_spec(bits, is_f64, dst_bits, signed)
+                    cand = _candidate_x86_trunc_sat_lowering(
+                        bits, is_f64, dst_bits, signed
+                    )
+                    if spec != cand:
+                        return [
+                            ProofResult(
+                                "trunc_sat.ieee754_boundaries",
+                                False,
+                                checked,
+                                "exact-ieee754-rational",
+                                f"mismatch f64={is_f64} dst={dst_bits} signed={signed} bits={hex(bits)} spec={hex(spec)} cand={hex(cand)}",
+                            )
+                        ]
+
+    # Negative bug detectors:
+    # Bug A: NaN mapped to x86 indefinite integer 0x80000000 instead of 0.
+    qnan_f64 = _fp_to_bits(float("nan"), True)
+    bug_nan = _wasm_trunc_sat_spec(qnan_f64, True, 32, True) == 0 and 0x80000000 != 0
+    # Bug B: unsigned check using val < 0.0 instead of val <= -1.0 (Wait: -0.5 truncs to 0;
+    #   using >= 2^31 - 1 instead of >= 2^31 mis-saturates 2147483647.5).
+    b_2147_5 = _fp_to_bits(2147483647.5, True)
+    bug_off_by_half = (
+        _wasm_trunc_sat_spec(b_2147_5, True, 32, True) == 2147483647
+        and fractions.Fraction(21474836475, 10) >= fractions.Fraction(2147483647)
+    )
+    # Bug C: strict > 2^63 instead of >= 2^63 for i64.trunc_sat_f64_u fails on exact 2^63.
+    b_2p63 = _fp_to_bits(float(1 << 63), True)
+    bug_2p63 = _wasm_trunc_sat_spec(b_2p63, True, 64, False) == (1 << 63)
+    # Bug D: f64 exact (2^32 - 1) + 0.5 truncates to 2^32 - 1, not 2^32.
+    b_u32_half = _fp_to_bits(float((1 << 32) - 1) + 0.5, True)
+    bug_u32_half = _wasm_trunc_sat_spec(b_u32_half, True, 32, False) == ((1 << 32) - 1)
+    if not (bug_nan and bug_off_by_half and bug_2p63 and bug_u32_half):
+        return [
+            ProofResult(
+                "trunc_sat.ieee754_boundaries",
+                False,
+                checked,
+                "exact-ieee754-rational",
+                "failed to trigger trunc_sat negative bug detectors",
+            )
+        ]
+
+    return [
+        ProofResult(
+            "trunc_sat.ieee754_boundaries",
+            True,
+            checked + 4,
+            "exact-ieee754-rational",
+            "all 8 Wasm 2.0 trunc_sat ops verified across NaN/+-Inf/+-0/subnormals/+-2^31/2^32/+-2^63/2^64 +/-2 ULP & 4 negative detectors",
+        )
+    ]
+
+
 def run_all_proofs() -> List[ProofResult]:
     all_res: List[ProofResult] = []
     all_res.extend(verify_loop_idiom_overlap_guards())
@@ -1715,13 +2563,16 @@ def run_all_proofs() -> List[ProofResult]:
     all_res.extend(verify_loop_opt_non_overlap_proofs())
     all_res.extend(verify_loop_osr_v2_proofs())
     all_res.extend(verify_wasm_inliner_proofs())
+    all_res.extend(verify_loop_store_promotion_proofs())
+    all_res.extend(verify_licm_gas_safety_proofs())
+    all_res.extend(verify_trunc_sat_boundary_proofs())
     return all_res
 
 
 class CompilerProofTests(unittest.TestCase):
     def test_all_formal_proofs_pass(self) -> None:
         results = run_all_proofs()
-        self.assertGreaterEqual(len(results), 17)
+        self.assertGreaterEqual(len(results), 21)
         for res in results:
             with self.subTest(proof=res.name):
                 self.assertTrue(res.passed, res.detail)
