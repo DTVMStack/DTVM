@@ -1902,3 +1902,199 @@ TEST(X86CgLowering, X86CgLoweringPopulatesGasExceedMBBFromMIR) {
   EXPECT_NE(MF.getGasExceedMBB(), nullptr);
   finishLitmus(F);
 }
+
+TEST(X86CgLowering, SoftMemCheckDynamicBaseSmallOffsetUsesLea64r) {
+  for (uint64_t Offset : {uint64_t(65532), uint64_t(INT32_MAX) - 4}) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {I32, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    MBasicBlock *OobBB =
+        F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+    F.appendBlock(Entry);
+    F.appendBlock(OobBB);
+    Entry->addSuccessor(OobBB);
+
+    auto *Base = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *Boundary =
+        F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *Entry, Ctx, Base, Offset, 4u, Boundary);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+    F.createInstruction<ReturnInstruction>(true, *OobBB, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::LEA64r), 1u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::MOV64ri), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::ADD64rr), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::CMP64rr), 1u) << Dump;
+    const auto Jccs = collectJcc(MF);
+    ASSERT_EQ(Jccs.size(), 1u) << Dump;
+    EXPECT_EQ(Jccs[0].CC, X86::COND_A) << Dump;
+
+    bool FoundLea = false;
+    for (CgBasicBlock *BB : MF) {
+      for (auto &MI : *BB) {
+        if (MI.getOpcode() == X86::LEA64r) {
+          FoundLea = true;
+          ASSERT_GE(MI.getNumOperands(), 6u) << Dump;
+          EXPECT_EQ(MI.getOperand(2).getImm(), 1) << Dump;
+          EXPECT_EQ(MI.getOperand(3).getReg(), X86::NoRegister) << Dump;
+          EXPECT_EQ(MI.getOperand(4).getImm(), static_cast<int64_t>(Offset + 4))
+              << Dump;
+          EXPECT_EQ(MI.getOperand(5).getReg(), X86::NoRegister) << Dump;
+        }
+      }
+    }
+    EXPECT_TRUE(FoundLea) << Dump;
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, SoftMemCheckDynamicBaseLargeOffsetUsesMovAdd) {
+  CompileContext Ctx;
+  Ctx.initialize();
+  MFunction F(Ctx, 0);
+  MType *I32 = &CompileContext::I32Type;
+  MType *Void = &CompileContext::VoidType;
+  F.setFunctionType(MFunctionType::create(Ctx, *Void, {I32, I32}));
+  MBasicBlock *Entry = F.createBasicBlock();
+  MBasicBlock *OobBB =
+      F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+  F.appendBlock(Entry);
+  F.appendBlock(OobBB);
+  Entry->addSuccessor(OobBB);
+
+  auto *Base = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+  auto *Boundary = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+  F.createInstruction<WasmCheckMemoryAccessInstruction>(
+      true, *Entry, Ctx, Base, static_cast<uint64_t>(INT32_MAX), 1u, Boundary);
+  F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+  F.createInstruction<ReturnInstruction>(true, *OobBB, Void, nullptr);
+
+  CgFunction MF(Ctx, F);
+  X86CgLowering Lowering(MF);
+  const std::string Dump = dumpCg(MF);
+  EXPECT_EQ(countOpcode(MF, X86::LEA64r), 0u) << Dump;
+  EXPECT_EQ(countOpcode(MF, X86::ADD64rr), 1u) << Dump;
+  EXPECT_EQ(countOpcode(MF, X86::CMP64rr), 1u) << Dump;
+  const auto Jccs = collectJcc(MF);
+  ASSERT_EQ(Jccs.size(), 1u) << Dump;
+  EXPECT_EQ(Jccs[0].CC, X86::COND_A) << Dump;
+  finishLitmus(F);
+}
+
+TEST(X86CgLowering, SoftMemCheckConstBaseSmallOffsetUsesCmp64ri32CondB) {
+  for (uint64_t Offset : {uint64_t(65532), uint64_t(INT32_MAX) - 4}) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    MBasicBlock *OobBB =
+        F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+    F.appendBlock(Entry);
+    F.appendBlock(OobBB);
+    Entry->addSuccessor(OobBB);
+
+    auto *Boundary =
+        F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *Entry, Ctx, nullptr, Offset, 4u, Boundary);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+    F.createInstruction<ReturnInstruction>(true, *OobBB, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::CMP64ri32), 1u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::MOV64ri), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::CMP64rr), 0u) << Dump;
+    const auto Jccs = collectJcc(MF);
+    ASSERT_EQ(Jccs.size(), 1u) << Dump;
+    EXPECT_EQ(Jccs[0].CC, X86::COND_B) << Dump;
+
+    bool FoundCmp = false;
+    for (CgBasicBlock *BB : MF) {
+      for (auto &MI : *BB) {
+        if (MI.getOpcode() == X86::CMP64ri32) {
+          FoundCmp = true;
+          EXPECT_EQ(MI.getOperand(1).getImm(), static_cast<int64_t>(Offset + 4))
+              << Dump;
+        }
+      }
+    }
+    EXPECT_TRUE(FoundCmp) << Dump;
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, SoftMemCheckConstBaseLargeOffsetUsesMovCmpCondA) {
+  CompileContext Ctx;
+  Ctx.initialize();
+  MFunction F(Ctx, 0);
+  MType *I32 = &CompileContext::I32Type;
+  MType *Void = &CompileContext::VoidType;
+  F.setFunctionType(MFunctionType::create(Ctx, *Void, {I32}));
+  MBasicBlock *Entry = F.createBasicBlock();
+  MBasicBlock *OobBB =
+      F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+  F.appendBlock(Entry);
+  F.appendBlock(OobBB);
+  Entry->addSuccessor(OobBB);
+
+  auto *Boundary = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+  F.createInstruction<WasmCheckMemoryAccessInstruction>(
+      true, *Entry, Ctx, nullptr, static_cast<uint64_t>(INT32_MAX), 1u,
+      Boundary);
+  F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+  F.createInstruction<ReturnInstruction>(true, *OobBB, Void, nullptr);
+
+  CgFunction MF(Ctx, F);
+  X86CgLowering Lowering(MF);
+  const std::string Dump = dumpCg(MF);
+  EXPECT_EQ(countOpcode(MF, X86::CMP64ri32), 0u) << Dump;
+  EXPECT_EQ(countOpcode(MF, X86::CMP64rr), 1u) << Dump;
+  const auto Jccs = collectJcc(MF);
+  ASSERT_EQ(Jccs.size(), 1u) << Dump;
+  EXPECT_EQ(Jccs[0].CC, X86::COND_A) << Dump;
+  finishLitmus(F);
+}
+
+TEST(X86CgLowering, SoftMemCheckOffsetSizeOverflowBranchesToOob) {
+  CompileContext Ctx;
+  Ctx.initialize();
+  MFunction F(Ctx, 0);
+  MType *I32 = &CompileContext::I32Type;
+  MType *Void = &CompileContext::VoidType;
+  F.setFunctionType(MFunctionType::create(Ctx, *Void, {I32}));
+  MBasicBlock *Entry = F.createBasicBlock();
+  MBasicBlock *OobBB =
+      F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+  F.appendBlock(Entry);
+  F.appendBlock(OobBB);
+  Entry->addSuccessor(OobBB);
+
+  auto *Boundary = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+  F.createInstruction<WasmCheckMemoryAccessInstruction>(
+      true, *Entry, Ctx, nullptr, UINT64_MAX - 2u, 4u, Boundary);
+  F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+  F.createInstruction<ReturnInstruction>(true, *OobBB, Void, nullptr);
+
+  CgFunction MF(Ctx, F);
+  X86CgLowering Lowering(MF);
+  const std::string Dump = dumpCg(MF);
+  EXPECT_EQ(countOpcode(MF, X86::CMP64ri32), 0u) << Dump;
+  EXPECT_EQ(countOpcode(MF, X86::CMP64rr), 0u) << Dump;
+  EXPECT_EQ(countOpcode(MF, X86::LEA64r), 0u) << Dump;
+  EXPECT_GE(countOpcode(MF, X86::JMP_1), 1u) << Dump;
+  EXPECT_EQ(collectJcc(MF).size(), 0u) << Dump;
+  finishLitmus(F);
+}

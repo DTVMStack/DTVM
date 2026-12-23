@@ -23,17 +23,53 @@ void X86CgLowering::lowerWasmCheckMemoryAccessStmt(
   //     return;
   // }
 
+  const uint64_t BaseOffset = Inst.getOffset();
+  const uint64_t Size = uint64_t(Inst.getSize());
+  MBasicBlock *ExceptionSetBB =
+      _mir_func.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+  CgBasicBlock *ExceptionSetMBB = getOrCreateCgBB(ExceptionSetBB);
+
+  if (BaseOffset > UINT64_MAX - Size) {
+    fastEmitBranch(ExceptionSetMBB);
+    startNewBlockAfterBranch();
+    return;
+  }
+
   const MInstruction *Base = Inst.getBase();
-  uint64_t Offset = Inst.getOffset();
-  Offset += Inst.getSize();
+  const uint64_t Offset = BaseOffset + Size;
+  if (!Base && Offset <= static_cast<uint64_t>(INT32_MAX)) {
+    const MInstruction *Boundary = Inst.getBoundary();
+    CgRegister BoundaryReg = lowerExpr(*Boundary);
+    CgRegister Boundary64Reg = fastEmitInst_subregtoreg(
+        &X86::GR64RegClass, BoundaryReg, X86::sub_32bit);
+    fastEmitNoDefInst_ri(X86::CMP64ri32, Boundary64Reg,
+                         static_cast<int32_t>(Offset));
+    fastEmitCondBranch(ExceptionSetMBB, X86::CondCode::COND_B);
+    startNewBlockAfterBranch();
+    return;
+  }
+
   CgRegister ActualBoundaryReg;
   if (Base) {
     CgRegister BaseReg = lowerExpr(*Base);
     BaseReg =
         fastEmitInst_subregtoreg(&X86::GR64RegClass, BaseReg, X86::sub_32bit);
-    CgRegister OffsetReg = X86MaterializeInt(Offset, MVT::i64);
-    ActualBoundaryReg =
-        fastEmitInst_rr(X86::ADD64rr, &X86::GR64RegClass, BaseReg, OffsetReg);
+    if (Offset <= static_cast<uint64_t>(INT32_MAX)) {
+      ActualBoundaryReg = createReg(&X86::GR64RegClass);
+      SmallVector<CgOperand, 6> LEAOperands{
+          CgOperand::createRegOperand(ActualBoundaryReg, true),
+          CgOperand::createRegOperand(BaseReg, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(X86::NoRegister, false),
+          CgOperand::createImmOperand(static_cast<int64_t>(Offset)),
+          CgOperand::createRegOperand(X86::NoRegister, false),
+      };
+      MF->createCgInstruction(*CurBB, TII.get(X86::LEA64r), LEAOperands);
+    } else {
+      CgRegister OffsetReg = X86MaterializeInt(Offset, MVT::i64);
+      ActualBoundaryReg =
+          fastEmitInst_rr(X86::ADD64rr, &X86::GR64RegClass, BaseReg, OffsetReg);
+    }
   } else {
     ActualBoundaryReg = X86MaterializeInt(Offset, MVT::i64);
   }
@@ -45,9 +81,6 @@ void X86CgLowering::lowerWasmCheckMemoryAccessStmt(
 
   fastEmitNoDefInst_rr(X86::CMP64rr, ActualBoundaryReg, Boundary64Reg);
 
-  MBasicBlock *ExceptionSetBB =
-      _mir_func.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
-  CgBasicBlock *ExceptionSetMBB = getOrCreateCgBB(ExceptionSetBB);
   fastEmitCondBranch(ExceptionSetMBB, X86::CondCode::COND_A);
 
   startNewBlockAfterBranch();

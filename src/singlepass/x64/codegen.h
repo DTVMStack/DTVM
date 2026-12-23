@@ -628,24 +628,61 @@ public:
 
   void checkCallIndirectException() { checkCallException(true); }
 
+  uint64_t getMinMemoryBytes() const {
+    if (Ctx->Mod->getNumInternalMemories() == 1 &&
+        Ctx->Mod->getNumTotalMemories() == 1) {
+      return uint64_t(Ctx->Mod->getDefaultMemoryEntry().InitSize) *
+             common::DefaultBytesNumPerPage;
+    }
+    return 0;
+  }
+
   template <WASMType Type>
   void checkMemoryOverflow(Operand Base, uint32_t Offset) {
-    if (Ctx->UseSoftMemCheck) {
-      constexpr uint32_t Size = getWASMTypeSize<Type>();
-      Offset += Size;
-      // check (offset + size) overflow
-      if (Offset < Size) {
-        _ jmp(getExceptLabel(ErrorCode::OutOfBoundsMemory));
-      }
-
-      auto BaseRegNum = Layout.getScopedTemp<X64::I32, ScopedTempReg0>();
-      auto BaseReg = X64Reg::getRegRef<X64::I32>(BaseRegNum);
-      mov<X64::I32>(BaseRegNum, Base);
-      _ add(BaseReg, Offset);
-      _ jc(getExceptLabel(ErrorCode::OutOfBoundsMemory));
-      _ cmp(BaseReg, X64Reg::getRegRef<X64::I32>(ABI.getMemorySize()));
-      _ ja(getExceptLabel(ErrorCode::OutOfBoundsMemory));
+    if (!Ctx->UseSoftMemCheck) {
+      return;
     }
+    constexpr uint32_t Size = getWASMTypeSize<Type>();
+    // Static min_size bounds-check elimination (cf. Wasmtime/Cranelift):
+    // Wasm linear memory starts at InitSize * 64 KiB and can only grow.
+    if (Base.isImm()) {
+      const uint64_t End = uint64_t(static_cast<uint32_t>(Base.getImm())) +
+                           uint64_t(Offset) + uint64_t(Size);
+      if (End <= getMinMemoryBytes()) {
+        return;
+      }
+      if (End > UINT32_MAX) {
+        _ jmp(getExceptLabel(ErrorCode::OutOfBoundsMemory));
+        return;
+      }
+      // Instantiation asserts TotalMemSize <= UINT32_MAX (instantiator.cpp:304)
+      // and growLinearMemory rejects NewMemSize >= UINT32_MAX
+      // (instance.cpp:227), so r12d cannot wrap at 4 GiB today. Prefer 64-bit
+      // r12 cmp whenever End fits in signed imm32 (identical encoding size).
+      if (End <= static_cast<uint64_t>(INT32_MAX)) {
+        _ cmp(ABI.getMemorySizeReg(), static_cast<int32_t>(End));
+      } else {
+        _ cmp(X64Reg::getRegRef<X64::I32>(ABI.getMemorySize()),
+              static_cast<uint32_t>(End));
+      }
+      _ jb(getExceptLabel(ErrorCode::OutOfBoundsMemory));
+      return;
+    }
+
+    Offset += Size;
+    // check (offset + size) overflow
+    if (Offset < Size) {
+      _ jmp(getExceptLabel(ErrorCode::OutOfBoundsMemory));
+      return;
+    }
+
+    auto BaseRegNum = Layout.getScopedTemp<X64::I32, ScopedTempReg0>();
+    auto BaseReg = X64Reg::getRegRef<X64::I32>(BaseRegNum);
+    mov<X64::I32>(BaseRegNum, Base);
+    _ add(BaseReg, Offset);
+    _ jc(getExceptLabel(ErrorCode::OutOfBoundsMemory));
+    _ cmp(BaseReg, X64Reg::getRegRef<X64::I32>(ABI.getMemorySize()));
+    _ ja(getExceptLabel(ErrorCode::OutOfBoundsMemory));
   }
 
 public:
