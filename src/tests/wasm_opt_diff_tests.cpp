@@ -3565,7 +3565,14 @@ TEST(WasmOptDiff, Wasm2TruncSatParity) {
       Mixed.Body.push_back(kOpI64ExtendI32U);
     }
   }
-  Mixed.Body.insert(Mixed.Body.end(), 3, kOpI64Xor);
+  // An XOR reduction cancels equal signed/unsigned results and cannot
+  // detect swapped outputs. Give each stack position a distinct weight.
+  constexpr uint64_t MixFactor = 31;
+  for (unsigned I = 0; I < 3; ++I) {
+    emitI64Const(Mixed.Body, MixFactor);
+    Mixed.Body.push_back(kOpI64Mul);
+    Mixed.Body.push_back(kOpI64Add);
+  }
   M.addFunc(std::move(Mixed));
 
   FuncDef Drop;
@@ -3725,9 +3732,11 @@ TEST(WasmOptDiff, Wasm2TruncSatParity) {
         "mixed",
         std::vector<TypedValue>{TypedValue(UntypedValue(V), WASMType::F64)},
         false, 1000000ULL);
-    Oracle.push_back(
-        refTruncSat(Bits, true, 32, true) ^ refTruncSat(Bits, true, 32, false) ^
-        refTruncSat(Bits, true, 64, true) ^ refTruncSat(Bits, true, 64, false));
+    uint64_t Digest = refTruncSat(Bits, true, 64, false);
+    Digest = Digest * MixFactor + refTruncSat(Bits, true, 64, true);
+    Digest = Digest * MixFactor + refTruncSat(Bits, true, 32, false);
+    Digest = Digest * MixFactor + refTruncSat(Bits, true, 32, true);
+    Oracle.push_back(Digest);
   }
   // A dropped saturating conversion must still evaluate its trapping input.
   Calls.emplace_back("drop_load",
