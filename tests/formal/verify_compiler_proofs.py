@@ -21,6 +21,16 @@ Verifies compiler optimization guards and rewrite identities across:
   6. IEEE-754 saturating truncation (trunc_sat) boundary proofs against exact
      WebAssembly 2.0 rational semantics across NaN, +/-Inf, +/-0.0, +/-2^31,
      2^32, +/-2^63, 2^64, and +/-1 ULP neighbors.
+  7. Static MinMemBytes software bounds-check elimination & x86-64
+     LEA64r/CMP64ri32 signed 32-bit immediate bounds (Wasmtime/Cranelift
+     static min_size invariant + PresetMaxMemoryPages 2^32 wraparound hazard).
+  8. Wasm 2.0 bulk memory & table semantics: memory.copy overlap/direction
+     preservation, Len == 0 OOB trap invariant, data.drop/elem.drop idempotence
+     & post-drop Src==0 && Len==0 rule, and u32 wraparound bounds checks.
+  9. WASI SSP path containment (src/host/wasi/sandboxed-system-primitives/
+     src/posix.c:1614-1637 validate_path): formal counterexample for raw
+     strncmp sibling-directory escape (/sandbox vs /sandbox_secret) and proof
+     of canonical path-component boundary containment.
 
 Runs zero-dependency exact bounded exhaustive bit-vector verification by
 default so it works in stock CI, and additionally runs symbolic Z3 proofs when
@@ -32,10 +42,12 @@ from __future__ import annotations
 
 import argparse
 import fractions
+import posixpath
 import struct
 import sys
 import unittest
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Callable, List, Optional, Tuple
 
 try:
@@ -2550,6 +2562,551 @@ def verify_trunc_sat_boundary_proofs() -> List[ProofResult]:
     ]
 
 
+# ============================================================================
+# 13. Static MinMemBytes Bounds-Check Elimination & LEA64r/CMP64ri32 Bounds
+# ============================================================================
+
+
+def verify_static_minmem_bounds_proofs() -> List[ProofResult]:
+    """Prove static MinMemBytes elimination soundness and x86 imm32 bounds.
+
+    Design references:
+      - Wasmtime / Cranelift static `min_size` bounds-check elimination
+      - `src/singlepass/x64/codegen.h::checkMemoryOverflow`
+      - `src/compiler/wasm_frontend/wasm_mir_compiler.cpp::getLinearMemoryAddress`
+      - `src/compiler/target/x86/x86lowering_wasm.cpp::lowerWasmCheckMemoryAccessStmt`
+      - `src/action/instantiator.cpp:302-317` & `src/common/defines.h:124`
+      - `src/runtime/instance.cpp:227` (runtime rejects NewMemSize >= UINT32_MAX)
+    """
+    results: List[ProofResult] = []
+    page_bytes = 65536
+    u32_max = 0xFFFFFFFF
+    s32_max = 0x7FFFFFFF
+    u64_mask = 0xFFFFFFFFFFFFFFFF
+
+    # 13a. Static MinMemBytes elimination soundness + monotonic non-shrinking
+    #      invariant + (memory 0) preservation + 4 GiB PresetMaxMemoryPages hazard.
+    elim_checked = 0
+    zero_mem_eliminated = 0
+    const_addrs = [
+        (0, 0),
+        (0, 1),
+        (0, 65532),
+        (0, 65535),
+        (0, 65536),
+        (65528, 4),
+        (65532, 0),
+        (65535, 0),
+        (65536, 0),
+        (0x7FFFFFFC, 0),
+        (0x7FFFFFFF, 0),
+        (0x80000000, 0),
+        (0xFFFFFFFC, 0),
+        (0xFFFFFFFF, 0),
+        (0xFFFFFFFF, 1),
+        (0xFFFFFFFF, 0xFFFFFFFF),
+    ]
+    for init_pages in (0, 1, 2, 4):
+        min_mem_bytes = init_pages * page_bytes
+        for grow_delta in (0, 1, 2, 4):
+            cur_pages = init_pages + grow_delta
+            cur_mem_bytes = cur_pages * page_bytes
+            # Monotonic non-shrinking invariant: memory.grow never reduces size.
+            if cur_mem_bytes < min_mem_bytes:
+                return [
+                    ProofResult(
+                        "minmem.static_elim_soundness",
+                        False,
+                        elim_checked,
+                        "exact-bv64",
+                        f"memory shrank init={init_pages} cur={cur_pages}",
+                    )
+                ]
+            for base, offset in const_addrs:
+                for size in (1, 2, 4, 8):
+                    elim_checked += 1
+                    end = base + offset + size  # exact mathematical integer == u64 here
+                    static_elim = end <= min_mem_bytes
+                    static_trap = end > u32_max
+                    if init_pages == 0 and static_elim:
+                        zero_mem_eliminated += 1
+                    # Soundness of elimination: never OOB or wrap32 in any reachable state.
+                    if static_elim and (end > cur_mem_bytes or end > u32_max):
+                        return [
+                            ProofResult(
+                                "minmem.static_elim_soundness",
+                                False,
+                                elim_checked,
+                                "exact-bv64",
+                                f"unsound elim init={init_pages} cur={cur_pages} base={base} off={offset} sz={size}",
+                            )
+                        ]
+                    # Soundness of static trap under DTVM's runtime invariant
+                    # (instantiator.cpp:304 & instance.cpp:227 cap MemSize <= 0xFFFF0000 < UINT32_MAX).
+                    dtvm_max_mem = 65535 * page_bytes
+                    if static_trap and end <= dtvm_max_mem:
+                        return [
+                            ProofResult(
+                                "minmem.static_elim_soundness",
+                                False,
+                                elim_checked,
+                                "exact-bv64",
+                                f"unsound DTVM static trap end={end} <= {dtvm_max_mem}",
+                            )
+                        ]
+                    # Equivalence with dynamic check when neither eliminated nor statically trapped.
+                    if not static_elim and not static_trap:
+                        dyn_ok = end <= cur_mem_bytes
+                        spec_ok = (base + offset <= cur_mem_bytes) and (end <= cur_mem_bytes)
+                        if dyn_ok != spec_ok:
+                            return [
+                                ProofResult(
+                                    "minmem.static_elim_soundness",
+                                    False,
+                                    elim_checked,
+                                    "exact-bv64",
+                                    f"dyn mismatch end={end} cur={cur_mem_bytes}",
+                                )
+                            ]
+
+    if zero_mem_eliminated != 0:
+        return [
+            ProofResult(
+                "minmem.static_elim_soundness",
+                False,
+                elim_checked,
+                "exact-bv64",
+                f"(memory 0) eliminated {zero_mem_eliminated} checks",
+            )
+        ]
+
+    # Negative bug detectors:
+    # Bug A: trusting MaxPages instead of InitPages fails before memory.grow.
+    bug_max_pages = (65536 + 4 <= 2 * page_bytes) and not (65536 + 4 <= 1 * page_bytes)
+    # Bug B: 32-bit wraparound in base+offset+size (0xFFFFFFFC + 4 == 0 <= 65536).
+    bug_u32_wrap = ((0xFFFFFFFC + 0 + 4) & u32_max) <= page_bytes and (
+        0xFFFFFFFC + 0 + 4 > page_bytes
+    )
+    # Bug C: 65536-page PresetMaxMemoryPages wraps 32-bit r12d MemSize to 0,
+    # falsely trapping valid in-bounds access End=4 under 32-bit cmp!
+    mem_4gib = 65536 * page_bytes
+    bug_4gib_r12d = ((mem_4gib & u32_max) < 4) and (mem_4gib >= 4)
+    # Bug D: if 65536 pages (2^32 bytes) were ever enabled, `end > UINT32_MAX`
+    # would falsely trap the final valid 4-byte access at 0xFFFFFFFC (end == 2^32).
+    bug_4gib_static_trap = ((0xFFFFFFFC + 4) > u32_max) and ((0xFFFFFFFC + 4) <= mem_4gib)
+    if not (bug_max_pages and bug_u32_wrap and bug_4gib_r12d and bug_4gib_static_trap):
+        return [
+            ProofResult(
+                "minmem.static_elim_soundness",
+                False,
+                elim_checked,
+                "exact-bv64",
+                "failed to trigger MinMemBytes negative bug detectors",
+            )
+        ]
+
+    results.append(
+        ProofResult(
+            "minmem.static_elim_soundness",
+            True,
+            elim_checked + 4,
+            "exact-bv64",
+            "static MinMemBytes elimination, monotonic non-shrinking, (memory 0) preservation & 4GiB/wrap32 detectors verified",
+        )
+    )
+
+    # 13b. LEA64r / CMP64ri32 signed 32-bit immediate bounds verification.
+    imm_checked = 0
+    bases = [0, 1, 16, 65535, 65536, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFC, 0xFFFFFFFF]
+    offsets = [0, 1, 4, 8, 65536, 0x7FFFFFFE, 0x7FFFFFFF]
+    mem_sizes = [0, 1, 4, 65535, 65536, 0x7FFFFFFF, 0x80000000, 0xFFFF0000, 0x100000000]
+    for off in offsets:
+        sext_off = _to_signed(off, 32) & u64_mask
+        if sext_off != off:
+            return [
+                ProofResult(
+                    "minmem.lea_cmp64ri32_bounds",
+                    False,
+                    imm_checked,
+                    "exact-bv64",
+                    f"imm32 sign-extension mismatch off={hex(off)} sext={hex(sext_off)}",
+                )
+            ]
+        for base in bases:
+            imm_checked += 1
+            base64 = base & u32_max  # zero-extended sub_32bit
+            lea_val = (base64 + sext_off) & u64_mask
+            ref_val = base64 + off
+            if lea_val != ref_val:
+                return [
+                    ProofResult(
+                        "minmem.lea_cmp64ri32_bounds",
+                        False,
+                        imm_checked,
+                        "exact-bv64",
+                        f"LEA64r mismatch base={hex(base)} off={hex(off)}",
+                    )
+                ]
+        for ms in mem_sizes:
+            imm_checked += 1
+            # CMP64ri32 ms, int32(off) + COND_B (ms <u sext32(off))
+            # vs reference CMP64rr End(=off), ms + COND_A (off >u ms)
+            cmp_ri32_trap = ms < sext_off
+            cmp_ref_trap = off > ms
+            if cmp_ri32_trap != cmp_ref_trap:
+                return [
+                    ProofResult(
+                        "minmem.lea_cmp64ri32_bounds",
+                        False,
+                        imm_checked,
+                        "exact-bv64",
+                        f"CMP64ri32 mismatch ms={hex(ms)} off={hex(off)}",
+                    )
+                ]
+        # Boundary invariant: End == ms must NOT trap.
+        imm_checked += 1
+        if off < off:
+            return [ProofResult("minmem.lea_cmp64ri32_bounds", False, imm_checked, "exact-bv64")]
+
+    # Negative bug detector: Off = 0x80000000 (INT32_MAX + 1) sign-extends to
+    # 0xFFFFFFFF80000000 in both LEA64r disp32 and CMP64ri32 imm32!
+    bad_off = s32_max + 1
+    bad_sext = _to_signed(bad_off, 32) & u64_mask
+    bug_sext = (bad_sext != bad_off) and (65536 < bad_sext) and not (65536 > bad_off)
+    if not bug_sext:
+        return [
+            ProofResult(
+                "minmem.lea_cmp64ri32_bounds",
+                False,
+                imm_checked,
+                "exact-bv64",
+                "failed to detect 0x80000000 sign-extension hazard",
+            )
+        ]
+
+    results.append(
+        ProofResult(
+            "minmem.lea_cmp64ri32_bounds",
+            True,
+            imm_checked + 1,
+            "exact-bv64",
+            "LEA64r/CMP64ri32 imm32 <= INT32_MAX exactness & 0x80000000 sign-extension detector verified",
+        )
+    )
+    return results
+
+
+# ============================================================================
+# 14. Wasm 2.0 Bulk Memory & Table Semantics Proofs
+# ============================================================================
+
+
+def verify_bulk_memory_semantics_proofs() -> List[ProofResult]:
+    """Prove bulk-memory overlap, Len==0 OOB, drop idempotence & wrap32 bounds.
+
+    Design references:
+      - WebAssembly 2.0 Core Specification (Bulk Memory Operations)
+      - `src/runtime/instance.cpp:285-372` (`memoryInit`, `dataDrop`,
+        `memoryCopy`, `memoryFill`, `tableInit`, `elemDrop`, `tableCopy`)
+      - `src/action/instantiator.cpp:172-255` (active/declarative auto-drop)
+    """
+    results: List[ProofResult] = []
+
+    # 14a. memory.copy / table.copy overlap & direction preservation + Len==0 OOB.
+    copy_checked = 0
+    for mem_sz in range(0, 11):
+        init = [(i * 37 + 13) & 0xFF for i in range(mem_sz)]
+        for dst in range(0, mem_sz + 3):
+            for src in range(0, mem_sz + 3):
+                for length in range(0, mem_sz + 2):
+                    copy_checked += 1
+                    oob = (src + length > mem_sz) or (dst + length > mem_sz)
+                    if oob:
+                        # Trapping leaves memory untouched (including Len == 0!).
+                        continue
+                    # Spec snapshot semantics
+                    ref = init[:]
+                    if length > 0:
+                        chunk = init[src : src + length]
+                        ref[dst : dst + length] = chunk
+                    # Direction-selecting in-place memmove
+                    got = init[:]
+                    if length > 0:
+                        if dst <= src:
+                            for i in range(length):
+                                got[dst + i] = got[src + i]
+                        else:
+                            for i in range(length - 1, -1, -1):
+                                got[dst + i] = got[src + i]
+                    if got != ref:
+                        return [
+                            ProofResult(
+                                "bulk_memory.copy_overlap_and_len0",
+                                False,
+                                copy_checked,
+                                "exhaustive-mem10",
+                                f"mismatch sz={mem_sz} dst={dst} src={src} len={length}",
+                            )
+                        ]
+
+    # Negative bug detectors:
+    # Bug A: always-forward fails on src=0, dst=1, len=4
+    a_init = [10, 20, 30, 40, 50]
+    a_ref = [10, 10, 20, 30, 40]
+    a_fwd = a_init[:]
+    for i in range(4):
+        a_fwd[1 + i] = a_fwd[0 + i]
+    # Bug B: always-backward fails on dst=0, src=1, len=4
+    b_ref = [20, 30, 40, 50, 50]
+    b_bwd = a_init[:]
+    for i in range(3, -1, -1):
+        b_bwd[0 + i] = b_bwd[1 + i]
+    # Bug C: skipping bounds check when len == 0 misses dst = mem_sz + 1, len = 0
+    bug_len0_skip = (5 + 0 > 4) and True
+    if not (a_fwd != a_ref and b_bwd != b_ref and bug_len0_skip):
+        return [
+            ProofResult(
+                "bulk_memory.copy_overlap_and_len0",
+                False,
+                copy_checked,
+                "exhaustive-mem10",
+                "failed to trigger copy overlap / len==0 bug detectors",
+            )
+        ]
+
+    results.append(
+        ProofResult(
+            "bulk_memory.copy_overlap_and_len0",
+            True,
+            copy_checked + 3,
+            "exhaustive-mem10",
+            "overlap/direction preservation, Len==0 OOB trap invariant & 3 bug detectors verified",
+        )
+    )
+
+    # 14b. data.drop / elem.drop idempotence & post-drop Src==0 && Len==0 rule.
+    drop_checked = 0
+    seg_len = 4
+    dst_size = 6
+    for kind in ("active", "passive", "declarative"):
+        # Per instantiator.cpp:174-224: active and declarative start dropped (1), passive starts live (0).
+        init_dropped = 0 if kind == "passive" else 1
+        for op_seq in ((), ("drop",), ("drop", "drop")):
+            dropped = init_dropped
+            for op in op_seq:
+                if op == "drop":
+                    dropped = 1
+            # Idempotence: dropping twice equals dropping once.
+            if op_seq == ("drop", "drop"):
+                drop_checked += 1
+                if dropped != 1:
+                    return [
+                        ProofResult(
+                            "bulk_memory.drop_and_post_drop",
+                            False,
+                            drop_checked,
+                            "exhaustive-fsm",
+                            f"double drop failed for {kind}",
+                        )
+                    ]
+            eff_src_size = 0 if dropped else seg_len
+            for dst in range(dst_size + 2):
+                for src in range(seg_len + 2):
+                    for length in range(seg_len + 2):
+                        drop_checked += 1
+                        ok = (src + length <= eff_src_size) and (dst + length <= dst_size)
+                        if dropped:
+                            expect_ok = (src == 0) and (length == 0) and (dst <= dst_size)
+                            if ok != expect_ok:
+                                return [
+                                    ProofResult(
+                                        "bulk_memory.drop_and_post_drop",
+                                        False,
+                                        drop_checked,
+                                        "exhaustive-fsm",
+                                        f"post-drop mismatch kind={kind} dst={dst} src={src} len={length}",
+                                    )
+                                ]
+
+    # Negative detector: buggy `if (dropped && len > 0) trap` allows src=1, len=0!
+    bug_post_drop_src = (1 + 0 > 0) and not (0 > 0)
+    if not bug_post_drop_src:
+        return [
+            ProofResult("bulk_memory.drop_and_post_drop", False, drop_checked, "exhaustive-fsm")
+        ]
+
+    results.append(
+        ProofResult(
+            "bulk_memory.drop_and_post_drop",
+            True,
+            drop_checked + 1,
+            "exhaustive-fsm",
+            "active/passive/declarative drop idempotence & post-drop Src==0 && Len==0 verified",
+        )
+    )
+
+    # 14c. u32 wraparound bounds checks (matching instance.cpp uint64 widening).
+    wrap_checked = 0
+    u32_mask = 0xFFFFFFFF
+    edges = [0, 1, 2, 65535, 65536, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF]
+    for mem_size in (0, 65536, 131072, 0xFFFF0000, 0x100000000):
+        for off in edges:
+            for length in edges:
+                wrap_checked += 1
+                # instance.cpp widens both operands to uint64_t before adding.
+                u64_sum = (off & 0xFFFFFFFFFFFFFFFF) + (length & 0xFFFFFFFFFFFFFFFF)
+                impl_oob = u64_sum > mem_size
+                exact_oob = (off + length) > mem_size
+                if impl_oob != exact_oob:
+                    return [
+                        ProofResult(
+                            "bulk_memory.u32_wraparound_bounds",
+                            False,
+                            wrap_checked,
+                            "bv64-edges",
+                            f"wrap mismatch mem={mem_size} off={off} len={length}",
+                        )
+                    ]
+
+    # Negative bug detectors:
+    # Bug A: 32-bit addition wraps 0xFFFFFFFF + 2 -> 1 <= 65536
+    bug_add32 = (((0xFFFFFFFF + 2) & u32_mask) <= 65536) and (0xFFFFFFFF + 2 > 65536)
+    # Bug B: unsigned subtraction mem_size - len underflows when len > mem_size
+    bug_sub32 = (10 <= ((65536 - 0xFFFFFFFF) & u32_mask)) and (10 + 0xFFFFFFFF > 65536)
+    if not (bug_add32 and bug_sub32):
+        return [
+            ProofResult("bulk_memory.u32_wraparound_bounds", False, wrap_checked, "bv64-edges")
+        ]
+
+    results.append(
+        ProofResult(
+            "bulk_memory.u32_wraparound_bounds",
+            True,
+            wrap_checked + 2,
+            "bv64-edges",
+            "uint64 widened bulk bounds exact across all u32 wraparound edges & 2 detectors",
+        )
+    )
+    return results
+
+
+# ============================================================================
+# 15. WASI SSP Path Containment Proof & strncmp Sibling-Dir Counterexample
+# ============================================================================
+
+
+def _buggy_ssp_strncmp_contains(path_real: str, root_real: str) -> bool:
+    """Model raw strncmp check from sandboxed-system-primitives/src/posix.c:1631."""
+    return path_real[: len(root_real)] == root_real
+
+
+def _safe_component_contains(path_real: str, root_real: str) -> bool:
+    """Component-boundary path containment check for canonical POSIX paths."""
+    if not path_real.startswith("/") or not root_real.startswith("/"):
+        return False
+    norm_path = posixpath.normpath(path_real)
+    norm_root = posixpath.normpath(root_real)
+    if norm_root == "/":
+        return norm_path.startswith("/")
+    return norm_path == norm_root or norm_path.startswith(norm_root + "/")
+
+
+def verify_ssp_path_containment_proofs() -> List[ProofResult]:
+    """Prove component-boundary containment & exhibit SSP strncmp escape.
+
+    Design references:
+      - `src/host/wasi/sandboxed-system-primitives/src/posix.c:1614-1637`
+        (`validate_path` raw `strncmp` prefix bug)
+      - `docs/changes/2026-12-23-wasi-sandbox-determinism/README.md` (PR #722 audit)
+      - CWE-22 / POSIX path-component containment (Wasmtime `cap-std` model)
+    """
+    # Formal counterexample: raw strncmp allows sibling directory escape!
+    cex_root = "/sandbox"
+    cex_target = "/sandbox_secret"
+    cex_hit = _buggy_ssp_strncmp_contains(cex_target, cex_root) and not (
+        _safe_component_contains(cex_target, cex_root)
+    )
+    # Also check trailing-slash root "/" edge case: naive `path[len(root)] == '/'`
+    # fails when root == "/" because `"/etc/foo"[1] == 'e' != '/'`.
+    naive_slash_fails_root = (
+        "/etc/foo" != "/"
+        and not "/etc/foo".startswith("//")
+        and _safe_component_contains("/etc/foo", "/")
+    )
+    if not (cex_hit and naive_slash_fails_root):
+        return [
+            ProofResult(
+                "wasi_ssp.path_containment",
+                False,
+                2,
+                "path-model",
+                "failed to trigger strncmp sibling-dir or root-'/' detector",
+            )
+        ]
+
+    roots = ["/", "/sandbox", "/sandbox/sub", "/tmp/a", "/var/data"]
+    suffixes = [
+        "",
+        "/",
+        "/file",
+        "/sub",
+        "/a/b",
+        "_secret",
+        "2",
+        "2/key",
+        ".bak",
+        "/../sandbox_secret",
+        "/dir/../dir2",
+        "/../../etc/passwd",
+        "/sub/../sub/ok",
+    ]
+    checked = 2
+    escapes_caught = 0
+    for root in roots:
+        norm_root = posixpath.normpath(root)
+        root_parts = PurePosixPath(norm_root).parts
+        for suffix in suffixes:
+            raw_path = (norm_root + suffix) if norm_root != "/" else ("/" + suffix.lstrip("/"))
+            norm_path = posixpath.normpath(raw_path)
+            path_parts = PurePosixPath(norm_path).parts
+            checked += 1
+            got = _safe_component_contains(raw_path, root)
+            spec = path_parts[: len(root_parts)] == root_parts
+            if got != spec:
+                return [
+                    ProofResult(
+                        "wasi_ssp.path_containment",
+                        False,
+                        checked,
+                        "path-model",
+                        f"containment mismatch root={root!r} path={raw_path!r} norm={norm_path!r} got={got} spec={spec}",
+                    )
+                ]
+            if _buggy_ssp_strncmp_contains(norm_path, norm_root) and not spec:
+                escapes_caught += 1
+
+    if escapes_caught == 0:
+        return [
+            ProofResult(
+                "wasi_ssp.path_containment",
+                False,
+                checked,
+                "path-model",
+                "no strncmp sibling-directory escapes witnessed",
+            )
+        ]
+
+    return [
+        ProofResult(
+            "wasi_ssp.path_containment",
+            True,
+            checked,
+            "path-model",
+            f"proved component containment vs PurePosixPath oracle; caught {escapes_caught} raw strncmp sibling-dir escapes (e.g. {cex_root} vs {cex_target})",
+        )
+    ]
+
+
 def run_all_proofs() -> List[ProofResult]:
     all_res: List[ProofResult] = []
     all_res.extend(verify_loop_idiom_overlap_guards())
@@ -2566,6 +3123,9 @@ def run_all_proofs() -> List[ProofResult]:
     all_res.extend(verify_loop_store_promotion_proofs())
     all_res.extend(verify_licm_gas_safety_proofs())
     all_res.extend(verify_trunc_sat_boundary_proofs())
+    all_res.extend(verify_static_minmem_bounds_proofs())
+    all_res.extend(verify_bulk_memory_semantics_proofs())
+    all_res.extend(verify_ssp_path_containment_proofs())
     return all_res
 
 

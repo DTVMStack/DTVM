@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "common/errors.h"
+#include "common/wasm_features.h"
 #include "runtime/isolation.h"
 #include "runtime/module.h"
 #include "runtime/runtime.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +26,7 @@ using zen::common::ErrorCode;
 using zen::common::RunMode;
 using zen::common::TypedValue;
 using zen::common::UntypedValue;
+using zen::common::WasmFeatures;
 using zen::common::WASMType;
 using zen::runtime::Instance;
 using zen::runtime::Isolation;
@@ -189,6 +192,25 @@ constexpr uint8_t kOpI64ReinterpretF64 = 0xbd;
 constexpr uint8_t kOpF32ReinterpretI32 = 0xbe;
 constexpr uint8_t kOpF64ReinterpretI64 = 0xbf;
 
+// WebAssembly 2.0 0xFC prefix sub-opcodes (non-trapping float-to-int & bulk
+// memory/table operations).
+constexpr uint8_t kOpPrefixFC = 0xfc;
+constexpr uint32_t kFCI32TruncSatF32S = 0x00;
+constexpr uint32_t kFCI32TruncSatF32U = 0x01;
+constexpr uint32_t kFCI32TruncSatF64S = 0x02;
+constexpr uint32_t kFCI32TruncSatF64U = 0x03;
+constexpr uint32_t kFCI64TruncSatF32S = 0x04;
+constexpr uint32_t kFCI64TruncSatF32U = 0x05;
+constexpr uint32_t kFCI64TruncSatF64S = 0x06;
+constexpr uint32_t kFCI64TruncSatF64U = 0x07;
+constexpr uint32_t kFCMemoryInit = 0x08;
+constexpr uint32_t kFCDataDrop = 0x09;
+constexpr uint32_t kFCMemoryCopy = 0x0a;
+constexpr uint32_t kFCMemoryFill = 0x0b;
+constexpr uint32_t kFCTableInit = 0x0c;
+constexpr uint32_t kFCElemDrop = 0x0d;
+constexpr uint32_t kFCTableCopy = 0x0e;
+
 using Bytes = std::vector<uint8_t>;
 
 void writeU32(Bytes &Out, uint32_t V) {
@@ -286,12 +308,29 @@ void emitMemOp(Bytes &B, uint8_t Op, uint32_t Align, uint32_t Offset) {
   writeU32(B, Offset);
 }
 
+void emitFCOp(Bytes &B, uint32_t SubOp) {
+  B.push_back(kOpPrefixFC);
+  writeU32(B, SubOp);
+}
+
 struct FuncDef {
   std::string Name;
   std::vector<uint8_t> Params;
   std::vector<uint8_t> Results;
   std::vector<std::pair<uint32_t, uint8_t>> Locals;
   Bytes Body;
+};
+
+struct ElemSegDef {
+  uint8_t Flag = 0; // 0=active(table 0), 1=passive, 3=declarative
+  uint32_t Offset = 0;
+  std::vector<uint32_t> FuncIdxs;
+};
+
+struct DataSegDef {
+  bool IsPassive = false;
+  uint32_t Offset = 0;
+  Bytes Data;
 };
 
 struct ModuleBuilder {
@@ -301,6 +340,11 @@ struct ModuleBuilder {
   uint32_t TableInitSize = 0;
   uint32_t TableMaxSize = 0;
   std::vector<std::pair<uint32_t, std::vector<uint32_t>>> Elements;
+  std::vector<ElemSegDef> ExtraElements;
+  bool HasDataCount = false;
+  bool DataCountOverrideUsed = false;
+  uint32_t DataCountOverride = 0;
+  std::vector<DataSegDef> DataSegments;
   std::vector<FuncDef> Funcs;
 
   ModuleBuilder() {
@@ -406,10 +450,11 @@ struct ModuleBuilder {
       appendSection(7, Sec);
     }
 
-    // Section 9: Element (optional active segments on table 0)
-    if (!Elements.empty()) {
+    // Section 9: Element (optional active, passive, or declarative segments)
+    if (!Elements.empty() || !ExtraElements.empty()) {
       Bytes Sec;
-      writeU32(Sec, static_cast<uint32_t>(Elements.size()));
+      writeU32(Sec,
+               static_cast<uint32_t>(Elements.size() + ExtraElements.size()));
       for (const auto &[Offset, FuncIdxs] : Elements) {
         writeU32(Sec, 0); // table index 0
         emitI32Const(Sec, static_cast<int32_t>(Offset));
@@ -419,7 +464,31 @@ struct ModuleBuilder {
           writeU32(Sec, FIdx);
         }
       }
+      for (const auto &Seg : ExtraElements) {
+        writeU32(Sec, Seg.Flag);
+        if (Seg.Flag == 0) {
+          emitI32Const(Sec, static_cast<int32_t>(Seg.Offset));
+          Sec.push_back(kOpEnd);
+        } else {
+          // Flag 1 (passive) and Flag 3 (declarative): elemkind 0x00 (funcref)
+          Sec.push_back(0x00);
+        }
+        writeU32(Sec, static_cast<uint32_t>(Seg.FuncIdxs.size()));
+        for (uint32_t FIdx : Seg.FuncIdxs) {
+          writeU32(Sec, FIdx);
+        }
+      }
       appendSection(9, Sec);
+    }
+
+    // Section 12: DataCount (optional; must precede Code section per Wasm 2.0)
+    if (HasDataCount) {
+      Bytes Sec;
+      const uint32_t Count = DataCountOverrideUsed
+                                 ? DataCountOverride
+                                 : static_cast<uint32_t>(DataSegments.size());
+      writeU32(Sec, Count);
+      appendSection(12, Sec);
     }
 
     // Section 10: Code
@@ -439,6 +508,24 @@ struct ModuleBuilder {
         Sec.insert(Sec.end(), Code.begin(), Code.end());
       }
       appendSection(10, Sec);
+    }
+
+    // Section 11: Data (optional active or passive segments)
+    if (!DataSegments.empty()) {
+      Bytes Sec;
+      writeU32(Sec, static_cast<uint32_t>(DataSegments.size()));
+      for (const auto &Seg : DataSegments) {
+        if (Seg.IsPassive) {
+          writeU32(Sec, 1);
+        } else {
+          writeU32(Sec, 0);
+          emitI32Const(Sec, static_cast<int32_t>(Seg.Offset));
+          Sec.push_back(kOpEnd);
+        }
+        writeU32(Sec, static_cast<uint32_t>(Seg.Data.size()));
+        Sec.insert(Sec.end(), Seg.Data.begin(), Seg.Data.end());
+      }
+      appendSection(11, Sec);
     }
 
     return Out;
@@ -3188,3 +3275,869 @@ TEST(WasmOptDiff, CVERegression_SubWordStraddlePageBoundary) {
     }
   }
 }
+
+namespace {
+
+#ifndef ZEN_ENABLE_DWASM
+
+// Exact IEEE-754 trunc_sat reference oracle implemented with pure integer math
+// (no host float-to-int UB) matching WebAssembly 2.0 rational semantics.
+uint64_t refTruncSat(uint64_t Bits, bool IsF64, uint32_t DstBits, bool Signed) {
+  const uint32_t ExpBits = IsF64 ? 11u : 8u;
+  const uint32_t MantBits = IsF64 ? 52u : 23u;
+  const uint64_t Sign = (Bits >> (ExpBits + MantBits)) & 1ULL;
+  const uint64_t ExpMask = (1ULL << ExpBits) - 1ULL;
+  const uint64_t Exp = (Bits >> MantBits) & ExpMask;
+  const uint64_t Mant = Bits & ((1ULL << MantBits) - 1ULL);
+  const int32_t Bias = static_cast<int32_t>((1u << (ExpBits - 1u)) - 1u);
+
+  const uint64_t DstMask =
+      (DstBits == 64u) ? UINT64_MAX : ((1ULL << DstBits) - 1ULL);
+  const uint64_t MinSignedBits = 1ULL << (DstBits - 1u);
+  const uint64_t MaxSignedBits = MinSignedBits - 1ULL;
+  const uint64_t MaxUnsignedBits = DstMask;
+
+  if (Exp == ExpMask) {
+    if (Mant != 0) {
+      return 0ULL; // NaN -> 0
+    }
+    if (Signed) {
+      return Sign ? MinSignedBits : MaxSignedBits;
+    }
+    return Sign ? 0ULL : MaxUnsignedBits;
+  }
+
+  // Subnormals and zero have magnitude < 1.0 -> truncate toward zero to 0.
+  if (Exp == 0) {
+    return 0ULL;
+  }
+  const int32_t Shift = static_cast<int32_t>(Exp) - Bias;
+  if (Shift < 0) {
+    return 0ULL;
+  }
+
+  const int32_t MaxMagShift = Signed ? static_cast<int32_t>(DstBits - 1u)
+                                     : static_cast<int32_t>(DstBits);
+  if (Shift >= MaxMagShift) {
+    if (Signed) {
+      return Sign ? MinSignedBits : MaxSignedBits;
+    }
+    return Sign ? 0ULL : MaxUnsignedBits;
+  }
+
+  const uint64_t Sig = (1ULL << MantBits) | Mant;
+  uint64_t Mag = 0;
+  if (Shift >= static_cast<int32_t>(MantBits)) {
+    Mag = Sig << (Shift - static_cast<int32_t>(MantBits));
+  } else {
+    Mag = Sig >> (static_cast<int32_t>(MantBits) - Shift);
+  }
+
+  if (!Signed) {
+    return Sign ? 0ULL : (Mag & DstMask);
+  }
+  if (Sign) {
+    if (Mag >= MinSignedBits) {
+      return MinSignedBits;
+    }
+    return (0ULL - Mag) & DstMask;
+  }
+  if (Mag >= MaxSignedBits) {
+    return MaxSignedBits;
+  }
+  return Mag & DstMask;
+}
+
+// Run a sequence of calls against a single fresh Instance per engine without
+// resetting linear memory, table, grown pages, or dropped segment flags between
+// steps (while still clearing error and resetting gas before each step).
+std::vector<ExecSnapshot> runStatefulSequenceOnEngine(
+    EngineSlot &Eng, const char *ModName, const std::vector<uint8_t> &WasmBytes,
+    const std::vector<std::tuple<std::string, std::vector<TypedValue>, bool,
+                                 uint64_t>> &Calls) {
+  std::vector<ExecSnapshot> Out;
+  auto ModRet = Eng.RT->loadModule(ModName, WasmBytes.data(), WasmBytes.size());
+  EXPECT_TRUE(bool(ModRet)) << Eng.Label;
+  if (!ModRet) {
+    return Out;
+  }
+  Module *Mod = *ModRet;
+  Isolation *Iso = Eng.RT->createManagedIsolation();
+  EXPECT_NE(Iso, nullptr) << Eng.Label;
+  auto InstRet = Iso->createInstance(*Mod, 1000000ULL);
+  EXPECT_TRUE(bool(InstRet)) << Eng.Label;
+  if (!InstRet) {
+    Eng.RT->deleteManagedIsolation(Iso);
+    Eng.RT->unloadModule(Mod);
+    return Out;
+  }
+  Instance *Inst = *InstRet;
+  auto &Mem = Inst->getDefaultMemoryInst();
+
+  for (const auto &[FuncName, Args, CaptureMem, GasBudget] : Calls) {
+    uint32_t FuncIdx = 0;
+    EXPECT_TRUE(Mod->getExportFunc(FuncName.c_str(), FuncIdx)) << FuncName;
+    ExecSnapshot Snap;
+    Inst->clearError();
+    Inst->setGas(GasBudget);
+
+    std::vector<TypedValue> Results;
+    const bool Ok = Eng.RT->callWasmFunction(*Inst, FuncIdx, Args, Results);
+
+    Snap.Ok = Ok && !Inst->hasError();
+    Snap.Err =
+        Inst->hasError() ? Inst->getError().getCode() : ErrorCode::NoError;
+    Snap.GasLeft = Inst->getGas();
+    std::memcpy(&Snap.Global0, Inst->getGlobalAddr(0), sizeof(Snap.Global0));
+    std::memcpy(&Snap.Global1, Inst->getGlobalAddr(1), sizeof(Snap.Global1));
+    if (Snap.Ok && !Results.empty()) {
+      switch (Results[0].Type) {
+      case WASMType::I32:
+        Snap.RetBits = static_cast<uint32_t>(Results[0].Value.I32);
+        break;
+      case WASMType::I64:
+        Snap.RetBits = static_cast<uint64_t>(Results[0].Value.I64);
+        break;
+      default:
+        Snap.RetBits = 0;
+        break;
+      }
+    }
+    if (CaptureMem && Mem.MemBase && Mem.MemSize > 0) {
+      Snap.Mem.assign(Mem.MemBase, Mem.MemBase + Mem.MemSize);
+    }
+    Out.push_back(std::move(Snap));
+  }
+
+  Iso->deleteInstance(Inst);
+  Eng.RT->deleteManagedIsolation(Iso);
+  Eng.RT->unloadModule(Mod);
+  return Out;
+}
+
+#endif // ZEN_ENABLE_DWASM
+
+std::vector<std::pair<std::string, wasm_gen::Bytes>>
+buildWasm2FeatureProbeModules() {
+  using namespace wasm_gen;
+  std::vector<std::pair<std::string, Bytes>> Out;
+
+  // 1. trunc_sat (0xFC 0x00)
+  {
+    ModuleBuilder M;
+    FuncDef F;
+    F.Name = "run";
+    F.Params = {kF32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 0);
+    emitFCOp(F.Body, kFCI32TruncSatF32S);
+    M.addFunc(std::move(F));
+    Out.emplace_back("trunc_sat_f32_s", M.finish());
+  }
+  // 2. memory.copy (0xFC 0x0A)
+  {
+    ModuleBuilder M;
+    FuncDef F;
+    F.Name = "run";
+    F.Body.reserve(16);
+    emitI32Const(F.Body, 0);
+    emitI32Const(F.Body, 0);
+    emitI32Const(F.Body, 0);
+    emitFCOp(F.Body, kFCMemoryCopy);
+    F.Body.push_back(0x00);
+    F.Body.push_back(0x00);
+    M.addFunc(std::move(F));
+    Out.emplace_back("memory_copy", M.finish());
+  }
+  // 3. memory.fill (0xFC 0x0B)
+  {
+    ModuleBuilder M;
+    FuncDef F;
+    F.Name = "run";
+    emitI32Const(F.Body, 0);
+    emitI32Const(F.Body, 0);
+    emitI32Const(F.Body, 0);
+    emitFCOp(F.Body, kFCMemoryFill);
+    F.Body.push_back(0x00);
+    M.addFunc(std::move(F));
+    Out.emplace_back("memory_fill", M.finish());
+  }
+  // 4. passive data segment + DataCount
+  {
+    ModuleBuilder M;
+    M.HasDataCount = true;
+    M.DataSegments.push_back({true, 0u, {0xde, 0xad, 0xbe, 0xef}});
+    FuncDef F;
+    F.Name = "run";
+    emitFCOp(F.Body, kFCDataDrop);
+    writeU32(F.Body, 0);
+    M.addFunc(std::move(F));
+    Out.emplace_back("passive_data_and_datacount", M.finish());
+  }
+  // 5. passive element segment (flag 1)
+  {
+    ModuleBuilder M;
+    M.HasTable = true;
+    M.TableInitSize = 2;
+    M.TableMaxSize = 2;
+    FuncDef Helper;
+    Helper.Results = {kI32};
+    emitI32Const(Helper.Body, 7);
+    const uint32_t HIdx = M.addFunc(std::move(Helper));
+    M.ExtraElements.push_back({1u, 0u, {HIdx}});
+    FuncDef F;
+    F.Name = "run";
+    M.addFunc(std::move(F));
+    Out.emplace_back("passive_elem", M.finish());
+  }
+  // 6. declarative element segment (flag 3)
+  {
+    ModuleBuilder M;
+    M.HasTable = true;
+    M.TableInitSize = 1;
+    M.TableMaxSize = 1;
+    FuncDef Helper;
+    Helper.Results = {kI32};
+    emitI32Const(Helper.Body, 9);
+    const uint32_t HIdx = M.addFunc(std::move(Helper));
+    M.ExtraElements.push_back({3u, 0u, {HIdx}});
+    FuncDef F;
+    F.Name = "run";
+    M.addFunc(std::move(F));
+    Out.emplace_back("declarative_elem", M.finish());
+  }
+  // 7. DataCount section alone (count 0, no Data section)
+  {
+    ModuleBuilder M;
+    M.HasDataCount = true;
+    M.DataCountOverrideUsed = true;
+    M.DataCountOverride = 0;
+    FuncDef F;
+    F.Name = "run";
+    M.addFunc(std::move(F));
+    Out.emplace_back("datacount_only", M.finish());
+  }
+
+  return Out;
+}
+
+} // namespace
+
+#ifndef ZEN_ENABLE_DWASM
+
+// Verifies all 8 Wasm 2.0 0xFC 0x00..0x07 trunc_sat opcodes across all engines
+// and against an exact pure-integer IEEE-754 oracle on every critical edge.
+TEST(WasmOptDiff, Wasm2TruncSatParity) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+
+  auto addTruncSatFunc = [&](const char *Name, uint8_t ParamTy, uint8_t ResTy,
+                             uint32_t SubOp) {
+    FuncDef F;
+    F.Name = Name;
+    F.Params = {ParamTy};
+    F.Results = {ResTy};
+    emitLocalGet(F.Body, 0);
+    emitFCOp(F.Body, SubOp);
+    M.addFunc(std::move(F));
+  };
+
+  addTruncSatFunc("i32_f32_s", kF32, kI32, kFCI32TruncSatF32S);
+  addTruncSatFunc("i32_f32_u", kF32, kI32, kFCI32TruncSatF32U);
+  addTruncSatFunc("i32_f64_s", kF64, kI32, kFCI32TruncSatF64S);
+  addTruncSatFunc("i32_f64_u", kF64, kI32, kFCI32TruncSatF64U);
+  addTruncSatFunc("i64_f32_s", kF32, kI64, kFCI64TruncSatF32S);
+  addTruncSatFunc("i64_f32_u", kF32, kI64, kFCI64TruncSatF32U);
+  addTruncSatFunc("i64_f64_s", kF64, kI64, kFCI64TruncSatF64S);
+  addTruncSatFunc("i64_f64_u", kF64, kI64, kFCI64TruncSatF64U);
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+
+  auto f32Bits = [](float V) {
+    uint32_t B = 0;
+    std::memcpy(&B, &V, sizeof(B));
+    return B;
+  };
+  auto f64Bits = [](double V) {
+    uint64_t B = 0;
+    std::memcpy(&B, &V, sizeof(B));
+    return B;
+  };
+
+  const float F32Inf = std::numeric_limits<float>::infinity();
+  const std::vector<uint32_t> F32Cases = {
+      0x00000000u, // +0.0
+      0x80000000u, // -0.0
+      0x00000001u, // min +subnormal
+      0x80000001u, // min -subnormal
+      0x007fffffu, // max +subnormal
+      f32Bits(-0.5f),
+      f32Bits(0.5f),
+      f32Bits(std::nextafterf(-1.0f, 0.0f)),
+      f32Bits(-1.0f),
+      f32Bits(-1.5f),
+      f32Bits(1.0f),
+      f32Bits(1.5f),
+      f32Bits(std::nextafterf(0x1p31f, 0.0f)),     // 2^31 - 1 ULP
+      f32Bits(0x1p31f),                            // +2^31
+      f32Bits(std::nextafterf(0x1p31f, F32Inf)),   // 2^31 + 1 ULP
+      f32Bits(std::nextafterf(-0x1p31f, -F32Inf)), // -2^31 - 1 ULP
+      f32Bits(-0x1p31f),                           // -2^31
+      f32Bits(std::nextafterf(-0x1p31f, 0.0f)),    // -2^31 + 1 ULP
+      f32Bits(std::nextafterf(0x1p32f, 0.0f)),     // 2^32 - 1 ULP
+      f32Bits(0x1p32f),                            // 2^32
+      f32Bits(std::nextafterf(0x1p32f, F32Inf)),   // 2^32 + 1 ULP
+      f32Bits(std::nextafterf(0x1p63f, 0.0f)),     // 2^63 - 1 ULP
+      f32Bits(0x1p63f),                            // +2^63
+      f32Bits(std::nextafterf(0x1p63f, F32Inf)),   // 2^63 + 1 ULP
+      f32Bits(std::nextafterf(-0x1p63f, -F32Inf)), // -2^63 - 1 ULP
+      f32Bits(-0x1p63f),                           // -2^63
+      f32Bits(std::nextafterf(-0x1p63f, 0.0f)),    // -2^63 + 1 ULP
+      f32Bits(std::nextafterf(0x1p64f, 0.0f)),     // 2^64 - 1 ULP
+      f32Bits(0x1p64f),                            // 2^64
+      f32Bits(std::nextafterf(0x1p64f, F32Inf)),   // 2^64 + 1 ULP
+      0x7f7fffffu,                                 // +FLT_MAX
+      0xff7fffffu,                                 // -FLT_MAX
+      0x7f800000u,                                 // +Inf
+      0xff800000u,                                 // -Inf
+      0x7fc00000u,                                 // +qNaN
+      0xffc00000u,                                 // -qNaN
+      0x7f800001u,                                 // +sNaN
+      0xff801337u,                                 // -sNaN payload
+  };
+
+  const double F64Inf = std::numeric_limits<double>::infinity();
+  const std::vector<uint64_t> F64Cases = {
+      0x0000000000000000ULL, // +0.0
+      0x8000000000000000ULL, // -0.0
+      0x0000000000000001ULL, // min +subnormal
+      0x8000000000000001ULL, // min -subnormal
+      0x000fffffffffffffULL, // max +subnormal
+      f64Bits(-0.5),
+      f64Bits(0.5),
+      f64Bits(std::nextafter(-1.0, 0.0)),
+      f64Bits(-1.0),
+      f64Bits(-1.5),
+      f64Bits(1.0),
+      f64Bits(1.5),
+      f64Bits(2147483647.0),
+      f64Bits(2147483647.5),
+      f64Bits(std::nextafter(0x1p31, 0.0)),
+      f64Bits(0x1p31),
+      f64Bits(std::nextafter(0x1p31, F64Inf)),
+      f64Bits(-2147483648.5),
+      f64Bits(std::nextafter(-0x1p31, -F64Inf)),
+      f64Bits(-0x1p31),
+      f64Bits(std::nextafter(-0x1p31, 0.0)),
+      f64Bits(4294967295.0),
+      f64Bits(4294967295.5),
+      f64Bits(std::nextafter(0x1p32, 0.0)),
+      f64Bits(0x1p32),
+      f64Bits(std::nextafter(0x1p32, F64Inf)),
+      f64Bits(std::nextafter(0x1p63, 0.0)),      // 0x1p63 - 1 ULP
+      f64Bits(0x1p63),                           // +2^63
+      f64Bits(std::nextafter(0x1p63, F64Inf)),   // 2^63 + 1 ULP
+      f64Bits(std::nextafter(-0x1p63, -F64Inf)), // -2^63 - 1 ULP
+      f64Bits(-0x1p63),                          // -2^63
+      f64Bits(std::nextafter(-0x1p63, 0.0)),     // -2^63 + 1 ULP
+      f64Bits(std::nextafter(0x1p64, 0.0)),      // 2^64 - 1 ULP
+      f64Bits(0x1p64),                           // 2^64
+      f64Bits(std::nextafter(0x1p64, F64Inf)),   // 2^64 + 1 ULP
+      0x7fefffffffffffffULL,                     // +DBL_MAX
+      0xffefffffffffffffULL,                     // -DBL_MAX
+      0x7ff0000000000000ULL,                     // +Inf
+      0xfff0000000000000ULL,                     // -Inf
+      0x7ff8000000000000ULL,                     // +qNaN
+      0xfff8000000000000ULL,                     // -qNaN
+      0x7ff0000000000001ULL,                     // +sNaN
+      0xfff0000000001337ULL,                     // -sNaN payload
+  };
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Calls;
+  std::vector<uint64_t> Oracle;
+
+  auto addF32Cases = [&](const char *Name, uint32_t DstBits, bool Signed) {
+    for (uint32_t Bits : F32Cases) {
+      float V = 0.0f;
+      std::memcpy(&V, &Bits, sizeof(V));
+      Calls.emplace_back(
+          Name,
+          std::vector<TypedValue>{TypedValue(UntypedValue(V), WASMType::F32)},
+          false, 1000000ULL);
+      Oracle.push_back(refTruncSat(Bits, false, DstBits, Signed));
+    }
+  };
+  auto addF64Cases = [&](const char *Name, uint32_t DstBits, bool Signed) {
+    for (uint64_t Bits : F64Cases) {
+      double V = 0.0;
+      std::memcpy(&V, &Bits, sizeof(V));
+      Calls.emplace_back(
+          Name,
+          std::vector<TypedValue>{TypedValue(UntypedValue(V), WASMType::F64)},
+          false, 1000000ULL);
+      Oracle.push_back(refTruncSat(Bits, true, DstBits, Signed));
+    }
+  };
+
+  addF32Cases("i32_f32_s", 32, true);
+  addF32Cases("i32_f32_u", 32, false);
+  addF64Cases("i32_f64_s", 32, true);
+  addF64Cases("i32_f64_u", 32, false);
+  addF32Cases("i64_f32_s", 64, true);
+  addF32Cases("i64_f32_u", 64, false);
+  addF64Cases("i64_f64_s", 64, true);
+  addF64Cases("i64_f64_u", 64, false);
+
+  const auto Expected =
+      runBatchOnEngine(*Engines[0], "w10_trunc_sat_ref", Wasm, Calls, 1);
+  ASSERT_EQ(Expected.size(), Oracle.size());
+  for (size_t I = 0; I < Oracle.size(); ++I) {
+    ASSERT_TRUE(Expected[I].Ok) << "trunc_sat ref trapped case=" << I
+                                << " fn=" << std::get<0>(Calls[I]);
+    ASSERT_EQ(Expected[I].RetBits, Oracle[I])
+        << "trunc_sat oracle mismatch case=" << I
+        << " fn=" << std::get<0>(Calls[I]);
+  }
+
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runBatchOnEngine(*Engines[E], "w10_trunc_sat_cand", Wasm, Calls, 1);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "trunc_sat case=" + std::to_string(I) +
+                               " fn=" + std::get<0>(Calls[I]) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Verifies Wasm 2.0 bulk-memory and table ops (memory.copy, memory.fill,
+// memory.init, data.drop, table.init, elem.drop, table.copy) across all engines
+// including overlap, 0-len OOB, u32 wraparound, memory.grow, auto-drop, and
+// post-drop semantics.
+TEST(WasmOptDiff, Wasm2BulkMemoryParity) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.InitMemPages = 1;
+  M.MaxMemPages = 2;
+  M.HasTable = true;
+  M.TableInitSize = 8;
+  M.TableMaxSize = 8;
+  M.HasDataCount = true;
+
+  // Data segment 0: active at offset 0 ("INIT"), implicitly dropped at init.
+  M.DataSegments.push_back({false, 0u, {'I', 'N', 'I', 'T'}});
+  // Data segment 1: passive 16-byte sequence 0xA0..0xAF.
+  Bytes PassiveBytes;
+  for (uint8_t I = 0; I < 16; ++I) {
+    PassiveBytes.push_back(static_cast<uint8_t>(0xa0u + I));
+  }
+  M.DataSegments.push_back({true, 0u, std::move(PassiveBytes)});
+
+  // Func 1..3: table targets (i32) -> i32
+  uint32_t FnAdd10 = 0, FnMul3 = 0, FnSub7 = 0;
+  {
+    FuncDef F;
+    F.Params = {kI32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 0);
+    emitI32Const(F.Body, 10);
+    F.Body.push_back(kOpI32Add);
+    FnAdd10 = M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Params = {kI32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 0);
+    emitI32Const(F.Body, 3);
+    F.Body.push_back(kOpI32Mul);
+    FnMul3 = M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Params = {kI32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 0);
+    emitI32Const(F.Body, 7);
+    F.Body.push_back(kOpI32Sub);
+    FnSub7 = M.addFunc(std::move(F));
+  }
+
+  // Elem 0: active at offset 0 ([FnAdd10, FnMul3]) -> auto-dropped.
+  M.Elements.push_back({0u, {FnAdd10, FnMul3}});
+  // Elem 1: passive ([FnMul3, FnSub7, FnAdd10]).
+  M.ExtraElements.push_back({1u, 0u, {FnMul3, FnSub7, FnAdd10}});
+  // Elem 2: declarative ([FnAdd10]) -> starts dropped.
+  M.ExtraElements.push_back({3u, 0u, {FnAdd10}});
+
+  // Exported helpers
+  {
+    FuncDef F;
+    F.Name = "mem_copy";
+    F.Params = {kI32, kI32, kI32};
+    emitLocalGet(F.Body, 0);
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 2);
+    emitFCOp(F.Body, kFCMemoryCopy);
+    F.Body.push_back(0x00);
+    F.Body.push_back(0x00);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "mem_fill";
+    F.Params = {kI32, kI32, kI32};
+    emitLocalGet(F.Body, 0);
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 2);
+    emitFCOp(F.Body, kFCMemoryFill);
+    F.Body.push_back(0x00);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "mem_grow";
+    F.Params = {kI32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 0);
+    F.Body.push_back(kOpMemoryGrow);
+    F.Body.push_back(0x00);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "mem_init0";
+    F.Params = {kI32, kI32, kI32};
+    emitLocalGet(F.Body, 0);
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 2);
+    emitFCOp(F.Body, kFCMemoryInit);
+    writeU32(F.Body, 0);
+    F.Body.push_back(0x00);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "mem_init1";
+    F.Params = {kI32, kI32, kI32};
+    emitLocalGet(F.Body, 0);
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 2);
+    emitFCOp(F.Body, kFCMemoryInit);
+    writeU32(F.Body, 1);
+    F.Body.push_back(0x00);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "data_drop1";
+    emitFCOp(F.Body, kFCDataDrop);
+    writeU32(F.Body, 1);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "tbl_init0";
+    F.Params = {kI32, kI32, kI32};
+    emitLocalGet(F.Body, 0);
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 2);
+    emitFCOp(F.Body, kFCTableInit);
+    writeU32(F.Body, 0);
+    writeU32(F.Body, 0);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "tbl_init1";
+    F.Params = {kI32, kI32, kI32};
+    emitLocalGet(F.Body, 0);
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 2);
+    emitFCOp(F.Body, kFCTableInit);
+    writeU32(F.Body, 1);
+    writeU32(F.Body, 0);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "tbl_init2";
+    F.Params = {kI32, kI32, kI32};
+    emitLocalGet(F.Body, 0);
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 2);
+    emitFCOp(F.Body, kFCTableInit);
+    writeU32(F.Body, 2);
+    writeU32(F.Body, 0);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "elem_drop1";
+    emitFCOp(F.Body, kFCElemDrop);
+    writeU32(F.Body, 1);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "tbl_copy";
+    F.Params = {kI32, kI32, kI32};
+    emitLocalGet(F.Body, 0);
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 2);
+    emitFCOp(F.Body, kFCTableCopy);
+    writeU32(F.Body, 0);
+    writeU32(F.Body, 0);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "call_tbl";
+    F.Params = {kI32, kI32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 1);
+    emitLocalGet(F.Body, 0);
+    F.Body.push_back(kOpCallIndirect);
+    writeU32(F.Body, FnAdd10); // All 3 helpers share (i32)->i32 signature.
+    writeU32(F.Body, 0);
+    M.addFunc(std::move(F));
+  }
+  {
+    FuncDef F;
+    F.Name = "load_u8";
+    F.Params = {kI32};
+    F.Results = {kI32};
+    emitLocalGet(F.Body, 0);
+    emitMemOp(F.Body, kOpI32Load8U, 0, 0);
+    M.addFunc(std::move(F));
+  }
+
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+  const auto OobMemCode =
+      zen::common::getError(ErrorCode::OutOfBoundsMemory).getCode();
+  const auto UndefElemCode =
+      zen::common::getError(ErrorCode::UndefinedElement).getCode();
+
+  auto i32Arg = [](uint32_t V) {
+    return TypedValue(UntypedValue(static_cast<int32_t>(V)), WASMType::I32);
+  };
+
+  std::vector<std::tuple<std::string, std::vector<TypedValue>, bool, uint64_t>>
+      Seq;
+  std::vector<std::pair<bool, ErrorCode>> ExpectStatus;
+  auto pushStep = [&](const char *Fn, std::vector<TypedValue> Args,
+                      bool CaptureMem, bool ShouldOk,
+                      ErrorCode ExpectedErr = ErrorCode::NoError) {
+    Seq.emplace_back(Fn, std::move(Args), CaptureMem, 1000000ULL);
+    ExpectStatus.emplace_back(ShouldOk, ExpectedErr);
+  };
+
+  // Active data segment 0 wrote "INIT" at [0..4) and was auto-dropped.
+  pushStep("load_u8", {i32Arg(0)}, false, true);
+  pushStep("mem_init0", {i32Arg(0), i32Arg(0), i32Arg(0)}, false, true);
+  pushStep("mem_init0", {i32Arg(0), i32Arg(0), i32Arg(1)}, false, false,
+           OobMemCode);
+
+  // Passive data segment 1: partial init, OOB, u32 wraparound, 0-len OOB, drop,
+  // double drop, post-drop (0,0,0) vs (0,1,0) / (0,0,1).
+  pushStep("mem_init1", {i32Arg(256), i32Arg(4), i32Arg(8)}, true, true);
+  pushStep("mem_init1", {i32Arg(256), i32Arg(17), i32Arg(0)}, false, false,
+           OobMemCode);
+  pushStep("mem_init1", {i32Arg(65537), i32Arg(0), i32Arg(0)}, false, false,
+           OobMemCode);
+  pushStep("mem_init1", {i32Arg(65535), i32Arg(0), i32Arg(2)}, true, false,
+           OobMemCode);
+  pushStep("mem_init1", {i32Arg(0), i32Arg(0xffffffffu), i32Arg(2)}, false,
+           false, OobMemCode);
+  pushStep("mem_init1", {i32Arg(0xffffffffu), i32Arg(0), i32Arg(2)}, false,
+           false, OobMemCode);
+  pushStep("data_drop1", {}, false, true);
+  pushStep("data_drop1", {}, false, true); // idempotent double drop
+  pushStep("mem_init1", {i32Arg(0), i32Arg(0), i32Arg(0)}, false, true);
+  pushStep("mem_init1", {i32Arg(0), i32Arg(1), i32Arg(0)}, false, false,
+           OobMemCode);
+  pushStep("mem_init1", {i32Arg(0), i32Arg(0), i32Arg(1)}, false, false,
+           OobMemCode);
+
+  // memory.copy overlap forward/backward, identical, 0-len OOB, wraparound.
+  pushStep("mem_copy", {i32Arg(260), i32Arg(256), i32Arg(8)}, true,
+           true); // forward overlap (src < dst)
+  pushStep("mem_copy", {i32Arg(254), i32Arg(256), i32Arg(8)}, true,
+           true); // backward overlap (dst < src)
+  pushStep("mem_copy", {i32Arg(254), i32Arg(254), i32Arg(8)}, true,
+           true); // identical
+  pushStep("mem_copy", {i32Arg(65536), i32Arg(65536), i32Arg(0)}, false, true);
+  pushStep("mem_copy", {i32Arg(65537), i32Arg(0), i32Arg(0)}, false, false,
+           OobMemCode);
+  pushStep("mem_copy", {i32Arg(0), i32Arg(65537), i32Arg(0)}, false, false,
+           OobMemCode);
+  pushStep("mem_copy", {i32Arg(65535), i32Arg(0), i32Arg(2)}, false, false,
+           OobMemCode);
+  pushStep("mem_copy", {i32Arg(0), i32Arg(65535), i32Arg(2)}, false, false,
+           OobMemCode);
+  pushStep("mem_copy", {i32Arg(0xffffffffu), i32Arg(0), i32Arg(2)}, false,
+           false, OobMemCode);
+  pushStep("mem_copy", {i32Arg(0), i32Arg(0xffffffffu), i32Arg(2)}, false,
+           false, OobMemCode);
+  pushStep("mem_copy", {i32Arg(10), i32Arg(20), i32Arg(0xfffffff8u)}, false,
+           false, OobMemCode);
+
+  // memory.fill across page boundary before & after memory.grow + val trunc.
+  pushStep("mem_fill", {i32Arg(65520), i32Arg(0x123456abu), i32Arg(32)}, false,
+           false, OobMemCode);
+  pushStep("mem_fill", {i32Arg(65536), i32Arg(0x55), i32Arg(0)}, false, true);
+  pushStep("mem_fill", {i32Arg(65537), i32Arg(0x55), i32Arg(0)}, false, false,
+           OobMemCode);
+  pushStep("mem_fill", {i32Arg(0xffffffffu), i32Arg(0x55), i32Arg(2)}, false,
+           false, OobMemCode);
+  const size_t GrowStepIdx = Seq.size();
+  pushStep("mem_grow", {i32Arg(1)}, false, true); // 1 -> 2 pages
+  const size_t CrossFillStepIdx = Seq.size();
+  pushStep("mem_fill", {i32Arg(65520), i32Arg(0x123456abu), i32Arg(32)}, true,
+           true); // crosses 65536 boundary
+  pushStep("mem_fill", {i32Arg(131072), i32Arg(0x55), i32Arg(0)}, false, true);
+  pushStep("mem_fill", {i32Arg(131073), i32Arg(0x55), i32Arg(0)}, false, false,
+           OobMemCode);
+
+  // Active elem 0 auto-dropped; declarative elem 2 starts dropped.
+  pushStep("call_tbl", {i32Arg(0), i32Arg(5)}, false, true); // FnAdd10(5) = 15
+  pushStep("call_tbl", {i32Arg(1), i32Arg(5)}, false, true); // FnMul3(5) = 15
+  pushStep("tbl_init0", {i32Arg(0), i32Arg(0), i32Arg(0)}, false, true);
+  pushStep("tbl_init0", {i32Arg(0), i32Arg(0), i32Arg(1)}, false, false,
+           UndefElemCode);
+  pushStep("tbl_init2", {i32Arg(0), i32Arg(0), i32Arg(0)}, false, true);
+  pushStep("tbl_init2", {i32Arg(0), i32Arg(0), i32Arg(1)}, false, false,
+           UndefElemCode);
+
+  // Passive elem 1 init, OOB, overlapping table.copy, call_indirect, drop.
+  pushStep("tbl_init1", {i32Arg(2), i32Arg(0), i32Arg(3)}, false, true);
+  pushStep("call_tbl", {i32Arg(2), i32Arg(10)}, false, true); // FnMul3(10)=30
+  pushStep("call_tbl", {i32Arg(3), i32Arg(10)}, false, true); // FnSub7(10)=3
+  pushStep("call_tbl", {i32Arg(4), i32Arg(10)}, false, true); // FnAdd10(10)=20
+  pushStep("tbl_init1", {i32Arg(9), i32Arg(0), i32Arg(0)}, false, false,
+           UndefElemCode);
+  pushStep("tbl_init1", {i32Arg(0), i32Arg(0xffffffffu), i32Arg(2)}, false,
+           false, UndefElemCode);
+  pushStep("tbl_copy", {i32Arg(3), i32Arg(2), i32Arg(3)}, false,
+           true); // forward overlap
+  pushStep("call_tbl", {i32Arg(3), i32Arg(10)}, false, true);
+  pushStep("call_tbl", {i32Arg(4), i32Arg(10)}, false, true);
+  pushStep("call_tbl", {i32Arg(5), i32Arg(10)}, false, true);
+  pushStep("tbl_copy", {i32Arg(1), i32Arg(3), i32Arg(3)}, false,
+           true); // backward overlap
+  pushStep("call_tbl", {i32Arg(1), i32Arg(10)}, false, true);
+  pushStep("call_tbl", {i32Arg(2), i32Arg(10)}, false, true);
+  pushStep("call_tbl", {i32Arg(3), i32Arg(10)}, false, true);
+  pushStep("tbl_copy", {i32Arg(8), i32Arg(8), i32Arg(0)}, false, true);
+  pushStep("tbl_copy", {i32Arg(9), i32Arg(0), i32Arg(0)}, false, false,
+           UndefElemCode);
+  pushStep("tbl_copy", {i32Arg(0), i32Arg(0xffffffffu), i32Arg(2)}, false,
+           false, UndefElemCode);
+  pushStep("elem_drop1", {}, false, true);
+  pushStep("elem_drop1", {}, false, true); // idempotent double drop
+  pushStep("tbl_init1", {i32Arg(0), i32Arg(0), i32Arg(0)}, false, true);
+  pushStep("tbl_init1", {i32Arg(0), i32Arg(1), i32Arg(0)}, false, false,
+           UndefElemCode);
+  pushStep("tbl_init1", {i32Arg(0), i32Arg(0), i32Arg(1)}, false, false,
+           UndefElemCode);
+
+  const auto Expected =
+      runStatefulSequenceOnEngine(*Engines[0], "w10_bulk_ref", Wasm, Seq);
+  ASSERT_EQ(Expected.size(), ExpectStatus.size());
+  for (size_t I = 0; I < ExpectStatus.size(); ++I) {
+    ASSERT_EQ(Expected[I].Ok, ExpectStatus[I].first)
+        << "bulk step=" << I << " fn=" << std::get<0>(Seq[I]);
+    ASSERT_EQ(Expected[I].Err, ExpectStatus[I].second)
+        << "bulk step=" << I << " fn=" << std::get<0>(Seq[I]);
+  }
+  ASSERT_EQ(Expected[0].RetBits, static_cast<uint64_t>('I'));
+  ASSERT_EQ(Expected[3].Mem[256], 0xa4u);
+  ASSERT_EQ(Expected[3].Mem[263], 0xabu);
+  ASSERT_EQ(Expected[GrowStepIdx].RetBits,
+            1u); // previous page count before grow
+  ASSERT_EQ(Expected[CrossFillStepIdx].Mem[65520], 0xabu);
+  ASSERT_EQ(Expected[CrossFillStepIdx].Mem[65536], 0xabu);
+  ASSERT_EQ(Expected[CrossFillStepIdx].Mem[65551], 0xabu);
+
+  for (size_t E = 1; E < Engines.size(); ++E) {
+    const auto Got =
+        runStatefulSequenceOnEngine(*Engines[E], "w10_bulk_cand", Wasm, Seq);
+    ASSERT_EQ(Got.size(), Expected.size());
+    for (size_t I = 0; I < Expected.size(); ++I) {
+      assertSnapshotsMatch(Expected[I], Got[I],
+                           "wasm2_bulk step=" + std::to_string(I) +
+                               " fn=" + std::get<0>(Seq[I]) +
+                               " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
+// Verifies WasmFeatures::wasm1_0() and dwasmStrict() reject 0xFC, passive and
+// declarative segments, and DataCount while communityDefault() accepts them.
+TEST(WasmOptDiff, Wasm2FeatureGatingParity) {
+  const auto Probes = buildWasm2FeatureProbeModules();
+
+  auto checkProfile = [&](const char *Label, WasmFeatures Features,
+                          bool ExpectAccept) {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::InterpMode;
+    Cfg.Features = Features;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    auto RT = Runtime::newRuntime(Cfg);
+    ASSERT_NE(RT, nullptr) << Label;
+    for (const auto &[Name, Bytes] : Probes) {
+      auto ModRet = RT->loadModule(Name.c_str(), Bytes.data(), Bytes.size());
+      if (ExpectAccept) {
+        ASSERT_TRUE(bool(ModRet)) << Label << " should accept " << Name;
+        RT->unloadModule(*ModRet);
+      } else {
+        ASSERT_FALSE(bool(ModRet)) << Label << " should reject " << Name;
+      }
+    }
+  };
+
+  checkProfile("wasm1_0", WasmFeatures::wasm1_0(), false);
+  checkProfile("dwasmStrict", WasmFeatures::dwasmStrict(), false);
+  checkProfile("communityDefault", WasmFeatures::communityDefault(), true);
+}
+
+#else // ZEN_ENABLE_DWASM
+
+// Verifies the default dWasm build rejects 0xFC, passive/declarative segments,
+// and DataCount, and refuses unsafe WasmFeatures overrides in validate().
+TEST(WasmOptDiff, DWasmRejectsWasm2Proposals) {
+  const auto Probes = buildWasm2FeatureProbeModules();
+
+  RuntimeConfig DefaultCfg;
+  DefaultCfg.Mode = RunMode::InterpMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  DefaultCfg.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(DefaultCfg);
+  ASSERT_NE(RT, nullptr);
+  for (const auto &[Name, Bytes] : Probes) {
+    auto ModRet = RT->loadModule(Name.c_str(), Bytes.data(), Bytes.size());
+    ASSERT_FALSE(bool(ModRet)) << "default dWasm should reject " << Name;
+  }
+
+  RuntimeConfig CommunityCfg;
+  CommunityCfg.Features = WasmFeatures::communityDefault();
+  EXPECT_FALSE(CommunityCfg.validate());
+
+  RuntimeConfig BulkCfg;
+  BulkCfg.Features.BulkMemory = true;
+  EXPECT_FALSE(BulkCfg.validate());
+
+  RuntimeConfig TruncSatCfg;
+  TruncSatCfg.Features.NonTrappingFloatToInt = true;
+  EXPECT_FALSE(TruncSatCfg.validate());
+}
+
+#endif // ZEN_ENABLE_DWASM
