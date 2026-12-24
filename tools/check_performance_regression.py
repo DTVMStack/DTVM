@@ -40,6 +40,7 @@ class BenchmarkResult:
     iterations: int
 
 
+NS_PER_UNIT = {"ns": 1, "us": 1_000, "ms": 1_000_000, "s": 1_000_000_000}
 raw_benchmark_json_outputs: List[str] = []
 
 
@@ -402,7 +403,7 @@ def run_benchmark(
 
 
 def parse_benchmark_json(json_output: str) -> List[BenchmarkResult]:
-    """Parse Google Benchmark JSON output.
+    """Parse Google Benchmark JSON output, normalizing both times to nanoseconds.
 
     When the output contains aggregate entries (from ``--benchmark_repetitions``),
     only the **median** aggregate is kept and the ``_median`` suffix is stripped
@@ -431,11 +432,15 @@ def parse_benchmark_json(json_output: str) -> List[BenchmarkResult]:
                 continue
             name = benchmark["name"]
 
+        unit = benchmark.get("time_unit", "ns")
+        if unit not in NS_PER_UNIT:
+            raise ValueError(f"Unsupported time_unit {unit!r} for benchmark {name}")
+        scale = NS_PER_UNIT[unit]
         results.append(
             BenchmarkResult(
                 name=name,
-                time_ns=benchmark.get("real_time", 0),
-                cpu_time_ns=benchmark.get("cpu_time", 0),
+                time_ns=benchmark.get("real_time", 0) * scale,
+                cpu_time_ns=benchmark.get("cpu_time", 0) * scale,
                 iterations=benchmark.get("iterations", 1),
             )
         )
