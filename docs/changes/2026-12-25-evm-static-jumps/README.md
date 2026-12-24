@@ -18,7 +18,7 @@ instructions and the cache can prove that the destination is valid.
 
 ## Impact
 
-The dispatch array adds two bytes per bytecode byte. Only the prepaid
+The dispatch array adds one byte per bytecode byte. Ordinary PUSH widths share one slot and use the original opcode with local stack and PC cursors. Only the prepaid
 interpreter path consumes it. A full stack still faults at PUSH; a missing
 condition falls back to the normal PUSH and JUMPI. Both successors re-enter
 gas metering, including a non-taken branch. Unresolved targets, insufficient

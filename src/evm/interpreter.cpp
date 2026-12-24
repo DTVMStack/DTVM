@@ -91,6 +91,7 @@ static ZEN_EVM_INTERP_HELPER void executePushNOpcode(
   Frame->Pc += NumBytes;
 }
 
+#if !defined(__GNUC__)
 static ZEN_EVM_INTERP_HELPER void executePushNOpcodeNoGas(
     zen::evm::EVMFrame *Frame, zen::evm::InterpreterExecContext &Context,
     uint8_t OpcodeU8, const intx::uint256 *__restrict PushValueMap) {
@@ -105,6 +106,16 @@ static ZEN_EVM_INTERP_HELPER void executePushNOpcodeNoGas(
       OpcodeU8 - static_cast<uint8_t>(evmc_opcode::OP_PUSH1) + 1;
   Frame->Pc += NumBytes;
 }
+
+#else
+// Prepaid dispatch keeps Pc and sp local, including for unfused PUSHes.
+static ZEN_EVM_INTERP_HELPER uint64_t
+pushCachedImmediate(intx::uint256 &Slot, const intx::uint256 *PushValueMap,
+                    uint64_t Pc, uint8_t Opcode) {
+  Slot = PushValueMap[Pc];
+  return Pc + 2 + (Opcode - evmc_opcode::OP_PUSH1);
+}
+#endif
 
 static ZEN_EVM_INTERP_HELPER void executePopOpcode(
     zen::evm::EVMFrame *Frame, zen::evm::InterpreterExecContext &Context,
@@ -425,7 +436,7 @@ void BaseInterpreter::interpret() {
         // no data race in practice.  std::call_once cannot be used here
         // because &&label (GCC/Clang extension) requires labels to be in
         // the same function, and a lambda creates a separate function.
-        static void *cgoto_tables[EVMC_MAX_REVISION + 1][STATIC_JUMPI + 1];
+        static void *cgoto_tables[EVMC_MAX_REVISION + 1][256];
         static bool cgoto_initialized = false;
         if (!cgoto_initialized) {
           void *undef = &&TARGET_UNDEFINED;
@@ -695,18 +706,13 @@ void BaseInterpreter::interpret() {
         ++Pc;
         DISPATCH_NEXT;
       }
-      // PUSHX stays on the helper: inlining its immediate decode + Pc math
-      // grows interpret() enough to regress jump-heavy code (PUSH->JUMP loops)
-      // via worse code layout, with no offsetting gain measured.
       TARGET_PUSHX : {
-        Frame->Sp = sp;
-        Frame->Pc = Pc;
-        const uint8_t OpcodeU8 = static_cast<uint8_t>(Code[Pc]);
-        executePushNOpcodeNoGas(Frame, Context, OpcodeU8, PushValueMap);
-        sp = Frame->Sp;
-        if (INTX_UNLIKELY(Context.getStatus() != EVMC_SUCCESS))
+        if (INTX_UNLIKELY(sp >= MAXSTACK)) {
+          Context.setStatus(EVMC_STACK_OVERFLOW);
           goto cgoto_error;
-        Pc = Frame->Pc + 1;
+        }
+        Pc = pushCachedImmediate(Frame->Stack[sp++], PushValueMap, Pc,
+                                 static_cast<uint8_t>(Code[Pc]));
         DISPATCH_NEXT;
       }
       TARGET_DUPX : {

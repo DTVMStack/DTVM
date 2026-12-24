@@ -1504,7 +1504,7 @@ static bool buildGasChunksSPP(
     const std::unordered_map<uint32_t, uint32_t> &ResolvedJumpTargets,
     std::vector<uint32_t> &GasChunkEnd, std::vector<uint64_t> &GasChunkCost,
     std::vector<uint64_t> &GasChunkCostSPP,
-    std::vector<uint16_t> &DispatchOpcodes, bool EnableSPP) {
+    std::vector<uint8_t> &DispatchOpcodes, bool EnableSPP) {
   std::vector<GasBlock> Blocks;
   std::vector<uint32_t> BlockAtPc;
   std::vector<uint32_t> JumpDestBlocks;
@@ -1800,7 +1800,8 @@ void buildBytecodeCache(EVMBytecodeCache &Cache, const common::Byte *Code,
   Cache.PushValueMap.resize(CodeSize);
   Cache.DispatchOpcodes.resize(CodeSize);
   for (size_t Pc = 0; Pc < CodeSize; ++Pc) {
-    Cache.DispatchOpcodes[Pc] = static_cast<uint8_t>(Code[Pc]);
+    const uint8_t Op = static_cast<uint8_t>(Code[Pc]);
+    Cache.DispatchOpcodes[Pc] = isPushOpcode(Op) ? PUSH_DISPATCH : Op;
   }
   Cache.GasChunkEnd.assign(CodeSize, 0);
   Cache.GasChunkCost.assign(CodeSize, 0);

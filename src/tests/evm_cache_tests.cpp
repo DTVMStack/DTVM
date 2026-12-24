@@ -51,7 +51,7 @@ TEST(EVMCacheDispatch, FusesOnlyValidatedAdjacentJumps) {
                                      OP_PUSH1, 3, OP_JUMPI, OP_STOP};
   for (auto Build : {buildSPPCache, buildNoSPPCache}) {
     const auto Cache = Build(Code);
-    auto Expected = std::vector<uint16_t>(Code.begin(), Code.end());
+    auto Expected = Code;
     Expected[0] = zen::evm::STATIC_JUMP;
     Expected[4] = zen::evm::STATIC_JUMPI;
     EXPECT_EQ(Cache.DispatchOpcodes, Expected);
@@ -62,10 +62,17 @@ TEST(EVMCacheDispatch, FusesOnlyValidatedAdjacentJumps) {
         Push9, 1, 0, 0, 0, 0, 0, 0, 0, 11, OP_JUMP, OP_JUMPDEST};
     const std::vector<uint8_t> Payload = {OP_PUSH1, 4, OP_JUMP, OP_PUSH1,
                                           OP_JUMPDEST};
-    EXPECT_EQ(Build(Payload).DispatchOpcodes,
-              std::vector<uint16_t>(Payload.begin(), Payload.end()));
-    EXPECT_EQ(Build(Invalid).DispatchOpcodes,
-              std::vector<uint16_t>(Invalid.begin(), Invalid.end()));
+    EXPECT_EQ(Build(Payload).DispatchOpcodes, Payload);
+    auto Unfused = Invalid;
+    Unfused[0] = zen::evm::PUSH_DISPATCH;
+    EXPECT_EQ(Build(Invalid).DispatchOpcodes, Unfused);
+
+    for (uint8_t Op = OP_PUSH1; Op <= evmc_opcode::OP_PUSH32; ++Op) {
+      std::vector<uint8_t> Push(Op - OP_PUSH1 + 3, OP_STOP);
+      Push[0] = Op;
+      const auto Plain = Build(Push);
+      EXPECT_EQ(Plain.DispatchOpcodes[0], zen::evm::PUSH_DISPATCH);
+    }
   }
 }
 
