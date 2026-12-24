@@ -31,6 +31,10 @@ constexpr size_t kMaxBetweenBlocks = 64;
 constexpr uint64_t kMaxSafeMemEndOff = (1ULL << 40);
 constexpr size_t kMaxDataflowWork = 2000000;
 constexpr unsigned kMaxDataflowIters = 128;
+constexpr size_t kMaxBlockMemEntries = 64;
+// Bound non-constant variable load/store reuse distance to avoid extending
+// live ranges past x86-64 GPR capacity (e.g. Keccak-f[1600] 25-lane state).
+constexpr uint32_t kMaxVarMemReuseDist = 4;
 
 struct ExprKey {
   uint16_t Kind = 0;
@@ -544,6 +548,32 @@ private:
   llvm::DenseMap<uint32_t, SubexprDef> BlockSubexprDefs;
   llvm::SmallVector<std::pair<MInstruction *, MInstruction *>, 8>
       PendingInserts;
+
+  // Deterministic intra-block memory-value reuse table (LLVM
+  // EarlyCSE-inspired). Constants forward unconditionally (zero register
+  // pressure); live-variable reuse is bounded by kMaxVarMemReuseDist statements
+  // to avoid spilling.
+  struct MemLocEntry {
+    uint32_t BaseVN = 0;
+    uint32_t IndexVN = 0;
+    uint32_t Scale = 1;
+    uint32_t IndexTyKind = 0;
+    int64_t Off = 0;
+    uint8_t Width = 0;
+    uint8_t SrcTyKind = 0;
+    uint8_t DestTyKind = 0;
+    bool BaseIsIntToPtr = false;
+    bool IsStore = false;
+    bool Sext = false;
+
+    uint32_t ValVN = 0;
+    const ConstantInstruction *ConstInst = nullptr;
+    uint32_t StmtSeq = 0;
+  };
+  llvm::SmallVector<MemLocEntry, 16> MemEntries;
+  uint32_t CurStmtSeq = 0;
+  const MInstruction *PendingDassignLoadInst = nullptr;
+  size_t PendingDassignLoadIdx = ~size_t(0);
 
   static void collectTrueSuccs(MBasicBlock *BB,
                                llvm::SmallVectorImpl<MBasicBlock *> &Out,
@@ -1087,6 +1117,8 @@ private:
     VNToVar.clear();
     ExprTable.clear();
     MemCheckTable.clear();
+    MemEntries.clear();
+    PendingDassignLoadInst = nullptr;
     FuncSeenExprs.clear();
     PinnedSharedExprs.clear();
     PinnedPhiExprs.clear();
@@ -1112,6 +1144,7 @@ private:
   }
 
   void visitDomNode(uint32_t RPO) {
+    MemEntries.clear();
     processBlock(RPO);
     for (uint32_t ChildRPO : DomChildren[RPO]) {
       const ScopeMark M = pushScope();
@@ -1119,6 +1152,206 @@ private:
       visitDomNode(ChildRPO);
       popScope(M);
     }
+  }
+
+  static bool tryFoldConstMemIndex(const MInstruction *Idx, uint32_t Scale,
+                                   int32_t CurOff, int32_t &NewOff) {
+    if (!Idx || CurOff < 0) {
+      return false;
+    }
+    if (Scale != 1 && Scale != 2 && Scale != 4 && Scale != 8) {
+      return false;
+    }
+    llvm::APInt IdxVal;
+    if (!matchIntConst(Idx, IdxVal) || IdxVal.getBitWidth() != 32) {
+      return false;
+    }
+    const uint64_t U = IdxVal.getZExtValue();
+    if (U > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    const uint64_t Sum = static_cast<uint64_t>(CurOff) + U * uint64_t(Scale);
+    if (Sum > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    NewOff = static_cast<int32_t>(Sum);
+    return true;
+  }
+
+  static bool isPureNontrappingMemAddr(const MInstruction *Base,
+                                       const MInstruction *Idx) {
+    if (!Base) {
+      return false;
+    }
+    if (Base->getOpcode() == OP_inttoptr && Base->getNumOperands() == 1) {
+      if (!isPureNontrappingTree(Base->getOperand<0>())) {
+        return false;
+      }
+    } else if (!isPureNontrappingTree(Base)) {
+      return false;
+    }
+    return !Idx || isPureNontrappingTree(Idx);
+  }
+
+  bool extractMemBase(const MInstruction *Base, uint32_t &BaseVN,
+                      bool &BaseIsIntToPtr) const {
+    BaseVN = 0;
+    BaseIsIntToPtr = false;
+    if (!Base) {
+      return false;
+    }
+    if (const auto *Dr = llvm::dyn_cast<DreadInstruction>(Base)) {
+      if (Dr->getVarIdx() == ProtectedVar) {
+        return false;
+      }
+      BaseVN = CurVarVN[Dr->getVarIdx()];
+      return BaseVN != 0;
+    }
+    if (Base->getOpcode() == OP_inttoptr && Base->getNumOperands() == 1) {
+      BaseVN = getSimpleExprVN(Base->getOperand<0>());
+      BaseIsIntToPtr = true;
+      return BaseVN != 0;
+    }
+    return false;
+  }
+
+  bool buildMemLoc(const MInstruction *Base, const MInstruction *Idx,
+                   uint32_t Scale, int32_t Offset, const MType *SrcTy,
+                   const MType *DestTy, bool Sext, bool IsStore,
+                   MemLocEntry &Out) const {
+    Out = MemLocEntry{};
+    if (!SrcTy || !DestTy || (!SrcTy->isInteger() && !SrcTy->isFloat()) ||
+        (!DestTy->isInteger() && !DestTy->isFloat())) {
+      return false;
+    }
+    const size_t W = SrcTy->getNumBytes();
+    if (W != 1 && W != 2 && W != 4 && W != 8 && W != 16) {
+      return false;
+    }
+    if (!extractMemBase(Base, Out.BaseVN, Out.BaseIsIntToPtr)) {
+      return false;
+    }
+    if (Idx) {
+      const uint32_t IVN = getSimpleExprVN(Idx);
+      if (IVN == 0 || !Idx->getType()) {
+        return false;
+      }
+      Out.IndexVN = IVN;
+      Out.Scale = Scale;
+      Out.IndexTyKind = static_cast<uint32_t>(Idx->getType()->getKind());
+    } else {
+      Out.IndexVN = 0;
+      Out.Scale = 1;
+      Out.IndexTyKind = 0;
+    }
+    Out.Off = static_cast<int64_t>(Offset);
+    Out.Width = static_cast<uint8_t>(W);
+    Out.SrcTyKind = static_cast<uint8_t>(SrcTy->getKind());
+    Out.DestTyKind = static_cast<uint8_t>(DestTy->getKind());
+    Out.Sext = Sext;
+    Out.IsStore = IsStore;
+    return true;
+  }
+
+  static bool sameMemAddress(const MemLocEntry &A, const MemLocEntry &B) {
+    return A.BaseIsIntToPtr == B.BaseIsIntToPtr && A.BaseVN == B.BaseVN &&
+           A.IndexVN == B.IndexVN && A.Scale == B.Scale &&
+           A.IndexTyKind == B.IndexTyKind && A.Off == B.Off &&
+           A.Width == B.Width;
+  }
+
+  static bool sameMemLocationForLoad(const MemLocEntry &Entry,
+                                     const MemLocEntry &Ld) {
+    return sameMemAddress(Entry, Ld) && Entry.SrcTyKind == Ld.SrcTyKind &&
+           Entry.DestTyKind == Ld.DestTyKind &&
+           (Entry.IsStore || Entry.Sext == Ld.Sext);
+  }
+
+  void invalidateMemEntriesOnStore(const MemLocEntry &StLoc, bool ValidLoc) {
+    if (!ValidLoc) {
+      MemEntries.clear();
+      return;
+    }
+    const int64_t StEnd = StLoc.Off + int64_t(StLoc.Width);
+    size_t WriteIdx = 0;
+    for (size_t I = 0; I < MemEntries.size(); ++I) {
+      const MemLocEntry &E = MemEntries[I];
+      const bool SameSpace =
+          E.BaseIsIntToPtr == StLoc.BaseIsIntToPtr &&
+          E.BaseVN == StLoc.BaseVN && E.IndexVN == StLoc.IndexVN &&
+          E.Scale == StLoc.Scale && E.IndexTyKind == StLoc.IndexTyKind;
+      const int64_t EEnd = E.Off + int64_t(E.Width);
+      const bool ProvablyDisjoint =
+          SameSpace && (StEnd <= E.Off || EEnd <= StLoc.Off);
+      if (ProvablyDisjoint) {
+        if (WriteIdx != I) {
+          MemEntries[WriteIdx] = E;
+        }
+        ++WriteIdx;
+      }
+    }
+    MemEntries.truncate(WriteIdx);
+  }
+
+  size_t recordMemEntry(const MemLocEntry &Entry) {
+    for (size_t I = 0; I < MemEntries.size(); ++I) {
+      if (sameMemAddress(MemEntries[I], Entry) &&
+          MemEntries[I].SrcTyKind == Entry.SrcTyKind &&
+          MemEntries[I].DestTyKind == Entry.DestTyKind &&
+          MemEntries[I].Sext == Entry.Sext) {
+        MemEntries[I] = Entry;
+        return I;
+      }
+    }
+    if (MemEntries.size() >= kMaxBlockMemEntries) {
+      MemEntries.erase(MemEntries.begin());
+    }
+    MemEntries.push_back(Entry);
+    return MemEntries.size() - 1;
+  }
+
+  MInstruction *cloneConstForType(MBasicBlock &BB,
+                                  const ConstantInstruction *CI, MType *DstTy) {
+    if (!CI || !DstTy || CI->getType()->getKind() != DstTy->getKind()) {
+      return nullptr;
+    }
+    if (const auto *IntC = llvm::dyn_cast<MConstantInt>(&CI->getConstant())) {
+      return makeIntConst(BB, DstTy, IntC->getValue().getZExtValue());
+    }
+    if (llvm::isa<MConstantFloat>(&CI->getConstant())) {
+      return F.createInstruction<ConstantInstruction>(
+          false, BB, DstTy, const_cast<MConstant &>(CI->getConstant()));
+    }
+    return nullptr;
+  }
+
+  bool tryForwardLoad(MBasicBlock &BB, LoadInstruction *Ld,
+                      const MemLocEntry &LdLoc, bool IsCarryConsumer,
+                      MInstruction *&OutInst, uint32_t &OutVN) {
+    for (size_t I = MemEntries.size(); I > 0; --I) {
+      const MemLocEntry &E = MemEntries[I - 1];
+      if (!sameMemLocationForLoad(E, LdLoc)) {
+        continue;
+      }
+      if (E.ConstInst != nullptr && !IsCarryConsumer) {
+        if (MInstruction *C =
+                cloneConstForType(BB, E.ConstInst, Ld->getDestType())) {
+          OutInst = C;
+          OutVN = E.ValVN;
+          return true;
+        }
+      }
+      if (E.ValVN != 0 && CurStmtSeq >= E.StmtSeq &&
+          (CurStmtSeq - E.StmtSeq) <= kMaxVarMemReuseDist) {
+        const uint32_t Rep = getValidVarForVN(E.ValVN, Ld->getDestType());
+        if (Rep != kNoVar) {
+          OutInst = makeFreshDread(BB, Ld->getDestType(), Rep);
+          OutVN = E.ValVN;
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   MInstruction *makeIntConst(MBasicBlock &BB, MType *Ty, uint64_t Val) {
@@ -1356,10 +1589,86 @@ private:
       case OP_sshr:
         return makeIntConst(
             BB, Ty, LV.ashr(RV.getZExtValue() & ShiftMask).getZExtValue());
+      case OP_rotl:
+        return makeIntConst(
+            BB, Ty,
+            LV.rotl(static_cast<unsigned>(RV.getZExtValue() & ShiftMask))
+                .getZExtValue());
+      case OP_rotr:
+        return makeIntConst(
+            BB, Ty,
+            LV.rotr(static_cast<unsigned>(RV.getZExtValue() & ShiftMask))
+                .getZExtValue());
       default:
         break;
       }
     }
+
+    auto tryBitwiseAssoc = [&](Opcode TargetOpc) -> MInstruction * {
+      auto attempt = [&](MInstruction *Inner,
+                         const llvm::APInt &C2) -> MInstruction * {
+        if (!Inner || Inner->getOpcode() != TargetOpc) {
+          return nullptr;
+        }
+        llvm::APInt C1;
+        MInstruction *X = nullptr;
+        if (matchIntConst(Inner->getOperand<1>(), C1)) {
+          X = Inner->getOperand<0>();
+        } else if (matchIntConst(Inner->getOperand<0>(), C1)) {
+          X = Inner->getOperand<1>();
+        } else {
+          return nullptr;
+        }
+        if (C1.getBitWidth() != C2.getBitWidth() ||
+            C1.getBitWidth() != Ty->getBitWidth()) {
+          return nullptr;
+        }
+        if (TargetOpc == OP_and) {
+          llvm::APInt Comb = C1 & C2;
+          if (Comb.isZero()) {
+            return isPureNontrappingTree(X)
+                       ? makeIntConst(BB, Ty, 0)
+                       : makeBin(BB, OP_and, Ty, X, makeIntConst(BB, Ty, 0));
+          }
+          if (Comb == C1) {
+            return Inner;
+          }
+          return makeBin(BB, OP_and, Ty, X,
+                         makeIntConst(BB, Ty, Comb.getZExtValue()));
+        }
+        if (TargetOpc == OP_or) {
+          llvm::APInt Comb = C1 | C2;
+          if (Comb.isAllOnes()) {
+            MInstruction *AllOnes = makeIntConst(BB, Ty, Comb.getZExtValue());
+            return isPureNontrappingTree(X)
+                       ? AllOnes
+                       : makeBin(BB, OP_or, Ty, X, AllOnes);
+          }
+          if (Comb == C1) {
+            return Inner;
+          }
+          return makeBin(BB, OP_or, Ty, X,
+                         makeIntConst(BB, Ty, Comb.getZExtValue()));
+        }
+        llvm::APInt Comb = C1 ^ C2;
+        if (Comb.isZero()) {
+          return X;
+        }
+        return makeBin(BB, OP_xor, Ty, X,
+                       makeIntConst(BB, Ty, Comb.getZExtValue()));
+      };
+      if (RC) {
+        if (MInstruction *New = attempt(LHS, RV)) {
+          return New;
+        }
+      }
+      if (LC) {
+        if (MInstruction *New = attempt(RHS, LV)) {
+          return New;
+        }
+      }
+      return nullptr;
+    };
 
     const bool SameVN =
         OpVNs.size() == 2 && OpVNs[0] != 0 && OpVNs[0] == OpVNs[1];
@@ -1462,6 +1771,9 @@ private:
       if (SameVN) {
         return LHS;
       }
+      if (MInstruction *New = tryBitwiseAssoc(OP_and)) {
+        return New;
+      }
       break;
     case OP_or:
       if (RC && RV.isZero()) {
@@ -1481,6 +1793,9 @@ private:
       if (SameVN) {
         return LHS;
       }
+      if (MInstruction *New = tryBitwiseAssoc(OP_or)) {
+        return New;
+      }
       break;
     case OP_xor:
       if (RC && RV.isZero()) {
@@ -1491,6 +1806,9 @@ private:
       }
       if (SameVN) {
         return makeIntConst(BB, Ty, 0);
+      }
+      if (MInstruction *New = tryBitwiseAssoc(OP_xor)) {
+        return New;
       }
       break;
     case OP_shl:
@@ -1644,28 +1962,63 @@ private:
 
     // Out-of-band children for LOAD / ICALL when used as expression.
     if (auto *Ld = llvm::dyn_cast<LoadInstruction>(Inst)) {
-      if (const MInstruction *OldIdx = Ld->getIndex()) {
-        auto [NewIdx, IdxVN] = rewriteAndValueNumberExpr(
-            BB, CurRPO, CurStmt, Inst, 0, const_cast<MInstruction *>(OldIdx),
-            true, false, false);
+      MInstruction *OldIdx = const_cast<MInstruction *>(Ld->getIndex());
+      MInstruction *NewIdx = OldIdx;
+      if (OldIdx) {
+        auto [RewrittenIdx, IdxVN] = rewriteAndValueNumberExpr(
+            BB, CurRPO, CurStmt, nullptr, 0, OldIdx, true, false, false);
         (void)IdxVN;
-        if (NewIdx != OldIdx) {
-          MInstruction *NewLd = F.createInstruction<LoadInstruction>(
-              false, BB, Ld->getDestType(), Ld->getSrcType(),
-              const_cast<MInstruction *>(Ld->getBase()), Ld->getScale(), NewIdx,
-              Ld->getOffset(), Ld->getSext());
-          StmtVisitedVN[NewLd] = 0;
-          return {NewLd, 0};
+        NewIdx = RewrittenIdx;
+      }
+      int32_t NewOff = Ld->getOffset();
+      if (NewIdx &&
+          tryFoldConstMemIndex(NewIdx, Ld->getScale(), NewOff, NewOff)) {
+        NewIdx = nullptr;
+      }
+
+      MemLocEntry LdLoc;
+      const bool ValidLoc =
+          !containsCall(Ld->getBase()) && !containsCall(NewIdx) &&
+          isPureNontrappingMemAddr(Ld->getBase(), NewIdx) &&
+          buildMemLoc(Ld->getBase(), NewIdx, Ld->getScale(), NewOff,
+                      Ld->getSrcType(), Ld->getDestType(), Ld->getSext(),
+                      /*IsStore=*/false, LdLoc);
+      if (ValidLoc) {
+        MInstruction *FwdInst = nullptr;
+        uint32_t FwdVN = 0;
+        if (tryForwardLoad(BB, Ld, LdLoc, IsCarryConsumer, FwdInst, FwdVN)) {
+          return {FwdInst, FwdVN};
         }
       }
-      StmtVisitedVN[Inst] = 0;
-      return {Inst, 0};
+
+      LoadInstruction *FinalLd = Ld;
+      if (NewIdx != OldIdx || NewOff != Ld->getOffset()) {
+        FinalLd = F.createInstruction<LoadInstruction>(
+            false, BB, Ld->getDestType(), Ld->getSrcType(),
+            const_cast<MInstruction *>(Ld->getBase()), Ld->getScale(), NewIdx,
+            NewOff, Ld->getSext());
+      }
+      if (ValidLoc) {
+        const bool IsDassignRoot =
+            CurStmt->getKind() == MInstruction::DASSIGN &&
+            ParentInst == CurStmt && ParentSlot == 0;
+        if (IsDassignRoot) {
+          PendingDassignLoadInst = FinalLd;
+        }
+        LdLoc.StmtSeq = CurStmtSeq;
+        const size_t EntryIdx = recordMemEntry(LdLoc);
+        if (IsDassignRoot) {
+          PendingDassignLoadIdx = EntryIdx;
+        }
+      }
+      StmtVisitedVN[FinalLd] = 0;
+      return {FinalLd, 0};
     }
 
     if (auto *IC = llvm::dyn_cast<ICallInstruction>(Inst)) {
       if (MInstruction *OldCallee = IC->getCalleeAddr()) {
         auto [NewCallee, CalleeVN] = rewriteAndValueNumberExpr(
-            BB, CurRPO, CurStmt, Inst, 0, OldCallee, true, false, false);
+            BB, CurRPO, CurStmt, nullptr, 0, OldCallee, true, false, false);
         (void)CalleeVN;
         if (NewCallee != OldCallee) {
           CompileVector<MInstruction *> Args(Ctx.MemPool);
@@ -1678,10 +2031,18 @@ private:
           if (IC->isPreserveAll()) {
             NewIC->setPreserveAll();
           }
+          MemEntries.clear();
           StmtVisitedVN[NewIC] = 0;
           return {NewIC, 0};
         }
       }
+      MemEntries.clear();
+      StmtVisitedVN[Inst] = 0;
+      return {Inst, 0};
+    }
+
+    if (Inst->getKind() == MInstruction::CALL) {
+      MemEntries.clear();
       StmtVisitedVN[Inst] = 0;
       return {Inst, 0};
     }
@@ -1979,11 +2340,15 @@ private:
     MBasicBlock &BB = *RPOBlocks[CurRPO];
     BlockSubexprDefs.clear();
     PendingInserts.clear();
+    CurStmtSeq = 0;
     const bool CarryBlock = (BlockHasCarryChain[BB.getIdx()] != 0);
 
     for (size_t StmtIdx = 0; StmtIdx < BB.getNumStatements();) {
       MInstruction *Stmt = BB.begin()[StmtIdx];
+      CurStmtSeq = static_cast<uint32_t>(StmtIdx);
       StmtVisitedVN.clear();
+      PendingDassignLoadInst = nullptr;
+      PendingDassignLoadIdx = ~size_t(0);
 
       if (auto *Phi = llvm::dyn_cast<PhiInstruction>(Stmt)) {
         if (PhiVNs.count(Phi) == 0) {
@@ -2012,6 +2377,7 @@ private:
 
         if (containsCall(DA)) {
           clearMemChecksScoped();
+          MemEntries.clear();
         }
 
         // Compute new VN & Const for VarIdx.
@@ -2032,7 +2398,14 @@ private:
         if (VarIdx != ProtectedVar) {
           setVarState(VarIdx, NewVarVN, NewVarConst);
           bindVNToVar(NewVarVN, VarIdx);
+          if (PendingDassignLoadInst != nullptr &&
+              PendingDassignLoadInst == NewRHS &&
+              PendingDassignLoadIdx < MemEntries.size()) {
+            MemEntries[PendingDassignLoadIdx].ValVN = NewVarVN;
+          }
         }
+        PendingDassignLoadInst = nullptr;
+        PendingDassignLoadIdx = ~size_t(0);
         registerSeenInTree(NewRHS, VarIdx, NewVarVN, true);
         ++StmtIdx;
         continue;
@@ -2042,7 +2415,6 @@ private:
         MInstruction *OldVal = St->getOperand<0>();
         auto [NewVal, ValVN] = rewriteAndValueNumberExpr(
             BB, CurRPO, St, St, 0, OldVal, true, false, !CarryBlock);
-        (void)ValVN;
         if (NewVal != OldVal) {
           St->setOperand<0>(NewVal);
         }
@@ -2061,13 +2433,47 @@ private:
           (void)IdxVN;
           NewIdx = RewrittenIdx;
         }
-        if (NewIdx != OldIdx) {
+        int32_t NewOff = St->getOffset();
+        if (NewIdx &&
+            tryFoldConstMemIndex(NewIdx, St->getScale(), NewOff, NewOff)) {
+          NewIdx = nullptr;
+        }
+        if (NewIdx != OldIdx || NewOff != St->getOffset()) {
           auto *NewSt = F.createInstruction<StoreInstruction>(
               false, BB, St->getType(), St->getOperand<0>(),
-              St->getOperand<1>(), St->getScale(), NewIdx, St->getOffset());
+              St->getOperand<1>(), St->getScale(), NewIdx, NewOff);
           BB.replaceStatement(St, NewSt);
           replaceTrackedStmt(St, NewSt);
           Stmt = NewSt;
+          St = NewSt;
+        }
+        if (containsCall(St)) {
+          clearMemChecksScoped();
+          MemEntries.clear();
+        } else {
+          MemLocEntry StLoc;
+          MType *ValTy = NewVal ? NewVal->getType() : nullptr;
+          const bool ValidLoc =
+              isPureNontrappingMemAddr(St->getOperand<1>(), St->getIndex()) &&
+              buildMemLoc(St->getOperand<1>(), St->getIndex(), St->getScale(),
+                          St->getOffset(), ValTy, ValTy,
+                          /*Sext=*/false, /*IsStore=*/true, StLoc);
+          invalidateMemEntriesOnStore(StLoc, ValidLoc);
+          const bool IsProtectedDread =
+              NewVal && llvm::isa<DreadInstruction>(NewVal) &&
+              llvm::cast<DreadInstruction>(NewVal)->getVarIdx() == ProtectedVar;
+          if (ValidLoc && !IsProtectedDread) {
+            StLoc.ValVN = ValVN;
+            StLoc.StmtSeq = CurStmtSeq;
+            if (auto *CI = llvm::dyn_cast<ConstantInstruction>(NewVal)) {
+              StLoc.ConstInst = CI;
+            } else if (auto *Dr = llvm::dyn_cast<DreadInstruction>(NewVal)) {
+              if (CurVarConst[Dr->getVarIdx()] != nullptr) {
+                StLoc.ConstInst = CurVarConst[Dr->getVarIdx()];
+              }
+            }
+            recordMemEntry(StLoc);
+          }
         }
         registerSeenInTree(Stmt->getOperand<0>(), kNoVar, 0, false);
         registerSeenInTree(Stmt->getOperand<1>(), kNoVar, 0, false);
@@ -2108,6 +2514,7 @@ private:
           }
         }
         clearMemChecksScoped();
+        MemEntries.clear();
         for (OperandNum I = 0, E = Stmt->getNumOperands(); I != E; ++I) {
           registerSeenInTree(Stmt->getOperand(I), kNoVar, 0, false);
         }
@@ -2133,6 +2540,14 @@ private:
       }
       if (containsCall(Stmt)) {
         clearMemChecksScoped();
+        MemEntries.clear();
+      } else if (Stmt->getKind() == MInstruction::RETURN ||
+                 (StmtIdx + 1 < BB.getNumStatements() &&
+                  (Stmt->getKind() == MInstruction::BR ||
+                   Stmt->getKind() == MInstruction::SWITCH ||
+                   (Stmt->getKind() == MInstruction::BR_IF &&
+                    llvm::cast<BrIfInstruction>(Stmt)->hasFalseBlock())))) {
+        MemEntries.clear();
       }
       for (OperandNum I = 0, E = Stmt->getNumOperands(); I != E; ++I) {
         registerSeenInTree(Stmt->getOperand(I), kNoVar, 0, false);

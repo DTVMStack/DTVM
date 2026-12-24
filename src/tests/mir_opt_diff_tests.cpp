@@ -1475,3 +1475,158 @@ TEST(MIROptDiff, NestedLoopNeverTakenBranchAndGasMeteredLicmDiff) {
     finishLitmus(Func);
   }
 }
+
+TEST(MIROptDiff, RotateMaskAndStoreForwardingCgVerifierDiff) {
+  auto buildFunc = [](CompileContext &Ctx, MModule &Mod, MFunction &F) {
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MPointerType *I64Ptr = MPointerType::create(Ctx, *I64);
+    MPointerType *I32Ptr = MPointerType::create(Ctx, *I32);
+    F.setFunctionType(MFunctionType::create(Ctx, *I64, {I64, I64, I32}));
+    MBasicBlock *BB0 = F.createBasicBlock();
+    MBasicBlock *BB1 = F.createBasicBlock();
+    F.appendBlock(BB0);
+    F.appendBlock(BB1);
+    BB0->addSuccessor(BB1);
+
+    auto makeC64 = [&](MBasicBlock *BB, uint64_t V) {
+      return F.createInstruction<ConstantInstruction>(
+          false, *BB, I64, *MConstantInt::get(Ctx, *I64, V));
+    };
+    auto makeC32 = [&](MBasicBlock *BB, uint32_t V) {
+      return F.createInstruction<ConstantInstruction>(
+          false, *BB, I32, *MConstantInt::get(Ctx, *I32, V));
+    };
+    auto makeBase64 = [&](MBasicBlock *BB) {
+      auto *P = F.createInstruction<DreadInstruction>(false, *BB, I64, 0);
+      return F.createInstruction<ConversionInstruction>(false, *BB, OP_inttoptr,
+                                                        I64Ptr, P);
+    };
+    auto makeBase32 = [&](MBasicBlock *BB) {
+      auto *P = F.createInstruction<DreadInstruction>(false, *BB, I64, 0);
+      return F.createInstruction<ConversionInstruction>(false, *BB, OP_inttoptr,
+                                                        I32Ptr, P);
+    };
+
+    // Rotate 64-bit, associative mask, and select(cmp_ne(i32, 0)).
+    auto *X1 = F.createInstruction<DreadInstruction>(false, *BB0, I64, 1);
+    auto *X2 = F.createInstruction<DreadInstruction>(false, *BB0, I64, 1);
+    auto *ShL = F.createInstruction<BinaryInstruction>(false, *BB0, OP_shl, I64,
+                                                       X1, makeC64(BB0, 17));
+    auto *ShR = F.createInstruction<BinaryInstruction>(
+        false, *BB0, OP_ushr, I64, X2, makeC64(BB0, 47));
+    auto *Rot = F.createInstruction<BinaryInstruction>(false, *BB0, OP_xor, I64,
+                                                       ShL, ShR);
+    auto *Flag = F.createInstruction<DreadInstruction>(false, *BB0, I32, 2);
+    auto *Cmp = F.createInstruction<CmpInstruction>(
+        false, *BB0, CmpInstruction::ICMP_NE, I32, Flag, makeC32(BB0, 0));
+    auto *Sel = F.createInstruction<SelectInstruction>(
+        false, *BB0, I64, Cmp, Rot, makeC64(BB0, 0xCAFEBABE12345678ULL));
+    auto *M1 = F.createInstruction<BinaryInstruction>(
+        false, *BB0, OP_and, I64, Sel, makeC64(BB0, 0xFFFFFFFF00FFFFULL));
+    auto *M2 = F.createInstruction<BinaryInstruction>(
+        false, *BB0, OP_and, I64, M1, makeC64(BB0, 0xFFFFFFFFFFULL));
+
+    // Store compound expr at offset 0 (const index), disjoint store at 8.
+    F.createInstruction<StoreInstruction>(
+        true, *BB0, &Ctx.VoidType, M2, makeBase64(BB0), 1, makeC32(BB0, 0), 0);
+    F.createInstruction<StoreInstruction>(true, *BB0, &Ctx.VoidType,
+                                          makeC64(BB0, 0x55AAULL),
+                                          makeBase64(BB0), 1, nullptr, 8);
+    F.createInstruction<BrInstruction>(true, *BB0, Ctx, BB1);
+
+    // Single-pred forwarding of offset 0 & 8, then overlapping 32-bit store.
+    auto *L0 = F.createInstruction<LoadInstruction>(
+        false, *BB1, I64, I64, makeBase64(BB1), 1, nullptr, 0, false);
+    auto *L8 = F.createInstruction<LoadInstruction>(
+        false, *BB1, I64, I64, makeBase64(BB1), 1, nullptr, 8, false);
+    auto *Acc = F.createInstruction<BinaryInstruction>(false, *BB1, OP_add, I64,
+                                                       L0, L8);
+    F.createInstruction<StoreInstruction>(true, *BB1, &Ctx.VoidType,
+                                          makeC32(BB1, 0x11223344u),
+                                          makeBase32(BB1), 1, nullptr, 4);
+    auto *L0After = F.createInstruction<LoadInstruction>(
+        false, *BB1, I64, I64, makeBase64(BB1), 1, nullptr, 0, false);
+    auto *Out = F.createInstruction<BinaryInstruction>(false, *BB1, OP_xor, I64,
+                                                       Acc, L0After);
+    F.createInstruction<ReturnInstruction>(true, *BB1, I64, Out);
+  };
+
+  struct Variant {
+    const char *Name;
+    bool Peephole;
+    bool FastRA;
+  };
+  const Variant Variants[] = {
+      {"unopt-fast", false, true},
+      {"opt-fast", true, true},
+      {"unopt-greedy", false, false},
+      {"opt-greedy", true, false},
+  };
+
+  using FnTy = int64_t (*)(void *, int64_t, int32_t);
+  struct Case {
+    int64_t X;
+    int32_t Flag;
+  };
+  const Case Cases[] = {
+      {int64_t(0x0123456789ABCDEFULL), 1},
+      {int64_t(0x0123456789ABCDEFULL), 0},
+      {int64_t(-1), 1},
+      {0, 1},
+  };
+
+  std::vector<std::pair<int64_t, std::array<uint8_t, 16>>> Ref;
+  std::vector<uint8_t> FirstOptGreedy;
+
+  for (size_t V = 0; V < 4; ++V) {
+    CodeMemPool CodePool;
+    CompileContext Ctx;
+    Ctx.CodeMPool = &CodePool;
+    MModule Mod(Ctx);
+    MFunction Func(Ctx, 0);
+    buildFunc(Ctx, Mod, Func);
+    DirectMIRHarness::CompileOutput Out;
+    DirectMIRHarness::compileWithOptions(Ctx, Mod, Func, Variants[V].Peephole,
+                                         Variants[V].FastRA, Out);
+    ASSERT_TRUE(Out.VerifyMIRPreOk)
+        << Variants[V].Name << ": " << Out.VerifyErr;
+    ASSERT_TRUE(Out.VerifyMIRPostOk)
+        << Variants[V].Name << ": " << Out.VerifyErr;
+    ASSERT_TRUE(Out.VerifyCgOk) << Variants[V].Name << ": " << Out.VerifyErr;
+    ASSERT_FALSE(Out.CodeBytes.empty()) << Variants[V].Name;
+    if (Variants[V].Peephole && !Variants[V].FastRA) {
+      FirstOptGreedy = Out.CodeBytes;
+    }
+
+    for (size_t CI = 0; CI < 4; ++CI) {
+      std::array<uint8_t, 16> Mem{};
+      CodeMemPool Pool;
+      const size_t AllocSz = alignMProtectSize(Out.CodeBytes.size());
+      void *ExecMem = Pool.allocate(AllocSz, CodeMemPool::PageSize);
+      std::memcpy(ExecMem, Out.CodeBytes.data(), Out.CodeBytes.size());
+      platform::mprotect(ExecMem, AllocSz, PROT_READ | PROT_EXEC);
+      auto Fn = reinterpret_cast<FnTy>(ExecMem);
+      const int64_t Res = Fn(Mem.data(), Cases[CI].X, Cases[CI].Flag);
+      if (V == 0) {
+        Ref.emplace_back(Res, Mem);
+      } else {
+        EXPECT_EQ(Res, Ref[CI].first) << Variants[V].Name << " case=" << CI;
+        EXPECT_EQ(Mem, Ref[CI].second) << Variants[V].Name << " case=" << CI;
+      }
+    }
+    finishLitmus(Func);
+  }
+
+  CodeMemPool CodePool;
+  CompileContext Ctx;
+  Ctx.CodeMPool = &CodePool;
+  MModule Mod(Ctx);
+  MFunction Func(Ctx, 0);
+  buildFunc(Ctx, Mod, Func);
+  DirectMIRHarness::CompileOutput Out2;
+  DirectMIRHarness::compileWithOptions(Ctx, Mod, Func, true, false, Out2);
+  ASSERT_TRUE(Out2.VerifyCgOk) << Out2.VerifyErr;
+  EXPECT_EQ(Out2.CodeBytes, FirstOptGreedy);
+  finishLitmus(Func);
+}

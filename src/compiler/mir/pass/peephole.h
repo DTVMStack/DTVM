@@ -37,8 +37,13 @@ private:
   MInstruction *foldBitCountEqZero(MInstruction *Inst);
   MInstruction *foldSelectICmp(MInstruction *Inst);
   MInstruction *foldAlgebra(MInstruction *Inst);
+  MInstruction *foldRotate(MInstruction *Inst);
+  MInstruction *foldConstAssoc(MInstruction *Inst);
+  MInstruction *foldAndKnownZeroMask(MInstruction *Inst);
+  MInstruction *foldConversion(MInstruction *Inst);
   MInstruction *foldConstCmp(MInstruction *Inst);
   MInstruction *foldSelectConstCond(MInstruction *Inst);
+  MInstruction *foldSelectCmpZero(MInstruction *Inst);
   MInstruction *foldSignedPositivePow2Div(MInstruction *Inst);
   MInstruction *foldU32MagicDivRem(MInstruction *Inst);
   // Returns true when the statement was erased from the block.
@@ -65,6 +70,8 @@ private:
   bool matchAssignedIntConst(const MInstruction *Inst, llvm::APInt &Val) const;
   bool matchAddImm(MInstruction *Inst, MInstruction *&Dyn,
                    llvm::APInt &Imm) const;
+  bool matchBinImm(MInstruction *Inst, Opcode Opc, MInstruction *&Dyn,
+                   llvm::APInt &Imm) const;
   bool matchPositivePow2Const(const MInstruction *Inst,
                               unsigned &ShiftAmt) const;
   bool matchIntConstLookThrough(const MInstruction *Inst,
@@ -85,6 +92,7 @@ private:
   void commuteSelfAssignBinOp(DassignInstruction &DA) const;
   static bool exprMayTrap(const MInstruction *Inst);
   static bool isNontrappingPureExpr(const MInstruction *Inst);
+  bool samePureValue(const MInstruction *A, const MInstruction *B) const;
   static void removeEdgeAndPhiIncomings(MBasicBlock &From, MBasicBlock *To);
 };
 
