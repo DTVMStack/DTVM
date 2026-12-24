@@ -76,6 +76,14 @@ class BenchmarkTimeTests(unittest.TestCase):
 
 
 class InterleavedBenchmarkTests(unittest.TestCase):
+    @patch.dict("os.environ", {"BENCHMARK_REPETITIONS": "5"})
+    def test_single_round_overrides_google_benchmark_environment(self):
+        cmd = perf.build_benchmark_cmd(
+            "./libdtvmapi.so", "interpreter", "bench", "out.json", ".*", 1, None, [], None
+        )
+        self.assertIn("--benchmark_repetitions=1", cmd)
+        self.assertNotIn("--benchmark_report_aggregates_only=true", cmd)
+
     @staticmethod
     def rows(time_ns):
         return [

@@ -105,8 +105,10 @@ def build_benchmark_cmd(
         "--benchmark_out_format=json",
     ])
 
+    # Google Benchmark also reads BENCHMARK_REPETITIONS from the CI
+    # environment. Override it even for a single interleaved sample.
+    cmd.append(f"--benchmark_repetitions={repetitions}")
     if repetitions > 1:
-        cmd.append(f"--benchmark_repetitions={repetitions}")
         cmd.append("--benchmark_report_aggregates_only=true")
         cmd.append("--benchmark_enable_random_interleaving=true")
 
