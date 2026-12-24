@@ -478,21 +478,11 @@ for STACK_TYPE in ${STACK_TYPES[@]}; do
                     --mode "$BENCHMARK_MODE" \
                     --benchmark-dir test/evm-benchmarks/benchmarks
             elif [ -n "$BENCHMARK_BASELINE_LIB" ]; then
-                # No cache -- run baseline benchmarks with the pre-built
-                # baseline library, then run current benchmarks and compare.
-                echo "Running baseline benchmarks with library from base branch..."
-                cp "$BENCHMARK_BASELINE_LIB"/libdtvmapi.so ./libdtvmapi.so
-                SAVE_PATH=${BASELINE_CACHE:-/tmp/perf_baseline.json}
+                # Alternate builds on the same runner instead of timing each
+                # library in a separate multi-minute window.
                 python3 check_performance_regression.py $PERF_ARGS \
-                    --save-baseline "$SAVE_PATH" \
-                    --lib ./libdtvmapi.so \
-                    --mode "$BENCHMARK_MODE" \
-                    --benchmark-dir test/evm-benchmarks/benchmarks
-
-                echo "Running current benchmarks with PR library..."
-                cp ../build/lib/libdtvmapi.so ./libdtvmapi.so
-                python3 check_performance_regression.py $PERF_ARGS \
-                    --baseline "$SAVE_PATH" \
+                    --baseline-lib "$BENCHMARK_BASELINE_LIB/libdtvmapi.so" \
+                    --save-baseline "${BASELINE_CACHE:-/tmp/perf_baseline.json}" \
                     --threshold "$BENCHMARK_THRESHOLD" \
                     --output-summary "$BENCHMARK_SUMMARY_FILE" \
                     --lib ./libdtvmapi.so \
