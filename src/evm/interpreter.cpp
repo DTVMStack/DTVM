@@ -91,7 +91,6 @@ static ZEN_EVM_INTERP_HELPER void executePushNOpcode(
   Frame->Pc += NumBytes;
 }
 
-#if !defined(__GNUC__)
 static ZEN_EVM_INTERP_HELPER void executePushNOpcodeNoGas(
     zen::evm::EVMFrame *Frame, zen::evm::InterpreterExecContext &Context,
     uint8_t OpcodeU8, const intx::uint256 *__restrict PushValueMap) {
@@ -106,16 +105,6 @@ static ZEN_EVM_INTERP_HELPER void executePushNOpcodeNoGas(
       OpcodeU8 - static_cast<uint8_t>(evmc_opcode::OP_PUSH1) + 1;
   Frame->Pc += NumBytes;
 }
-
-#else
-// Prepaid dispatch keeps Pc and sp local, including for unfused PUSHes.
-static ZEN_EVM_INTERP_HELPER uint64_t
-pushCachedImmediate(intx::uint256 &Slot, const intx::uint256 *PushValueMap,
-                    uint64_t Pc, uint8_t Opcode) {
-  Slot = PushValueMap[Pc];
-  return Pc + 2 + (Opcode - evmc_opcode::OP_PUSH1);
-}
-#endif
 
 static ZEN_EVM_INTERP_HELPER void executePopOpcode(
     zen::evm::EVMFrame *Frame, zen::evm::InterpreterExecContext &Context,
@@ -413,13 +402,6 @@ void BaseInterpreter::interpret() {
       const uint32_t ChunkEnd = GasChunkEnd[ChunkStartPc];
       Frame->Msg.gas -= GasChunkCost[ChunkStartPc];
 #if defined(__GNUC__)
-      // A standalone JUMPDEST has no effect beyond the charge above.
-      if (ChunkEnd == ChunkStartPc + 1 &&
-          static_cast<uint8_t>(Code[ChunkStartPc]) ==
-              evmc_opcode::OP_JUMPDEST) {
-        Frame->Pc = ChunkEnd;
-        continue;
-      }
       // =================== COMPUTED GOTO FAST PATH ===================
       // Uses computed goto (GCC/Clang extension) for better branch
       // prediction (one indirect branch predictor entry per opcode),
@@ -428,7 +410,6 @@ void BaseInterpreter::interpret() {
       {
         uint64_t Pc = Frame->Pc;
         size_t sp = Frame->Sp;
-        const auto *DispatchOpcodes = Cache.DispatchOpcodes.data();
 
         // Per-revision dispatch tables: opcodes not available in a given
         // revision map to TARGET_UNDEFINED.  Initialized once on first
@@ -538,8 +519,6 @@ void BaseInterpreter::interpret() {
                 static_cast<evmc_revision>(rev));
             for (int i = 0; i < 256; i++)
               cgoto_tables[rev][i] = names[i] ? base[i] : undef;
-            cgoto_tables[rev][STATIC_JUMP] = &&TARGET_STATIC_JUMP;
-            cgoto_tables[rev][STATIC_JUMPI] = &&TARGET_STATIC_JUMPI;
           }
           cgoto_initialized = true;
         }
@@ -550,7 +529,7 @@ void BaseInterpreter::interpret() {
   do {                                                                         \
     if (INTX_UNLIKELY(Pc >= ChunkEnd))                                         \
       goto cgoto_chunk_done;                                                   \
-    goto *cgoto_table[DispatchOpcodes[Pc]];                                    \
+    goto *cgoto_table[static_cast<uint8_t>(Code[Pc])];                         \
   } while (0)
 
 // Write back local sp/Pc, set EVMResource, call handler, reload sp,
@@ -626,7 +605,7 @@ void BaseInterpreter::interpret() {
 #endif
 
         // Initial dispatch
-        goto *cgoto_table[DispatchOpcodes[Pc]];
+        goto *cgoto_table[static_cast<uint8_t>(Code[Pc])];
 
       // ---- Binary arithmetic/logic ops (inlined on local sp) ----
       TARGET_ADD:
@@ -697,20 +676,25 @@ void BaseInterpreter::interpret() {
         ++Pc;
         DISPATCH_NEXT;
       }
+      // PUSHX stays on the helper: inlining its immediate decode + Pc math
+      // grows interpret() enough to regress jump-heavy code (PUSH->JUMP loops)
+      // via worse code layout, with no offsetting gain measured.
       TARGET_PUSHX : {
-        if (INTX_UNLIKELY(sp >= MAXSTACK)) {
-          Context.setStatus(EVMC_STACK_OVERFLOW);
+        Frame->Sp = sp;
+        Frame->Pc = Pc;
+        const uint8_t OpcodeU8 = static_cast<uint8_t>(Code[Pc]);
+        executePushNOpcodeNoGas(Frame, Context, OpcodeU8, PushValueMap);
+        sp = Frame->Sp;
+        if (INTX_UNLIKELY(Context.getStatus() != EVMC_SUCCESS))
           goto cgoto_error;
-        }
-        Pc = pushCachedImmediate(Frame->Stack[sp++], PushValueMap, Pc,
-                                 static_cast<uint8_t>(Code[Pc]));
+        Pc = Frame->Pc + 1;
         DISPATCH_NEXT;
       }
       TARGET_POP:
       TARGET_DUPX : {
         // Dispatch contiguous stack copies and drops without an indirect
         // branch.
-        uint8_t Op = DispatchOpcodes[Pc];
+        uint8_t Op = static_cast<uint8_t>(Code[Pc]);
         do {
           if (Op == evmc_opcode::OP_POP) {
             if (INTX_UNLIKELY(sp == 0)) {
@@ -730,7 +714,7 @@ void BaseInterpreter::interpret() {
           }
           if (++Pc >= ChunkEnd)
             goto cgoto_chunk_done;
-          Op = DispatchOpcodes[Pc];
+          Op = static_cast<uint8_t>(Code[Pc]);
         } while (Op == evmc_opcode::OP_POP ||
                  (Op >= evmc_opcode::OP_DUP1 && Op <= evmc_opcode::OP_DUP16));
         goto *cgoto_table[Op];
@@ -751,26 +735,6 @@ void BaseInterpreter::interpret() {
         DISPATCH_NEXT;
       }
       // ---- Inline control flow ops ----
-      TARGET_STATIC_JUMPI:
-        if (INTX_UNLIKELY(sp == 0))
-          goto TARGET_PUSHX;
-        if (INTX_UNLIKELY(sp >= MAXSTACK)) {
-          Context.setStatus(EVMC_STACK_OVERFLOW);
-          goto cgoto_error;
-        }
-        if (!Frame->Stack[--sp]) {
-          Pc = ChunkEnd;
-          goto cgoto_chunk_done;
-        }
-        Pc = PushValueMap[Pc][0];
-        goto cgoto_chunk_done;
-      TARGET_STATIC_JUMP:
-        if (INTX_UNLIKELY(sp >= MAXSTACK)) {
-          Context.setStatus(EVMC_STACK_OVERFLOW);
-          goto cgoto_error;
-        }
-        Pc = PushValueMap[Pc][0];
-        goto cgoto_chunk_done;
       TARGET_JUMP : {
         if (INTX_UNLIKELY(sp < 1)) {
           Context.setStatus(EVMC_STACK_UNDERFLOW);

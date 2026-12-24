@@ -8,7 +8,6 @@
 #include "platform/platform.h"
 
 #include <evmc/evmc.h>
-#include <evmc/instructions.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -17,18 +16,9 @@
 
 namespace zen::evm {
 
-// PUSH1..PUSH32 share a handler that reads the width from the original
-// bytecode. Reuse two spare dispatch slots without widening the table.
-inline constexpr uint8_t PUSH_DISPATCH = evmc_opcode::OP_PUSH1;
-inline constexpr uint8_t STATIC_JUMP = evmc_opcode::OP_PUSH2;
-inline constexpr uint8_t STATIC_JUMPI = evmc_opcode::OP_PUSH3;
-
 struct EVMBytecodeCache {
   std::vector<uint8_t> JumpDestMap;
   std::vector<intx::uint256> PushValueMap;
-  // DUP indices retain their opcode so the handler can read the stack depth.
-  // Metering and PUSH widths always use the original bytecode.
-  std::vector<uint8_t> DispatchOpcodes;
   std::vector<uint32_t> GasChunkEnd;
   // Per-chunk-start unshifted gas cost. Interpreter reads this — it must
   // equal the original block base cost (see PR #371).

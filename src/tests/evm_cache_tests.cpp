@@ -46,44 +46,6 @@ EVMBytecodeCache buildNoSPPCache(const std::vector<uint8_t> &Code) {
   return Cache;
 }
 
-TEST(EVMCacheDispatch, PreservesDupDepth) {
-  std::vector<uint8_t> Code;
-  for (uint8_t Op = evmc_opcode::OP_DUP1; Op <= evmc_opcode::OP_DUP16; ++Op)
-    Code.push_back(Op);
-  for (auto Build : {buildSPPCache, buildNoSPPCache})
-    EXPECT_EQ(Build(Code).DispatchOpcodes, Code);
-}
-
-TEST(EVMCacheDispatch, FusesOnlyValidatedAdjacentJumps) {
-  const std::vector<uint8_t> Code = {OP_PUSH1, 3, OP_JUMP,  OP_JUMPDEST,
-                                     OP_PUSH1, 3, OP_JUMPI, OP_STOP};
-  for (auto Build : {buildSPPCache, buildNoSPPCache}) {
-    const auto Cache = Build(Code);
-    auto Expected = Code;
-    Expected[0] = zen::evm::STATIC_JUMP;
-    Expected[4] = zen::evm::STATIC_JUMPI;
-    EXPECT_EQ(Cache.DispatchOpcodes, Expected);
-
-    // The low limb points to a real JUMPDEST, but the high limb is set.
-    constexpr uint8_t Push9 = evmc_opcode::OP_PUSH9;
-    const std::vector<uint8_t> Invalid = {
-        Push9, 1, 0, 0, 0, 0, 0, 0, 0, 11, OP_JUMP, OP_JUMPDEST};
-    const std::vector<uint8_t> Payload = {OP_PUSH1, 4, OP_JUMP, OP_PUSH1,
-                                          OP_JUMPDEST};
-    EXPECT_EQ(Build(Payload).DispatchOpcodes, Payload);
-    auto Unfused = Invalid;
-    Unfused[0] = zen::evm::PUSH_DISPATCH;
-    EXPECT_EQ(Build(Invalid).DispatchOpcodes, Unfused);
-
-    for (uint8_t Op = OP_PUSH1; Op <= evmc_opcode::OP_PUSH32; ++Op) {
-      std::vector<uint8_t> Push(Op - OP_PUSH1 + 3, OP_STOP);
-      Push[0] = Op;
-      const auto Plain = Build(Push);
-      EXPECT_EQ(Plain.DispatchOpcodes[0], zen::evm::PUSH_DISPATCH);
-    }
-  }
-}
-
 // Smoke: no dynamic jumps + a statically-dead JUMPDEST must not crash;
 // SPP must leave the dead block's cost unchanged (empty Succs, nothing
 // to shift out).
