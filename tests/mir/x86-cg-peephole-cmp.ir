@@ -1,0 +1,110 @@
+; RUN: ircompiler %s -f 0 --args 3 9 | FileCheck %s -check-prefix DIAMOND_T
+; RUN: ircompiler %s -f 0 --args 9 3 | FileCheck %s -check-prefix DIAMOND_F
+; RUN: ircompiler %s -f 0 --args 0x80000000 1 | FileCheck %s -check-prefix DIAMOND_SNEG
+; RUN: ircompiler %s -f 1 --args 0x80000000 1 | FileCheck %s -check-prefix MAT_UGT_HI
+; RUN: ircompiler %s -f 1 --args 5 9 | FileCheck %s -check-prefix MAT_UGT_LO
+; RUN: ircompiler %s -f 2 --args 7 7 | FileCheck %s -check-prefix MULTI_EQ
+; RUN: ircompiler %s -f 2 --args 7 8 | FileCheck %s -check-prefix MULTI_NE
+; RUN: ircompiler %s -f 3 --args 0x8000000000000000 1 | FileCheck %s -check-prefix I64_CMP_NEG
+; RUN: ircompiler %s -f 3 --args 1 0x8000000000000000 | FileCheck %s -check-prefix I64_CMP_POS
+; RUN: ircompiler %s -f 4 --args 10.0 2.0 4.0 | FileCheck %s -check-prefix FP64_NONCOMM
+; RUN: ircompiler %s -f 5 --args 3.0 3.0 | FileCheck %s -check-prefix FP64_TWOFLAG_EQ
+; RUN: ircompiler %s -f 5 --args 3.0 4.0 | FileCheck %s -check-prefix FP64_TWOFLAG_NE
+; RUN: ircompiler %s -f 6 --args 9.0 3.0 | FileCheck %s -check-prefix FP32_NONCOMM
+
+; DIAMOND_T: 0x6f:i32
+; DIAMOND_F: 0xde:i32
+; DIAMOND_SNEG: 0x6f:i32
+; MAT_UGT_HI: 0x11:i32
+; MAT_UGT_LO: 0x22:i32
+; MULTI_EQ: 0xb:i32
+; MULTI_NE: 0x14:i32
+; I64_CMP_NEG: 0x1:i32
+; I64_CMP_POS: 0x2:i32
+; FP64_NONCOMM: 2:f64
+; FP64_TWOFLAG_EQ: 0x1:i32
+; FP64_TWOFLAG_NE: 0x2:i32
+; FP32_NONCOMM: 3:f32
+
+;; NOTE: X86CgPeephole::foldScalarLoad (MOVSDrm/MOVSSrm -> ADDSDrm/SUBSDrm/
+;; MULSDrm/DIVSDrm) requires memory LoadInstruction operands and is exercised
+;; in src/tests/x86_cg_lowering_tests.cpp. This lit test directly drives
+;; X86CgPeephole::optimizeCmp (COND_NE and inverted COND_E diamond lowering,
+;; multi-use setcc preservation) and non-commutative f32/f64 arithmetic and
+;; two-flag FP comparisons (foeq/fune) through ircompiler.
+
+;; Func 0: Short diamond true-fallthrough (triggers COND_E inversion in
+;; X86CgPeephole::optimizeCmp / isShortDiamondTrueFallthrough).
+func %0 (i32, i32) -> i32 {
+    var $2 i32
+    var $3 i32
+@0:
+    $2 = cmp islt ($0, $1)
+    br_if $2, @1, @2
+@1:
+    $3 = const.i32 111
+    br @3
+@2:
+    $3 = const.i32 222
+    br @3
+@3:
+    return $3
+}
+
+;; Func 1: Materialized setcc -> movzx -> test -> jcc chain (single use).
+func %1 (i32, i32) -> i32 {
+    var $2 i32
+@0:
+    $2 = cmp iugt ($0, $1)
+    br_if $2, @1, @2
+@1:
+    return const.i32 17
+@2:
+    return const.i32 34
+}
+
+;; Func 2: Multi-use setcc register must NOT be erased by optimizeCmp.
+func %2 (i32, i32) -> i32 {
+    var $2 i32
+@0:
+    $2 = cmp ieq ($0, $1)
+    br_if $2, @1, @2
+@1:
+    return add ($2, const.i32 10)
+@2:
+    return add ($2, const.i32 20)
+}
+
+;; Func 3: Distinguishes signed (SF != OF) vs unsigned (CF) 64-bit comparisons.
+func %3 (i64, i64) -> i32 {
+    var $2 i32
+    var $3 i32
+@0:
+    $2 = cmp islt ($0, $1)
+    $3 = cmp iult ($0, $1)
+    return add ($2, shl ($3, const.i32 1))
+}
+
+;; Func 4: Non-commutative f64 sub and fpdiv order preservation: ($0 - $1) / $2.
+func %4 (f64, f64, f64) -> f64 {
+    var $3 f64
+@0:
+    $3 = sub ($0, $1)
+    return fpdiv ($3, $2)
+}
+
+;; Func 5: Two-flag FP comparisons (foeq/fune) stay on setcc path.
+func %5 (f64, f64) -> i32 {
+    var $2 i32
+    var $3 i32
+@0:
+    $2 = cmp foeq ($0, $1)
+    $3 = cmp fune ($0, $1)
+    return add ($2, shl ($3, const.i32 1))
+}
+
+;; Func 6: Non-commutative f32 fpdiv order preservation.
+func %6 (f32, f32) -> f32 {
+@0:
+    return fpdiv ($0, $1)
+}
