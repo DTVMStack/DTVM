@@ -39,7 +39,19 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
   const char *CategoryName = UnitPair.first.c_str();
   const char *UnitName = UnitPair.second.c_str();
   printf("Testing unit name: %s/%s\n", CategoryName, UnitName);
-  std::unique_ptr<Runtime> Runtime = Runtime::newRuntime(T.getConfig());
+  RuntimeConfig Config = T.getConfig();
+#ifndef ZEN_ENABLE_DWASM
+  // core/type.wast:52-59 and core/binary.wast:761 assert WebAssembly 1.0 MVP
+  // validation errors ("invalid result arity" and "invalid value type" on
+  // trailing `0x02 0x0b`); run them under Wasm1_0 while CommunityDefault
+  // multi-value block types and Phase 1 multi-return function rejections are
+  // tested in proposals/multi-value-blocks.wast.
+  if (UnitPair.first == "core" &&
+      (UnitPair.second == "type" || UnitPair.second == "binary")) {
+    Config.Features = WasmFeatures::wasm1_0();
+  }
+#endif
+  std::unique_ptr<Runtime> Runtime = Runtime::newRuntime(Config);
   LOAD_HOST_MODULE(Runtime, host, wasi_snapshot_preview1);
   LOAD_HOST_MODULE(Runtime, host, spectest);
   std::unordered_map<std::string, Instance *> InstanceMap;

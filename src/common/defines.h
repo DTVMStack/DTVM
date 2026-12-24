@@ -117,9 +117,12 @@ constexpr size_t PresetMaxSectionSize = 512 * 1024 * 1024; // 512MB
 constexpr size_t PresetMaxNameLength = UINT16_MAX;
 constexpr size_t PresetMaxNumParams = UINT16_MAX;     // uint16_t
 constexpr size_t PresetMaxNumParamCells = UINT16_MAX; // uint16_t
-// At most one return value in MVP
-constexpr size_t PresetMaxNumReturns = 1;                 // uint8_t: 2 bits
-constexpr size_t PresetMaxNumReturnCells = (1u << 6) - 1; // uint8_t: 6 bits
+// At most one return value on function signatures in Phase 1 (multi-value
+// blocks use PresetMaxBlockReturns / PresetMaxBlockReturnCells when enabled).
+constexpr size_t PresetMaxNumReturns = 1;
+constexpr size_t PresetMaxNumReturnCells = (1u << 6) - 1;
+constexpr size_t PresetMaxBlockReturns = PresetMaxNumParams;
+constexpr size_t PresetMaxBlockReturnCells = PresetMaxNumParamCells;
 
 constexpr size_t PresetMaxMemoryPages = 1u << 16;                // 65536 pages
 constexpr size_t PresetMaxFunctionSize = 16 * 1024 * 1024;       // 16MB

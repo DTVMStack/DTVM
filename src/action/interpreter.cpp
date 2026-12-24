@@ -1474,6 +1474,87 @@ bool BaseInterpreterImpl::handleCallIndirect(InterpState &S, const Module *Mod,
   return callFuncInst(FuncInstCallee, S);
 }
 
+// WebAssembly 2.0 Core Specification (Multi-Value Proposal): pack ParamCells
+// in the upper 16 bits and ReturnCells in the lower 16 bits of
+// BlockInfo::CellNum so MVP single-value/void blocks stay bit-identical without
+// growing BlockInfo or changing interpreter.h.
+[[gnu::noinline]] static uint32_t readBlockCellPackSlow(const uint8_t *&Ip,
+                                                        const uint8_t *IpEnd,
+                                                        const Module *Mod) {
+  uint64_t Result = 0;
+  uint32_t Shift = 0;
+  uint32_t Count = 0;
+  uint8_t ByteVal = 0;
+  while (Ip < IpEnd && Count < 5) {
+    ByteVal = *Ip++;
+    Result |= static_cast<uint64_t>(ByteVal & 0x7fu) << Shift;
+    Shift += 7;
+    ++Count;
+    if ((ByteVal & 0x80u) == 0) {
+      break;
+    }
+  }
+  if (Count == 5) {
+    if ((ByteVal & 0x10u) != 0) {
+      Result |= (~uint64_t(0) << Shift);
+    }
+  } else if ((ByteVal & 0x40u) != 0) {
+    Result |= (~uint64_t(0) << Shift);
+  }
+  int64_t TypeIdx = static_cast<int64_t>(Result);
+  InterpFrame::interpAssert(TypeIdx >= 0 &&
+                            static_cast<uint64_t>(TypeIdx) <= UINT32_MAX &&
+                            Mod->isValidType(static_cast<uint32_t>(TypeIdx)));
+  const TypeEntry *TE = Mod->getDeclaredType(static_cast<uint32_t>(TypeIdx));
+  return (static_cast<uint32_t>(TE->NumParamCells) << 16) |
+         static_cast<uint32_t>(TE->NumReturnCells);
+}
+
+[[gnu::always_inline]] static inline uint32_t
+readBlockCellPack(const uint8_t *&Ip, const uint8_t *IpEnd, const Module *Mod) {
+  uint8_t First = *Ip;
+  if (First == 0x40u) {
+    ++Ip;
+    return 0;
+  }
+  if (First == 0x7fu || First == 0x7du) {
+    ++Ip;
+    return 1;
+  }
+  if (First == 0x7eu || First == 0x7cu) {
+    ++Ip;
+    return 2;
+  }
+  return readBlockCellPackSlow(Ip, IpEnd, Mod);
+}
+
+[[gnu::always_inline]] static inline void
+interpBlockPop(BlockInfo *&ControlStackPtr, uint32_t *&ValStackPtr,
+               const uint8_t *&Ip, int32_t Depth, InterpFrame *Frame) {
+  InterpFrame::interpAssert(ControlStackPtr - (Depth + 1) >=
+                            Frame->CtrlBasePtr);
+  uint32_t *ValStackPtrOld = ValStackPtr;
+  ControlStackPtr -= Depth;
+  BlockInfo *CurBlock = ControlStackPtr - 1;
+  ValStackPtr = CurBlock->ValueStackPtr;
+  Ip = CurBlock->TargetAddr;
+  const uint32_t Packed = CurBlock->CellNum;
+  const uint32_t CopyCells =
+      (CurBlock->LabelType == LABEL_LOOP) ? (Packed >> 16) : (Packed & 0xffffu);
+  if (CopyCells == 1) {
+    *ValStackPtr = *(ValStackPtrOld - 1);
+    ValStackPtr += 1;
+  } else if (CopyCells == 2) {
+    uint64_t Val;
+    std::memcpy(&Val, ValStackPtrOld - 2, sizeof(Val));
+    std::memcpy(ValStackPtr, &Val, sizeof(Val));
+    ValStackPtr += 2;
+  } else if (CopyCells != 0) {
+    std::memmove(ValStackPtr, ValStackPtrOld - CopyCells, CopyCells << 2);
+    ValStackPtr += CopyCells;
+  }
+}
+
 void BaseInterpreterImpl::handleBrTable(InterpState &S) {
   uint32_t Count;
   S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, Count);
@@ -1484,7 +1565,7 @@ void BaseInterpreterImpl::handleBrTable(InterpState &S) {
   }
   uint32_t Depth;
   S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, Depth);
-  S.Frame->blockPop(S.ControlStackPtr, S.ValStackPtr, S.Ip, Depth);
+  interpBlockPop(S.ControlStackPtr, S.ValStackPtr, S.Ip, Depth, S.Frame);
 }
 
 uint32_t *BaseInterpreterImpl::handleMemoryGrow(MemoryInstance *Memory,
@@ -1641,24 +1722,25 @@ void BaseInterpreterImpl::interpret() {
         BREAK;
       }
       CASE(BLOCK) : {
-        uint32_t CellNum = getWASMTypeCellNumFromOpcode(*Ip++);
+        uint32_t Packed = readBlockCellPack(Ip, IpEnd, Mod);
         const FastBlockEntry &Entry = FastBlockCache[fastBlockCacheIdx(Ip)];
         const uint8_t *EndAddr = ZEN_LIKELY(Entry.Key == Ip)
                                      ? Entry.EndPtr
                                      : findBlockAddrSlow(Ip, IpEnd).EndPtr;
-        Frame->blockPush(ControlStackPtr, EndAddr, ValStackPtr, CellNum,
-                         LABEL_BLOCK);
+        Frame->blockPush(ControlStackPtr, EndAddr, ValStackPtr - (Packed >> 16),
+                         Packed, LABEL_BLOCK);
         BREAK;
       }
       CASE(LOOP) : {
-        uint32_t CellNum = getWASMTypeCellNumFromOpcode(*Ip++);
-        Frame->blockPush(ControlStackPtr, Ip, ValStackPtr, CellNum, LABEL_LOOP);
+        uint32_t Packed = readBlockCellPack(Ip, IpEnd, Mod);
+        Frame->blockPush(ControlStackPtr, Ip, ValStackPtr - (Packed >> 16),
+                         Packed, LABEL_LOOP);
         BREAK;
       }
       CASE(BR) : {
         uint32_t Depth;
         Ip = readFastLEB(Ip, IpEnd, Depth);
-        Frame->blockPop(ControlStackPtr, ValStackPtr, Ip, Depth);
+        interpBlockPop(ControlStackPtr, ValStackPtr, Ip, Depth, Frame);
         BREAK;
       }
       CASE(BR_IF) : {
@@ -1666,7 +1748,7 @@ void BaseInterpreterImpl::interpret() {
         Ip = readFastLEB(Ip, IpEnd, Depth);
         uint32_t Cond = Frame->valuePop<int32_t>(ValStackPtr);
         if (Cond) {
-          Frame->blockPop(ControlStackPtr, ValStackPtr, Ip, Depth);
+          interpBlockPop(ControlStackPtr, ValStackPtr, Ip, Depth, Frame);
         }
         BREAK;
       }
@@ -1688,7 +1770,7 @@ void BaseInterpreterImpl::interpret() {
         BREAK;
       }
       CASE(IF) : {
-        uint32_t CellNum = getWASMTypeCellNumFromOpcode(*Ip++);
+        uint32_t Packed = readBlockCellPack(Ip, IpEnd, Mod);
         uint32_t Cond = Frame->valuePop<int32_t>(ValStackPtr);
         const FastBlockEntry &Entry = FastBlockCache[fastBlockCacheIdx(Ip)];
         const uint8_t *ElseAddr;
@@ -1702,14 +1784,16 @@ void BaseInterpreterImpl::interpret() {
           EndAddr = CV.EndPtr;
         }
         if (Cond) {
-          Frame->blockPush(ControlStackPtr, EndAddr, ValStackPtr, CellNum,
-                           LABEL_IF);
+          Frame->blockPush(ControlStackPtr, EndAddr,
+                           ValStackPtr - (Packed >> 16), Packed, LABEL_IF);
         } else {
           if (ElseAddr == nullptr) {
+            // Balanced if without else: ParamCells == ReturnCells are already
+            // sitting at the top of the value stack.
             Ip = EndAddr + 1;
           } else {
-            Frame->blockPush(ControlStackPtr, EndAddr, ValStackPtr, CellNum,
-                             LABEL_IF);
+            Frame->blockPush(ControlStackPtr, EndAddr,
+                             ValStackPtr - (Packed >> 16), Packed, LABEL_IF);
             Ip = ElseAddr + 1;
           }
         }

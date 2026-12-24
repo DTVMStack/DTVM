@@ -212,15 +212,50 @@ public:
   public:
     BlockInfo(CtrlBlockKind Kind, Operand Result, uint32_t Label,
               uint32_t StackSize)
-        : Kind(Kind), Result(Result), Label(Label), StackSize(StackSize) {}
+        : Kind(Kind), Label(Label), StackSize(StackSize) {
+      if (Result.getType() != WASMType::VOID) {
+        Results.push_back(Result);
+      }
+    }
+
+    BlockInfo(CtrlBlockKind Kind, std::vector<Operand> Params,
+              std::vector<Operand> Results, std::vector<Operand> EntryTempMem,
+              uint32_t Label, uint32_t StackSize)
+        : Kind(Kind), Params(std::move(Params)), Results(std::move(Results)),
+          EntryTempMem(std::move(EntryTempMem)), Label(Label),
+          StackSize(StackSize) {}
 
     // Get block kind
     CtrlBlockKind getKind() const { return Kind; }
 
-    Operand getResult() const { return Result; }
+    Operand getResult() const {
+      return Results.empty() ? Operand() : Results[0];
+    }
 
-    // Get block WASM type
-    WASMType getType() const { return Result.getType(); }
+    // Get block WASM type (first result, or VOID)
+    WASMType getType() const {
+      return Results.empty() ? WASMType::VOID : Results[0].getType();
+    }
+
+    uint32_t getParamCount() const {
+      return static_cast<uint32_t>(Params.size());
+    }
+
+    uint32_t getResultCount() const {
+      return static_cast<uint32_t>(Results.size());
+    }
+
+    uint32_t getBranchCount(bool JumpBack) const {
+      return JumpBack ? getParamCount() : getResultCount();
+    }
+
+    WASMType getBranchType(bool JumpBack, uint32_t I) const {
+      return JumpBack ? Params[I].getType() : Results[I].getType();
+    }
+
+    const std::vector<Operand> &getParams() const { return Params; }
+    const std::vector<Operand> &getResults() const { return Results; }
+    const std::vector<Operand> &getEntryTempMem() const { return EntryTempMem; }
 
     // Get label associated with the block
     uint32_t getLabel() const { return Label; }
@@ -249,7 +284,9 @@ public:
     bool HasElseLabel = false;
     bool Reachable = true;
     uint32_t BranchTableLabel = InvalidLabelId;
-    Operand Result;
+    std::vector<Operand> Params;
+    std::vector<Operand> Results;
+    std::vector<Operand> EntryTempMem;
     uint32_t Label;
     uint32_t StackSize;
   };
@@ -399,10 +436,112 @@ public:
 
   void handleUnreachable() { self().handleUnreachableImpl(); }
 
+  void assignOperands(const std::vector<Operand> &Dsts,
+                      const std::vector<Operand> &Srcs,
+                      bool NeedsStaging = true) {
+    const size_t Count = Dsts.size();
+    ZEN_ASSERT(Srcs.size() == Count);
+    if (Count == 0) {
+      return;
+    }
+    if (Count == 1 || !NeedsStaging) {
+      for (size_t I = 0; I < Count; ++I) {
+        makeAssignment<ScopedTempReg0>(Dsts[I].getType(), Dsts[I], Srcs[I]);
+      }
+      return;
+    }
+    // Stage through fresh temp slots so parallel copies cannot alias (e.g.
+    // swapping loop params on `br 0`). Modeled after Wasmtime Winch/Cranelift.
+    std::vector<Operand> Staging(Count);
+    for (size_t I = 0; I < Count; ++I) {
+      Staging[I] = getTempStackOperand(Dsts[I].getType());
+      makeAssignment<ScopedTempReg0>(Dsts[I].getType(), Staging[I], Srcs[I]);
+    }
+    for (size_t I = 0; I < Count; ++I) {
+      makeAssignment<ScopedTempReg0>(Dsts[I].getType(), Dsts[I], Staging[I]);
+    }
+    for (int32_t I = static_cast<int32_t>(Count) - 1; I >= 0; --I) {
+      releaseOperand(Staging[I]);
+    }
+  }
+
+  void allocateBlockSlots(const TypeEntry *Type,
+                          const std::vector<Operand> &EntryParams,
+                          std::vector<Operand> &ResultSlots,
+                          std::vector<Operand> &ParamSlots,
+                          std::vector<Operand> &EntryTempMem) {
+    const uint32_t NumReturns = Type->NumReturns;
+    const WASMType *ReturnTypes = Type->getReturnTypes();
+    ResultSlots.reserve(NumReturns);
+    for (uint32_t I = 0; I < NumReturns; ++I) {
+      ResultSlots.push_back(getTempStackOperand(ReturnTypes[I]));
+    }
+    const uint32_t NumParams = Type->NumParams;
+    const WASMType *ParamTypes = Type->getParamTypes();
+    ZEN_ASSERT(EntryParams.size() == NumParams);
+    ParamSlots.reserve(NumParams);
+    for (uint32_t I = 0; I < NumParams; ++I) {
+      ParamSlots.push_back(getTempStackOperand(ParamTypes[I]));
+    }
+    for (uint32_t I = 0; I < NumParams; ++I) {
+      makeAssignment<ScopedTempReg0>(ParamTypes[I], ParamSlots[I],
+                                     EntryParams[I]);
+    }
+    // Defer entry FLAG_TEMP_MEM releases until block exit to preserve
+    // OnePassDataLayout's strict LIFO stack allocator invariant.
+    for (uint32_t I = 0; I < NumParams; ++I) {
+      if (EntryParams[I].isTempReg()) {
+        releaseOperand(EntryParams[I]);
+      } else if (EntryParams[I].isTempMem()) {
+        EntryTempMem.push_back(EntryParams[I]);
+      }
+    }
+  }
+
+  void pushParamCopies(const std::vector<Operand> &ParamSlots,
+                       std::vector<Operand> &OutPushedParams) {
+    OutPushedParams.reserve(ParamSlots.size());
+    for (const Operand &Param : ParamSlots) {
+      Operand Copy = getTempStackOperand(Param.getType());
+      makeAssignment<ScopedTempReg0>(Param.getType(), Copy, Param);
+      OutPushedParams.push_back(Copy);
+    }
+  }
+
+  void assignBlockResults(const BlockInfo &Info,
+                          const std::vector<Operand> &Vals,
+                          bool ReleaseSources) {
+    assignOperands(Info.getResults(), Vals, /*NeedsStaging=*/true);
+    if (ReleaseSources) {
+      for (int32_t I = static_cast<int32_t>(Vals.size()) - 1; I >= 0; --I) {
+        releaseOperand(Vals[I]);
+      }
+    }
+  }
+
+  void assignBranchValues(const BlockInfo &Info, bool JumpBack,
+                          const std::vector<Operand> &Vals) {
+    assignOperands(JumpBack ? Info.getParams() : Info.getResults(), Vals,
+                   /*NeedsStaging=*/true);
+  }
+
   void handleBlock(WASMType Type, uint32_t Estack) {
     uint32_t Label = createLabel();
     auto Res = (Type == WASMType::VOID) ? Operand() : getTempStackOperand(Type);
     Stack.push_back(BlockInfo(CtrlBlockKind::BLOCK, Res, Label, Estack));
+  }
+
+  void handleBlock(const TypeEntry *Type,
+                   const std::vector<Operand> &EntryParams, uint32_t Estack,
+                   std::vector<Operand> &OutPushedParams) {
+    uint32_t Label = createLabel();
+    std::vector<Operand> ResultSlots, ParamSlots, EntryTempMem;
+    allocateBlockSlots(Type, EntryParams, ResultSlots, ParamSlots,
+                       EntryTempMem);
+    pushParamCopies(ParamSlots, OutPushedParams);
+    Stack.emplace_back(CtrlBlockKind::BLOCK, std::move(ParamSlots),
+                       std::move(ResultSlots), std::move(EntryTempMem), Label,
+                       Estack);
   }
 
   void handleLoop(WASMType Type, uint32_t Estack) {
@@ -411,8 +550,25 @@ public:
     Stack.push_back(BlockInfo(CtrlBlockKind::LOOP, Res, Label, Estack));
     bindLabel(Label);
 #ifdef ZEN_BUILD_TARGET_X86_64
-    self().onLoopHeader(Estack);
+    self().onLoopHeader(Estack, false);
 #endif
+  }
+
+  void handleLoop(const TypeEntry *Type,
+                  const std::vector<Operand> &EntryParams, uint32_t Estack,
+                  std::vector<Operand> &OutPushedParams) {
+    uint32_t Label = createLabel();
+    std::vector<Operand> ResultSlots, ParamSlots, EntryTempMem;
+    allocateBlockSlots(Type, EntryParams, ResultSlots, ParamSlots,
+                       EntryTempMem);
+    Stack.emplace_back(CtrlBlockKind::LOOP, std::move(ParamSlots),
+                       std::move(ResultSlots), std::move(EntryTempMem), Label,
+                       Estack);
+    bindLabel(Label);
+#ifdef ZEN_BUILD_TARGET_X86_64
+    self().onLoopHeader(Estack, Type->NumParams > 0 || Type->NumReturns > 1);
+#endif
+    pushParamCopies(Stack.back().getParams(), OutPushedParams);
   }
 
   void handleIf(Operand Op, WASMType Type, uint32_t Estack) {
@@ -424,6 +580,27 @@ public:
     self().branchFalse(Op, ElseLabel);
   }
 
+  void handleIf(Operand Cond, const TypeEntry *Type,
+                const std::vector<Operand> &EntryParams, uint32_t Estack,
+                std::vector<Operand> &OutPushedParams) {
+    uint32_t Label = createLabel();
+    uint32_t ElseLabel = createLabel();
+    ZEN_ASSERT(ElseLabel == Label + 1);
+    std::vector<Operand> ResultSlots, ParamSlots, EntryTempMem;
+    allocateBlockSlots(Type, EntryParams, ResultSlots, ParamSlots,
+                       EntryTempMem);
+    self().branchFalse(Cond, ElseLabel);
+    if (Cond.isTempReg()) {
+      releaseOperand(Cond);
+    } else if (Cond.isTempMem()) {
+      EntryTempMem.push_back(Cond);
+    }
+    pushParamCopies(ParamSlots, OutPushedParams);
+    Stack.emplace_back(CtrlBlockKind::IF, std::move(ParamSlots),
+                       std::move(ResultSlots), std::move(EntryTempMem), Label,
+                       Estack);
+  }
+
   // else block in if-block
   // if (!cond) goto else_label;
   //    ...
@@ -431,7 +608,8 @@ public:
   // else_label:
   //    ...
   // label:
-  void handleElse(const BlockInfo &Info) {
+  void handleElse(const BlockInfo &Info,
+                  std::vector<Operand> &OutPushedParams) {
     ZEN_ASSERT(Stack.size() > 0);
     ZEN_ASSERT(&Info == &Stack.back());
     ZEN_ASSERT(Info.getKind() == CtrlBlockKind::IF);
@@ -442,19 +620,42 @@ public:
     bindLabel(Info.getElseLabel());
     // set else label emitted
     Stack.back().setHasElseLabel();
+    pushParamCopies(Info.getParams(), OutPushedParams);
   }
 
-  void handleEnd(const BlockInfo &Info) {
+  void handleEnd(const BlockInfo &Info, std::vector<Operand> &OutResults) {
     ZEN_ASSERT(Stack.size() > 0);
     ZEN_ASSERT(&Info == &Stack.back());
     CtrlBlockKind Kind = Info.getKind();
     // bind else label for IF if no else block
     if (Kind == CtrlBlockKind::IF && !Info.hasElseLabel()) {
-      bindLabel(Info.getElseLabel());
+      if (!Info.getParams().empty()) {
+        // Balanced `if` without `else`: `then` skips the false-path copy stub.
+        if (Info.reachable()) {
+          self().branch(Info.getLabel());
+        }
+        bindLabel(Info.getElseLabel());
+        assignOperands(Info.getResults(), Info.getParams(),
+                       /*NeedsStaging=*/true);
+      } else {
+        bindLabel(Info.getElseLabel());
+      }
     }
     // bind label to end of block for BLOCK/IF/FUNC
     if (Kind != CtrlBlockKind::LOOP) {
       bindLabel(Info.getLabel());
+    }
+    const auto &Params = Info.getParams();
+    for (int32_t I = static_cast<int32_t>(Params.size()) - 1; I >= 0; --I) {
+      releaseOperand(Params[I]);
+    }
+    OutResults = Info.getResults();
+    if (OutResults.empty()) {
+      const auto &EntryTempMem = Info.getEntryTempMem();
+      for (int32_t I = static_cast<int32_t>(EntryTempMem.size()) - 1; I >= 0;
+           --I) {
+        releaseOperand(EntryTempMem[I]);
+      }
     }
     Stack.pop_back();
   }
@@ -472,18 +673,25 @@ public:
     self().branchTrue(Op, Info.getLabel());
   }
 
-  void handleBranchTable(Operand Index, Operand StackTop,
+  void handleBranchTable(Operand Index, const std::vector<Operand> &StackTops,
                          const std::vector<uint32_t> &Levels) {
     ZEN_ASSERT(!Levels.empty());
     if (Levels.size() == 1) {
       const auto &Info = getBlockInfo(Levels.front());
-      if (Info.getType() != WASMType::VOID &&
-          Info.getKind() != CtrlBlockKind::LOOP) {
-        makeAssignment<ScopedTempReg0>(Info.getType(), Info.getResult(),
-                                       StackTop);
-      }
+      const bool JumpBack = (Info.getKind() == CtrlBlockKind::LOOP);
+      assignBranchValues(Info, JumpBack, StackTops);
       self().branch(Info.getLabel());
       return;
+    }
+
+    std::vector<Operand> Staging;
+    if (!StackTops.empty()) {
+      Staging.resize(StackTops.size());
+      for (size_t I = 0; I < StackTops.size(); ++I) {
+        Staging[I] = getTempStackOperand(StackTops[I].getType());
+        makeAssignment<ScopedTempReg0>(StackTops[I].getType(), Staging[I],
+                                       StackTops[I]);
+      }
     }
 
     std::vector<uint32_t> Labels;
@@ -505,12 +713,16 @@ public:
       auto &Info = getBlockInfo(Level);
       bindLabel(Info.branchTableLabel());
       Info.branchTableLabel() = InvalidLabelId;
-      if (Info.getType() != WASMType::VOID &&
-          Info.getKind() != CtrlBlockKind::LOOP) {
-        makeAssignment<ScopedTempReg0>(Info.getType(), Info.getResult(),
-                                       StackTop);
+      const bool JumpBack = (Info.getKind() == CtrlBlockKind::LOOP);
+      const auto &Dsts = JumpBack ? Info.getParams() : Info.getResults();
+      if (!Dsts.empty()) {
+        assignOperands(Dsts, Staging, /*NeedsStaging=*/false);
       }
       self().branch(Info.getLabel());
+    }
+
+    for (int32_t I = static_cast<int32_t>(Staging.size()) - 1; I >= 0; --I) {
+      releaseOperand(Staging[I]);
     }
   }
 

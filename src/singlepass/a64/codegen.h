@@ -1230,6 +1230,7 @@ public:
             .ParamTypesVec = {WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args = {Op};
@@ -1276,6 +1277,7 @@ public:
                               WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DataIdx), Dst, Src,
@@ -1300,6 +1302,7 @@ public:
             .ParamTypesVec = {WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DataIdx)};
@@ -1320,6 +1323,7 @@ public:
             .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{Dst, Src, Len};
@@ -1343,6 +1347,7 @@ public:
             .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{Dst, Val, Len};
@@ -1368,6 +1373,7 @@ public:
                               WASMType::I32, WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(TableIdx),
@@ -1393,6 +1399,7 @@ public:
             .ParamTypesVec = {WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(ElemIdx)};
@@ -1415,6 +1422,7 @@ public:
                               WASMType::I32, WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DstTableIdx),
