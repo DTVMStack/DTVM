@@ -1584,9 +1584,11 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       if (!Mod.isValidGlobal(GlobalIdx)) {
         throw getError(ErrorCode::UnknownGlobal);
       }
-      if (GlobalIdx < Mod.getNumImportGlobals()) {
-        throw getError(ErrorCode::UnsupportedImport);
-      }
+      // WebAssembly mutable-globals spec: imported globals share the global
+      // index space with module-defined globals. ModuleLoader gates
+      // IMPORT_GLOBAL (requiring ZEN_ENABLE_SPEC_TEST and
+      // Features.MutableGlobals for mutable imports), keeping dWasm strictly
+      // isolated.
       WASMType GlobalType = Mod.getGlobalType(GlobalIdx);
       pushValueType(GlobalType);
       FuncCodeEntry.Stats |= Module::SF_global;
@@ -1597,16 +1599,26 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       if (!Mod.isValidGlobal(GlobalIdx)) {
         throw getError(ErrorCode::UnknownGlobal);
       }
-      int32_t InternalGlobalIdx =
-          int32_t(GlobalIdx) - Mod.getNumImportGlobals();
-      if (InternalGlobalIdx < 0) {
-        throw getError(ErrorCode::UnsupportedImport);
+      // WebAssembly mutable-globals spec: global.set is permitted on mutable
+      // imported or module-defined globals and rejected with GlobalIsImmutable
+      // otherwise; ModuleLoader gates mutable imports behind
+      // Features.MutableGlobals.
+      WASMType GlobalType;
+      if (GlobalIdx < Mod.getNumImportGlobals()) {
+        const ImportGlobalEntry *Global = Mod.getImportGlobal(GlobalIdx);
+        if (!Global->Mutable) {
+          throw getError(ErrorCode::GlobalIsImmutable);
+        }
+        GlobalType = Global->Type;
+      } else {
+        uint32_t InternalGlobalIdx = GlobalIdx - Mod.getNumImportGlobals();
+        const auto &Global = Mod.getInternalGlobal(InternalGlobalIdx);
+        if (!Global.Mutable) {
+          throw getError(ErrorCode::GlobalIsImmutable);
+        }
+        GlobalType = Global.Type;
       }
-      const auto &Global = Mod.getInternalGlobal(InternalGlobalIdx);
-      if (!Global.Mutable) {
-        throw getError(ErrorCode::GlobalIsImmutable);
-      }
-      popValueType(Global.Type);
+      popValueType(GlobalType);
       FuncCodeEntry.Stats |= Module::SF_global;
       break;
     }

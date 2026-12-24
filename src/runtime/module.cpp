@@ -126,8 +126,17 @@ bool TypeEntry::isEqual(TypeEntry *Type1, TypeEntry *Type2) {
 
 std::pair<WASMType, size_t>
 Module::InstanceLayout::getGlobalTypeAndOffset(uint32_t GlobalIdx) const {
-  int32_t InternalIdx = int32_t(GlobalIdx) - Mod.getNumImportGlobals();
-  ZEN_ASSERT(InternalIdx >= 0);
+  // WebAssembly mutable-globals spec: the global index space orders imported
+  // globals before module-defined globals, and both occupy contiguous offsets
+  // inside Instance::GlobalVarData.
+  if (GlobalIdx < Mod.getNumImportGlobals()) {
+    const ImportGlobalEntry *Global = Mod.getImportGlobal(GlobalIdx);
+    return {
+        Global->Type,
+        GlobalVarBaseOffset + Global->Offset,
+    };
+  }
+  uint32_t InternalIdx = GlobalIdx - Mod.getNumImportGlobals();
   const auto &Global = Mod.getInternalGlobal(InternalIdx);
   return {
       Global.Type,
