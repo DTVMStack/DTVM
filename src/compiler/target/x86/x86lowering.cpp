@@ -1814,6 +1814,41 @@ static inline unsigned getMovRegToMemOpcode(MType::Kind TypeKind) {
   }
 }
 
+// Fold a constant index operand into the x86 [Base + disp32] displacement (cf.
+// LLVM X86ISelDAGToDAG::selectAddr and Cranelift x64 Amode displacement
+// folding). I32 indices zero-extend to match sub_32bit; I64 indices
+// sign-extend. Non-constant Add(dyn, imm) is never folded here so Wasm wrap32
+// semantics stay intact.
+static bool tryFoldConstIndexIntoDisp(const MInstruction *IndexExpr,
+                                      uint32_t &Scale, int32_t &Displacement) {
+  const auto *ConstInst = dyn_cast<ConstantInstruction>(IndexExpr);
+  if (!ConstInst) {
+    return false;
+  }
+  const auto *IntConst = dyn_cast<MConstantInt>(&ConstInst->getConstant());
+  if (!IntConst) {
+    return false;
+  }
+  const MType *IdxTy = IndexExpr->getType();
+  __int128 IdxVal = 0;
+  if (IdxTy->isI32()) {
+    IdxVal = static_cast<__int128>(IntConst->getValue().getZExtValue());
+  } else if (IdxTy->isI64()) {
+    IdxVal = static_cast<__int128>(IntConst->getValue().getSExtValue());
+  } else {
+    return false;
+  }
+  const __int128 EffectiveDisp = static_cast<__int128>(Displacement) +
+                                 IdxVal * static_cast<__int128>(Scale);
+  if (EffectiveDisp < static_cast<__int128>(INT32_MIN) ||
+      EffectiveDisp > static_cast<__int128>(INT32_MAX)) {
+    return false;
+  }
+  Scale = 1;
+  Displacement = static_cast<int32_t>(EffectiveDisp);
+  return true;
+}
+
 CgRegister X86CgLowering::lowerLoadExpr(const LoadInstruction &Inst) {
   // Index = add(i32_dyn, imm) is lowered as wrap-safe LEA64_32r, then used
   // here. Do not fold that imm into Displacement: x86-64 EA is 64-bit
@@ -1828,7 +1863,8 @@ CgRegister X86CgLowering::lowerLoadExpr(const LoadInstruction &Inst) {
   uint32_t Scale = Inst.getScale();
   const MInstruction *IndexExpr = Inst.getIndex();
   CgRegister IndexReg = X86::NoRegister;
-  if (IndexExpr) {
+  int32_t Displacement = Inst.getOffset();
+  if (IndexExpr && !tryFoldConstIndexIntoDisp(IndexExpr, Scale, Displacement)) {
     IndexReg = lowerExpr(*IndexExpr);
     if (IndexExpr->getType()->isI32()) {
       // Try enabling the zero-extends below if a memory access error occurs
@@ -1838,7 +1874,6 @@ CgRegister X86CgLowering::lowerLoadExpr(const LoadInstruction &Inst) {
                                           X86::sub_32bit);
     }
   }
-  int32_t Displacement = Inst.getOffset();
 
   SmallVector<CgOperand, 6> LoadOperands{
       CgOperand::createRegOperand(ResultReg, true),
@@ -1864,7 +1899,8 @@ void X86CgLowering::lowerStoreStmt(const StoreInstruction &Instr) {
   uint32_t Scale = Instr.getScale();
   const MInstruction *IndexExpr = Instr.getIndex();
   CgRegister IndexReg = X86::NoRegister;
-  if (IndexExpr) {
+  int32_t Displacement = Instr.getOffset();
+  if (IndexExpr && !tryFoldConstIndexIntoDisp(IndexExpr, Scale, Displacement)) {
     IndexReg = lowerExpr(*IndexExpr);
     if (IndexExpr->getType()->isI32()) {
       // Try enabling the zero-extends below if a memory access error occurs
@@ -1874,7 +1910,6 @@ void X86CgLowering::lowerStoreStmt(const StoreInstruction &Instr) {
                                           X86::sub_32bit);
     }
   }
-  int32_t Displacement = Instr.getOffset();
 
   SmallVector<CgOperand, 6> StoreOperands = {
       CgOperand::createRegOperand(BaseReg, false),
