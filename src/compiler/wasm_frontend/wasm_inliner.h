@@ -29,10 +29,23 @@ class Variable;
 //   https://fitzgen.com/2025/11/19/inliner.html). Adapted to DTVM's single-pass
 //   `FunctionMirBuilder` with strict static callee-size, caller-budget, depth,
 //   and recursion-cycle bounds.
+//
+//   Cost-benefit model:
+//     - Cold / non-loop sites keep the 64 B callee limit and 512 B per-caller
+//       budget so startup and compile time do not regress.
+//     - Loop call sites targeting straight-line, call-free leaf callees get a
+//       bounded size bonus (96 B without constant arguments, 224 B when at
+//       least one argument is a compile-time constant) and a 2048 B per-caller
+//       budget so constant-indexed helpers inline and fold downstream.
+//     - Callees larger than 64 B are capped to depth 1 to prevent nested
+//       code-size explosion.
 class WasmInliner {
 public:
   static constexpr uint32_t MaxCalleeCodeSize = 64;
+  static constexpr uint32_t MaxLoopCalleeCodeSize = 96;
+  static constexpr uint32_t MaxStraightLineLoopCalleeSize = 224;
   static constexpr uint32_t MaxCallerInlinedBytes = 512;
+  static constexpr uint32_t MaxLoopCallerInlinedBytes = 2048;
   static constexpr uint32_t MaxInlineDepth = 2;
   static constexpr uint32_t MaxCalleeLocals = 32;
 
@@ -41,12 +54,17 @@ public:
     uint32_t MaxRemainingBytes = MaxCallerInlinedBytes;
     uint32_t RemainingDepth = MaxInlineDepth;
     uint32_t MaxLocals = MaxCalleeLocals;
+    bool InLoop = false;
+    bool HasConstArg = false;
+    uint32_t MaxLoopCodeSize = MaxLoopCalleeCodeSize;
+    uint32_t MaxLoopRemainingBytes = MaxLoopCallerInlinedBytes;
   };
 
   struct CalleeInlineInfo {
     bool Eligible = false;
     bool UsesMemory = false;
     bool HasCalls = false;
+    bool StraightLine = true;
     uint32_t OwnCodeSize = 0;
     uint32_t TotalCodeSize = 0;
   };

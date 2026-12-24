@@ -720,9 +720,31 @@ bool FunctionMirBuilder::tryInlineCall(uint32_t ModuleFuncIdx,
                                        const ArgumentInfo &ArgInfo,
                                        const std::vector<Operand> &Args,
                                        Operand &OutResult) {
+  bool InLoop = false;
+  if (InlineDepth == 0) {
+    for (const BlockInfo &Block : ControlStack) {
+      if (Block.getKind() == CtrlBlockKind::LOOP) {
+        InLoop = true;
+        break;
+      }
+    }
+  }
+  const uint32_t CallerBudget = InLoop ? WasmInliner::MaxLoopCallerInlinedBytes
+                                       : WasmInliner::MaxCallerInlinedBytes;
   if (InlineDepth >= WasmInliner::MaxInlineDepth ||
-      InlinedBytes >= WasmInliner::MaxCallerInlinedBytes) {
+      InlinedBytes >= CallerBudget) {
     return false;
+  }
+
+  bool HasConstArg = false;
+  if (InLoop) {
+    for (const Operand &Arg : Args) {
+      if (Arg.getInstr() &&
+          Arg.getInstr()->getKind() == MInstruction::Kind::CONSTANT) {
+        HasConstArg = true;
+        break;
+      }
+    }
   }
 
   const runtime::Module &Mod = Ctx.getWasmMod();
@@ -732,9 +754,19 @@ bool FunctionMirBuilder::tryInlineCall(uint32_t ModuleFuncIdx,
 
   WasmInliner::InlineLimits Limits;
   Limits.MaxCodeSize = WasmInliner::MaxCalleeCodeSize;
-  Limits.MaxRemainingBytes = WasmInliner::MaxCallerInlinedBytes - InlinedBytes;
+  Limits.MaxRemainingBytes =
+      InlinedBytes < WasmInliner::MaxCallerInlinedBytes
+          ? WasmInliner::MaxCallerInlinedBytes - InlinedBytes
+          : 0;
   Limits.RemainingDepth = WasmInliner::MaxInlineDepth - InlineDepth;
   Limits.MaxLocals = WasmInliner::MaxCalleeLocals;
+  Limits.InLoop = InLoop;
+  Limits.HasConstArg = HasConstArg;
+  Limits.MaxLoopCodeSize = HasConstArg
+                               ? WasmInliner::MaxStraightLineLoopCalleeSize
+                               : WasmInliner::MaxLoopCalleeCodeSize;
+  Limits.MaxLoopRemainingBytes =
+      InLoop ? WasmInliner::MaxLoopCallerInlinedBytes - InlinedBytes : 0;
 
   const WasmInliner::CalleeInlineInfo Info = WasmInliner::analyzeCallee(
       Mod, ModuleFuncIdx, Limits, ActiveInlineFuncs, InlineDepth + 1);

@@ -7,6 +7,7 @@
 #include "compiler/wasm_frontend/wasm_mir_compiler.h"
 #include "runtime/module.h"
 #include "utils/wasm.h"
+#include <algorithm>
 
 namespace COMPILER {
 
@@ -91,8 +92,20 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
     return Info;
   }
   const uint32_t CodeSize = FuncCode->CodeSize;
-  if (CodeSize == 0 || CodeSize > Limits.MaxCodeSize ||
-      CodeSize > Limits.MaxRemainingBytes) {
+  const bool CanUseLoopBonus = Limits.InLoop && Limits.RemainingDepth >= 1;
+  const uint32_t EffectiveMaxCodeSize =
+      CanUseLoopBonus ? std::max(Limits.MaxCodeSize, Limits.MaxLoopCodeSize)
+                      : Limits.MaxCodeSize;
+  const uint32_t EffectiveMaxRemaining =
+      CanUseLoopBonus
+          ? std::max(Limits.MaxRemainingBytes, Limits.MaxLoopRemainingBytes)
+          : Limits.MaxRemainingBytes;
+  // Cap depth to 1 for callees larger than the default cold limit so nested
+  // expansion is impossible even if future rules relax the call check.
+  const uint32_t EffectiveRemainingDepth =
+      (CodeSize > MaxCalleeCodeSize) ? 1u : Limits.RemainingDepth;
+  if (CodeSize == 0 || CodeSize > EffectiveMaxCodeSize ||
+      CodeSize > EffectiveMaxRemaining) {
     return Info;
   }
   const uint32_t NumLocals =
@@ -113,6 +126,7 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
   uint32_t TotalBytes = CodeSize;
   bool UsesMemory = false;
   bool HasCalls = false;
+  bool StraightLine = true;
   uint32_t BlockDepth = 0;
 
   const uint8_t *Ip = FuncCode->CodePtr;
@@ -129,7 +143,14 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
       break;
 
     case WasmOpcode::UNREACHABLE:
+      Ip = skipCurrentBlock(Ip, IpEnd);
+      if (!Ip) {
+        return Info;
+      }
+      break;
+
     case WasmOpcode::RETURN:
+      StraightLine = false;
       Ip = skipCurrentBlock(Ip, IpEnd);
       if (!Ip) {
         return Info;
@@ -138,6 +159,7 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
 
     case WasmOpcode::BLOCK:
     case WasmOpcode::IF: {
+      StraightLine = false;
       if (Ip >= IpEnd) {
         return Info;
       }
@@ -150,6 +172,7 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
     }
 
     case WasmOpcode::ELSE:
+      StraightLine = false;
       if (BlockDepth == 0) {
         return Info;
       }
@@ -160,9 +183,23 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
         if (Ip != IpEnd) {
           return Info;
         }
+        const bool IsLoopBonusCallee =
+            Limits.InLoop && StraightLine && !HasCalls;
+        const uint32_t FinalMaxCodeSize =
+            IsLoopBonusCallee
+                ? std::max(Limits.MaxCodeSize, Limits.MaxLoopCodeSize)
+                : Limits.MaxCodeSize;
+        const uint32_t FinalMaxRemaining =
+            IsLoopBonusCallee ? std::max(Limits.MaxRemainingBytes,
+                                         Limits.MaxLoopRemainingBytes)
+                              : Limits.MaxRemainingBytes;
+        if (CodeSize > FinalMaxCodeSize || TotalBytes > FinalMaxRemaining) {
+          return Info;
+        }
         Info.Eligible = true;
         Info.UsesMemory = UsesMemory;
         Info.HasCalls = HasCalls;
+        Info.StraightLine = StraightLine;
         Info.OwnCodeSize = CodeSize;
         Info.TotalCodeSize = TotalBytes;
         return Info;
@@ -171,6 +208,7 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
       break;
 
     case WasmOpcode::BR: {
+      StraightLine = false;
       if (Ip >= IpEnd) {
         return Info;
       }
@@ -187,6 +225,7 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
     }
 
     case WasmOpcode::BR_IF: {
+      StraightLine = false;
       if (Ip >= IpEnd) {
         return Info;
       }
@@ -199,7 +238,9 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
     }
 
     case WasmOpcode::CALL: {
-      if (Limits.RemainingDepth <= 1 || Ip >= IpEnd) {
+      StraightLine = false;
+      if (EffectiveRemainingDepth <= 1 || CodeSize > Limits.MaxCodeSize ||
+          TotalBytes > Limits.MaxRemainingBytes || Ip >= IpEnd) {
         return Info;
       }
       uint32_t TargetIdx = 0;
@@ -207,8 +248,12 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
       InlineLimits InnerLimits;
       InnerLimits.MaxCodeSize = Limits.MaxCodeSize;
       InnerLimits.MaxRemainingBytes = Limits.MaxRemainingBytes - TotalBytes;
-      InnerLimits.RemainingDepth = Limits.RemainingDepth - 1;
+      InnerLimits.RemainingDepth = EffectiveRemainingDepth - 1;
       InnerLimits.MaxLocals = Limits.MaxLocals;
+      InnerLimits.InLoop = false;
+      InnerLimits.HasConstArg = false;
+      InnerLimits.MaxLoopCodeSize = 0;
+      InnerLimits.MaxLoopRemainingBytes = 0;
       CalleeInlineInfo InnerInfo = analyzeCallee(Mod, TargetIdx, InnerLimits,
                                                  NextActive, ActiveCount + 1);
       if (!InnerInfo.Eligible) {
