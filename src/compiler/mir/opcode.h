@@ -38,7 +38,7 @@ enum Opcode : uint16_t {
   OP_OTHER_STMT_END = OP_wasm_check_stack_boundary,
 
   OP_START = OP_UNARY_EXPR_START,
-  OP_END = OP_OTHER_STMT_END,
+  OP_END = OP_wasm_trunc_sat_u,
 };
 
 const std::string &getOpcodeString(Opcode opcode);

@@ -177,6 +177,22 @@ before emitting CMP/SBB/SETcc, preserving their order and the borrow flag chain.
 No memory access, call or potentially trapping expression is moved. This
 requires baseline x86-64 instructions and applies to either register allocator.
 
+### Saturating Wasm float-to-integer conversions
+
+The Wasm frontend represents each enabled `trunc_sat` as one signed or
+unsigned conversion (`wasm_trunc_sat_s` or `wasm_trunc_sat_u`). These
+opcodes are appended to keep all previous opcode values stable. The input
+is evaluated at the instruction site, including when the result is dropped.
+The conversion has no Wasm exception edges of its own. The ordinary
+trapping conversions retain their existing checks.
+
+The x86-64 backend builds exact power-of-two thresholds from integer bits.
+Unordered input returns zero. Signed saturation shares the comparison against
+the minimum with the NaN check. Unsigned i64 uses signed conversion below
+2^63 and an exact subtraction of 2^63 followed by high-bit restoration in
+[2^63, 2^64). Only in-range inputs reach CVTT. The strict dWasm feature
+profile continues to reject these Wasm 2.0 instructions.
+
 ### Division and remainder by a literal divisor
 
 The Wasm multipass frontend recognizes i32 and i64 signed remainder with

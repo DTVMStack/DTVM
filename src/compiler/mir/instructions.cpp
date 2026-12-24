@@ -213,7 +213,9 @@ void MInstruction::print(llvm::raw_ostream &OS) const {
     break;
   }
   case CONVERSION: {
-    ZEN_ASSERT(_opcode >= OP_CONV_EXPR_START && _opcode <= OP_CONV_EXPR_END);
+    ZEN_ASSERT((_opcode >= OP_CONV_EXPR_START && _opcode <= OP_CONV_EXPR_END) ||
+               _opcode == OP_wasm_trunc_sat_s ||
+               _opcode == OP_wasm_trunc_sat_u);
     OS << getOpcodeString(_opcode) << " (" << getOperand<0>() << ", "
        << getType() << ")";
     break;

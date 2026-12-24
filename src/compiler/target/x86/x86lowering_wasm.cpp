@@ -135,6 +135,98 @@ void X86CgLowering::lowerWasmVisitStackGuardStmt(
   MF->createCgInstruction(*CurBB, TII.get(X86::MOV64rm), LoadOperands);
 }
 
+// Keep the saturation checks local to instruction selection. Only convert
+// values in range, even when the host unmasks invalid FP operations.
+CgRegister X86CgLowering::lowerWasmTruncSat(MVT VT, MVT RetVT, CgRegister X,
+                                            bool Signed) {
+  const bool F64 = VT == MVT::f64;
+  const bool I64 = RetVT == MVT::i64;
+  const auto *FP = TLI.getRegClassFor(VT);
+  const auto *Int = TLI.getRegClassFor(RetVT);
+  const unsigned Cmp = X86ChooseCmpOpcode(VT);
+  const unsigned To64 = F64 ? X86::CVTTSD2SI64rr : X86::CVTTSS2SI64rr;
+  auto Pow2 = [&](unsigned Exp, bool Negative = false) {
+    uint64_t Bits =
+        F64 ? uint64_t(Exp + 1023) << 52 : uint64_t(Exp + 127) << 23;
+    if (Negative) {
+      Bits |= uint64_t{1} << (F64 ? 63 : 31);
+    }
+    CgRegister BitsReg = X86MaterializeInt(Bits, F64 ? MVT::i64 : MVT::i32);
+    return fastEmitInst_r(F64 ? X86::MOV64toSDrr : X86::MOVDI2SSrr, FP,
+                          BitsReg);
+  };
+  CgBasicBlock *Done = MF->createCgBasicBlock();
+  CgRegister Result = createReg(Int);
+  auto Assign = [&](CgRegister Value) {
+    MF->createCgInstruction(*CurBB, TII.get(TargetOpcode::COPY), Value, Result);
+  };
+  auto ExitIf = [&](CgRegister Limit, unsigned CC) {
+    fastEmitNoDefInst_rr(Cmp, X, Limit);
+    fastEmitCondBranch(Done, CC);
+    startNewBlockAfterBranch();
+  };
+
+  const unsigned Exponent = (I64 ? 64 : 32) - Signed;
+  const uint64_t MaxInt = I64 ? UINT64_MAX : UINT32_MAX;
+  CgRegister Zero = X86MaterializeInt(0, RetVT);
+  if (Signed) {
+    // Unordered sets PF, CF and ZF. Share the comparison between CMOVP
+    // (NaN selects zero) and JBE (NaN or at/below the signed minimum).
+    CgRegister Lower = X86MaterializeInt(uint64_t{1} << Exponent, RetVT);
+    fastEmitNoDefInst_rr(Cmp, X, Pow2(Exponent, true));
+    Assign(fastEmitInst_rri(I64 ? X86::CMOV64rr : X86::CMOV32rr, Int, Lower,
+                            Zero, X86::COND_P));
+    fastEmitCondBranch(Done, X86::COND_BE);
+    startNewBlockAfterBranch();
+  } else {
+    // One JBE covers negative values, both zeros and NaNs.
+    Assign(Zero);
+    ExitIf(fastMaterializeFloatZero(VT), X86::COND_BE);
+  }
+
+  // Only materialize the maximum on overflow. The ordinary path need
+  // not spill a result that is about to be overwritten.
+  CgBasicBlock *Overflow = MF->createCgBasicBlock();
+  auto CheckUpper = [&] {
+    fastEmitNoDefInst_rr(Cmp, X, Pow2(Exponent));
+    fastEmitCondBranch(Overflow, X86::COND_AE);
+    startNewBlockAfterBranch();
+  };
+  if (Signed || !I64) {
+    CheckUpper();
+    if (Signed) {
+      unsigned To32 = F64 ? X86::CVTTSD2SIrr : X86::CVTTSS2SIrr;
+      MF->createCgInstruction(*CurBB, TII.get(I64 ? To64 : To32), X, Result);
+    } else {
+      CgRegister Wide = fastEmitInst_r(To64, &X86::GR64RegClass, X);
+      Assign(fastEmitInst_extractsubreg(MVT::i32, Wide, X86::sub_32bit));
+    }
+  } else {
+    CgRegister Half = Pow2(63);
+    CgBasicBlock *Large = MF->createCgBasicBlock();
+    fastEmitNoDefInst_rr(Cmp, X, Half);
+    fastEmitCondBranch(Large, X86::COND_AE);
+    startNewBlockAfterBranch();
+    MF->createCgInstruction(*CurBB, TII.get(To64), X, Result);
+    fastEmitBranch(Done);
+
+    setInsertBlock(Large);
+    CheckUpper();
+    // In [2^63, 2^64) subtraction is exact. Restore bit 63 after CVTT.
+    CgRegister Adjusted =
+        fastEmitInst_rr(F64 ? X86::SUBSDrr : X86::SUBSSrr, FP, X, Half);
+    CgRegister High = fastEmitInst_r(To64, Int, Adjusted);
+    Assign(fastEmitInst_rr(X86::OR64rr, Int, High,
+                           X86MaterializeInt(uint64_t{1} << 63, RetVT)));
+  }
+  fastEmitBranch(Done);
+  setInsertBlock(Overflow);
+  Assign(X86MaterializeInt(MaxInt >> Signed, RetVT));
+  CurBB->addSuccessorWithoutProb(Done);
+  setInsertBlock(Done);
+  return Result;
+}
+
 CgRegister X86CgLowering::lowerWasmFPToSIExpr(llvm::MVT VT, llvm::MVT RetVT,
                                               CgRegister OperandReg) {
   CgBasicBlock *EndMBB = MF->createCgBasicBlock();

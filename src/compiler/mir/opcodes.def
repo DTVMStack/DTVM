@@ -85,4 +85,8 @@ OPCODE(dassign) // OP_OTHER_STMT_START
 OPCODE(store)
 OPCODE(wasm_check_memory_access)
 OPCODE(wasm_visit_stack_guard)
-OPCODE(wasm_check_stack_boundary) // OP_OTHER_STMT_END, OP_END
+OPCODE(wasm_check_stack_boundary) // OP_OTHER_STMT_END
+
+// Append to preserve existing dMIR opcode numbers.
+OPCODE(wasm_trunc_sat_s)
+OPCODE(wasm_trunc_sat_u) // OP_END

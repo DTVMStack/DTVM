@@ -61,6 +61,8 @@ public:
                              CgRegister OperandReg);
   CgRegister lowerSIToFPExpr(llvm::MVT VT, llvm::MVT RetVT,
                              CgRegister OperandReg);
+  CgRegister lowerWasmTruncSat(llvm::MVT VT, llvm::MVT RetVT, CgRegister X,
+                               bool Signed);
   CgRegister lowerWasmFPToSIExpr(llvm::MVT VT, llvm::MVT RetVT,
                                  CgRegister OperandReg);
   CgRegister lowerWasmFPToUIExpr(llvm::MVT VT, llvm::MVT RetVT,
