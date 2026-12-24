@@ -363,6 +363,15 @@ int main(int argc, char *argv[]) {
     CLIParser->add_option(
         "--lazy-tier-benefit-ratio", Config.LazyTierBenefitRatio,
         "Required projected saving / estimated compilation cost");
+    CLIParser->add_option(
+        "--lazy-loop-osr-promote-threshold", Config.LazyLoopOSRPromoteThreshold,
+        "OSR re-entries before promoting the enclosing function to background "
+        "GreedyRA (0 disables)");
+    CLIParser->add_option(
+        "--lazy-loop-osr-promote-max-bytes",
+        Config.LazyLoopOSRPromoteMaxFunctionBytes,
+        "Maximum Wasm function body bytes eligible for OSR-triggered GreedyRA "
+        "promotion (0 disables)");
 
     CLIParser->add_flag("--enable-profile-guided-jit",
                         Config.EnableProfileGuidedJIT,

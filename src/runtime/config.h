@@ -73,6 +73,10 @@ struct RuntimeConfig {
   uint64_t LazyLoopOSRThreshold = 65536;
   uint64_t LazyLoopOSRCooldown = 4096;
   uint32_t LazyLoopOSRMaxSites = 64;
+  // Re-entries through a ready OSR gate before promoting the enclosing Tier-0
+  // function to background GreedyRA (0 disables whole-function promotion).
+  uint64_t LazyLoopOSRPromoteThreshold = 4096;
+  uint32_t LazyLoopOSRPromoteMaxFunctionBytes = 768;
 
   // Enable profile-guided JIT:
   // contracts start in interpreter mode; runtime profiling (sliding window

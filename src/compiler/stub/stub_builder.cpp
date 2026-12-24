@@ -155,3 +155,61 @@ JITStubBuilder::compileLoopCounterGate(uint64_t *Counter, void *Cookie,
                      PROT_READ | PROT_WRITE | PROT_EXEC);
   return Code;
 }
+
+uint8_t *
+JITStubBuilder::compileOSREntryPromoteGate(uint64_t *Counter,
+                                           uint8_t *RealOSRPtr, void *Cookie,
+                                           void (*Callback)(void *) noexcept) {
+#if defined(ZEN_BUILD_TARGET_X86_64)
+  ZEN_ASSERT(Counter && RealOSRPtr && Callback);
+  auto *Code = static_cast<uint8_t *>(CodeMPool.allocate(
+      common::CodeMemPool::PageSize, common::CodeMemPool::PageSize));
+  if (!Code) {
+    return nullptr;
+  }
+  // Entry RSP % 16 == 8 (called from Tier-0 SharedEnterLabel).
+  // Fast path leaves RSP untouched and uses movabs+jmp (safe beyond 2 GiB).
+  // Cold path pushes 9 caller-saved GPRs (72 B -> RSP % 16 == 0) before calling
+  // Callback(Cookie), restores them, and tail-jumps to RealOSRPtr.
+  // OSR entry passes only (rdi=Inst, rsi=FramePtr); XMM regs are scratch.
+  const uint8_t Bytes[] = {
+      0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, // movabs ctr,r11
+      0xf0, 0x49, 0xff, 0x0b,             // lock decq (%r11)
+      0x74, 0x0c,                         // je .cold (offset 28)
+      0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, // movabs osr,rax
+      0xff, 0xe0,                         // jmp *%rax
+      // .cold (offset 28):
+      0x50, 0x51, 0x52, 0x56, 0x57, // push rax,rcx,rdx,rsi,rdi
+      0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, // push r8..r11
+      0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,             // movabs ck,rdi
+      0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,             // movabs cb,rax
+      0xff, 0xd0,                                     // call *%rax
+      0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, // pop r11..r8
+      0x5f, 0x5e, 0x5a, 0x59, 0x58,                   // pop rdi,rsi,rdx,rcx,rax
+      0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,             // movabs osr,rax
+      0xff, 0xe0,                                     // jmp *%rax
+  };
+  static_assert(sizeof(Bytes) == 88);
+  std::memcpy(Code, Bytes, sizeof(Bytes));
+  const auto CounterAddr = reinterpret_cast<uint64_t>(Counter);
+  const auto RealOSRAddr = reinterpret_cast<uint64_t>(RealOSRPtr);
+  const auto CookieAddr = reinterpret_cast<uint64_t>(Cookie);
+  const auto CallbackAddr = reinterpret_cast<uint64_t>(Callback);
+  std::memcpy(Code + 2, &CounterAddr, 8);
+  std::memcpy(Code + 18, &RealOSRAddr, 8);
+  std::memcpy(Code + 43, &CookieAddr, 8);
+  std::memcpy(Code + 53, &CallbackAddr, 8);
+  std::memcpy(Code + 78, &RealOSRAddr, 8);
+  // Gate is never self-modified; osrPromoteCallback atomically bypasses it by
+  // publishing RealOSRPtr directly into Site->OSRCodePtr.
+  platform::mprotect(Code, common::CodeMemPool::PageSize,
+                     PROT_READ | PROT_EXEC);
+  return Code;
+#else
+  (void)Counter;
+  (void)RealOSRPtr;
+  (void)Cookie;
+  (void)Callback;
+  return nullptr;
+#endif
+}

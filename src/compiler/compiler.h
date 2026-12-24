@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 
@@ -153,19 +154,33 @@ public:
   struct OSRStats {
     uint32_t QueuedSites = 0;
     uint32_t CompiledSites = 0;
+    uint32_t PromotedFunctions = 0;
     uint32_t FailedSites = 0;
   };
   OSRStats getOSRStats() const;
   uint32_t getOSRCompiledCount() const {
     return OSRCompiledCount.load(std::memory_order_acquire);
   }
+  uint32_t getOSRPromotedCount() const {
+    return OSRPromotedCount.load(std::memory_order_acquire);
+  }
 
 private:
+  bool tryDispatchCompileTask(uint32_t FuncIdx);
   uint32_t findDeferredWasiEntry() const;
   bool isExportedOrStartFunc(uint32_t RealFuncIdx) const;
   bool canUseTier0Singlepass() const;
   uint8_t *compileTier0Function(uint32_t FuncIdx);
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  struct OSRPromoteRecord {
+    LazyJITCompiler *Owner = nullptr;
+    zen::singlepass::OSRLoopSite *Site = nullptr;
+    uint8_t *RealOSRPtr = nullptr;
+    uint32_t FuncIdx = 0;
+    alignas(8) std::atomic<uint64_t> Remaining{0};
+    std::atomic<bool> Dispatched{false};
+  };
+  static void osrPromoteCallback(void *Cookie) noexcept;
   static uint8_t *requestLoopOSR(runtime::Instance *Inst,
                                  zen::singlepass::OSRLoopSite *Site) noexcept;
   void compileLoopOSR(WasmFrontendContext &Ctx,
@@ -238,6 +253,10 @@ private:
   MModule *Mod;
 
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  // Declared before Tier0Compiler and ThreadPool so workers join and
+  // OSRLoopSites are torn down before records are freed.
+  std::mutex OSRPromoteMutex;
+  std::deque<OSRPromoteRecord> OSRPromoteRecords;
   std::once_flag Tier0InitOnce;
   std::unique_ptr<zen::singlepass::Tier0SinglepassCompiler> Tier0Compiler;
 #endif
@@ -261,6 +280,7 @@ private:
   std::atomic<uint32_t> BackgroundPublishCount{0};
   std::atomic<uint32_t> OSRQueuedCount{0};
   std::atomic<uint32_t> OSRCompiledCount{0};
+  std::atomic<uint32_t> OSRPromotedCount{0};
   std::atomic<uint32_t> OSRFailedCount{0};
 };
 
