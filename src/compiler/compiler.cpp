@@ -862,11 +862,15 @@ LazyJITCompiler::~LazyJITCompiler() {
 }
 
 void LazyJITCompiler::dispatchCompileTask(uint32_t FuncIdx) {
-  if (CompileStatuses[FuncIdx] != CompileStatus::None) {
+  if (!ThreadPool || !CompileStatuses || FuncIdx >= NumInternalFunctions) {
     return;
   }
-  CompileStatuses[FuncIdx] = CompileStatus::Pending;
-  ThreadPool->pushTask([&, FuncIdx](WasmFrontendContext *Ctx) {
+  CompileStatus Expected = CompileStatus::None;
+  if (!CompileStatuses[FuncIdx].compare_exchange_strong(
+          Expected, CompileStatus::Pending, std::memory_order_acq_rel)) {
+    return;
+  }
+  ThreadPool->pushTask([this, FuncIdx](WasmFrontendContext *Ctx) {
     compileFunctionInBackgroud(*Ctx, FuncIdx);
   });
   ZEN_LOG_DEBUG("push function %d compile task into thread pool", FuncIdx);
@@ -1159,7 +1163,10 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
         LiveStmts += BB->getNumStatements();
       }
     }
-    static constexpr uint32_t MaxOSRLiveBBs = 48;
+    // Allow compact br_table FSM loops (e.g., json_scanner: 79 BBs / 271 stmts)
+    // while continuing to reject giant functions (e.g., irb.wasm: 304..8912
+    // BBs).
+    static constexpr uint32_t MaxOSRLiveBBs = 96;
     static constexpr uint32_t MaxOSRLiveStmts = 800;
     if (LiveBBs > MaxOSRLiveBBs || LiveStmts > MaxOSRLiveStmts) {
       OSRFailedCount.fetch_add(1, std::memory_order_relaxed);
@@ -1215,6 +1222,11 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
     Site->State.store(2, std::memory_order_release);
     Site->Countdown.store(0, std::memory_order_release);
     OSRCompiledCount.fetch_add(1, std::memory_order_release);
+    // Keep OSR-compiled loops on their GreedyRA continuation without immediate
+    // full-function background promotion until a Tier-0 call/OSR-hit counter is
+    // added (immediate promotion regresses single-core short runs).
+    // Design references: D'Elia & Demetrescu, "On-Stack Replacement, Distilled"
+    // (PLDI 2018); HotSpot C1/C2 tiered compilation; V8 Maglev + TurboFan.
   } catch (...) {
     Ctx.OSRLoopOrdinal = WasmFrontendContext::NoOSRLoop;
     Ctx.ExternRelocs.clear();
