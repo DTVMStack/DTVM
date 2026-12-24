@@ -16,6 +16,8 @@ public:
 private:
   void foldScalarLoad(CgBasicBlock &MBB, CgBasicBlock::iterator &MII);
   void optimizeCmp(CgBasicBlock &MBB, CgBasicBlock::iterator &MII);
+  void optimizeRedundantTestAfterALU(CgBasicBlock &MBB,
+                                     CgBasicBlock::iterator &MII);
   void optimizeBranchInBlockEnd(CgBasicBlock &MBB, CgInstruction &MI);
 };
 

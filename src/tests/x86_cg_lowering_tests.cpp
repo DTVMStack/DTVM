@@ -2466,3 +2466,853 @@ TEST(X86CgLowering, SoftMemCheckPostOptConstBaseFoldsIntoBaseOffset) {
     finishLitmus(F);
   }
 }
+
+namespace {
+
+CgRegister emitSyntheticDef(CgFunction &MF, CgBasicBlock &BB, unsigned Opc,
+                            const TargetRegisterClass *RC) {
+  auto &MRI = MF.getRegInfo();
+  const auto &TII = MF.getTargetInstrInfo();
+  CgRegister Def = MRI.createVirtualRegister(RC);
+  CgRegister G32A = MRI.createVirtualRegister(&X86::GR32RegClass);
+  CgRegister G32B = MRI.createVirtualRegister(&X86::GR32RegClass);
+  CgRegister G64A = MRI.createVirtualRegister(&X86::GR64RegClass);
+  switch (Opc) {
+  case X86::MOV32r0: {
+    SmallVector<CgOperand, 1> Ops{CgOperand::createRegOperand(Def, true)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::MOV32ri: {
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createImmOperand(7)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::MOV32rm: {
+    SmallVector<CgOperand, 6> Ops{
+        CgOperand::createRegOperand(Def, true),
+        CgOperand::createRegOperand(G64A, false),
+        CgOperand::createImmOperand(1),
+        CgOperand::createRegOperand(0, false),
+        CgOperand::createImmOperand(0),
+        CgOperand::createRegOperand(0, false),
+    };
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::LEA64_32r: {
+    SmallVector<CgOperand, 6> Ops{
+        CgOperand::createRegOperand(Def, true),
+        CgOperand::createRegOperand(G64A, false),
+        CgOperand::createImmOperand(1),
+        CgOperand::createRegOperand(0, false),
+        CgOperand::createImmOperand(4),
+        CgOperand::createRegOperand(0, false),
+    };
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::ADD32rr:
+  case X86::SUB32rr:
+  case X86::AND32rr:
+  case X86::OR32rr:
+  case X86::XOR32rr:
+  case X86::IMUL32rr: {
+    SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(Def, false),
+                                  CgOperand::createRegOperand(G32B, false)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::SHLX32rr:
+  case X86::SHRX32rr:
+  case X86::SARX32rr: {
+    SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(G32A, false),
+                                  CgOperand::createRegOperand(G32B, false)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::SHL32ri:
+  case X86::SHR32ri:
+  case X86::SAR32ri:
+  case X86::ROL32ri:
+  case X86::ROR32ri: {
+    SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(Def, false),
+                                  CgOperand::createImmOperand(3)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::RORX32ri: {
+    SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(G32A, false),
+                                  CgOperand::createImmOperand(3)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::CMOV32rr: {
+    SmallVector<CgOperand, 4> Ops{
+        CgOperand::createRegOperand(Def, true),
+        CgOperand::createRegOperand(Def, false),
+        CgOperand::createRegOperand(G32B, false),
+        CgOperand::createImmOperand(X86::COND_E),
+    };
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::BSWAP32r: {
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(Def, false)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::POPCNT32rr:
+  case X86::TZCNT32rr:
+  case X86::LZCNT32rr:
+  case X86::MOV32rr: {
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(G32A, false)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::MOVZX32rr8:
+  case X86::MOVSX32rr8: {
+    CgRegister G8 = MRI.createVirtualRegister(&X86::GR8RegClass);
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(G8, false)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case X86::MOVZX32rr16:
+  case X86::MOVSX32rr16: {
+    CgRegister G16 = MRI.createVirtualRegister(&X86::GR16RegClass);
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(G16, false)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case TargetOpcode::COPY: {
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(G32A, false)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case TargetOpcode::EXTRACT_SUBREG: {
+    SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(G64A, false),
+                                  CgOperand::createImmOperand(X86::sub_32bit)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case TargetOpcode::SUBREG_TO_REG: {
+    SmallVector<CgOperand, 4> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createImmOperand(0),
+                                  CgOperand::createRegOperand(G32A, false),
+                                  CgOperand::createImmOperand(X86::sub_32bit)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case TargetOpcode::PHI: {
+    SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createRegOperand(G32A, false),
+                                  CgOperand::createMBB(&BB)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  case TargetOpcode::IMPLICIT_DEF: {
+    SmallVector<CgOperand, 1> Ops{CgOperand::createRegOperand(Def, true)};
+    MF.createCgInstruction(BB, TII.get(Opc), Ops);
+    break;
+  }
+  default:
+    ADD_FAILURE() << "Unhandled opcode " << Opc;
+    break;
+  }
+  return Def;
+}
+
+unsigned countSubregToReg(const CgBasicBlock &BB) {
+  unsigned N = 0;
+  for (const auto &MI : BB)
+    if (MI.getOpcode() == TargetOpcode::SUBREG_TO_REG)
+      ++N;
+  return N;
+}
+
+unsigned countMov32rr(const CgBasicBlock &BB) {
+  unsigned N = 0;
+  for (const auto &MI : BB)
+    if (MI.getOpcode() == X86::MOV32rr)
+      ++N;
+  return N;
+}
+
+CgInstruction *emitTestOrCmpZero(CgFunction &MF, CgBasicBlock &BB, bool Is64,
+                                 bool UseCmp0, CgRegister Reg) {
+  const auto &TII = MF.getTargetInstrInfo();
+  if (UseCmp0) {
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Reg, false),
+                                  CgOperand::createImmOperand(0)};
+    return MF.createCgInstruction(
+        BB, TII.get(Is64 ? X86::CMP64ri8 : X86::CMP32ri8), Ops);
+  }
+  SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Reg, false),
+                                CgOperand::createRegOperand(Reg, false)};
+  return MF.createCgInstruction(
+      BB, TII.get(Is64 ? X86::TEST64rr : X86::TEST32rr), Ops);
+}
+
+CgInstruction *emitFlagConsumer(CgFunction &MF, CgBasicBlock &BB,
+                                CgBasicBlock &Dest, unsigned Kind,
+                                unsigned CC) {
+  auto &MRI = MF.getRegInfo();
+  const auto &TII = MF.getTargetInstrInfo();
+  if (Kind == 0) {
+    SmallVector<CgOperand, 2> Ops{CgOperand::createMBB(&Dest),
+                                  CgOperand::createImmOperand(CC)};
+    return MF.createCgInstruction(BB, TII.get(X86::JCC_1), Ops);
+  }
+  if (Kind == 1) {
+    CgRegister Out = MRI.createVirtualRegister(&X86::GR8RegClass);
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Out, true),
+                                  CgOperand::createImmOperand(CC)};
+    return MF.createCgInstruction(BB, TII.get(X86::SETCCr), Ops);
+  }
+  CgRegister Dst = MRI.createVirtualRegister(&X86::GR32RegClass);
+  CgRegister Alt = MRI.createVirtualRegister(&X86::GR32RegClass);
+  if (Kind == 2) {
+    SmallVector<CgOperand, 4> Ops{CgOperand::createRegOperand(Dst, true),
+                                  CgOperand::createRegOperand(Dst, false),
+                                  CgOperand::createRegOperand(Alt, false),
+                                  CgOperand::createImmOperand(CC)};
+    return MF.createCgInstruction(BB, TII.get(X86::CMOV32rr), Ops);
+  }
+  CgRegister Base = MRI.createVirtualRegister(&X86::GR64RegClass);
+  SmallVector<CgOperand, 8> Ops{CgOperand::createRegOperand(Dst, true),
+                                CgOperand::createRegOperand(Dst, false),
+                                CgOperand::createRegOperand(Base, false),
+                                CgOperand::createImmOperand(1),
+                                CgOperand::createRegOperand(0, false),
+                                CgOperand::createImmOperand(0),
+                                CgOperand::createRegOperand(0, false),
+                                CgOperand::createImmOperand(CC)};
+  return MF.createCgInstruction(BB, TII.get(X86::CMOV32rm), Ops);
+}
+
+CgInstruction *emitIntALU(CgFunction &MF, CgBasicBlock &BB, unsigned Opc,
+                          bool Is64, CgRegister &DefOut) {
+  auto &MRI = MF.getRegInfo();
+  const auto &TII = MF.getTargetInstrInfo();
+  const auto *RC = Is64 ? &X86::GR64RegClass : &X86::GR32RegClass;
+  DefOut = MRI.createVirtualRegister(RC);
+  CgRegister Src = MRI.createVirtualRegister(RC);
+  const auto &Desc = TII.get(Opc);
+  if (Opc == X86::MOV32ri) {
+    SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(DefOut, true),
+                                  CgOperand::createImmOperand(5)};
+    return MF.createCgInstruction(BB, Desc, Ops);
+  }
+  if (Opc == X86::LEA64_32r) {
+    CgRegister Base = MRI.createVirtualRegister(&X86::GR64RegClass);
+    SmallVector<CgOperand, 6> Ops{CgOperand::createRegOperand(DefOut, true),
+                                  CgOperand::createRegOperand(Base, false),
+                                  CgOperand::createImmOperand(1),
+                                  CgOperand::createRegOperand(0, false),
+                                  CgOperand::createImmOperand(4),
+                                  CgOperand::createRegOperand(0, false)};
+    return MF.createCgInstruction(BB, Desc, Ops);
+  }
+  if (Desc.getNumOperands() == 3 &&
+      Desc.OpInfo[2].OperandType == MCOI::OPERAND_IMMEDIATE) {
+    SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(DefOut, true),
+                                  CgOperand::createRegOperand(DefOut, false),
+                                  CgOperand::createImmOperand(3)};
+    return MF.createCgInstruction(BB, Desc, Ops);
+  }
+  if (Desc.getNumOperands() == 7) {
+    CgRegister Base = MRI.createVirtualRegister(&X86::GR64RegClass);
+    SmallVector<CgOperand, 7> Ops{CgOperand::createRegOperand(DefOut, true),
+                                  CgOperand::createRegOperand(DefOut, false),
+                                  CgOperand::createRegOperand(Base, false),
+                                  CgOperand::createImmOperand(1),
+                                  CgOperand::createRegOperand(0, false),
+                                  CgOperand::createImmOperand(8),
+                                  CgOperand::createRegOperand(0, false)};
+    return MF.createCgInstruction(BB, Desc, Ops);
+  }
+  SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(DefOut, true),
+                                CgOperand::createRegOperand(DefOut, false),
+                                CgOperand::createRegOperand(Src, false)};
+  return MF.createCgInstruction(BB, Desc, Ops);
+}
+
+struct TestX86CgLowering : X86CgLowering {
+  using X86CgLowering::setInsertBlock;
+  using X86CgLowering::X86CgLowering;
+};
+
+} // namespace
+
+TEST(X86CgLowering, UExt32To64ElidesMovForZeroExtendingDefs) {
+  const unsigned Opcs[] = {
+      X86::ADD32rr,    X86::SUB32rr,     X86::AND32rr,    X86::OR32rr,
+      X86::XOR32rr,    X86::SHL32ri,     X86::SHR32ri,    X86::SAR32ri,
+      X86::ROL32ri,    X86::ROR32ri,     X86::RORX32ri,   X86::SHLX32rr,
+      X86::SHRX32rr,   X86::SARX32rr,    X86::IMUL32rr,   X86::MOV32rm,
+      X86::MOV32ri,    X86::MOV32r0,     X86::LEA64_32r,  X86::CMOV32rr,
+      X86::BSWAP32r,   X86::POPCNT32rr,  X86::TZCNT32rr,  X86::LZCNT32rr,
+      X86::MOVZX32rr8, X86::MOVZX32rr16, X86::MOVSX32rr8, X86::MOVSX32rr16,
+  };
+  for (unsigned Opc : Opcs) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *Void = &CompileContext::VoidType;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    TestX86CgLowering Lowering(MF);
+    CgBasicBlock *TestBB = MF.createCgBasicBlock();
+    Lowering.setInsertBlock(TestBB);
+    CgRegister Def = emitSyntheticDef(MF, *TestBB, Opc, &X86::GR32RegClass);
+    CgRegister Ext = Lowering.lowerUExtExpr(MVT::i32, MVT::i64, Def);
+    EXPECT_TRUE(Ext.isVirtual());
+    EXPECT_EQ(countSubregToReg(*TestBB), 1u) << "Opc=" << Opc << "\n"
+                                             << dumpCg(MF);
+    EXPECT_EQ(countMov32rr(*TestBB), 0u) << "Opc=" << Opc << "\n" << dumpCg(MF);
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, UExt32To64KeepsMovForDirtyOrUnsafeDefs) {
+  // End-to-end i64 -> i32.wrap -> i64.extend_i32_u must still zero upper bits
+  // with MOV32rr rather than skipping the truncation via SUBREG_TO_REG.
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I64, {I64}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto *Param = F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+    auto *Wrapped = F.createInstruction<ConversionInstruction>(
+        false, *Entry, OP_trunc, I32, Param);
+    auto *Extended = F.createInstruction<ConversionInstruction>(
+        false, *Entry, OP_uext, I64, Wrapped);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I64, Extended);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_GE(countOpcode(MF, X86::MOV32rr), 2u) << Dump;
+    finishLitmus(F);
+  }
+
+  // Unsafe defining opcodes must never skip MOV32rr.
+  const unsigned UnsafeOpcs[] = {
+      TargetOpcode::COPY,           TargetOpcode::PHI,
+      TargetOpcode::EXTRACT_SUBREG, TargetOpcode::SUBREG_TO_REG,
+      TargetOpcode::IMPLICIT_DEF,   X86::MOV32rr,
+  };
+  for (unsigned Opc : UnsafeOpcs) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *Void = &CompileContext::VoidType;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    TestX86CgLowering Lowering(MF);
+    CgBasicBlock *TestBB = MF.createCgBasicBlock();
+    Lowering.setInsertBlock(TestBB);
+    CgRegister Def = emitSyntheticDef(MF, *TestBB, Opc, &X86::GR32RegClass);
+    (void)Lowering.lowerUExtExpr(MVT::i32, MVT::i64, Def);
+    const unsigned ExpectedMovs = (Opc == X86::MOV32rr) ? 2u : 1u;
+    EXPECT_EQ(countMov32rr(*TestBB), ExpectedMovs)
+        << "UnsafeOpc=" << Opc << "\n"
+        << dumpCg(MF);
+    bool SawMovFromDef = false;
+    bool SawSubregFromDef = false;
+    for (const auto &MI : *TestBB) {
+      if (MI.getOpcode() == X86::MOV32rr && MI.getOperand(1).getReg() == Def)
+        SawMovFromDef = true;
+      if (MI.getOpcode() == TargetOpcode::SUBREG_TO_REG &&
+          MI.getOperand(2).getReg() == Def)
+        SawSubregFromDef = true;
+    }
+    EXPECT_TRUE(SawMovFromDef) << "UnsafeOpc=" << Opc << "\n" << dumpCg(MF);
+    EXPECT_FALSE(SawSubregFromDef) << "UnsafeOpc=" << Opc << "\n" << dumpCg(MF);
+    finishLitmus(F);
+  }
+
+  // Multi-def virtual register must also emit MOV32rr.
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *Void = &CompileContext::VoidType;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    TestX86CgLowering Lowering(MF);
+    CgBasicBlock *TestBB = MF.createCgBasicBlock();
+    Lowering.setInsertBlock(TestBB);
+    CgRegister Def =
+        emitSyntheticDef(MF, *TestBB, X86::ADD32rr, &X86::GR32RegClass);
+    SmallVector<CgOperand, 2> Dup{CgOperand::createRegOperand(Def, true),
+                                  CgOperand::createImmOperand(1)};
+    MF.createCgInstruction(*TestBB, MF.getTargetInstrInfo().get(X86::MOV32ri),
+                           Dup);
+    (void)Lowering.lowerUExtExpr(MVT::i32, MVT::i64, Def);
+    EXPECT_EQ(countMov32rr(*TestBB), 1u) << dumpCg(MF);
+    bool SawSubregFromDef = false;
+    for (const auto &MI : *TestBB) {
+      if (MI.getOpcode() == TargetOpcode::SUBREG_TO_REG &&
+          MI.getOperand(2).getReg() == Def)
+        SawSubregFromDef = true;
+    }
+    EXPECT_FALSE(SawSubregFromDef) << dumpCg(MF);
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgPeephole, EliminatesRedundantTestAndCmpZeroAfterAddSubAnd) {
+  struct AluCase {
+    unsigned Opc;
+    bool Is64;
+  };
+  const AluCase AluCases[] = {
+      {X86::ADD32rr, false},  {X86::SUB32rr, false},  {X86::AND32rr, false},
+      {X86::ADD32ri, false},  {X86::SUB32ri8, false}, {X86::AND32rm, false},
+      {X86::ADD64rr, true},   {X86::SUB64rr, true},   {X86::AND64rr, true},
+      {X86::ADD64ri32, true}, {X86::SUB64ri8, true},  {X86::AND64rm, true},
+  };
+  const unsigned SafeCCs[] = {X86::COND_E, X86::COND_NE, X86::COND_S,
+                              X86::COND_NS};
+  for (const auto &AC : AluCases) {
+    for (bool UseCmp0 : {false, true}) {
+      for (unsigned ConsumerKind : {0u, 1u, 2u, 3u}) {
+        for (unsigned CC : SafeCCs) {
+          CompileContext Ctx;
+          Ctx.initialize();
+          MType *Void = &CompileContext::VoidType;
+          MFunction F(Ctx, 0);
+          F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+          MBasicBlock *Entry = F.createBasicBlock();
+          F.appendBlock(Entry);
+          F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+          CgFunction MF(Ctx, F);
+          CgBasicBlock *BB0 = MF.createCgBasicBlock();
+          CgBasicBlock *BB1 = MF.createCgBasicBlock();
+          MF.appendCgBasicBlock(BB0);
+          MF.appendCgBasicBlock(BB1);
+          BB0->addSuccessorWithoutProb(BB1);
+
+          CgRegister Def;
+          CgInstruction *ALU = emitIntALU(MF, *BB0, AC.Opc, AC.Is64, Def);
+          for (CgOperand &MO : ALU->operands())
+            if (MO.isReg() && MO.isDef() && MO.getReg() == X86::EFLAGS)
+              MO.setIsDead(true);
+
+          const auto *RC = AC.Is64 ? &X86::GR64RegClass : &X86::GR32RegClass;
+          CgRegister Fwd = MF.getRegInfo().createVirtualRegister(RC);
+          MF.createCgInstruction(
+              *BB0, MF.getTargetInstrInfo().get(TargetOpcode::COPY), Def, Fwd);
+          emitTestOrCmpZero(MF, *BB0, AC.Is64, UseCmp0, Fwd);
+          emitFlagConsumer(MF, *BB0, *BB1, ConsumerKind, CC);
+
+          X86CgPeephole Peep(MF);
+          (void)Peep;
+          const unsigned TestOpc =
+              UseCmp0 ? (AC.Is64 ? X86::CMP64ri8 : X86::CMP32ri8)
+                      : (AC.Is64 ? X86::TEST64rr : X86::TEST32rr);
+          EXPECT_EQ(countOpcode(MF, TestOpc), 0u) << dumpCg(MF);
+          bool FoundLiveEFlags = false;
+          for (const CgOperand &MO : ALU->operands())
+            if (MO.isReg() && MO.isDef() && MO.getReg() == X86::EFLAGS)
+              FoundLiveEFlags = !MO.isDead();
+          EXPECT_TRUE(FoundLiveEFlags) << dumpCg(MF);
+          finishLitmus(F);
+        }
+      }
+    }
+  }
+}
+
+TEST(X86CgPeephole, KeepsTestAfterOrXorLeaMovOrUnsafeCondOrMultiUse) {
+  auto RunCase = [](unsigned AluOpc, bool Is64, unsigned CC, bool UseCmp0,
+                    bool ExtraConsumer, bool NoConsumer, bool InterveningMov,
+                    bool WidthMismatch, bool SuccLiveIn, bool ReassignCopy) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *Void = &CompileContext::VoidType;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    CgBasicBlock *BB0 = MF.createCgBasicBlock();
+    CgBasicBlock *BB1 = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(BB0);
+    MF.appendCgBasicBlock(BB1);
+    BB0->addSuccessorWithoutProb(BB1);
+    if (SuccLiveIn)
+      BB1->addLiveIn(X86::EFLAGS);
+
+    CgRegister Def;
+    emitIntALU(MF, *BB0, AluOpc, Is64, Def);
+    const auto &TII = MF.getTargetInstrInfo();
+    auto &MRI = MF.getRegInfo();
+    if (InterveningMov) {
+      CgRegister Tmp = MRI.createVirtualRegister(&X86::GR32RegClass);
+      SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Tmp, true),
+                                    CgOperand::createImmOperand(1)};
+      MF.createCgInstruction(*BB0, TII.get(X86::MOV32ri), Ops);
+    }
+    if (ReassignCopy) {
+      CgRegister Other = MRI.createVirtualRegister(Is64 ? &X86::GR64RegClass
+                                                        : &X86::GR32RegClass);
+      MF.createCgInstruction(*BB0, TII.get(TargetOpcode::COPY), Other, Def);
+    }
+    const bool TestIs64 = WidthMismatch ? !Is64 : Is64;
+    CgRegister TestReg = Def;
+    if (WidthMismatch)
+      TestReg = MRI.createVirtualRegister(TestIs64 ? &X86::GR64RegClass
+                                                   : &X86::GR32RegClass);
+    const unsigned TestOpc = UseCmp0
+                                 ? (TestIs64 ? X86::CMP64ri8 : X86::CMP32ri8)
+                                 : (TestIs64 ? X86::TEST64rr : X86::TEST32rr);
+    emitTestOrCmpZero(MF, *BB0, TestIs64, UseCmp0, TestReg);
+    if (!NoConsumer)
+      emitFlagConsumer(MF, *BB0, *BB1, 0u, CC);
+    if (ExtraConsumer)
+      emitFlagConsumer(MF, *BB0, *BB1, 1u, X86::COND_E);
+
+    X86CgPeephole Peep(MF);
+    (void)Peep;
+    EXPECT_EQ(countOpcode(MF, TestOpc), 1u)
+        << "AluOpc=" << AluOpc << " CC=" << CC << "\n"
+        << dumpCg(MF);
+    finishLitmus(F);
+  };
+
+  // OR/XOR (non-macro-fusible on Intel), LEA, MOV, and shifts must keep TEST.
+  for (unsigned Opc : {X86::OR32rr, X86::OR64rr, X86::XOR32rr, X86::XOR64rr,
+                       X86::LEA64_32r, X86::MOV32ri, X86::SHL32ri}) {
+    const bool Is64 = (Opc == X86::OR64rr || Opc == X86::XOR64rr);
+    RunCase(Opc, Is64, X86::COND_E, false, false, false, false, false, false,
+            false);
+  }
+  // Conditions reading OF/CF/PF must NEVER drop TEST after ADD/SUB.
+  for (unsigned CC : {X86::COND_L, X86::COND_G, X86::COND_LE, X86::COND_GE,
+                      X86::COND_B, X86::COND_AE, X86::COND_BE, X86::COND_A,
+                      X86::COND_O, X86::COND_NO, X86::COND_P, X86::COND_NP}) {
+    RunCase(X86::ADD32rr, false, CC, false, false, false, false, false, false,
+            false);
+    RunCase(X86::SUB64rr, true, CC, true, false, false, false, false, false,
+            false);
+  }
+  // Structural safety guards.
+  RunCase(X86::ADD32rr, false, X86::COND_E, false, true, false, false, false,
+          false, false);
+  RunCase(X86::ADD32rr, false, X86::COND_E, false, false, true, false, false,
+          false, false);
+  RunCase(X86::ADD32rr, false, X86::COND_E, false, false, false, true, false,
+          false, false);
+  RunCase(X86::ADD32rr, false, X86::COND_E, false, false, false, false, true,
+          false, false);
+  RunCase(X86::ADD32rr, false, X86::COND_E, false, false, false, false, false,
+          true, false);
+  RunCase(X86::ADD32rr, false, X86::COND_E, false, false, false, false, false,
+          false, true);
+}
+
+TEST(X86CgPeephole, IntegerScalarLoadFoldsRHSAndCmp) {
+  struct IntFoldShape {
+    unsigned Load, RR, RM;
+    const TargetRegisterClass *RC;
+    bool IsCmp;
+  };
+  const IntFoldShape Shapes[] = {
+      {X86::MOV32rm, X86::ADD32rr, X86::ADD32rm, &X86::GR32RegClass, false},
+      {X86::MOV32rm, X86::SUB32rr, X86::SUB32rm, &X86::GR32RegClass, false},
+      {X86::MOV32rm, X86::AND32rr, X86::AND32rm, &X86::GR32RegClass, false},
+      {X86::MOV32rm, X86::OR32rr, X86::OR32rm, &X86::GR32RegClass, false},
+      {X86::MOV32rm, X86::XOR32rr, X86::XOR32rm, &X86::GR32RegClass, false},
+      {X86::MOV32rm, X86::CMP32rr, X86::CMP32rm, &X86::GR32RegClass, true},
+      {X86::MOV64rm, X86::ADD64rr, X86::ADD64rm, &X86::GR64RegClass, false},
+      {X86::MOV64rm, X86::SUB64rr, X86::SUB64rm, &X86::GR64RegClass, false},
+      {X86::MOV64rm, X86::AND64rr, X86::AND64rm, &X86::GR64RegClass, false},
+      {X86::MOV64rm, X86::OR64rr, X86::OR64rm, &X86::GR64RegClass, false},
+      {X86::MOV64rm, X86::XOR64rr, X86::XOR64rm, &X86::GR64RegClass, false},
+      {X86::MOV64rm, X86::CMP64rr, X86::CMP64rm, &X86::GR64RegClass, true},
+  };
+  for (const auto &S : Shapes) {
+    // RHS fold (and CMP operand 1 fold).
+    for (unsigned NumCopies : {0u, 4u, 5u}) {
+      CompileContext Ctx;
+      Ctx.initialize();
+      MType *Void = &CompileContext::VoidType;
+      MFunction F(Ctx, 0);
+      F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+      MBasicBlock *Entry = F.createBasicBlock();
+      F.appendBlock(Entry);
+      F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+      CgFunction MF(Ctx, F);
+      auto *BB = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(BB);
+      auto &MRI = MF.getRegInfo();
+      const auto &TII = MF.getTargetInstrInfo();
+      CgRegister Loaded = MRI.createVirtualRegister(S.RC);
+      CgRegister Other = MRI.createVirtualRegister(S.RC);
+      CgRegister Base = MRI.createVirtualRegister(&X86::GR64RegClass);
+      SmallVector<CgOperand, 6> LOps{
+          CgOperand::createRegOperand(Loaded, true),
+          CgOperand::createRegOperand(Base, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createImmOperand(12),
+          CgOperand::createRegOperand(0, false),
+      };
+      MF.createCgInstruction(*BB, TII.get(S.Load), LOps);
+      CgRegister Val = Loaded;
+      for (unsigned I = 0; I < NumCopies; ++I) {
+        CgRegister Nxt = MRI.createVirtualRegister(S.RC);
+        MF.createCgInstruction(*BB, TII.get(TargetOpcode::COPY), Val, Nxt);
+        Val = Nxt;
+      }
+      if (S.IsCmp) {
+        SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Other, false),
+                                      CgOperand::createRegOperand(Val, false)};
+        MF.createCgInstruction(*BB, TII.get(S.RR), Ops);
+      } else {
+        SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Other, true),
+                                      CgOperand::createRegOperand(Other, false),
+                                      CgOperand::createRegOperand(Val, false)};
+        MF.createCgInstruction(*BB, TII.get(S.RR), Ops);
+      }
+
+      X86CgPeephole Peep(MF);
+      (void)Peep;
+      const bool ExpectFold = (NumCopies <= 4u);
+      EXPECT_EQ(countOpcode(MF, S.RM), ExpectFold ? 1u : 0u) << dumpCg(MF);
+      EXPECT_EQ(countOpcode(MF, S.Load), ExpectFold ? 0u : 1u) << dumpCg(MF);
+      if (ExpectFold && S.IsCmp) {
+        EXPECT_EQ(BB->back().getNumExplicitOperands(), 6u) << dumpCg(MF);
+      }
+      finishLitmus(F);
+    }
+
+    // Operand-1 (LHS) must NOT fold: CMP is non-symmetric, SUB is non-
+    // commutable, and 2-address tied ALU defs always stay RHS-only.
+    {
+      CompileContext Ctx;
+      Ctx.initialize();
+      MType *Void = &CompileContext::VoidType;
+      MFunction F(Ctx, 0);
+      F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+      MBasicBlock *Entry = F.createBasicBlock();
+      F.appendBlock(Entry);
+      F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+      CgFunction MF(Ctx, F);
+      auto *BB = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(BB);
+      auto &MRI = MF.getRegInfo();
+      const auto &TII = MF.getTargetInstrInfo();
+      CgRegister Loaded = MRI.createVirtualRegister(S.RC);
+      CgRegister Other = MRI.createVirtualRegister(S.RC);
+      CgRegister Base = MRI.createVirtualRegister(&X86::GR64RegClass);
+      SmallVector<CgOperand, 6> LOps{
+          CgOperand::createRegOperand(Loaded, true),
+          CgOperand::createRegOperand(Base, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createImmOperand(24),
+          CgOperand::createRegOperand(0, false),
+      };
+      MF.createCgInstruction(*BB, TII.get(S.Load), LOps);
+      if (S.IsCmp) {
+        SmallVector<CgOperand, 2> Ops{
+            CgOperand::createRegOperand(Loaded, false),
+            CgOperand::createRegOperand(Other, false)};
+        MF.createCgInstruction(*BB, TII.get(S.RR), Ops);
+      } else {
+        SmallVector<CgOperand, 3> Ops{
+            CgOperand::createRegOperand(Loaded, true),
+            CgOperand::createRegOperand(Loaded, false),
+            CgOperand::createRegOperand(Other, false)};
+        MF.createCgInstruction(*BB, TII.get(S.RR), Ops);
+      }
+      SmallVector<CgOperand, 0> RetOps;
+      MF.createCgInstruction(*BB, TII.get(X86::RET64), RetOps);
+
+      X86CgPeephole Peep(MF);
+      (void)Peep;
+      EXPECT_EQ(countOpcode(MF, S.RM), 0u) << dumpCg(MF);
+      EXPECT_EQ(countOpcode(MF, S.Load), 1u) << dumpCg(MF);
+      EXPECT_EQ(BB->back().getOpcode(), X86::RET64) << dumpCg(MF);
+      finishLitmus(F);
+    }
+  }
+
+  // Chained fold + redundant TEST elimination: MOV32rm + AND32rr + TEST32rr +
+  // JCC COND_NE -> AND32rm + JCC COND_NE.
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *Void = &CompileContext::VoidType;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    auto *BB0 = MF.createCgBasicBlock();
+    auto *BB1 = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(BB0);
+    MF.appendCgBasicBlock(BB1);
+    BB0->addSuccessorWithoutProb(BB1);
+    auto &MRI = MF.getRegInfo();
+    const auto &TII = MF.getTargetInstrInfo();
+    CgRegister Loaded = MRI.createVirtualRegister(&X86::GR32RegClass);
+    CgRegister Mask = MRI.createVirtualRegister(&X86::GR32RegClass);
+    CgRegister Base = MRI.createVirtualRegister(&X86::GR64RegClass);
+    SmallVector<CgOperand, 6> LOps{
+        CgOperand::createRegOperand(Loaded, true),
+        CgOperand::createRegOperand(Base, false),
+        CgOperand::createImmOperand(1),
+        CgOperand::createRegOperand(0, false),
+        CgOperand::createImmOperand(16),
+        CgOperand::createRegOperand(0, false),
+    };
+    MF.createCgInstruction(*BB0, TII.get(X86::MOV32rm), LOps);
+    SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Mask, true),
+                                  CgOperand::createRegOperand(Mask, false),
+                                  CgOperand::createRegOperand(Loaded, false)};
+    MF.createCgInstruction(*BB0, TII.get(X86::AND32rr), Ops);
+    emitTestOrCmpZero(MF, *BB0, false, false, Mask);
+    emitFlagConsumer(MF, *BB0, *BB1, 0u, X86::COND_NE);
+
+    X86CgPeephole Peep(MF);
+    (void)Peep;
+    EXPECT_EQ(countOpcode(MF, X86::MOV32rm), 0u) << dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::AND32rm), 1u) << dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::TEST32rr), 0u) << dumpCg(MF);
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgPeephole, IntegerScalarLoadSafetyGuards) {
+  enum Kind {
+    Shared,
+    Store,
+    Call,
+    Branch,
+    AddressClobber,
+    MismatchedWidth,
+    PendingTiedLocal
+  };
+  for (Kind K : {Shared, Store, Call, Branch, AddressClobber, MismatchedWidth,
+                 PendingTiedLocal}) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *Void = &CompileContext::VoidType;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    auto *BB0 = MF.createCgBasicBlock();
+    auto *BB1 = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(BB0);
+    MF.appendCgBasicBlock(BB1);
+    auto &MRI = MF.getRegInfo();
+    const auto &TII = MF.getTargetInstrInfo();
+    CgRegister Loaded = MRI.createVirtualRegister(&X86::GR32RegClass);
+    CgRegister Other = MRI.createVirtualRegister(&X86::GR32RegClass);
+    CgRegister Base = MRI.createVirtualRegister(&X86::GR64RegClass);
+    SmallVector<CgOperand, 6> LOps{
+        CgOperand::createRegOperand(Loaded, true),
+        CgOperand::createRegOperand(Base, false),
+        CgOperand::createImmOperand(1),
+        CgOperand::createRegOperand(0, false),
+        CgOperand::createImmOperand(8),
+        CgOperand::createRegOperand(0, false),
+    };
+    MF.createCgInstruction(*BB0, TII.get(X86::MOV32rm), LOps);
+    if (K == Store) {
+      SmallVector<CgOperand, 6> SOps{CgOperand::createRegOperand(Base, false),
+                                     CgOperand::createImmOperand(1),
+                                     CgOperand::createRegOperand(0, false),
+                                     CgOperand::createImmOperand(8),
+                                     CgOperand::createRegOperand(0, false),
+                                     CgOperand::createRegOperand(Other, false)};
+      MF.createCgInstruction(*BB0, TII.get(X86::MOV32mr), SOps);
+    } else if (K == Call) {
+      SmallVector<CgOperand, 1> COps{CgOperand::createRegOperand(Base, false)};
+      MF.createCgInstruction(*BB0, TII.get(X86::CALL64r), COps);
+    } else if (K == Branch) {
+      SmallVector<CgOperand, 1> BOps{CgOperand::createMBB(BB1)};
+      MF.createCgInstruction(*BB0, TII.get(X86::JMP_1), BOps);
+    } else if (K == AddressClobber) {
+      MF.createCgInstruction(*BB0, TII.get(TargetOpcode::COPY),
+                             MRI.createVirtualRegister(&X86::GR64RegClass),
+                             Base);
+    }
+    if (K == PendingTiedLocal) {
+      MF.createCgInstruction(*BB0, TII.get(TargetOpcode::COPY), Loaded, Other);
+      CgRegister RHS = MRI.createVirtualRegister(&X86::GR32RegClass);
+      SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Other, true),
+                                    CgOperand::createRegOperand(Other, false),
+                                    CgOperand::createRegOperand(RHS, false)};
+      MF.createCgInstruction(*BB0, TII.get(X86::XOR32rr), Ops);
+      MF.createCgInstruction(*BB0, TII.get(TargetOpcode::COPY), Other,
+                             MRI.createVirtualRegister(&X86::GR32RegClass));
+    } else {
+      const unsigned ArithOpc =
+          K == MismatchedWidth ? X86::ADD64rr : X86::ADD32rr;
+      const auto *RC =
+          K == MismatchedWidth ? &X86::GR64RegClass : &X86::GR32RegClass;
+      CgRegister Dst = MRI.createVirtualRegister(RC);
+      SmallVector<CgOperand, 3> Ops{CgOperand::createRegOperand(Dst, true),
+                                    CgOperand::createRegOperand(Dst, false),
+                                    CgOperand::createRegOperand(Loaded, false)};
+      MF.createCgInstruction(*BB0, TII.get(ArithOpc), Ops);
+      if (K == Shared)
+        MF.createCgInstruction(*BB0, TII.get(TargetOpcode::COPY), Loaded,
+                               MRI.createVirtualRegister(&X86::GR32RegClass));
+    }
+
+    X86CgPeephole Peep(MF);
+    (void)Peep;
+    EXPECT_EQ(countOpcode(MF, X86::MOV32rm), 1u) << int(K) << "\n"
+                                                 << dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::ADD32rm) + countOpcode(MF, X86::ADD64rm) +
+                  countOpcode(MF, X86::XOR32rm),
+              0u)
+        << int(K) << "\n"
+        << dumpCg(MF);
+    finishLitmus(F);
+  }
+}

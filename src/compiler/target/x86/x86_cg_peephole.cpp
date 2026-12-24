@@ -10,6 +10,108 @@
 using namespace llvm;
 
 namespace COMPILER {
+namespace {
+// Inspired by LLVM X86InstrInfo::optimizeCompareInstr and Cranelift
+// simplify_cmp_zero. Only 32/64-bit ADD/SUB/AND are included:
+// - Never include LEA, MOV, shifts, or IMUL.
+// - Intentionally exclude OR and XOR: per Intel 64 and IA-32 Architectures
+//   Optimization Reference Manual (Sandy Bridge+ macro-fusion rules), ADD, SUB,
+//   and AND can macro-fuse with conditional jumps, whereas OR and XOR cannot.
+//   Measured in 11r ABBA on json_scanner (where OR was the sole trigger),
+//   deleting TEST after OR regressed mp-G by +4.6%..+9.1% and mp-F by
+//   +3.6%..+4.8%; excluding OR/XOR eliminated the regression completely.
+bool isFlagSettingALU(unsigned Opc, bool &Is64) {
+  switch (Opc) {
+  case X86::ADD32rr:
+  case X86::SUB32rr:
+  case X86::AND32rr:
+  case X86::ADD32ri:
+  case X86::SUB32ri:
+  case X86::AND32ri:
+  case X86::ADD32ri8:
+  case X86::SUB32ri8:
+  case X86::AND32ri8:
+  case X86::ADD32rm:
+  case X86::SUB32rm:
+  case X86::AND32rm:
+    Is64 = false;
+    return true;
+  case X86::ADD64rr:
+  case X86::SUB64rr:
+  case X86::AND64rr:
+  case X86::ADD64ri32:
+  case X86::SUB64ri32:
+  case X86::AND64ri32:
+  case X86::ADD64ri8:
+  case X86::SUB64ri8:
+  case X86::AND64ri8:
+  case X86::ADD64rm:
+  case X86::SUB64rm:
+  case X86::AND64rm:
+    Is64 = true;
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Strictly allow ZF/SF-only conditions. NEVER allow COND_L/G/LE/GE (or
+// O/NO/B/AE/BE/A/P/NP) because ADD/SUB can set OF=1/CF=1 whereas TEST rr and
+// CMP $0 clear OF=0 and CF=0.
+bool isZeroSignCond(unsigned CC) {
+  return CC == X86::COND_E || CC == X86::COND_NE || CC == X86::COND_S ||
+         CC == X86::COND_NS;
+}
+
+bool getFlagConsumerCC(const CgInstruction &MI, unsigned &CC) {
+  switch (MI.getOpcode()) {
+  case X86::JCC_1:
+  case X86::SETCCr:
+    if (MI.getNumOperands() >= 2 && MI.getOperand(1).isImm()) {
+      CC = static_cast<unsigned>(MI.getOperand(1).getImm());
+      return true;
+    }
+    return false;
+  case X86::CMOV16rr:
+  case X86::CMOV32rr:
+  case X86::CMOV64rr:
+    if (MI.getNumOperands() >= 4 && MI.getOperand(3).isImm()) {
+      CC = static_cast<unsigned>(MI.getOperand(3).getImm());
+      return true;
+    }
+    return false;
+  case X86::CMOV16rm:
+  case X86::CMOV32rm:
+  case X86::CMOV64rm:
+    if (MI.getNumOperands() >= 8 && MI.getOperand(7).isImm()) {
+      CC = static_cast<unsigned>(MI.getOperand(7).getImm());
+      return true;
+    }
+    return false;
+  default:
+    return false;
+  }
+}
+
+bool isPureVirtCopy(const CgInstruction &MI) {
+  return MI.isFullCopy() && !MI.getFlags() &&
+         MI.getNumExplicitOperands() == 2 && MI.getOperand(0).isReg() &&
+         MI.getOperand(1).isReg() && MI.getOperand(0).getReg().isVirtual() &&
+         MI.getOperand(1).getReg().isVirtual() &&
+         !MI.getOperand(0).getSubReg() && !MI.getOperand(1).getSubReg();
+}
+
+bool clobbersEFlags(const CgInstruction &MI, const TargetRegisterInfo *TRI) {
+  if (MI.isCall() || MI.modifiesRegister(X86::EFLAGS, TRI))
+    return true;
+  for (const CgOperand &MO : MI.operands()) {
+    if (MO.isRegMask() && MO.clobbersPhysReg(X86::EFLAGS))
+      return true;
+  }
+  return false;
+}
+} // namespace
+
 void X86CgPeephole::peepholeOptimizeBB(CgBasicBlock &MBB) {
   if (MBB.empty()) {
     return;
@@ -24,26 +126,44 @@ void X86CgPeephole::peepholeOptimizeBB(CgBasicBlock &MBB) {
 void X86CgPeephole::peepholeOptimize(CgBasicBlock &MBB,
                                      CgBasicBlock::iterator &MII) {
   auto &Inst = *MII;
-  if (Inst.getOpcode() == X86::MOVSDrm || Inst.getOpcode() == X86::MOVSSrm) {
+  const unsigned Opc = Inst.getOpcode();
+  if (Opc == X86::MOVSDrm || Opc == X86::MOVSSrm || Opc == X86::MOV32rm ||
+      Opc == X86::MOV64rm) {
     foldScalarLoad(MBB, MII);
-  } else if (Inst.isCompare()) {
+    return;
+  }
+  if (Inst.isCompare()) {
     optimizeCmp(MBB, MII);
   }
+  bool Is64 = false;
+  if (isFlagSettingALU(Inst.getOpcode(), Is64)) {
+    optimizeRedundantTestAfterALU(MBB, MII);
+  }
 }
-// Fold only the RHS of scalar arithmetic across at most four virtual-register
-// COPYs (value forwarding, tied scalar LHS, or independent address copies).
-// No memory operation, call, branch, or other potentially trapping instruction
-// is crossed. In particular, never commute FP operands to make a load foldable.
+// Fold only the RHS of scalar arithmetic/compare across at most four virtual-
+// register COPYs (value forwarding, tied scalar LHS, or independent address
+// copies). No memory operation, call, branch, or other potentially trapping
+// instruction is crossed so Guarded-mode SIGSEGV trap order is preserved.
+// Never commute FP operands, SUB, or CMP. For 2-address integer ADD/AND/OR/XOR,
+// rewriting a live tied LHS (`v = MOVrm; d = COPY v; d = OP d, other`) into
+// `d = COPY other; d = OP d, [mem]` regressed keccak256 in 11r ABBA, so only
+// RHS folding (zero extra COPYs) is performed.
 void X86CgPeephole::foldScalarLoad(CgBasicBlock &MBB,
                                    CgBasicBlock::iterator &MII) {
   auto &Load = *MII;
+  const unsigned LoadOpc = Load.getOpcode();
+  const bool IsInt = (LoadOpc == X86::MOV32rm || LoadOpc == X86::MOV64rm);
+  const bool Is64 = (LoadOpc == X86::MOV64rm);
+  const bool Double = (LoadOpc == X86::MOVSDrm);
   if (Load.getNumExplicitOperands() != 6 || Load.getFlags() ||
+      !Load.getOperand(0).isReg() || !Load.getOperand(0).isDef() ||
       Load.getOperand(0).getSubReg())
     return;
   const auto Reg = Load.getOperand(0).getReg();
   auto &MF = *MBB.getParent();
-  if (!Reg.isVirtual() || !MF.getRegInfo().hasOneNonDBGUse(Reg) ||
-      !llvm::hasSingleElement(MF.getRegInfo().def_instructions(Reg)))
+  auto &MRI = MF.getRegInfo();
+  if (!Reg.isVirtual() || !MRI.hasOneNonDBGUse(Reg) ||
+      !llvm::hasSingleElement(MRI.def_instructions(Reg)))
     return;
   auto Next = std::next(MII);
   auto ValueReg = Reg;
@@ -68,7 +188,6 @@ void X86CgPeephole::foldScalarLoad(CgBasicBlock &MBB,
       if (Load.getOperand(I).isReg() && Load.getOperand(I).getReg() == Dst)
         return;
     if (Src == ValueReg) {
-      auto &MRI = MF.getRegInfo();
       if (MRI.getRegClass(Dst) != MRI.getRegClass(Reg) ||
           !MRI.hasOneNonDBGUse(Dst) ||
           !llvm::hasSingleElement(MRI.def_instructions(Dst)))
@@ -83,62 +202,141 @@ void X86CgPeephole::foldScalarLoad(CgBasicBlock &MBB,
     return;
   auto &Arith = *Next;
   unsigned MemOpc = 0;
-  const bool Double = Load.getOpcode() == X86::MOVSDrm;
+  bool IsCmp = false;
   switch (Arith.getOpcode()) {
   case X86::ADDSDrr:
-    if (Double)
+    if (!IsInt && Double)
       MemOpc = X86::ADDSDrm;
     break;
   case X86::SUBSDrr:
-    if (Double)
+    if (!IsInt && Double)
       MemOpc = X86::SUBSDrm;
     break;
   case X86::MULSDrr:
-    if (Double)
+    if (!IsInt && Double)
       MemOpc = X86::MULSDrm;
     break;
   case X86::DIVSDrr:
-    if (Double)
+    if (!IsInt && Double)
       MemOpc = X86::DIVSDrm;
     break;
   case X86::ADDSSrr:
-    if (!Double)
+    if (!IsInt && !Double)
       MemOpc = X86::ADDSSrm;
     break;
   case X86::SUBSSrr:
-    if (!Double)
+    if (!IsInt && !Double)
       MemOpc = X86::SUBSSrm;
     break;
   case X86::MULSSrr:
-    if (!Double)
+    if (!IsInt && !Double)
       MemOpc = X86::MULSSrm;
     break;
   case X86::DIVSSrr:
-    if (!Double)
+    if (!IsInt && !Double)
       MemOpc = X86::DIVSSrm;
+    break;
+  case X86::ADD32rr:
+    if (IsInt && !Is64)
+      MemOpc = X86::ADD32rm;
+    break;
+  case X86::SUB32rr:
+    if (IsInt && !Is64)
+      MemOpc = X86::SUB32rm;
+    break;
+  case X86::AND32rr:
+    if (IsInt && !Is64)
+      MemOpc = X86::AND32rm;
+    break;
+  case X86::OR32rr:
+    if (IsInt && !Is64)
+      MemOpc = X86::OR32rm;
+    break;
+  case X86::XOR32rr:
+    if (IsInt && !Is64)
+      MemOpc = X86::XOR32rm;
+    break;
+  case X86::CMP32rr:
+    if (IsInt && !Is64) {
+      MemOpc = X86::CMP32rm;
+      IsCmp = true;
+    }
+    break;
+  case X86::ADD64rr:
+    if (IsInt && Is64)
+      MemOpc = X86::ADD64rm;
+    break;
+  case X86::SUB64rr:
+    if (IsInt && Is64)
+      MemOpc = X86::SUB64rm;
+    break;
+  case X86::AND64rr:
+    if (IsInt && Is64)
+      MemOpc = X86::AND64rm;
+    break;
+  case X86::OR64rr:
+    if (IsInt && Is64)
+      MemOpc = X86::OR64rm;
+    break;
+  case X86::XOR64rr:
+    if (IsInt && Is64)
+      MemOpc = X86::XOR64rm;
+    break;
+  case X86::CMP64rr:
+    if (IsInt && Is64) {
+      MemOpc = X86::CMP64rm;
+      IsCmp = true;
+    }
     break;
   default:
     break;
   }
   if (!MemOpc || Arith.getFlag(CgInstruction::NoMerge) ||
       Arith.getFlag(CgInstruction::BundledPred) ||
-      Arith.getFlag(CgInstruction::BundledSucc) ||
-      Arith.getNumExplicitOperands() != 3 || !Arith.getOperand(2).isReg() ||
-      Arith.getOperand(2).getReg() != ValueReg ||
-      Arith.getOperand(2).getSubReg())
+      Arith.getFlag(CgInstruction::BundledSucc))
     return;
-  SmallVector<CgOperand, 7> Ops{Arith.getOperand(0).detachedCopy(),
-                                Arith.getOperand(1).detachedCopy()};
-  for (unsigned I = 1; I < 6; ++I)
-    Ops.push_back(Load.getOperand(I).detachedCopy());
+
+  CgInstruction *Folded = nullptr;
   const unsigned Flags = Arith.getFlags();
-  auto *Folded =
-      MF.replaceCgInstruction(&Arith, MF.getTargetInstrInfo().get(MemOpc), Ops);
+  const auto &TII = MF.getTargetInstrInfo();
+  if (IsCmp) {
+    if (Arith.getNumExplicitOperands() != 2 || !Arith.getOperand(0).isReg() ||
+        Arith.getOperand(0).getSubReg() || !Arith.getOperand(1).isReg() ||
+        Arith.getOperand(1).getSubReg() ||
+        Arith.getOperand(0).getReg() == ValueReg ||
+        Arith.getOperand(1).getReg() != ValueReg)
+      return;
+    SmallVector<CgOperand, 6> Ops{Arith.getOperand(0).detachedCopy()};
+    for (unsigned I = 1; I < 6; ++I)
+      Ops.push_back(Load.getOperand(I).detachedCopy());
+    Folded = MF.replaceCgInstruction(&Arith, TII.get(MemOpc), Ops);
+  } else {
+    if (Arith.getNumExplicitOperands() != 3 || !Arith.getOperand(0).isReg() ||
+        !Arith.getOperand(0).isDef() || Arith.getOperand(0).getSubReg() ||
+        !Arith.getOperand(1).isReg() || Arith.getOperand(1).getSubReg() ||
+        !Arith.getOperand(2).isReg() || Arith.getOperand(2).getSubReg() ||
+        Arith.getOperand(0).getReg() != Arith.getOperand(1).getReg() ||
+        Arith.getOperand(1).getReg() == ValueReg ||
+        Arith.getOperand(2).getReg() != ValueReg)
+      return;
+    SmallVector<CgOperand, 7> Ops{Arith.getOperand(0).detachedCopy(),
+                                  Arith.getOperand(1).detachedCopy()};
+    for (unsigned I = 1; I < 6; ++I)
+      Ops.push_back(Load.getOperand(I).detachedCopy());
+    Folded = MF.replaceCgInstruction(&Arith, TII.get(MemOpc), Ops);
+  }
   Folded->setFlags(Flags);
   for (auto *Copy : llvm::reverse(ValueCopies))
     Copy->eraseFromParent();
   Load.eraseFromParent();
   MII = Folded->getIterator();
+  if (Folded->isCompare()) {
+    optimizeCmp(MBB, MII);
+  }
+  bool Is64Fold = false;
+  if (isFlagSettingALU(Folded->getOpcode(), Is64Fold)) {
+    optimizeRedundantTestAfterALU(MBB, MII);
+  }
 }
 
 void X86CgPeephole::optimizeCmp(CgBasicBlock &MBB,
@@ -228,6 +426,107 @@ void X86CgPeephole::optimizeCmp(CgBasicBlock &MBB,
   }
   TestInst.eraseFromParent();
   Inst3.getOperand(1).setImm(NewCC);
+}
+
+void X86CgPeephole::optimizeRedundantTestAfterALU(CgBasicBlock &MBB,
+                                                  CgBasicBlock::iterator &MII) {
+  auto &ALU = *MII;
+  bool Is64 = false;
+  if (!isFlagSettingALU(ALU.getOpcode(), Is64) ||
+      ALU.getNumExplicitOperands() < 1 || !ALU.getOperand(0).isReg() ||
+      !ALU.getOperand(0).isDef() || ALU.getOperand(0).getSubReg())
+    return;
+
+  const auto DefReg = ALU.getOperand(0).getReg();
+  auto &MF = *MBB.getParent();
+  const auto &MRI = MF.getRegInfo();
+  const TargetRegisterInfo *TRI = &MF.getRegisterInfo();
+  if (!DefReg.isVirtual())
+    return;
+  const TargetRegisterClass *ExpectedRC =
+      Is64 ? &X86::GR64RegClass : &X86::GR32RegClass;
+  if (!ExpectedRC->hasSubClassEq(MRI.getRegClass(DefReg)))
+    return;
+
+  CgOperand *EFlagsDef = nullptr;
+  for (CgOperand &MO : ALU.operands()) {
+    if (MO.isReg() && MO.isDef() && MO.getReg() == X86::EFLAGS) {
+      EFlagsDef = &MO;
+      break;
+    }
+  }
+  if (!EFlagsDef)
+    return;
+
+  SmallVector<CgRegister, 8> EquivRegs{DefReg};
+  auto It = std::next(MII);
+  auto TestIt = MBB.end();
+  while (It != MBB.end()) {
+    auto &MI = *It;
+    const unsigned Opc = MI.getOpcode();
+    const bool IsMatchingTest =
+        Is64 ? (Opc == X86::TEST64rr) : (Opc == X86::TEST32rr);
+    const bool IsMatchingCmp0 =
+        Is64 ? (Opc == X86::CMP64ri8) : (Opc == X86::CMP32ri8);
+    if (IsMatchingTest || IsMatchingCmp0) {
+      if (MI.getFlags() || MI.getNumExplicitOperands() != 2 ||
+          !MI.getOperand(0).isReg() || MI.getOperand(0).getSubReg() ||
+          !llvm::is_contained(EquivRegs, MI.getOperand(0).getReg()))
+        return;
+      if (IsMatchingTest) {
+        if (!MI.getOperand(1).isReg() || MI.getOperand(1).getSubReg() ||
+            MI.getOperand(1).getReg() != MI.getOperand(0).getReg())
+          return;
+      } else {
+        if (!MI.getOperand(1).isImm() || MI.getOperand(1).getImm() != 0)
+          return;
+      }
+      TestIt = It;
+      break;
+    }
+    if (!isPureVirtCopy(MI) || MI.readsRegister(X86::EFLAGS, TRI) ||
+        clobbersEFlags(MI, TRI))
+      return;
+    const auto Dst = MI.getOperand(0).getReg();
+    const auto Src = MI.getOperand(1).getReg();
+    const bool SrcEquiv = llvm::is_contained(EquivRegs, Src);
+    llvm::erase_value(EquivRegs, Dst);
+    if (SrcEquiv && ExpectedRC->hasSubClassEq(MRI.getRegClass(Dst))) {
+      EquivRegs.push_back(Dst);
+    }
+    if (EquivRegs.empty())
+      return;
+    ++It;
+  }
+  if (TestIt == MBB.end())
+    return;
+
+  // Validate that there is strictly one EFLAGS consumer before the next
+  // EFLAGS def/clobber or BB exit, and that its condition depends only on
+  // ZF/SF. Also bail if any successor marks EFLAGS live-in.
+  for (const CgBasicBlock *Succ : MBB.successors()) {
+    if (Succ->isLiveIn(X86::EFLAGS))
+      return;
+  }
+
+  unsigned FlagConsumers = 0;
+  for (auto Scan = std::next(TestIt); Scan != MBB.end(); ++Scan) {
+    const auto &MI = *Scan;
+    if (MI.readsRegister(X86::EFLAGS, TRI)) {
+      unsigned CC = 0;
+      if (!getFlagConsumerCC(MI, CC) || !isZeroSignCond(CC))
+        return;
+      if (++FlagConsumers > 1)
+        return;
+    }
+    if (clobbersEFlags(MI, TRI))
+      break;
+  }
+  if (FlagConsumers != 1)
+    return;
+
+  EFlagsDef->setIsDead(false);
+  TestIt->eraseFromParent();
 }
 } // namespace COMPILER
 
