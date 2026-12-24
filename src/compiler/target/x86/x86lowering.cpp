@@ -652,6 +652,90 @@ CgRegister X86CgLowering::lowerIntTruncExpr(llvm::MVT VT, llvm::MVT RetVT,
   return ResultReg;
 }
 
+// In 64-bit mode, 32-bit GPR-defining instructions implicitly zero-extend
+// bits [63:32] (Intel SDM Vol. 1 §3.4.1.1; includes zero-count shifts and
+// false-predicate CMOVcc). Inspired by LLVM X86TargetLowering zero-extension
+// elimination. Never allow COPY, PHI, EXTRACT_SUBREG, SUBREG_TO_REG,
+// IMPLICIT_DEF, MOV32rr, or any 8/16-bit write.
+static bool isZeroExtending32BitDef(unsigned Opc) {
+  switch (Opc) {
+  case X86::ADD32rr:
+  case X86::ADD32ri:
+  case X86::ADD32ri8:
+  case X86::ADD32rm:
+  case X86::SUB32rr:
+  case X86::SUB32ri:
+  case X86::SUB32ri8:
+  case X86::SUB32rm:
+  case X86::AND32rr:
+  case X86::AND32ri:
+  case X86::AND32ri8:
+  case X86::AND32rm:
+  case X86::OR32rr:
+  case X86::OR32ri:
+  case X86::OR32ri8:
+  case X86::OR32rm:
+  case X86::XOR32rr:
+  case X86::XOR32ri:
+  case X86::XOR32ri8:
+  case X86::XOR32rm:
+  case X86::SHL32r1:
+  case X86::SHL32ri:
+  case X86::SHL32rCL:
+  case X86::SHR32r1:
+  case X86::SHR32ri:
+  case X86::SHR32rCL:
+  case X86::SAR32r1:
+  case X86::SAR32ri:
+  case X86::SAR32rCL:
+  case X86::ROL32r1:
+  case X86::ROL32ri:
+  case X86::ROL32rCL:
+  case X86::ROR32r1:
+  case X86::ROR32ri:
+  case X86::ROR32rCL:
+  case X86::RORX32ri:
+  case X86::SHLX32rr:
+  case X86::SHLX32rm:
+  case X86::SHRX32rr:
+  case X86::SHRX32rm:
+  case X86::SARX32rr:
+  case X86::SARX32rm:
+  case X86::IMUL32rr:
+  case X86::IMUL32rm:
+  case X86::IMUL32rri:
+  case X86::IMUL32rri8:
+  case X86::MOV32rm:
+  case X86::MOV32ri:
+  case X86::MOV32r0:
+  case X86::LEA64_32r:
+  case X86::CMOV32rr:
+  case X86::CMOV32rm:
+  case X86::BSWAP32r:
+  case X86::POPCNT32rr:
+  case X86::POPCNT32rm:
+  case X86::TZCNT32rr:
+  case X86::TZCNT32rm:
+  case X86::LZCNT32rr:
+  case X86::LZCNT32rm:
+  case X86::MOVZX32rr8:
+  case X86::MOVZX32rr8_NOREX:
+  case X86::MOVZX32rm8:
+  case X86::MOVZX32rm8_NOREX:
+  case X86::MOVZX32rr16:
+  case X86::MOVZX32rm16:
+  case X86::MOVSX32rr8:
+  case X86::MOVSX32rr8_NOREX:
+  case X86::MOVSX32rm8:
+  case X86::MOVSX32rm8_NOREX:
+  case X86::MOVSX32rr16:
+  case X86::MOVSX32rm16:
+    return true;
+  default:
+    return false;
+  }
+}
+
 // Refer to the following URL:
 // https://github.com/llvm/llvm-project/blob/release%2F15.x/llvm/lib/Target/X86/X86FastISel.cpp#L1537-L1593
 CgRegister X86CgLowering::lowerUExtExpr(llvm::MVT VT, llvm::MVT RetVT,
@@ -670,9 +754,14 @@ CgRegister X86CgLowering::lowerUExtExpr(llvm::MVT VT, llvm::MVT RetVT,
     case MVT::i32: {
       if (OperandReg.isVirtual()) {
         const auto &MRI = MF->getRegInfo();
-        if (llvm::hasSingleElement(MRI.def_instructions(OperandReg))) {
-          const unsigned DefOpc = MRI.def_instr_begin(OperandReg)->getOpcode();
-          if (DefOpc == X86::MOVZX32rr8 || DefOpc == X86::MOVZX32rr16) {
+        if (X86::GR32RegClass.hasSubClassEq(MRI.getRegClass(OperandReg)) &&
+            llvm::hasSingleElement(MRI.def_instructions(OperandReg))) {
+          const CgInstruction &DefMI = *MRI.def_instr_begin(OperandReg);
+          if (DefMI.getNumOperands() >= 1 && DefMI.getOperand(0).isReg() &&
+              DefMI.getOperand(0).isDef() &&
+              DefMI.getOperand(0).getReg() == OperandReg &&
+              !DefMI.getOperand(0).getSubReg() &&
+              isZeroExtending32BitDef(DefMI.getOpcode())) {
             return fastEmitInst_subregtoreg(&X86::GR64RegClass, OperandReg,
                                             X86::sub_32bit);
           }
