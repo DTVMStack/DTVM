@@ -119,6 +119,11 @@ private:
     uint32_t Size;
   };
   std::vector<Literal> Literals;
+  struct JumpTable {
+    uint32_t Label;
+    std::vector<uint32_t> Targets;
+  };
+  std::vector<JumpTable> JumpTables;
   size_t FunctionStartOffset = 0;
 
   struct OSRLoopStubInfo {
@@ -566,7 +571,11 @@ public:
     _ long_().sub(ABI.getStackPointerReg(), Layout.getStackBudget());
     _ setOffset(CurrOffset);
     emitOSRStubs();
-    // Emit literals after the return and exception paths.
+    // Emit jump tables and literals after the return and exception paths so
+    // hot loop bodies stay free of embedded table data and alignment padding.
+    for (const auto &JT : JumpTables) {
+      emitJumpTable(JT.Label, JT.Targets);
+    }
     for (const auto &Lit : Literals) {
       _ align(asmjit::AlignMode::kData, Lit.Size);
       _ bind(Lit.Label);
@@ -695,21 +704,61 @@ public:
   template <WASMType Type, BinaryOperator Opr>
   Operand handleBinaryOpImpl(Operand LHS, Operand RHS) {
     constexpr X64::Type X64Type = getX64TypeFromWASMType<Type>();
+    constexpr bool IsCommutative =
+        Opr == BinaryOperator::BO_ADD || Opr == BinaryOperator::BO_MUL ||
+        Opr == BinaryOperator::BO_AND || Opr == BinaryOperator::BO_OR ||
+        Opr == BinaryOperator::BO_XOR;
 
-    auto ResReg = toReg<X64Type, ScopedTempReg0>(LHS);
+    // Single-pass register reuse (cf. V8 Liftoff RegisterReuse / Wasmtime Winch
+    // value-stack destination targeting): reuse a popped temp register in
+    // place, commute mem/imm LHS into a temp-reg RHS (avoiding RAX bounce), or
+    // load LHS straight into the destination register when it does not alias
+    // RHS.
+    if (LHS.isReg() && LHS.isTempReg()) {
+      BinaryOperatorImpl<X64Type, Opr>::emit(ASM, LHS.getRegRef<X64Type>(),
+                                             RHS);
+      Layout.clearAvailReg<X64Type>(
+          static_cast<typename X64TypeAttr<X64Type>::RegNum>(LHS.getReg()));
+      return LHS;
+    }
 
-    BinaryOperatorImpl<X64Type, Opr>::emit(
-        ASM, X64Reg::getRegRef<X64Type>(ResReg), RHS);
+    if constexpr (IsCommutative) {
+      if (RHS.isReg() && RHS.isTempReg()) {
+        BinaryOperatorImpl<X64Type, Opr>::emit(ASM, RHS.getRegRef<X64Type>(),
+                                               LHS);
+        Layout.clearAvailReg<X64Type>(
+            static_cast<typename X64TypeAttr<X64Type>::RegNum>(RHS.getReg()));
+        return RHS;
+      }
+    }
 
     auto Ret = getTempOperand(Type);
+    if (Ret.isReg() && !(RHS.isReg() && RHS.getReg() == Ret.getReg())) {
+      auto RetReg = Ret.getReg();
+      mov<X64Type>(RetReg, LHS);
+      BinaryOperatorImpl<X64Type, Opr>::emit(
+          ASM, X64Reg::getRegRef<X64Type>(RetReg), RHS);
+      return Ret;
+    }
+
+    auto ResReg = toReg<X64Type, ScopedTempReg0>(LHS);
+    BinaryOperatorImpl<X64Type, Opr>::emit(
+        ASM, X64Reg::getRegRef<X64Type>(ResReg), RHS);
     mov<X64Type>(Ret, ResReg);
     return Ret;
   }
 
-  // TODO: avoid redundant mov
   template <WASMType Type, UnaryOperator Opr>
   Operand handleBitCountOpImpl(Operand Op) {
     constexpr auto X64Type = getX64TypeFromWASMType<Type>();
+
+    // Reuse popped temp register in place (cf. V8 Liftoff / Wasmtime Winch).
+    if (Op.isReg() && Op.isTempReg()) {
+      UnaryOperatorImpl<X64Type, Opr>::emit(ASM, Op.getRegRef<X64Type>());
+      Layout.clearAvailReg<X64Type>(
+          static_cast<typename X64TypeAttr<X64Type>::RegNum>(Op.getReg()));
+      return Op;
+    }
 
     auto Ret = getTempOperand(Type);
     auto RegNum = Ret.isReg()
@@ -803,7 +852,13 @@ public:
       } else {
         Layout.clearAvailReg<X64::I64>(RegNum);
       }
-      _ movabs(X64Reg::getRegRef<X64::I64>(RegNum), Val);
+      const uint64_t UVal = static_cast<uint64_t>(Val);
+      if (UVal <= UINT32_MAX) {
+        // x86-64 mov r32, imm32 zero-extends to 64 bits (5-6 B vs 10 B movabs).
+        _ mov(X64Reg::getRegRef<X64::I32>(RegNum), static_cast<uint32_t>(UVal));
+      } else {
+        _ movabs(X64Reg::getRegRef<X64::I64>(RegNum), Val);
+      }
       if (HasTempReg) {
         return Operand(WASMType::I64, RegNum, Operand::FLAG_TEMP_REG);
       }
@@ -1481,9 +1536,21 @@ public:
   Operand handleLoadAdd(Operand LHS, Operand Base, uint32_t Offset) {
     constexpr auto Ty = getX64TypeFromWASMType<Type>();
     auto Addr = getLoadAddress<Type>(Base, Offset);
+    if (LHS.isReg() && LHS.isTempReg()) {
+      ASM.add<Ty>(LHS.getRegRef<Ty>(), Addr);
+      Layout.clearAvailReg<Ty>(
+          static_cast<typename X64TypeAttr<Ty>::RegNum>(LHS.getReg()));
+      return LHS;
+    }
+    auto Result = getTempOperand(Type);
+    if (Result.isReg() && !(Base.isReg() && Base.getReg() == Result.getReg())) {
+      auto ResReg = Result.getReg();
+      mov<Ty>(ResReg, LHS);
+      ASM.add<Ty>(X64Reg::getRegRef<Ty>(ResReg), Addr);
+      return Result;
+    }
     auto Reg = toReg<Ty, ScopedTempReg0>(LHS);
     ASM.add<Ty>(X64Reg::getRegRef<Ty>(Reg), Addr);
-    auto Result = getTempOperand(Type);
     mov<Ty>(Result, Reg);
     return Result;
   }
@@ -1518,19 +1585,35 @@ public:
     ZEN_ASSERT(RHS.getType() == Type);
     constexpr X64::Type X64Type = getX64TypeFromWASMType<Type>();
 
-    auto ResReg = toReg<X64Type, ScopedTempReg0>(LHS);
-
+    // Materialize a non-immediate shift count in RCX/CL first so direct
+    // destination loads cannot clobber RHS (RCX is never a temp reg).
     if (RHS.isMem() || RHS.isReg()) {
       mov<X64Type>(X64::RCX, RHS);
       RHS = Operand(Type, X64::RCX, Operand::FLAG_NONE);
     }
 
-    BinaryOperatorImpl<X64Type, Opr>::emit(
-        ASM, X64Reg::getRegRef<X64Type>(ResReg), RHS);
+    // Reuse popped temp register in place (cf. V8 Liftoff / Wasmtime Winch).
+    if (LHS.isReg() && LHS.isTempReg()) {
+      BinaryOperatorImpl<X64Type, Opr>::emit(ASM, LHS.getRegRef<X64Type>(),
+                                             RHS);
+      Layout.clearAvailReg<X64Type>(
+          static_cast<typename X64TypeAttr<X64Type>::RegNum>(LHS.getReg()));
+      return LHS;
+    }
 
     auto Ret = getTempOperand(Type);
-    mov<X64Type>(Ret, ResReg);
+    if (Ret.isReg()) {
+      auto RetReg = Ret.getReg();
+      mov<X64Type>(RetReg, LHS);
+      BinaryOperatorImpl<X64Type, Opr>::emit(
+          ASM, X64Reg::getRegRef<X64Type>(RetReg), RHS);
+      return Ret;
+    }
 
+    auto ResReg = toReg<X64Type, ScopedTempReg0>(LHS);
+    BinaryOperatorImpl<X64Type, Opr>::emit(
+        ASM, X64Reg::getRegRef<X64Type>(ResReg), RHS);
+    mov<X64Type>(Ret, ResReg);
     return Ret;
   }
 
@@ -1691,7 +1774,8 @@ public:
     // jump to default label if index >= bound
     _ jae(asmjit::Label(LabelIdxs[Bound]));
 
-    // for small tables, generate if (index == i) goto i;
+    // for small tables, generate if (index == i) goto i; after jae above,
+    // index == 0 is the only remaining in-bounds case.
     switch (Bound) {
     case 4:
       _ cmp(IndexReg, 3);
@@ -1706,20 +1790,22 @@ public:
       _ je(asmjit::Label(LabelIdxs[1]));
       // fall through
     case 1:
-      _ cmp(IndexReg, 0);
-      _ je(asmjit::Label(LabelIdxs[0]));
+      _ jmp(asmjit::Label(LabelIdxs[0]));
       return;
     default:
       break;
     }
 
-    // jump to entry in jump table
+    // Defer table emission to finalizeFunction() and omit the default slot
+    // already handled by the bounds check above.
     uint32_t Table = createLabel();
     auto JmpReg = Layout.getScopedTempReg<X64::I64, ScopedTempReg2>();
     _ lea(JmpReg, asmjit::x86::ptr(asmjit::Label(Table)));
     _ jmp(
         asmjit::x86::Mem(JmpReg, IndexReg, sizeof(uintptr_t) == 4 ? 2 : 3, 0));
-    emitJumpTable(Table, LabelIdxs);
+    JumpTables.push_back(
+        {Table,
+         std::vector<uint32_t>(LabelIdxs.begin(), LabelIdxs.begin() + Bound)});
   }
 
   // call
