@@ -287,7 +287,11 @@ WasmMemoryAllocator::enlargeWasmMemory(const WasmMemoryData &OldMemoryData,
       CurRuntime->reallocate(OldAddress, OldSize, NewMemorySize));
   if (!Address) {
     Address = static_cast<uint8_t *>(CurRuntime->allocateZeros(NewMemorySize));
-    ZEN_ASSERT(Address);
+    // WebAssembly Linear Memory spec: a failed memory.grow must return -1
+    // without mutating existing memory; leave OldAddress intact on OOM.
+    if (!Address) {
+      return {};
+    }
     std::memcpy(Address, OldAddress, OldSize);
     CurRuntime->deallocate(OldAddress);
   } else {

@@ -29,10 +29,10 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 
 ### Multi-pass Compilation Pipeline
 
-1. **Frontend→dMIR**: `WasmMirBuilder` / `EVMMirBuilder` translate source/bytecode to `MModule` + `MFunction` (dMIR)
-2. **dMIR optimization**: `MVerifier`, `MIRPeephole` (ctz/clz-eq-0, select+icmp, local algebra, unsigned pow2 `udiv`/`urem`, u32 magic `udiv`/`urem`, signed positive-pow2 `sdiv`, add-imm reassoc, self-assigning pure integer binary-op commutation, constant `br_if`, `MIRLoopIdiom` Wasm loop memory idiom recognition, entry-wide FP-const hoist), `DeadMBasicBlockElim`, re-`MVerifier`
-3. **dMIR→CgIR**: `X86CgLowering` (i32 add/sub-imm, non-self-assign i32 add, and scaled `base + (idx << 1|2|3)` → wrap-safe two-component/scaled three-address `LEA64_32r`, avoiding three-component slow LEA; constant integer rotates → BMI2 `RORX` when available; skip redundant `MOV32rr` when zero-extending `MOVZX32rr8`/`MOVZX32rr16` to i64; cmp+`br_if` → cmp+jcc when the compare result has not already been materialized), `X86CgPeephole` (including fallthrough `JCC` inversion)
-4. **Register allocation**: `FastRA` (with dead-liveout pruning, loop-gated global CSR and call-free caller-saved pinning, and O(N) pinned `COPY`/`SUBREG_TO_REG`/self-update/direct-def coalescing) or `X86CgLoopOpt` (gas-safe CgIR LICM + loop header/backedge alignment) + loop-aware `CgBranchProbabilityInfo` / `CgBlockFrequencyInfo` + `CgVirtRegAuxInfo` (via `isTriviallyReMaterializable`) + `CgRAGreedy` + `CgRegisterCoalescer`, `CgVirtRegMap`, `CgLiveIntervals`, etc.
+1. **Frontend→dMIR**: `WasmMirBuilder` (with `WasmInliner` deterministic single-pass inlining) / `EVMMirBuilder` translate source/bytecode to `MModule` + `MFunction` (dMIR); in `UseSoftMemCheck`, static `min_size` bounds-check elimination skips checks for constant-base single-internal-memory accesses within `InitSize * 64 KiB`
+2. **dMIR optimization**: `MVerifier`, `MIRPeephole` (ctz/clz-eq-0, select+icmp, local algebra, unsigned pow2 `udiv`/`urem`, u32 magic `udiv`/`urem`, signed positive-pow2 `sdiv`, add-imm reassoc, self-assigning pure integer binary-op commutation, constant `br_if`, `MIRLoopIdiom` Wasm loop memory idiom recognition, `MIRLoopOpt` bounds-check versioning/store promotion/scalar LICM, entry-wide FP-const hoist), `DeadMBasicBlockElim`, re-`MVerifier`
+3. **dMIR→CgIR**: `X86CgLowering` (i32 add/sub-imm, non-self-assign i32 add, and scaled `base + (idx << 1|2|3)` → wrap-safe two-component/scaled three-address `LEA64_32r`, avoiding three-component slow LEA; `WasmCheckMemoryAccess` → `CMP64ri32` for static `Offset <= INT32_MAX` and `LEA64r` for dynamic `Base` + `Offset <= INT32_MAX`; constant integer rotates → BMI2 `RORX` when available; skip redundant `MOV32rr` when zero-extending `MOVZX32rr8`/`MOVZX32rr16` to i64; cmp+`br_if` → cmp+jcc when the compare result has not already been materialized), `X86CgPeephole` (including fallthrough `JCC` inversion)
+4. **Register allocation**: `FastRA` (with dead-liveout pruning, loop-gated global CSR and call-free caller-saved pinning, and O(N) pinned `COPY`/`SUBREG_TO_REG`/self-update/direct-def coalescing) or `X86CgLoopOpt` (gas-safe, latch-dominance-guarded CgIR LICM + loop header/backedge alignment) + loop-aware `CgBranchProbabilityInfo` / `CgBlockFrequencyInfo` + `CgVirtRegAuxInfo` (via `isTriviallyReMaterializable`) + `CgRAGreedy` + `CgRegisterCoalescer`, `CgVirtRegMap`, `CgLiveIntervals`, etc.
 5. **Post-RA processing**: `PrologEpilogInserter`, `ExpandPostRAPseudos`
 6. **Machine code emission**: `X86MCLowering` (16B loop header alignment + 32B backedge branch-boundary guard in both ELF and Lazy DirectText) → ELF `.text` section
 7. **Linking and memory protection**: `emitObjectBuffer`, `mprotect`
@@ -145,12 +145,20 @@ weights for all non-PHI intervals.
 
 Every failed guard falls back to the unmodified original scalar loop before any loop variable is mutated, preserving exact overlap-repeat semantics, partial writes before OOB traps, 32-bit wraparound behavior, dWasm gas accounting, and deterministic function-local dMIR.
 
-### Counted Affine Bounds-Check Versioning and Scalar LICM (`MIRLoopOpt`)
+### Counted Affine Bounds-Check Versioning, Store Promotion, and Scalar LICM (`MIRLoopOpt`)
 
 `MIRLoopOpt` runs inside `MIRPeephole::runOnMFunction` after `MIRLoopIdiom` and `MIRValueOpt` (and triggers a conditional cleanup `MIRValueOpt` pass when it modifies the function):
 
-- **Part A — Counted Affine Loop Bounds-Check Versioning**: On Wasm linear-memory functions with software bounds checks (`UseSoftMemCheck`), single-entry 1-block bottom-tested (`PostTest1`) and 2-block top-tested (`PreTest2`) call-free, trap-free, gas-free inner loops whose exit condition tests a linear `i32` induction variable (`Countup*` / `Countdown*`) and whose `WasmCheckMemoryAccess` addresses are affine functions of linear IVs and loop invariants receive a preheader guard checking `TripCount >= 1`, 32-bit non-wraparound, and `uint64` bounds `<= Boundary`. On guard success, execution enters a cloned fast loop with all covered `WasmCheckMemoryAccess` instructions removed (eliminating `startNewBlockAfterBranch()` basic-block splits inside hot inner loops) and optionally hoists non-overlapping invariant scalar linear-memory loads under an explicit `[LdStart, LdEnd)` vs `[StMin, StMax)` disjointness guard; on any guard failure, execution falls back to the untouched original slow loop, preserving exact OOB trap timing, partial writes, aliasing behavior, and gas accounting.
+- **Part A — Counted Affine Loop Bounds-Check Versioning & Store Promotion**: On Wasm linear-memory functions with software bounds checks (`UseSoftMemCheck`) or Guarded mode (for load-modify-store promotion), single-entry 1-block bottom-tested (`PostTest1`) and 2-block top-tested (`PreTest2`) call-free, trap-free, gas-free inner loops whose exit condition tests a linear `i32` induction variable (`Countup*` / `Countdown*`) and whose memory accesses are affine functions of linear IVs and loop invariants receive a preheader guard checking `TripCount >= 1`, 32-bit non-wraparound, and `uint64` bounds `<= Boundary`. On guard success, execution enters a cloned fast loop with covered `WasmCheckMemoryAccess` instructions removed (eliminating `startNewBlockAfterBranch()` basic-block splits inside hot inner loops) and optionally hoists non-overlapping invariant scalar linear-memory loads under an explicit `[LdStart, LdEnd)` vs `[StMin, StMax)` disjointness guard. For up to `kMaxPromotedStores = 2` unconditional 4/8-byte scalar (`i32`/`i64`/`f32`/`f64`) invariant stores with no static overlap (and no `ExitBB` PHIs): Pattern B pairs matching invariant loads+stores in both Guarded and SoftMemCheck modes (loading in `GuardBB`, replacing with `dread`/`dassign`, and writing back in `FastExitBB`), while Pattern A sinks pure invariant stores only in SoftMemCheck mode. During `CloneBlock`, `LocalVarRemap` privatizes strictly block-local dead-in/dead-out temporaries so single-def/single-use properties stay intact for `X86CgPeephole::foldScalarLoad`. On any guard failure, execution falls back to the untouched original slow loop, preserving exact OOB trap timing, partial writes, aliasing behavior, and gas accounting.
 - **Part B — Deterministic Trap-Safe dMIR Scalar LICM**: On natural loops without calls, gas checks, or stack checks, pure non-trapping loop-invariant expressions and pure invariant `dassign` computations (arithmetic, shifts, `uext`/`sext`, FP arithmetic, non-branch `cmp`/`select`, excluding trapping `div`/`rem`/`fptosi`/`fptoui`/overflow, loads, stores, calls, EVM carry chains, and protected EVM gas register) are hoisted into a preheader (lazily created when needed) in deterministic RPO and source order.
+
+### Wasm Frontend Inlining (`WasmInliner`)
+
+`WasmInliner` (`src/compiler/wasm_frontend/wasm_inliner.h/cpp`) performs deterministic single-pass callee inlining inside `FunctionMirBuilder::tryInlineCall` with static callee-size, caller-budget, depth (`MaxInlineDepth = 2`), local-count (`MaxCalleeLocals = 32`), and recursion-cycle bounds:
+
+- Cold / non-loop call sites keep `MaxCalleeCodeSize = 64` B and `MaxCallerInlinedBytes = 512` B.
+- Loop call sites targeting straight-line, call-free leaf callees receive a bounded loop bonus: `MaxLoopCalleeCodeSize = 96` B without constant arguments, `MaxStraightLineLoopCalleeSize = 224` B when at least one argument is a compile-time constant (`MInstruction::Kind::CONSTANT`), and `MaxLoopCallerInlinedBytes = 2048` B.
+- Callees larger than `MaxCalleeCodeSize` (`64` B) cap remaining inline depth to `1` to prevent nested code-size explosion, and recursive bonus propagation is disabled on inner calls.
 
 ### Lexicographic two-limb comparisons
 
@@ -407,9 +415,20 @@ displacement: x86-64 `[MemBase + zext(x) + (N+C)]` is not wrap-equivalent
 OOB). Load/store Scale stays 1. See
 `tests/wast/multipass/address_add_imm_wrap.wast`.
 
+In `UseSoftMemCheck` mode, `FunctionMirBuilder::getMemoryLocation` omits
+`WasmCheckMemoryAccess` for constant-base accesses (`CheckBase == nullptr`)
+when the module declares a single internal (non-imported) memory and
+`CheckOffset + AccessSize <= InitSize * 64 KiB` (since linear memory can only
+grow). For remaining checks, `X86CgLowering::lowerWasmCheckMemoryAccessStmt`
+emits an unconditional trap when `BaseOffset > UINT64_MAX - Size`, compares
+`Boundary` against `int32_t(Offset)` via `CMP64ri32` (`COND_B`) when
+`!Base && Offset <= INT32_MAX`, and computes `Base + Offset` via `LEA64r` when
+`Base && Offset <= INT32_MAX` (falling back to materializing `Offset` +
+`ADD64rr` for larger offsets).
+
 ### Singlepass integer loop operands
 
-x64 Singlepass can keep one integer local in `r12` in a hardware-bounds-check build. The loader ranks locals with a read before a write in a nested loop by depth, access count and local index. Functions with a register home save and restore `r12`. `memory.size` reads the instance and `memory.grow` updates the memory base. With software bounds checks, `r12` holds the cached memory size.
+x64 Singlepass can keep one integer local in `r12` in a hardware-bounds-check build. The loader ranks locals with a read before a write in a nested loop of depth two or greater (`MinIntLoopLocalDepth = 2`) by depth, access count and local index. Functions with a register home save and restore `r12`. `memory.size` reads the instance and `memory.grow` updates the memory base. With software bounds checks, `r12` holds the cached memory size.
 
 Within a loop, an adjacent full-width integer load can supply the memory operand of an `add`. When `local.tee` is followed by a read of the same local and then a load, the load takes its address from the value already on the operand stack. Both fusions use the ordinary linear-memory addressing and bounds checks.
 
@@ -513,7 +532,12 @@ so cold-start compile time and code size do not grow):
 
 - **Gas/trap-safe CgIR LICM**: Walks natural loops bottom-up (innermost first)
   and loop blocks in dominator-tree pre-order. Skips loops containing calls or
-  inline assembly, caps hoisted non-pseudo instructions at 6 per loop, and
+  inline assembly, and skips any loop whose enclosing root loop contains a
+  `GasLimitExceeded` check edge (`loopContainsGasCheck` via
+  `MF.getGasExceedMBB()`). Only hoists from blocks that dominate every backedge
+  latch inside the loop (`DomTree.dominates(BB, LatchBB)`), preventing
+  speculative hoisting out of conditionally executed branches (CVE-2026-156171).
+  Caps hoisted non-pseudo instructions at 6 per loop, and
   hoists only pure, non-trapping, non-memory, non-EFLAGS-modifying instructions
   (`MOV64ri`, `MOV32rr`, `SUBREG_TO_REG`, register-only `MOVSX`/`MOVZX`,
   register+immediate `LEA64r`/`LEA64_32r`, and BMI2 non-flag shifts/rotates)
