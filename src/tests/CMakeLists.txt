@@ -545,6 +545,36 @@ if(ZEN_ENABLE_SPEC_TEST)
       )
     endif()
     add_test(NAME wasmOptDiffTests COMMAND wasmOptDiffTests)
+
+    add_executable(wasmBoundaryGlobalTests wasm_boundary_and_global_tests.cpp)
+    target_include_directories(
+      wasmBoundaryGlobalTests
+      PRIVATE ${googletest_SOURCE_DIR}/googletest/include
+    )
+    if(ZEN_TEST_ENABLE_ASAN)
+      target_compile_options(wasmBoundaryGlobalTests PRIVATE -fsanitize=address)
+      if(ZEN_BUILD_PLATFORM_DARWIN)
+        target_link_libraries(
+          wasmBoundaryGlobalTests
+          PRIVATE dtvmcore gtest_main Threads::Threads -fsanitize=address
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      else()
+        target_link_libraries(
+          wasmBoundaryGlobalTests
+          PRIVATE dtvmcore gtest_main Threads::Threads -fsanitize=address
+                  -static-libasan
+          PUBLIC ${GTEST_BOTH_LIBRARIES}
+        )
+      endif()
+    else()
+      target_link_libraries(
+        wasmBoundaryGlobalTests
+        PRIVATE dtvmcore gtest_main Threads::Threads
+        PUBLIC ${GTEST_BOTH_LIBRARIES}
+      )
+    endif()
+    add_test(NAME wasmBoundaryGlobalTests COMMAND wasmBoundaryGlobalTests)
   endif()
 
   if(ZEN_BUILD_TARGET_X86_64)
