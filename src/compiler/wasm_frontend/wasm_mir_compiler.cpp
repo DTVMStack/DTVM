@@ -526,9 +526,104 @@ void FunctionMirBuilder::handleUnreachable() {
   addUniqueSuccessor(UnreachableBB);
 }
 
+void FunctionMirBuilder::enterBlock(CtrlBlockKind Kind, const TypeEntry *Type,
+                                    const std::vector<Operand> &EntryParams,
+                                    uint32_t StackSize, MBasicBlock *JumpBlock,
+                                    MBasicBlock *NextBlock,
+                                    BrIfInstruction *BranchInst) {
+  llvm::SmallVector<Operand, 2> ParamVars;
+  llvm::SmallVector<Operand, 2> ResultVars;
+  const uint32_t NumParams = Type->NumParams;
+  const WASMType *ParamTypes = Type->getParamTypes();
+  ParamVars.reserve(NumParams);
+  for (uint32_t I = 0; I < NumParams; ++I) {
+    ParamVars.push_back(createTempStackOperand(ParamTypes[I]));
+  }
+  const uint32_t NumReturns = Type->NumReturns;
+  const WASMType *ReturnTypes = Type->getReturnTypes();
+  ResultVars.reserve(NumReturns);
+  for (uint32_t I = 0; I < NumReturns; ++I) {
+    ResultVars.push_back(createTempStackOperand(ReturnTypes[I]));
+  }
+  assignOperands(ParamVars, EntryParams, /*NeedsStaging=*/false);
+  if (CollectInitialRAHints && Kind == CtrlBlockKind::LOOP)
+    ++LoopDepth;
+  ControlStack.emplace_back(Kind, std::move(ParamVars), std::move(ResultVars),
+                            StackSize, JumpBlock, NextBlock, BranchInst);
+}
+
+void FunctionMirBuilder::assignOperands(
+    const llvm::SmallVectorImpl<Operand> &Dsts,
+    const llvm::SmallVectorImpl<Operand> &Srcs, bool NeedsStaging) {
+  const size_t Count = Dsts.size();
+  ZEN_ASSERT(Srcs.size() == Count);
+  if (Count == 0) {
+    return;
+  }
+  if (Count == 1 || !NeedsStaging) {
+    for (size_t I = 0; I < Count; ++I) {
+      makeAssignment(Dsts[I].getType(), Dsts[I], Srcs[I]);
+    }
+    return;
+  }
+  // Stage parallel copies through fresh MIR vars so loop-param swaps cannot
+  // clobber live inputs (modeled after Wasmtime `cranelift-wasm` block params).
+  llvm::SmallVector<Operand, 4> Staging;
+  Staging.reserve(Count);
+  for (size_t I = 0; I < Count; ++I) {
+    Operand Tmp = createTempStackOperand(Dsts[I].getType());
+    makeAssignment(Dsts[I].getType(), Tmp, Srcs[I]);
+    Staging.push_back(Tmp);
+  }
+  for (size_t I = 0; I < Count; ++I) {
+    makeAssignment(Dsts[I].getType(), Dsts[I], Staging[I]);
+  }
+}
+
+void FunctionMirBuilder::assignOperands(
+    const llvm::SmallVectorImpl<Operand> &Dsts,
+    const std::vector<Operand> &Srcs, bool NeedsStaging) {
+  llvm::SmallVector<Operand, 4> SrcVec(Srcs.begin(), Srcs.end());
+  assignOperands(Dsts, SrcVec, NeedsStaging);
+}
+
+void FunctionMirBuilder::pushParamReads(
+    const llvm::SmallVectorImpl<Operand> &ParamVars,
+    std::vector<Operand> &OutPushedParams) {
+  OutPushedParams.reserve(ParamVars.size());
+  for (const Operand &Param : ParamVars) {
+    MType *MTy = Param.getVar()->getType();
+    MInstruction *Val = extractOperand(Param);
+    MInstruction *SafeVal = protectUnsafeValue(Val, MTy);
+    OutPushedParams.emplace_back(SafeVal, Param.getType());
+  }
+}
+
+void FunctionMirBuilder::assignBlockResults(const BlockInfo &Info,
+                                            const std::vector<Operand> &Vals,
+                                            bool /*ReleaseSources*/) {
+  assignOperands(Info.getResults(), Vals, /*NeedsStaging=*/true);
+}
+
+void FunctionMirBuilder::assignBranchValues(const BlockInfo &Info,
+                                            bool JumpBack,
+                                            const std::vector<Operand> &Vals) {
+  assignOperands(JumpBack ? Info.getParams() : Info.getResults(), Vals,
+                 /*NeedsStaging=*/true);
+}
+
 void FunctionMirBuilder::handleBlock(WASMType Type, uint32_t StackSize) {
   MBasicBlock *EndBlock = createBasicBlock();
   enterBlock(CtrlBlockKind::BLOCK, Type, StackSize, EndBlock);
+}
+
+void FunctionMirBuilder::handleBlock(const TypeEntry *Type,
+                                     const std::vector<Operand> &Params,
+                                     uint32_t StackSize,
+                                     std::vector<Operand> &OutPushedParams) {
+  MBasicBlock *EndBlock = createBasicBlock();
+  enterBlock(CtrlBlockKind::BLOCK, Type, Params, StackSize, EndBlock);
+  pushParamReads(ControlStack.back().getParams(), OutPushedParams);
 }
 
 void FunctionMirBuilder::handleLoop(WASMType Type, uint32_t StackSize) {
@@ -556,6 +651,37 @@ void FunctionMirBuilder::handleLoop(WASMType Type, uint32_t StackSize) {
   }
 }
 
+void FunctionMirBuilder::handleLoop(const TypeEntry *Type,
+                                    const std::vector<Operand> &Params,
+                                    uint32_t StackSize,
+                                    std::vector<Operand> &OutPushedParams) {
+  const uint32_t LoopOrdinal = CurLoopOrdinal++;
+  ++Ctx.NumWasmLoops;
+  const bool IsMultiValue = Type->NumParams > 0 || Type->NumReturns > 1;
+  MBasicBlock *LoopBlock = createBasicBlock();
+  MBasicBlock *EndBlock = createBasicBlock();
+  enterBlock(CtrlBlockKind::LOOP, Type, Params, StackSize, LoopBlock, EndBlock);
+  createInstruction<BrInstruction>(true, Ctx, LoopBlock);
+  addSuccessor(LoopBlock);
+  // Multi-value loops are excluded from Singlepass->Multipass OSR.
+  if (IsOSR && !IsMultiValue && LoopOrdinal == TargetOSRLoopOrdinal) {
+    FoundTargetOSRLoop = true;
+    CurFunc->createInstruction<BrInstruction>(true, *OSREntryBB, Ctx,
+                                              LoopBlock);
+    OSREntryBB->addSuccessor(LoopBlock);
+  }
+
+  setInsertBlock(LoopBlock);
+  if (Ctx.LoopTick) {
+    auto *Addr = createIntConstInstruction(
+        &Ctx.I64Type, reinterpret_cast<uintptr_t>(Ctx.LoopTick));
+    auto *Tick = createInstruction<ICallInstruction>(
+        true, &Ctx.VoidType, Addr, llvm::ArrayRef<MInstruction *>{});
+    Tick->setPreserveAll();
+  }
+  pushParamReads(ControlStack.back().getParams(), OutPushedParams);
+}
+
 void FunctionMirBuilder::handleIf(Operand CondOp, WASMType Type,
                                   uint32_t StackSize) {
   MInstruction *Condition = extractOperand(CondOp);
@@ -568,6 +694,31 @@ void FunctionMirBuilder::handleIf(Operand CondOp, WASMType Type,
 
   enterBlock(CtrlBlockKind::IF, Type, StackSize, EndBlock, nullptr, BranchInst);
   setInsertBlock(ThenBlock);
+}
+
+void FunctionMirBuilder::handleIf(Operand CondOp, const TypeEntry *Type,
+                                  const std::vector<Operand> &Params,
+                                  uint32_t StackSize,
+                                  std::vector<Operand> &OutPushedParams) {
+  MInstruction *Condition = extractOperand(CondOp);
+  MBasicBlock *ThenBlock = createBasicBlock();
+  MBasicBlock *EndBlock = createBasicBlock();
+  // Assign ParamVars before branching so both `then` and `else`/fallthrough
+  // observe the block parameters.
+  enterBlock(CtrlBlockKind::IF, Type, Params, StackSize, EndBlock, nullptr,
+             nullptr);
+  auto BranchInst = createInstruction<BrIfInstruction>(true, Ctx, Condition,
+                                                       ThenBlock, EndBlock);
+  auto ParamVars = ControlStack.back().getParams();
+  auto ResultVars = ControlStack.back().getResults();
+  ControlStack.back() =
+      BlockInfo(CtrlBlockKind::IF, std::move(ParamVars), std::move(ResultVars),
+                StackSize, EndBlock, nullptr, BranchInst);
+  addSuccessor(ThenBlock);
+  addSuccessor(EndBlock);
+
+  setInsertBlock(ThenBlock);
+  pushParamReads(ControlStack.back().getParams(), OutPushedParams);
 }
 
 void FunctionMirBuilder::handleElse(const BlockInfo &Info) {
@@ -583,22 +734,42 @@ void FunctionMirBuilder::handleElse(const BlockInfo &Info) {
   BranchInst->setFalseBlock(ElseBlock);
   MBasicBlock *PrevBlock = BranchInst->getBasicBlock();
   PrevBlock->replaceSuccessor(EndBlock, ElseBlock);
+  ControlStack.back().setHasElseBlock();
 
   setInsertBlock(ElseBlock);
 }
 
+void FunctionMirBuilder::handleElse(const BlockInfo &Info,
+                                    std::vector<Operand> &OutPushedParams) {
+  handleElse(Info);
+  pushParamReads(ControlStack.back().getParams(), OutPushedParams);
+}
+
 void FunctionMirBuilder::handleEnd(const BlockInfo &Info) {
+  std::vector<Operand> UnusedResults;
+  handleEnd(Info, UnusedResults);
+}
+
+void FunctionMirBuilder::handleEnd(const BlockInfo &Info,
+                                   std::vector<Operand> &OutResults) {
   // Info aliases the top frame; snapshot before ending its lifetime.
+  const CtrlBlockKind Kind = Info.getKind();
+  const bool HasElse = Info.hasElseBlock();
+  MBasicBlock *EndBlock = Info.getJumpBlock();
   MBasicBlock *NextBlock = Info.getNextBlock();
   if (!NextBlock)
-    NextBlock = Info.getJumpBlock();
+    NextBlock = EndBlock;
+  BrIfInstruction *IfBranchInst =
+      (Kind == CtrlBlockKind::IF) ? Info.getBranchInstr() : nullptr;
   const bool Reachable = Info.reachable();
+  const llvm::SmallVector<Operand, 2> ParamVars = Info.getParams();
+  const llvm::SmallVector<Operand, 2> ResultVars = Info.getResults();
   const bool HasFP = ControlStack.back().hasFPArithmetic();
   const bool HasCall = Info.hasGuestCall();
   const uint8_t WordLoads = Info.getWordLoads();
   const bool HasStores = Info.hasWordStore();
   const bool HasOtherMemory = Info.hasOtherMemory();
-  if (CollectInitialRAHints && Info.getKind() == CtrlBlockKind::LOOP) {
+  if (CollectInitialRAHints && Kind == CtrlBlockKind::LOOP) {
     ZEN_ASSERT(LoopDepth > 0);
     const LazyInitialRAPolicy::Region Region{
         LoopDepth, HasFP, HasCall, WordLoads, HasStores, HasOtherMemory};
@@ -615,7 +786,20 @@ void FunctionMirBuilder::handleEnd(const BlockInfo &Info) {
     addSuccessor(NextBlock);
   }
 
+  if (Kind == CtrlBlockKind::IF && !HasElse && !ParamVars.empty()) {
+    // Balanced `if` without `else`: patch the false edge to copy ParamVars ->
+    // ResultVars before merging into EndBlock.
+    MBasicBlock *ElseStubBB = createBasicBlock();
+    IfBranchInst->setFalseBlock(ElseStubBB);
+    IfBranchInst->getBasicBlock()->replaceSuccessor(EndBlock, ElseStubBB);
+    setInsertBlock(ElseStubBB);
+    assignOperands(ResultVars, ParamVars, /*NeedsStaging=*/true);
+    createInstruction<BrInstruction>(true, Ctx, EndBlock);
+    addSuccessor(EndBlock);
+  }
+
   setInsertBlock(NextBlock);
+  OutResults.assign(ResultVars.begin(), ResultVars.end());
 }
 
 void FunctionMirBuilder::handleBranch(uint32_t Level, const BlockInfo &Info) {
@@ -638,9 +822,10 @@ void FunctionMirBuilder::handleBranchIf(Operand CondOp, uint32_t Level,
 }
 
 void FunctionMirBuilder::handleBranchTable(
-    Operand Index, Operand StackTop, const std::vector<uint32_t> &Levels) {
+    Operand Index, const std::vector<Operand> &StackTops,
+    const std::vector<uint32_t> &Levels) {
   ZEN_ASSERT(!Levels.empty());
-  const bool CopiesResult = !StackTop.isEmpty();
+  const bool CopiesResult = !StackTops.empty();
 
   // Keep the source order independent of allocation addresses or hash buckets.
   llvm::SmallDenseMap<uint32_t, MBasicBlock *, 8> TargetsByDepth;
@@ -654,13 +839,14 @@ void FunctionMirBuilder::handleBranchTable(
     }
   }
 
-  MInstruction *Result = nullptr;
+  llvm::SmallVector<Operand, 4> Staging;
   if (CopiesResult) {
-    MType *Type = Ctx.getMIRTypeFromWASMType(StackTop.getType());
-    Variable *Var = CurFunc->createVariable(Type);
-    createInstruction<DassignInstruction>(
-        true, &Ctx.VoidType, extractOperand(StackTop), Var->getVarIdx());
-    Result = createInstruction<DreadInstruction>(false, Type, Var->getVarIdx());
+    Staging.reserve(StackTops.size());
+    for (const Operand &Top : StackTops) {
+      Operand Tmp = createTempStackOperand(Top.getType());
+      makeAssignment(Top.getType(), Tmp, Top);
+      Staging.push_back(Tmp);
+    }
   }
 
   const uint32_t TableSize = Levels.size() - 1;
@@ -687,10 +873,10 @@ void FunctionMirBuilder::handleBranchTable(
     for (uint32_t Depth : TargetDepths) {
       setInsertBlock(TargetsByDepth.lookup(Depth));
       const auto &Info = getBlockInfo(Depth);
-      if (Info.getType() != WASMType::VOID &&
-          Info.getKind() != CtrlBlockKind::LOOP) {
-        makeAssignment(Info.getType(), Info.getResult(),
-                       Operand(Result, StackTop.getType()));
+      const bool JumpBack = (Info.getKind() == CtrlBlockKind::LOOP);
+      const auto &Dsts = JumpBack ? Info.getParams() : Info.getResults();
+      if (!Dsts.empty()) {
+        assignOperands(Dsts, Staging, /*NeedsStaging=*/false);
       }
       handleBranch(Depth, Info);
     }

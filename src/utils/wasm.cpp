@@ -10,17 +10,24 @@ namespace zen::utils {
 using namespace common;
 
 const uint8_t *skipBlockType(const uint8_t *Ip, const uint8_t *End) {
-  using namespace common;
-  WASMType Type = getWASMBlockTypeFromOpcode(*Ip);
-  // Block type is type index(post-MVP)
-  if (Type == WASMType::ERROR_TYPE) {
-    Ip--;
-    uint32_t TypeIndex;
-    readLEBNumber<uint32_t>(Ip, End, TypeIndex);
-  } else {
-    Ip++;
+  if (Ip >= End) {
+    return End;
   }
-  return Ip;
+  WASMType Type = getWASMBlockTypeFromOpcode(*Ip);
+  if (Type != WASMType::ERROR_TYPE) {
+    return Ip + 1;
+  }
+  // WebAssembly 2.0 Core Specification (Multi-Value Proposal): blocktype may
+  // encode a non-negative type index as signed 33-bit LEB128 (at most 5 bytes).
+  uint32_t Count = 0;
+  while (Ip < End && Count < 5) {
+    uint8_t Byte = *Ip++;
+    ++Count;
+    if ((Byte & 0x80) == 0) {
+      return Ip;
+    }
+  }
+  return End;
 }
 
 const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
@@ -36,7 +43,10 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
     case LOOP:
     case IF:
       ++NestedLevel;
-      ++Ip; // skip value_type
+      Ip = skipBlockType(Ip, End);
+      if (Ip >= End) {
+        return nullptr;
+      }
       break;
 
     case ELSE:

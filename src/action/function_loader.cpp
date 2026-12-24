@@ -22,7 +22,7 @@ bool FunctionLoader::ControlBlockType::isBalanced() const {
   uint32_t NumParamTypes = Type->NumParams;
   uint32_t NumReturnTypes = Type->NumReturns;
   const WASMType *ParamTypes = Type->getParamTypes();
-  const WASMType *ReturnTypes = Type->ReturnTypes;
+  const WASMType *ReturnTypes = Type->getReturnTypes();
   return NumParamTypes == NumReturnTypes &&
          std::memcmp(ParamTypes, ReturnTypes,
                      NumParamTypes * sizeof(WASMType)) == 0;
@@ -50,7 +50,7 @@ FunctionLoader::ControlBlockType::getReturnTypes() const {
   const TypeEntry *Type = std::get<const TypeEntry *>(TypeVariant);
   return {
       static_cast<uint32_t>(Type->NumReturns),
-      Type->ReturnTypes,
+      Type->getReturnTypes(),
   };
 }
 
@@ -162,12 +162,12 @@ void FunctionLoader::checkTopTypes(ControlBlock &Block, uint32_t NumTypes,
       throw getError(ErrorCode::TypeMismatchStackSize);
     }
 
-    // Use int32_t to prevent downflow
-    for (int32_t I = static_cast<int32_t>(NumTypes) - 1; I >= 0; --I) {
-      if (ValueTypes.back() != Types[I]) {
+    const size_t Base = ValueTypes.size() - NumTypes;
+    for (uint32_t I = 0; I < NumTypes; ++I) {
+      if (ValueTypes[Base + I] != Types[I]) {
         throw getErrorWithExtraMessage(
             ErrorCode::TypeMismatch,
-            getTypeErrorMsg(Types[I], ValueTypes.back()));
+            getTypeErrorMsg(Types[I], ValueTypes[Base + I]));
       }
     }
 
@@ -200,7 +200,7 @@ void FunctionLoader::checkTargetBlockStack(uint32_t NumTypes,
     WASMType Type = *Value++;
     if (Type != RetType) {
       throw getErrorWithExtraMessage(ErrorCode::TypeMismatch,
-                                     getTypeErrorMsg(Type, RetType));
+                                     getTypeErrorMsg(RetType, Type));
     }
     AvailStackSize -= TypeSize;
   }
@@ -401,10 +401,10 @@ bool FunctionLoader::checkSingleLoopCarriedCandidate(
     case DROP_64:
       break;
     case BLOCK:
+      P = utils::skipBlockType(P, E);
       if (P >= E) {
         return false;
       }
-      ++P;
       ++InnerBlocks;
       break;
     case GET_LOCAL:
@@ -1363,8 +1363,8 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       Mod.getRuntime()->getConfig().Mode == RunMode::SinglepassMode;
   TrackIntLoopLocals = TrackLoopLocals && !Mod.checkUseSoftLinearMemoryCheck();
 #endif
-  const bool EligibleForPreparation = PrepareInterpreter;
-  const bool SmallLoopCallFunc =
+  bool EligibleForPreparation = PrepareInterpreter;
+  bool SmallLoopCallFunc =
       EligibleForPreparation && FuncCodeEntry.CodeSize <= 64 &&
       std::memchr(Ptr, LOOP, FuncCodeEntry.CodeSize) != nullptr &&
       std::memchr(Ptr, CALL, FuncCodeEntry.CodeSize) != nullptr;
@@ -1406,8 +1406,26 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       [[fallthrough]];
     case BLOCK:
     case LOOP: {
-      WASMType Type = readBlockType();
-      ControlBlockType BlockType = Type;
+      BlockTypeDesc Desc = readBlockType();
+      ControlBlockType BlockType = Desc.FuncType
+                                       ? ControlBlockType(Desc.FuncType)
+                                       : ControlBlockType(Desc.ValType);
+      if (Desc.FuncType != nullptr) {
+        // Interpreter fusion assumes MVP single-byte blocktypes and zero-param
+        // blocks; disable preparation for the entire function once an s33
+        // blocktype is encountered.
+        EligibleForPreparation = false;
+        SmallLoopCallFunc = false;
+        PrepareInterpreter = false;
+        ShouldCommitPrepared = false;
+        InterpreterPatches.clear();
+        InterpWindowLen = 0;
+        const uint32_t NumParamTypes = Desc.FuncType->NumParams;
+        const WASMType *ParamTypes = Desc.FuncType->getParamTypes();
+        for (int32_t I = static_cast<int32_t>(NumParamTypes) - 1; I >= 0; --I) {
+          popValueType(ParamTypes[I]);
+        }
+      }
       auto BlockLabelTy = static_cast<LabelType>(LABEL_BLOCK + Opcode - BLOCK);
       pushBlock(BlockLabelTy, BlockType, Ptr,
                 Unreach ? uint8_t(2u) : uint8_t(0));
@@ -1465,30 +1483,48 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
 
       popValueType(WASMType::I32);
 
+      // Verify all target labels exist and agree on branch arity/types before
+      // checking the operand stack, so a wider later target reports
+      // TypeMismatchBrTableTargets instead of stack underflow.
       uint32_t ExpectedNumTypes = 0;
       const WASMType *ExpectedTypes = nullptr;
-      for (uint32_t I = 0; I <= NumTargets; ++I) {
-        const ControlBlock &TargetBlock = checkBranch();
-        const LabelType &TargetLabelType = TargetBlock.LabelType;
-        const ControlBlockType &TargetBlockType = TargetBlock.BlockType;
-        if (I == 0) {
-          if (TargetLabelType != LABEL_LOOP) {
-            std::tie(ExpectedNumTypes, ExpectedTypes) =
-                TargetBlockType.getReturnTypes();
-          }
-        } else {
-          uint32_t ActualNumTypes = 0;
-          const WASMType *ActualTypes = nullptr;
-          if (TargetLabelType != LABEL_LOOP) {
-            std::tie(ActualNumTypes, ActualTypes) =
-                TargetBlockType.getReturnTypes();
-          }
-          if ((ExpectedNumTypes != ActualNumTypes) ||
-              (ExpectedNumTypes != 0 && (std::memcmp(ExpectedTypes, ActualTypes,
-                                                     ExpectedNumTypes) != 0))) {
-            throw getError(ErrorCode::TypeMismatchBrTableTargets);
-          }
+      for (uint64_t I = 0; I <= static_cast<uint64_t>(NumTargets); ++I) {
+        uint32_t Depth = readU32();
+        if (ControlBlocks.size() <= Depth) {
+          throw getError(ErrorCode::UnknownLabel);
         }
+        const ControlBlock &TargetBlock =
+            ControlBlocks[ControlBlocks.size() - Depth - 1];
+        const LabelType TargetLabelType = TargetBlock.LabelType;
+        const ControlBlockType &TargetBlockType = TargetBlock.BlockType;
+        uint32_t ActualNumTypes = 0;
+        const WASMType *ActualTypes = nullptr;
+        std::tie(ActualNumTypes, ActualTypes) =
+            TargetLabelType == LABEL_LOOP ? TargetBlockType.getParamTypes()
+                                          : TargetBlockType.getReturnTypes();
+        if (I == 0) {
+          ExpectedNumTypes = ActualNumTypes;
+          ExpectedTypes = ActualTypes;
+        } else if ((ExpectedNumTypes != ActualNumTypes) ||
+                   (ExpectedNumTypes != 0 &&
+                    std::memcmp(ExpectedTypes, ActualTypes,
+                                ExpectedNumTypes * sizeof(WASMType)) != 0)) {
+          throw getError(ErrorCode::TypeMismatchBrTableTargets);
+        }
+      }
+
+      const ControlBlock &CurBlock = ControlBlocks.back();
+      if (CurBlock.UnreachableState & 1u) {
+        for (int32_t I = static_cast<int32_t>(ExpectedNumTypes) - 1; I >= 0;
+             --I) {
+          popValueType(ExpectedTypes[I]);
+        }
+        for (uint32_t I = 0; I < ExpectedNumTypes; ++I) {
+          pushValueType(ExpectedTypes[I]);
+        }
+      } else {
+        uint32_t AvailStackSize = StackSize - CurBlock.InitStackSize;
+        checkTargetBlockStack(ExpectedNumTypes, ExpectedTypes, AvailStackSize);
       }
 
       resetStack();
@@ -2097,6 +2133,11 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       popValueType(WASMType::I32);
 
       TypeEntry *CalleeFuncType = Mod.getDeclaredType(TypeIdx);
+      // Phase 1 keeps function/indirect-call signatures single-return until
+      // calling-convention Phase 2 (guards bytecode_visitor.h:1031 assert).
+      if (CalleeFuncType->NumReturns > PresetMaxNumReturns) {
+        throw getError(ErrorCode::TooManyReturns);
+      }
 
       int32_t NumParams = static_cast<int32_t>(CalleeFuncType->NumParams);
       for (int32_t I = NumParams; I > 0; --I) {

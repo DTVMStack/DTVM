@@ -117,7 +117,7 @@ bool TypeEntry::isEqual(TypeEntry *Type1, TypeEntry *Type2) {
   }
   if (std::memcmp(Type1->getParamTypes(), Type2->getParamTypes(),
                   sizeof(WASMType) * Type1->NumParams) ||
-      std::memcmp(Type1->ReturnTypes, Type2->ReturnTypes,
+      std::memcmp(Type1->getReturnTypes(), Type2->getReturnTypes(),
                   sizeof(WASMType) * Type1->NumReturns)) {
     return false;
   }
@@ -438,6 +438,9 @@ void Module::destroyTypeTable() {
   for (uint32_t I = 0; I < NumTypes; ++I) {
     if (TypeTable[I].NumParams > (__WORDSIZE / 8) && TypeTable[I].ParamTypes) {
       deallocate(TypeTable[I].ParamTypes);
+    }
+    if (TypeTable[I].NumReturns > 2 && TypeTable[I].ExtReturnTypes) {
+      deallocate(TypeTable[I].ExtReturnTypes);
     }
   }
   deallocate(TypeTable);

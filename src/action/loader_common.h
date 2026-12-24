@@ -114,8 +114,72 @@ protected:
     return readTypeBase(common::getWASMValTypeFromOpcode);
   }
 
-  WASMType readBlockType() {
-    return readTypeBase(common::getWASMBlockTypeFromOpcode);
+  struct BlockTypeDesc {
+    WASMType ValType = WASMType::VOID;
+    const runtime::TypeEntry *FuncType = nullptr;
+  };
+
+  // Decode a WebAssembly 2.0 blocktype (`0x40 | valtype | s33` with `s33 >=
+  // 0`), matching Wasmtime's `wasmparser::BinaryReader::read_block_type`.
+  [[gnu::noinline]] static int64_t readS33LEB(const Byte *&Ptr,
+                                              const Byte *End) {
+    uint64_t Result = 0;
+    uint32_t Shift = 0;
+    uint32_t Count = 0;
+    uint8_t ByteVal = 0;
+    while (true) {
+      if (Ptr >= End) {
+        throw getError(ErrorCode::UnexpectedEnd);
+      }
+      if (Count >= 5) {
+        throw getError(ErrorCode::LEBIntTooLong);
+      }
+      ByteVal = common::to_underlying(*Ptr++);
+      Result |= static_cast<uint64_t>(ByteVal & 0x7fu) << Shift;
+      Shift += 7;
+      ++Count;
+      if ((ByteVal & 0x80u) == 0) {
+        break;
+      }
+    }
+    if (Count == 5) {
+      const bool SignBitSet = (ByteVal & 0x10u) != 0;
+      const uint8_t TopBits = ByteVal & 0x60u;
+      if ((SignBitSet && TopBits != 0x60u) || (!SignBitSet && TopBits != 0)) {
+        throw getError(ErrorCode::LEBIntTooLarge);
+      }
+      if (SignBitSet) {
+        Result |= (~uint64_t(0) << Shift);
+      }
+    } else if ((ByteVal & 0x40u) != 0) {
+      Result |= (~uint64_t(0) << Shift);
+    }
+    return static_cast<int64_t>(Result);
+  }
+
+  BlockTypeDesc readBlockType() {
+    if (Ptr >= End) {
+      throw getError(ErrorCode::UnexpectedEnd);
+    }
+    uint8_t First = common::to_underlying(*Ptr);
+    WASMType Type = common::getWASMBlockTypeFromOpcode(First);
+    if (Type != WASMType::ERROR_TYPE) {
+      ++Ptr;
+      return BlockTypeDesc{Type, nullptr};
+    }
+    if (!Mod.getFeatures().MultiValue) {
+      throw getError(ErrorCode::InvalidType);
+    }
+    int64_t TypeIdx = readS33LEB(Ptr, End);
+    if (TypeIdx < 0) {
+      throw getError(ErrorCode::InvalidType);
+    }
+    if (static_cast<uint64_t>(TypeIdx) > UINT32_MAX ||
+        !Mod.isValidType(static_cast<uint32_t>(TypeIdx))) {
+      throw getError(ErrorCode::UnknownTypeIdx);
+    }
+    return BlockTypeDesc{WASMType::VOID,
+                         Mod.getDeclaredType(static_cast<uint32_t>(TypeIdx))};
   }
 
   WASMType readRefType() {

@@ -139,12 +139,13 @@ private:
   //   Daniele Cono D'Elia and Camil Demetrescu, "On-stack replacement,
   //   distilled", PLDI 2018 (doi:10.1145/3192366.3192396).
   //   Adapted to Wasm's structured control flow and statically typed locals.
-  void onLoopHeader(uint32_t Estack) {
+  void onLoopHeader(uint32_t Estack, bool IsMultiValue = false) {
     const uint32_t LoopOrdinal = CurFuncLoopOrdinal++;
     static constexpr uint32_t MaxOSRFuncCodeSize = 40 * 1024;
     static constexpr uint32_t MaxOSRFuncLoopCount = 64;
     if (!Ctx->EnableLoopOSR || !Ctx->SelfContainedABI || !Ctx->OSRSites ||
-        !Ctx->RequestOSR || Estack != 0 || Layout.getNumReturns() > 1 ||
+        !Ctx->RequestOSR || Estack != 0 || IsMultiValue ||
+        Layout.getNumReturns() > 1 ||
         Ctx->Func->CodeSize > MaxOSRFuncCodeSize ||
         Ctx->Func->Summary.LoopCount > MaxOSRFuncLoopCount ||
         Ctx->Func->Summary.hasIndirectCall()) {
@@ -1986,6 +1987,7 @@ public:
             .ParamTypesVec = {WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
 
     X64ArgumentInfo ArgInfo(&SigBuf);
@@ -2049,6 +2051,7 @@ public:
                               WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     X64ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DataIdx), Dst, Src,
@@ -2073,6 +2076,7 @@ public:
             .ParamTypesVec = {WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     X64ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DataIdx)};
@@ -2093,6 +2097,7 @@ public:
             .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     X64ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{Dst, Src, Len};
@@ -2116,6 +2121,7 @@ public:
             .ParamTypesVec = {WASMType::I32, WASMType::I32, WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     X64ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{Dst, Val, Len};
@@ -2141,6 +2147,7 @@ public:
                               WASMType::I32, WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     X64ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(TableIdx),
@@ -2166,6 +2173,7 @@ public:
             .ParamTypesVec = {WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     X64ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(ElemIdx)};
@@ -2188,6 +2196,7 @@ public:
                               WASMType::I32, WASMType::I32},
         },
         .SmallestTypeIdx = uint32_t(-1),
+        .ExtReturnTypes = nullptr,
     };
     X64ArgumentInfo ArgInfo(&SigBuf);
     std::vector<Operand> Args{handleConstImpl<WASMType::I32>(DstTableIdx),
