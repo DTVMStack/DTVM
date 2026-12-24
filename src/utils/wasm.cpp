@@ -84,6 +84,16 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
     case SELECT_64:
       break;
 
+    case SELECT_T: {
+      uint32_t NumTypes = 0;
+      Ip = readSafeLEBNumber(Ip, End, NumTypes);
+      if (!Ip || static_cast<size_t>(End - Ip) < NumTypes) {
+        return nullptr;
+      }
+      Ip += NumTypes;
+      break;
+    }
+
     case GET_LOCAL:
     case SET_LOCAL:
     case TEE_LOCAL:

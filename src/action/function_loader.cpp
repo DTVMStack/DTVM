@@ -2005,6 +2005,25 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
 
       break;
     }
+    case SELECT_T: {
+      InterpWindowLen = 0;
+      if (!Mod.getFeatures().TypedSelect) {
+        throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                       getOpcodeHexString(Opcode));
+      }
+      uint32_t NumTypes = readU32();
+      if (NumTypes != 1) {
+        throw getErrorWithExtraMessage(
+            ErrorCode::TooManyReturns,
+            "select instruction result arity must be 1");
+      }
+      WASMType ValType = readValType();
+      popValueType(WASMType::I32);
+      popValueType(ValType);
+      popValueType(ValType);
+      pushValueType(ValType);
+      break;
+    }
     case RETURN: {
       int32_t NumReturns = static_cast<int32_t>(FuncTypeEntry.NumReturns);
       for (int32_t I = NumReturns - 1; I >= 0; --I) {

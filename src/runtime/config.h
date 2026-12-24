@@ -92,17 +92,14 @@ struct RuntimeConfig {
   bool validate() {
 #ifdef ZEN_ENABLE_DWASM
     if (Features.NonTrappingFloatToInt || Features.BulkMemory ||
-        Features.MutableGlobals) {
+        Features.MutableGlobals || Features.ExtendedConst ||
+        Features.TypedSelect) {
       ZEN_LOG_FATAL("dWasm requires strict deterministic Wasm 1.0 profile; "
-                    "non-trapping-fptoint, bulk-memory, and mutable-globals "
-                    "cannot be enabled");
+                    "non-trapping-fptoint, bulk-memory, mutable-globals, "
+                    "extended-const, and typed-select cannot be enabled");
       return false;
     }
 #endif
-    if (Features.MutableGlobals) {
-      ZEN_LOG_FATAL("mutable-globals feature is not yet supported");
-      return false;
-    }
     // some cli options have relations
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
     if (EnableGdbTracingHook && !DisableMultipassMultithread) {

@@ -224,13 +224,22 @@ struct MemoryEntry final {
   uint32_t MaxSize;
 };
 
+static constexpr uint8_t InitExprKindExtendedConst = 0xff;
+static constexpr size_t MaxExtendedConstOps = 64;
+static constexpr size_t MaxExtendedConstStack = 64;
+
 union InitExpr final {
   uint32_t GlobalIdx;
   int32_t I32;
   int64_t I64;
   float F32;
   double F64;
+  struct {
+    uint32_t Offset;
+    uint32_t Len;
+  } Extended;
 };
+static_assert(sizeof(InitExpr) == 8);
 
 struct GlobalEntry final {
   WASMType Type;

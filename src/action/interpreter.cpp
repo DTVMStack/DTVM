@@ -427,6 +427,13 @@ private:
       case SELECT:
       case SELECT_64:
         break;
+      case SELECT_T: {
+        uint32_t NumTypes = 0;
+        Ptr = readSafeLEBNumber(Ptr, End, NumTypes);
+        Ptr =
+            (static_cast<size_t>(End - Ptr) >= NumTypes) ? Ptr + NumTypes : End;
+        break;
+      }
       case GET_GLOBAL_64:
       case SET_GLOBAL_64: {
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
@@ -1619,6 +1626,18 @@ void BaseInterpreterImpl::interpret() {
       }
       CASE(SELECT_64) : {
         selectOp<int64_t>(Frame, ValStackPtr);
+        BREAK;
+      }
+      CASE(SELECT_T) : {
+        uint32_t NumTypes = 0;
+        Ip = readFastLEB(Ip, IpEnd, NumTypes);
+        InterpFrame::interpAssert(NumTypes == 1 && Ip < IpEnd);
+        WASMType ValType = getWASMValTypeFromOpcode(*Ip++);
+        if (ValType == WASMType::I64 || ValType == WASMType::F64) {
+          selectOp<int64_t>(Frame, ValStackPtr);
+        } else {
+          selectOp<int32_t>(Frame, ValStackPtr);
+        }
         BREAK;
       }
       CASE(BLOCK) : {
