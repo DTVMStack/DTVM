@@ -104,12 +104,16 @@ public:
     OnePassDataLayout<X64OnePassABI>::initFunction(Ctx);
 
     // Hardware bounds checks leave the callee-saved size register available.
+    // Other homes use non-argument temporaries; calls save them as live values.
     const auto &LoopLocals = Ctx->Mod->getLoopLocals(Ctx->InternalFuncIdx);
-    const auto IntLoopLocal = (Ctx->UseSoftMemCheck || Ctx->SelfContainedABI)
-                                  ? Module::NoLoopLocal
-                                  : LoopLocals.Int;
+    const auto &IntLoopLocals = (Ctx->UseSoftMemCheck || Ctx->SelfContainedABI)
+                                    ? Module::NoLoopLocals.Int
+                                    : LoopLocals.Int;
     const auto &FloatLoopLocals = LoopLocals.Float;
-    HasIntLoopLocal = IntLoopLocal != Module::NoLoopLocal;
+    HasIntLoopLocal = IntLoopLocals[0] != Module::NoLoopLocal;
+    static constexpr std::array IntHomeRegs = {X64::R10, X64::R11};
+    ZEN_STATIC_ASSERT(IntHomeRegs.size() + 1 ==
+                      Module::NoLoopLocals.Int.size());
 
     ZEN_ASSERT(Locals.empty());
     Locals.reserve(FuncType->NumParams + Func->NumLocals);
@@ -143,10 +147,18 @@ public:
 
     // layout rest locals
     for (uint32_t I = 0; I < Func->NumLocals; ++I) {
-      if (I == IntLoopLocal) {
+      if (I == IntLoopLocals[0]) {
         ZEN_ASSERT(Func->LocalTypes[I] == WASMType::I32 ||
                    Func->LocalTypes[I] == WASMType::I64);
         Locals.emplace_back(Func->LocalTypes[I], Abi.getMemorySize(), 0);
+        continue;
+      }
+      if (auto Home =
+              std::find(IntLoopLocals.begin() + 1, IntLoopLocals.end(), I);
+          Home != IntLoopLocals.end()) {
+        auto Reg = IntHomeRegs[Home - IntLoopLocals.begin() - 1];
+        VmState.clearAvailReg<X64::I64>(Reg);
+        Locals.emplace_back(Func->LocalTypes[I], Reg, 0);
         continue;
       }
       switch (Func->LocalTypes[I]) {

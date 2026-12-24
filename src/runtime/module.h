@@ -559,10 +559,11 @@ public:
   using FloatLoopLocalIndices = std::array<uint16_t, 3>;
   struct LoopLocalIndices {
     FloatLoopLocalIndices Float;
-    uint16_t Int;
+    std::array<uint16_t, 3> Int;
   };
   static constexpr LoopLocalIndices NoLoopLocals = {
-      {NoLoopLocal, NoLoopLocal, NoLoopLocal}, NoLoopLocal};
+      {NoLoopLocal, NoLoopLocal, NoLoopLocal},
+      {NoLoopLocal, NoLoopLocal, NoLoopLocal}};
 
   const LoopLocalIndices &getLoopLocals(uint32_t InternalFuncIdx) const {
     ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
