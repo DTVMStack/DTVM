@@ -53,6 +53,8 @@ bool fd_table_init(struct fd_table *);
 bool fd_table_insert_existing(struct fd_table *, __wasi_fd_t, int);
 bool fd_prestats_init(struct fd_prestats *);
 bool fd_prestats_insert(struct fd_prestats *, const char *, __wasi_fd_t);
+bool fd_prestats_insert_with_host(struct fd_prestats *, const char *dir,
+                                  const char *host_dir, __wasi_fd_t fd);
 bool argv_environ_init(struct argv_environ_values *argv_environ, char *argv_buf,
                        size_t argv_buf_size, char **argv_list, size_t argc,
                        char *environ_buf, size_t environ_buf_size,

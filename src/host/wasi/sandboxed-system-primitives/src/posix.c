@@ -244,6 +244,7 @@ __wasi_errno_t wasmtime_ssp_clock_time_get(__wasi_clockid_t clock_id,
 
 struct fd_prestat {
   const char *dir;
+  const char *host_dir;
 };
 
 bool fd_prestats_init(struct fd_prestats *pt) {
@@ -284,31 +285,56 @@ static bool fd_prestats_grow(struct fd_prestats *pt, size_t min, size_t incr)
       free(pt->prestats);
 
     // Mark all new file descriptors as unused.
-    for (size_t i = pt->size; i < size; ++i)
+    for (size_t i = pt->size; i < size; ++i) {
       prestats[i].dir = NULL;
+      prestats[i].host_dir = NULL;
+    }
     pt->prestats = prestats;
     pt->size = size;
   }
   return true;
 }
 
-// Inserts a preopened resource record into the preopened resource table.
-bool fd_prestats_insert(struct fd_prestats *pt, const char *dir,
-                        __wasi_fd_t fd) {
+// Inserts a preopened resource record with separate guest virtual name (dir)
+// and canonical host path (host_dir) used for sandbox containment checks.
+bool fd_prestats_insert_with_host(struct fd_prestats *pt, const char *dir,
+                                  const char *host_dir, __wasi_fd_t fd) {
+  if (dir == NULL)
+    return false;
+  const char *effective_host = host_dir != NULL ? host_dir : dir;
+  char *dir_copy = strdup(dir);
+  if (dir_copy == NULL)
+    return false;
+  char resolved_host[PATH_MAX];
+  const char *canon_host = realpath(effective_host, resolved_host);
+  char *host_copy = strdup(canon_host != NULL ? canon_host : effective_host);
+  if (host_copy == NULL) {
+    free(dir_copy);
+    return false;
+  }
+
   // Grow the preopened resource table if needed.
   rwlock_wrlock(&pt->lock);
   if (!fd_prestats_grow(pt, fd, 1)) {
     rwlock_unlock(&pt->lock);
+    free(dir_copy);
+    free(host_copy);
     return false;
   }
 
-  pt->prestats[fd].dir = strdup(dir);
+  free((void *)pt->prestats[fd].dir);
+  free((void *)pt->prestats[fd].host_dir);
+  pt->prestats[fd].dir = dir_copy;
+  pt->prestats[fd].host_dir = host_copy;
   rwlock_unlock(&pt->lock);
 
-  if (pt->prestats[fd].dir == NULL)
-    return false;
-
   return true;
+}
+
+// Inserts a preopened resource record into the preopened resource table.
+bool fd_prestats_insert(struct fd_prestats *pt, const char *dir,
+                        __wasi_fd_t fd) {
+  return fd_prestats_insert_with_host(pt, dir, dir, fd);
 }
 
 // Looks up a preopened resource table entry by number.
@@ -649,7 +675,7 @@ fd_table_insert_fd(struct fd_table *ft, int in, __wasi_filetype_t type,
   if (type == __WASI_FILETYPE_DIRECTORY) {
     if (!mutex_init(&fo->directory.lock)) {
       fd_object_release(fo);
-      return (__wasi_errno_t)-1;
+      return __WASI_ENOMEM;
     }
     fo->directory.handle = NULL;
   }
@@ -1611,29 +1637,169 @@ __wasi_errno_t wasmtime_ssp_path_create_directory(
   return 0;
 }
 
-static bool validate_path(const char *path, struct fd_prestats *pt) {
-  size_t i;
-  char path_resolved[PATH_MAX], prestat_dir_resolved[PATH_MAX];
-  char *path_real, *prestat_dir_real;
+static bool is_within_prestat_dir(const char *path_real,
+                                  const char *prestat_real) {
+  size_t prestat_len = strlen(prestat_real);
+  if (prestat_len == 0)
+    return false;
+  if (prestat_len == 1 && prestat_real[0] == '/')
+    return path_real[0] == '/';
+  return strncmp(path_real, prestat_real, prestat_len) == 0 &&
+         (path_real[prestat_len] == '\0' || path_real[prestat_len] == '/');
+}
 
-  if (!(path_real = realpath(path, path_resolved)))
-    /* path doesn't exist, creating a link to this file
-       is allowed: if this file is to be created in
-       the future, WASI will strictly check whether it
-       can be created or not. */
-    return true;
+static bool is_allowed_host_path(const char *path_real,
+                                 struct fd_prestats *pt) {
+  char prestat_dir_resolved[PATH_MAX];
+  for (size_t i = 0; i < pt->size; i++) {
+    const char *host_dir = pt->prestats[i].host_dir;
+    if (host_dir == NULL)
+      continue;
+    char *prestat_dir_real = realpath(host_dir, prestat_dir_resolved);
+    if (prestat_dir_real == NULL)
+      continue;
+    if (is_within_prestat_dir(path_real, prestat_dir_real))
+      return true;
+  }
+  return false;
+}
 
-  for (i = 0; i < pt->size; i++) {
-    if (pt->prestats[i].dir) {
-      if (!(prestat_dir_real =
-                realpath(pt->prestats[i].dir, prestat_dir_resolved)))
-        return false;
-      if (!strncmp(path_real, prestat_dir_real, strlen(prestat_dir_real)))
-        return true;
-    }
+static bool get_fd_realpath(int dir_fd, char out[PATH_MAX]) {
+  if (dir_fd < 0)
+    return false;
+#if defined(__linux__)
+  char proc_path[64];
+  int n = snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", dir_fd);
+  if (n < 0 || (size_t)n >= sizeof(proc_path))
+    return false;
+  char raw[PATH_MAX];
+  ssize_t len = readlink(proc_path, raw, sizeof(raw) - 1);
+  if (len <= 0)
+    return false;
+  raw[len] = '\0';
+  return realpath(raw, out) != NULL;
+#elif defined(__APPLE__) && defined(F_GETPATH)
+  char raw[PATH_MAX];
+  if (fcntl(dir_fd, F_GETPATH, raw) != 0)
+    return false;
+  return realpath(raw, out) != NULL;
+#else
+  (void)out;
+  return false;
+#endif
+}
+
+static bool path_append_component(char buf[PATH_MAX], const char *comp,
+                                  size_t comp_len) {
+  size_t cur_len = strlen(buf);
+  bool need_slash = !(cur_len == 1 && buf[0] == '/');
+  size_t extra = (need_slash ? 1 : 0) + comp_len;
+  if (cur_len + extra >= PATH_MAX)
+    return false;
+  if (need_slash)
+    buf[cur_len++] = '/';
+  memcpy(buf + cur_len, comp, comp_len);
+  buf[cur_len + comp_len] = '\0';
+  return true;
+}
+
+static void path_pop_component(char buf[PATH_MAX]) {
+  size_t cur_len = strlen(buf);
+  while (cur_len > 1 && buf[cur_len - 1] == '/')
+    buf[--cur_len] = '\0';
+  char *slash = strrchr(buf, '/');
+  if (slash == NULL || slash == buf) {
+    buf[0] = '/';
+    buf[1] = '\0';
+  } else {
+    *slash = '\0';
+  }
+}
+
+// Validates that `path` (resolved relative to `dir_fd`, or from `/` if
+// absolute) stays contained within at least one preopened `host_dir`, following
+// the WASI Preview 1 capability-based path containment model (cf. Wasmtime's
+// `cap-std`). Handles nonexistent leaf/intermediate components by tracking
+// depth and rejecting any `..` or symlink traversal that exits the sandbox.
+static bool validate_path_at(int dir_fd, const char *path,
+                             struct fd_prestats *pt) {
+  if (path == NULL || path[0] == '\0' || pt == NULL)
+    return false;
+
+  char cur[PATH_MAX];
+  bool in_sandbox = false;
+  if (path[0] == '/') {
+    cur[0] = '/';
+    cur[1] = '\0';
+    in_sandbox = is_allowed_host_path(cur, pt);
+  } else {
+    if (!get_fd_realpath(dir_fd, cur))
+      return false;
+    in_sandbox = is_allowed_host_path(cur, pt);
+    if (!in_sandbox)
+      return false;
   }
 
-  return false;
+  size_t nonexistent_depth = 0;
+  const char *p = path;
+  while (*p != '\0') {
+    while (*p == '/')
+      ++p;
+    if (*p == '\0')
+      break;
+    const char *comp_end = p;
+    while (*comp_end != '\0' && *comp_end != '/')
+      ++comp_end;
+    size_t comp_len = (size_t)(comp_end - p);
+
+    if (comp_len == 1 && p[0] == '.') {
+      p = comp_end;
+      continue;
+    }
+    if (comp_len == 2 && p[0] == '.' && p[1] == '.') {
+      path_pop_component(cur);
+      if (nonexistent_depth > 0)
+        --nonexistent_depth;
+      if (in_sandbox && !is_allowed_host_path(cur, pt))
+        return false;
+      p = comp_end;
+      continue;
+    }
+
+    if (!path_append_component(cur, p, comp_len))
+      return false;
+
+    if (nonexistent_depth > 0) {
+      ++nonexistent_depth;
+    } else {
+      struct stat sb;
+      if (lstat(cur, &sb) == 0) {
+        if (S_ISLNK(sb.st_mode)) {
+          char resolved[PATH_MAX];
+          if (realpath(cur, resolved) == NULL)
+            return false;
+          size_t rlen = strlen(resolved);
+          if (rlen >= PATH_MAX)
+            return false;
+          memcpy(cur, resolved, rlen + 1);
+          if (in_sandbox && !is_allowed_host_path(cur, pt))
+            return false;
+        }
+        if (!in_sandbox && is_allowed_host_path(cur, pt))
+          in_sandbox = true;
+      } else if (errno == ENOENT || errno == ENOTDIR) {
+        nonexistent_depth = 1;
+        if (!in_sandbox && is_allowed_host_path(cur, pt))
+          in_sandbox = true;
+      } else {
+        return false;
+      }
+    }
+
+    p = comp_end;
+  }
+
+  return is_allowed_host_path(cur, pt);
 }
 
 __wasi_errno_t wasmtime_ssp_path_link(
@@ -1659,9 +1825,11 @@ __wasi_errno_t wasmtime_ssp_path_link(
   }
 
   rwlock_rdlock(&prestats->lock);
-  if (!validate_path(old_pa.path, prestats) ||
-      !validate_path(new_pa.path, prestats)) {
+  if (!validate_path_at(old_pa.fd, old_pa.path, prestats) ||
+      !validate_path_at(new_pa.fd, new_pa.path, prestats)) {
     rwlock_unlock(&prestats->lock);
+    path_put(&old_pa);
+    path_put(&new_pa);
     return __WASI_EBADF;
   }
   rwlock_unlock(&prestats->lock);
@@ -1676,9 +1844,11 @@ __wasi_errno_t wasmtime_ssp_path_link(
     if (target != NULL) {
       assert(target[target_len] == '\0');
       rwlock_rdlock(&prestats->lock);
-      if (!validate_path(target, prestats)) {
+      if (!validate_path_at(old_pa.fd, target, prestats)) {
         rwlock_unlock(&prestats->lock);
         free(target);
+        path_put(&old_pa);
+        path_put(&new_pa);
         return __WASI_EBADF;
       }
       rwlock_unlock(&prestats->lock);
@@ -2204,8 +2374,9 @@ __wasi_errno_t wasmtime_ssp_path_symlink(
   }
 
   rwlock_rdlock(&prestats->lock);
-  if (!validate_path(target, prestats)) {
+  if (!validate_path_at(pa.fd, target, prestats)) {
     rwlock_unlock(&prestats->lock);
+    path_put(&pa);
     free(target);
     return __WASI_EBADF;
   }
@@ -2332,10 +2503,10 @@ __wasi_errno_t wasmtime_ssp_poll_oneoff(
         struct cond cond;
 
         if (!mutex_init(&mutex))
-          return -1;
+          return __WASI_ENOMEM;
         if (!cond_init_realtime(&cond)) {
           mutex_destroy(&mutex);
-          return -1;
+          return __WASI_ENOMEM;
         }
         mutex_lock(&mutex);
         cond_timedwait(&cond, &mutex, in[0].u.u.clock.timeout, true);
@@ -2760,8 +2931,12 @@ void fd_prestats_destroy(struct fd_prestats *pt) {
       if (pt->prestats[i].dir != NULL) {
         free((void *)pt->prestats[i].dir);
       }
+      if (pt->prestats[i].host_dir != NULL) {
+        free((void *)pt->prestats[i].host_dir);
+      }
     }
     rwlock_destroy(&pt->lock);
     free(pt->prestats);
+    pt->prestats = NULL;
   }
 }

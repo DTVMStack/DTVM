@@ -6,6 +6,7 @@
 
 #include "entrypoint/entrypoint.h"
 #include "common/errors.h"
+#include "common/traphandler.h"
 #include "common/type.h"
 #ifdef ZEN_ENABLE_EVM
 #include "runtime/evm_instance.h"
@@ -24,14 +25,15 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
                        const std::vector<TypedValue> &Args,
                        std::vector<TypedValue> &Results, SysMemPool *MPool,
                        bool SkipInstanceProcessing) {
-  // Keep calls up to 23 arguments on the stack: JIT traps unwind via
-  // siglongjmp, skipping MPool->deallocate below. Full trap-safe cleanup for
-  // heap-allocated ArgvNative (> 23 arguments) is tracked as a follow-up.
+  // Keep calls up to 23 arguments on the stack as a fast path. Larger argument
+  // lists allocate ArgvNative from MPool and register it on CallThreadState so
+  // JIT traps unwinding via siglongjmp still release it deterministically.
   uint64_t ArgvBuf[64] = {0};
   uint64_t *ArgvNative = ArgvBuf;
 
   uint64_t ArgcNative = 1 + MaxFloatRegs * 2 + uint32_t(Args.size()) * 2;
-  if (ArgcNative > sizeof(ArgvBuf) / sizeof(uint64_t)) {
+  bool HeapArgv = ArgcNative > sizeof(ArgvBuf) / sizeof(uint64_t);
+  if (HeapArgv) {
     ArgvNative =
         static_cast<uint64_t *>(MPool->allocate(sizeof(uint64_t) * ArgcNative));
     ZEN_ASSERT(ArgvNative);
@@ -99,6 +101,15 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
     }
   }
 
+#ifdef ZEN_ENABLE_CPU_EXCEPTION
+  common::traphandler::CallThreadState *TLS =
+      (HeapArgv && Instance) ? common::traphandler::CallThreadState::current()
+                             : nullptr;
+  if (TLS) {
+    TLS->setPendingNativeArgv(ArgvNative, MPool);
+  }
+#endif
+
   if (Instance) {
     Instance->getRuntime()->startCPUTracing();
   }
@@ -133,7 +144,12 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
     Instance->getRuntime()->endCPUTracing();
   }
 
-  if (ArgcNative > sizeof(ArgvBuf) / sizeof(uint64_t)) {
+#ifdef ZEN_ENABLE_CPU_EXCEPTION
+  if (TLS) {
+    TLS->clearPendingNativeArgv(ArgvNative);
+  }
+#endif
+  if (HeapArgv) {
     MPool->deallocate(ArgvNative);
   }
 }

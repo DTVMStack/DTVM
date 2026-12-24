@@ -213,6 +213,9 @@ const std::vector<WasiImportSpec> &allWasiImports() {
       {"path_open",
        {{kI32, kI32, kI32, kI32, kI32, kI64, kI64, kI32, kI32}, {kI32}}},
       {"path_create_directory", {{kI32, kI32, kI32}, {kI32}}},
+      {"path_link", {{kI32, kI32, kI32, kI32, kI32, kI32, kI32}, {kI32}}},
+      {"path_readlink", {{kI32, kI32, kI32, kI32, kI32, kI32}, {kI32}}},
+      {"path_symlink", {{kI32, kI32, kI32, kI32, kI32}, {kI32}}},
       {"path_unlink_file", {{kI32, kI32, kI32}, {kI32}}},
       {"path_remove_directory", {{kI32, kI32, kI32}, {kI32}}},
       {"poll_oneoff", {{kI32, kI32, kI32, kI32}, {kI32}}},
@@ -892,6 +895,348 @@ TEST_P(WASITest, DeterministicClockAndRandomBitExact) {
   ASSERT_TRUE(H4.callU32("random_get", {H4.i32(64), H4.i32(13)}, Err));
   EXPECT_EQ(Err, kWasiESuccess);
   EXPECT_EQ(std::memcmp(H4.mem() + 64, R1.data(), 13), 0);
+}
+
+namespace {
+
+int countOpenFds() {
+#if defined(__linux__)
+  int Count = 0;
+  std::error_code EC;
+  for (const auto &Entry :
+       std::filesystem::directory_iterator("/proc/self/fd", EC)) {
+    (void)Entry;
+    ++Count;
+  }
+  return EC ? -1 : Count;
+#else
+  return -1;
+#endif
+}
+
+std::vector<uint8_t> buildManyArgsTrapModule() {
+  constexpr uint32_t kNumArgs = 30;
+  constexpr uint8_t kOpUnreachable = 0x00;
+  constexpr uint8_t kOpI32Load = 0x28;
+  constexpr uint8_t kOpI32Add = 0x6a;
+  constexpr uint8_t kOpI32DivS = 0x6d;
+
+  std::vector<uint8_t> Mod = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+
+  // Type section (1): (param i32 x 30) -> (result i32)
+  std::vector<uint8_t> TypeSec;
+  appendULEB(TypeSec, 1);
+  TypeSec.push_back(0x60);
+  appendULEB(TypeSec, kNumArgs);
+  for (uint32_t I = 0; I < kNumArgs; ++I) {
+    TypeSec.push_back(kI32);
+  }
+  appendULEB(TypeSec, 1);
+  TypeSec.push_back(kI32);
+  appendSection(Mod, 1, TypeSec);
+
+  // Function section (3): 4 functions of type 0
+  std::vector<uint8_t> FuncSec = {0x04, 0x00, 0x00, 0x00, 0x00};
+  appendSection(Mod, 3, FuncSec);
+
+  // Memory section (5): min 1 page
+  std::vector<uint8_t> MemSec = {0x01, 0x00, 0x01};
+  appendSection(Mod, 5, MemSec);
+
+  // Export section (7)
+  const std::vector<std::string> Names = {"sum30", "trap_unreachable30",
+                                          "trap_div0_30", "trap_oob30"};
+  std::vector<uint8_t> ExportSec;
+  appendULEB(ExportSec, static_cast<uint32_t>(Names.size()));
+  for (uint32_t I = 0; I < Names.size(); ++I) {
+    appendStr(ExportSec, Names[I]);
+    ExportSec.push_back(0x00);
+    appendULEB(ExportSec, I);
+  }
+  appendSection(Mod, 7, ExportSec);
+
+  // Code section (10)
+  std::vector<uint8_t> CodeSec;
+  appendULEB(CodeSec, 4);
+
+  auto AppendBody = [&](const std::vector<uint8_t> &Body) {
+    appendULEB(CodeSec, static_cast<uint32_t>(Body.size()));
+    CodeSec.insert(CodeSec.end(), Body.begin(), Body.end());
+  };
+
+  // func 0: sum30
+  {
+    std::vector<uint8_t> Body = {0x00, kOpLocalGet, 0};
+    for (uint32_t I = 1; I < kNumArgs; ++I) {
+      Body.push_back(kOpLocalGet);
+      appendULEB(Body, I);
+      Body.push_back(kOpI32Add);
+    }
+    Body.push_back(kOpEnd);
+    AppendBody(Body);
+  }
+  // func 1: trap_unreachable30
+  AppendBody({0x00, kOpUnreachable, kOpEnd});
+  // func 2: trap_div0_30 (local 0 / local 29)
+  AppendBody({0x00, kOpLocalGet, 0, kOpLocalGet, 29, kOpI32DivS, kOpEnd});
+  // func 3: trap_oob30 (i32.load from local 29)
+  AppendBody({0x00, kOpLocalGet, 29, kOpI32Load, 0x02, 0x00, kOpEnd});
+
+  appendSection(Mod, 10, CodeSec);
+  return Mod;
+}
+
+} // namespace
+
+TEST_P(WASITest, SiblingEscapeAndHostGuestLinksAndLeakRegression) {
+  RunMode Mode = GetParam();
+  ScopedTempDir Parent("link_parent");
+  const auto Sandbox = Parent.Path / "sandbox";
+  const auto Sibling = Parent.Path / "sandbox_sibling";
+  std::filesystem::create_directories(Sandbox / "sub");
+  std::filesystem::create_directories(Sibling);
+
+  {
+    std::ofstream OS(Sandbox / "inside.txt");
+    OS << "inside-data";
+  }
+  {
+    std::ofstream OS(Sibling / "secret.txt");
+    OS << "sibling-secret";
+  }
+  std::filesystem::create_symlink(Sibling / "secret.txt", Sandbox / "evil_sib");
+  std::filesystem::create_symlink(Sibling, Sandbox / "evil_dir");
+  std::filesystem::create_symlink("/etc/passwd", Sandbox / "evil_etc");
+  std::filesystem::create_symlink(Sibling / "nonexistent",
+                                  Sandbox / "evil_dangling");
+
+  auto CheckHarness = [&](const std::string &DirSpec, const std::string &Tag) {
+    WasiHarness H;
+    ASSERT_TRUE(H.init(Mode, {}, {}, {DirSpec}))
+        << Tag << " " << modeName(Mode);
+
+    auto CallPathOpen = [&](const std::string &Path, uint32_t Flags,
+                            uint32_t &Err) {
+      H.writeStr(100, Path);
+      ASSERT_TRUE(
+          H.callU32("path_open",
+                    {H.i32(3), H.i32(Flags), H.i32(100),
+                     H.i32(static_cast<uint32_t>(Path.size())), H.i32(0),
+                     H.i64(kWasiRightFdRead), H.i64(0), H.i32(0), H.i32(512)},
+                    Err));
+    };
+    auto CallPathLink = [&](uint32_t OldFlags, const std::string &OldPath,
+                            const std::string &NewPath, uint32_t &Err) {
+      H.writeStr(100, OldPath);
+      H.writeStr(600, NewPath);
+      ASSERT_TRUE(
+          H.callU32("path_link",
+                    {H.i32(3), H.i32(OldFlags), H.i32(100),
+                     H.i32(static_cast<uint32_t>(OldPath.size())), H.i32(3),
+                     H.i32(600), H.i32(static_cast<uint32_t>(NewPath.size()))},
+                    Err));
+    };
+    auto CallPathSymlink = [&](const std::string &Target,
+                               const std::string &LinkPath, uint32_t &Err) {
+      H.writeStr(100, Target);
+      H.writeStr(600, LinkPath);
+      ASSERT_TRUE(H.callU32(
+          "path_symlink",
+          {H.i32(100), H.i32(static_cast<uint32_t>(Target.size())), H.i32(3),
+           H.i32(600), H.i32(static_cast<uint32_t>(LinkPath.size()))},
+          Err));
+    };
+
+    uint32_t Err = 999;
+
+    // Sibling-directory escapes rejected by path_open.
+    for (const std::string &Attempt :
+         {std::string("../sandbox_sibling/secret.txt"),
+          (Sibling / "secret.txt").string(), std::string("evil_sib")}) {
+      CallPathOpen(Attempt, /*LOOKUP_SYMLINK_FOLLOW=*/1, Err);
+      EXPECT_EQ(Err, kWasiENotCapable) << Tag << " " << Attempt;
+    }
+
+    // In-sandbox hardlink succeeds (verifies host::guest uses host_dir).
+    std::string HardName = "hardlink_" + Tag + ".txt";
+    CallPathLink(0, "inside.txt", HardName, Err);
+    EXPECT_EQ(Err, kWasiESuccess) << Tag;
+    EXPECT_TRUE(std::filesystem::exists(Sandbox / HardName)) << Tag;
+
+    // Out-of-sandbox path_link attempts rejected.
+    CallPathLink(0, "../sandbox_sibling/secret.txt", "bad_link1", Err);
+    EXPECT_EQ(Err, kWasiENotCapable) << Tag;
+    CallPathLink(0, "inside.txt", "../sandbox_sibling/pwn.txt", Err);
+    EXPECT_EQ(Err, kWasiENotCapable) << Tag;
+    CallPathLink(0, "evil_sib", "bad_link_sib", Err);
+    EXPECT_EQ(Err, kWasiEBadf) << Tag;
+    {
+      std::error_code EC;
+      EXPECT_EQ(
+          std::filesystem::symlink_status(Sandbox / "bad_link_sib", EC).type(),
+          std::filesystem::file_type::not_found);
+    }
+    CallPathLink(0, "evil_etc", "bad_link_etc", Err);
+    EXPECT_EQ(Err, kWasiEBadf) << Tag;
+    CallPathLink(0, "evil_dangling", "bad_link_dangling", Err);
+    EXPECT_EQ(Err, kWasiEBadf) << Tag;
+    CallPathLink(1, "evil_sib", "bad_link_follow", Err);
+    EXPECT_EQ(Err, kWasiENotCapable) << Tag;
+
+    // Legitimate in-sandbox symlinks (existing, nonexistent, nested, safe ..,
+    // and absolute inside host_dir) succeed.
+    const std::vector<std::pair<std::string, std::string>> AllowedSymlinks = {
+        {"inside.txt", "sym_rel_" + Tag},
+        {"future.txt", "sym_future_" + Tag},
+        {"newdir/nested.txt", "sym_nested_" + Tag},
+        {"../inside.txt", "sub/sym_up_" + Tag},
+        {(Sandbox / "inside.txt").string(), "sym_abs_in_" + Tag},
+    };
+    for (const auto &[Target, Link] : AllowedSymlinks) {
+      CallPathSymlink(Target, Link, Err);
+      EXPECT_EQ(Err, kWasiESuccess) << Tag << " " << Target << " -> " << Link;
+      std::error_code EC;
+      EXPECT_TRUE(std::filesystem::is_symlink(
+          std::filesystem::symlink_status(Sandbox / Link, EC)))
+          << Tag << " " << Link;
+    }
+
+    // Verify path_readlink reads back the relative symlink target.
+    const std::string RelLink = "sym_rel_" + Tag;
+    H.writeStr(100, RelLink);
+    ASSERT_TRUE(H.callU32("path_readlink",
+                          {H.i32(3), H.i32(100),
+                           H.i32(static_cast<uint32_t>(RelLink.size())),
+                           H.i32(1200), H.i32(128), H.i32(1400)},
+                          Err));
+    EXPECT_EQ(Err, kWasiESuccess);
+    uint32_t Used = H.readMem<uint32_t>(1400);
+    EXPECT_EQ(H.readStr(1200, Used), "inside.txt");
+
+    // Out-of-sandbox / sibling / escaping / nonexistent-escape / guest-path
+    // symlinks are rejected and not created on disk.
+    const std::vector<std::pair<std::string, std::string>> RejectedSymlinks = {
+        {"../escape.txt", "sym_bad_rel_" + Tag},
+        {"../sandbox_sibling/secret.txt", "sym_bad_sib_" + Tag},
+        {"../../sandbox_sibling/secret.txt", "sub/sym_bad_sub_sib_" + Tag},
+        {"newdir/../../escape.txt", "sym_bad_nonex_esc_" + Tag},
+        {"/etc/passwd", "sym_bad_etc_" + Tag},
+        {(Sibling / "secret.txt").string(), "sym_bad_sib_abs_" + Tag},
+        {"/nonexistent_dtvm_outside/pwn", "sym_bad_abs_nonex_" + Tag},
+        {"/jail/inside.txt", "sym_bad_guest_abs_" + Tag},
+        {"evil_dir/secret.txt", "sym_bad_via_dir_" + Tag},
+        {"evil_dangling/future.txt", "sym_bad_via_dangling_" + Tag},
+        {(Sandbox / "../sandbox/inside.txt").string(), "sym_bad_bounce_" + Tag},
+        {(Sandbox / "../sandbox_sibling/secret.txt").string(),
+         "sym_bad_abs_bounce_" + Tag},
+        {"future_dir/../evil_etc", "sym_bad_pop_sym_" + Tag},
+    };
+    for (const auto &[Target, Link] : RejectedSymlinks) {
+      CallPathSymlink(Target, Link, Err);
+      EXPECT_EQ(Err, kWasiEBadf) << Tag << " " << Target << " -> " << Link;
+      std::error_code EC;
+      auto Status = std::filesystem::symlink_status(Sandbox / Link, EC);
+      EXPECT_EQ(Status.type(), std::filesystem::file_type::not_found)
+          << Tag << " " << Link;
+    }
+
+    // path_put leak regression: repeated failing path_symlink and path_link
+    // targeting a subdirectory must not leak kernel FDs or heap fd_objects.
+    int FdsBefore = countOpenFds();
+    for (int I = 0; I < 64; ++I) {
+      CallPathSymlink("../../sandbox_sibling/secret.txt", "sub/leak_sym", Err);
+      EXPECT_EQ(Err, kWasiEBadf);
+      CallPathLink(0, "evil_sib", "sub/leak_link", Err);
+      EXPECT_EQ(Err, kWasiEBadf);
+      CallPathLink(0, "evil_etc", "sub/leak_link2", Err);
+      EXPECT_EQ(Err, kWasiEBadf);
+    }
+    int FdsAfter = countOpenFds();
+    if (FdsBefore >= 0 && FdsAfter >= 0) {
+      EXPECT_EQ(FdsAfter, FdsBefore) << Tag;
+    }
+  };
+
+  CheckHarness(Sandbox.string() + "::/jail", "mapped");
+  CheckHarness(Sandbox.string(), "plain");
+}
+
+TEST_P(WASITest, ManyArgsTrapNoMemPoolLeak) {
+  RunMode Mode = GetParam();
+  RuntimeConfig Cfg;
+  Cfg.Mode = Mode;
+  Cfg.DisableWASI = true;
+  auto RT = Runtime::newRuntime(Cfg);
+  ASSERT_NE(RT, nullptr);
+
+  auto Bytes = buildManyArgsTrapModule();
+  auto ModRet = RT->loadModule("many_args_trap", Bytes.data(), Bytes.size());
+  ASSERT_TRUE(ModRet) << modeName(Mode);
+  Module *Mod = *ModRet;
+  Isolation *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto InstRet = Iso->createInstance(*Mod);
+  ASSERT_TRUE(InstRet) << modeName(Mode);
+  Instance *Inst = *InstRet;
+
+  std::vector<TypedValue> Args;
+  Args.reserve(30);
+  int32_t ExpectedSum = 0;
+  for (int32_t I = 1; I <= 30; ++I) {
+    Args.push_back(WasiHarness::i32(static_cast<uint32_t>(I)));
+    ExpectedSum += I;
+  }
+
+  auto CallFn = [&](const std::string &Name,
+                    const std::vector<TypedValue> &FnArgs,
+                    std::vector<TypedValue> &Results) {
+    uint32_t FuncIdx = 0;
+    EXPECT_TRUE(Mod->getExportFunc(Name, FuncIdx)) << Name;
+    Inst->clearError();
+    return RT->callWasmFunction(*Inst, FuncIdx, FnArgs, Results);
+  };
+
+  std::vector<TypedValue> Results;
+  ASSERT_TRUE(CallFn("sum30", Args, Results)) << modeName(Mode);
+  ASSERT_EQ(Results.size(), 1u);
+  EXPECT_EQ(Results[0].Value.I32, ExpectedSum) << modeName(Mode);
+
+#ifndef NDEBUG
+  size_t AllocsBefore = RT->getMemAllocator()->getNumAllocs();
+#endif
+
+  std::vector<TypedValue> DivZeroArgs = Args;
+  DivZeroArgs[29] = WasiHarness::i32(0);
+  std::vector<TypedValue> OobArgs = Args;
+  OobArgs[29] = WasiHarness::i32(kMemPageSize);
+
+  for (int Iter = 0; Iter < 16; ++Iter) {
+    Results.clear();
+    EXPECT_FALSE(CallFn("trap_unreachable30", Args, Results))
+        << modeName(Mode) << " iter=" << Iter;
+    EXPECT_EQ(Inst->getError().getCode(),
+              zen::common::getError(ErrorCode::Unreachable).getCode())
+        << modeName(Mode);
+
+    Results.clear();
+    EXPECT_FALSE(CallFn("trap_div0_30", DivZeroArgs, Results))
+        << modeName(Mode) << " iter=" << Iter;
+    EXPECT_EQ(Inst->getError().getCode(),
+              zen::common::getError(ErrorCode::IntegerDivByZero).getCode())
+        << modeName(Mode);
+
+    Results.clear();
+    EXPECT_FALSE(CallFn("trap_oob30", OobArgs, Results))
+        << modeName(Mode) << " iter=" << Iter;
+    EXPECT_EQ(Inst->getError().getCode(),
+              zen::common::getError(ErrorCode::OutOfBoundsMemory).getCode())
+        << modeName(Mode);
+  }
+
+#ifndef NDEBUG
+  EXPECT_EQ(RT->getMemAllocator()->getNumAllocs(), AllocsBefore)
+      << modeName(Mode);
+#endif
 }
 
 INSTANTIATE_TEST_SUITE_P(AllEngines, WASITest,

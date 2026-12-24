@@ -864,6 +864,7 @@ void Runtime::callWasmFunctionInJITMode(Instance &Inst, uint32_t FuncIdx,
 
 #ifdef ZEN_ENABLE_CPU_EXCEPTION
     } else { // When cpu-exception
+      TLS.releasePendingNativeArgv();
       // NoError means not need capture trap state
       ErrorCode CapturedTapErrCode = ErrorCode::NoError;
       switch (JmpSignum) {

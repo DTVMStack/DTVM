@@ -205,7 +205,7 @@ static void *vnmi_init_ctx(VNMIEnv *vmenv, const char *dir_list[],
       close(raw_fd);
       goto fail;
     }
-    if (!fd_prestats_insert(prestats, guest_path, wasm_fd)) {
+    if (!fd_prestats_insert_with_host(prestats, guest_path, path, wasm_fd)) {
       goto fail;
     }
   }

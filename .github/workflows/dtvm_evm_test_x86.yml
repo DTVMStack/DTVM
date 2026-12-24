@@ -42,6 +42,7 @@ env:
 jobs:
   build_test_evm_interpreter_x86_ctest:
     name: Test DTVM-EVM interpreter with ctest on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -83,6 +84,7 @@ jobs:
 
   build_test_release_multipass_lazy_evmtestsuite_on_x86_ctest:
     name: Test DTVM-EVM multipass in release mode with ctest on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -122,6 +124,7 @@ jobs:
 
   build_test_evm_interpreter_x86_cli:
     name: Test DTVM-EVM interpreter with CLI on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -171,6 +174,7 @@ jobs:
 
   build_test_debug_multipass_lazy_evmtestsuite_on_x86:
     name: Test DTVM-EVM multipass in debug mode on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -209,6 +213,7 @@ jobs:
 
   build_test_release_multipass_gas_register_on_x86:
     name: Test DTVM-EVM multipass with gas register in release mode on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -248,6 +253,7 @@ jobs:
 
   build_test_multipass_gas_register_evmtestsuite_on_x86_ctest:
     name: Test DTVM-EVM multipass evmtestsuite with gas register in release mode with ctest on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -287,6 +293,7 @@ jobs:
 
   build_test_release_evmone_unittests_on_x86:
     name: Test DTVM-EVM multipass and interpreter using evmone unit tests in release mode on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -381,6 +388,7 @@ jobs:
 
   build_test_release_multipass_evmpgj_on_x86:
     name: Test DTVM-EVM profile-guided JIT on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -417,6 +425,7 @@ jobs:
 
   build_test_release_multipass_evmjitfallback_on_x86_ctest:
     name: Test DTVM-EVM JIT fallback in release mode with ctest on x86-64
+    timeout-minutes: 45
     runs-on: ubuntu-24.04
     container:
       image: dtvmdev1/dtvm-dev-x64:main
@@ -455,6 +464,7 @@ jobs:
 
   performance_regression_check:
     name: Performance Regression Check (${{ matrix.mode }})
+    timeout-minutes: 45
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
