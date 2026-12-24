@@ -26,6 +26,7 @@ This module does not include: module loading (runtime), JIT compilation (compile
 - **JumpDestMap**: PC-indexed; marks valid JUMPDEST (excludes PUSH data region)
 - **PushValueMap**: PC-indexed; stores PUSHn immediates (big-endian, zero-padded)
 - **DispatchOpcodes**: One byte per PC. All ordinary PUSH1–PUSH32 use a shared computed-goto index; two other PUSH slots encode fused pairs. Only adjacent PUSH1–PUSH32 and JUMP/JUMPI with a validated target in one prepaid block may use fused dispatch. Original bytecode remains authoritative for PC, CODECOPY and per-opcode metering.
+- **Stack dispatch**: Within a prepaid block the interpreter can dispatch consecutive DUP1–16 and POP directly. Each instruction still checks stack bounds and advances PC only on success. Never read the next dispatch index across a block boundary.
 - **GasChunkEnd / GasChunkCost**: SPP (safe per-path placement; Mitenkov, ETH Zurich MSc thesis, 2023, Section 6.5, https://doi.org/10.3929/ethz-b-000638680) chunked Gas metering; pre-charge straight-line Gas; block boundaries at JUMPDEST, control-flow terminators, SSTORE, CALL/CREATE, etc.
 
 ### 3. Interpretation Context and Stack Safety

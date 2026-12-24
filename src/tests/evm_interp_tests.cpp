@@ -576,6 +576,26 @@ TEST(EVMRegressionTest, PrepaidDupStackBounds) {
   }
 }
 
+TEST(EVMRegressionTest, PrepaidDupPopRun) {
+  auto Run = [](const std::vector<uint8_t> &Code, uint64_t Gas) {
+    return executeEvmBytecode("dup_pop", Code, common::RunMode::InterpMode, {},
+                              Gas);
+  };
+  // Leave the original condition on the stack for a fused JUMPI.
+  const std::vector<uint8_t> Code = {
+      OP_PUSH1, 1,  OP_DUP1,  OP_DUP2,    OP_POP,      OP_POP,
+      OP_PUSH1, 10, OP_JUMPI, OP_INVALID, OP_JUMPDEST, OP_STOP};
+  EXPECT_EQ(Run(Code, 26).Status, EVMC_OUT_OF_GAS);
+  const auto Exact = Run(Code, 27);
+  EXPECT_EQ(Exact.Status, EVMC_SUCCESS);
+  EXPECT_EQ(Exact.GasLeft, 0);
+  EXPECT_EQ(Run({OP_PUSH0, OP_DUP1, OP_POP, OP_POP}, 9).Status, EVMC_SUCCESS);
+  EXPECT_EQ(Run({OP_PUSH0, OP_DUP1, OP_POP, OP_POP, OP_POP}, 11).Status,
+            EVMC_STACK_UNDERFLOW);
+  EXPECT_EQ(Run({OP_PUSH0, OP_POP, OP_DUP1}, 7).Status, EVMC_STACK_UNDERFLOW);
+  EXPECT_EQ(Run({OP_PUSH0, OP_POP, OP_DUP1}, 6).Status, EVMC_OUT_OF_GAS);
+}
+
 TEST(EVMRegressionTest, StaticJumpGasAndStack) {
   auto Run = [](const std::vector<uint8_t> &Code, uint64_t Gas) {
     return executeEvmBytecode("static_jump", Code, common::RunMode::InterpMode,

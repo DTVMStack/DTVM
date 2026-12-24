@@ -685,15 +685,6 @@ void BaseInterpreter::interpret() {
       // the *NoGas helpers); PUSHX kept on its helper. Pc is only advanced on
       // success so that on error the Frame->Pc flushed by cgoto_error points at
       // the faulting opcode.
-      TARGET_POP : {
-        if (INTX_UNLIKELY(sp < 1)) {
-          Context.setStatus(EVMC_STACK_UNDERFLOW);
-          goto cgoto_error;
-        }
-        --sp;
-        ++Pc;
-        DISPATCH_NEXT;
-      }
       TARGET_PUSH0 : {
         // Revision gating is already enforced by cgoto_table (pre-Shanghai
         // PUSH0 maps to TARGET_UNDEFINED), so no extra runtime Revision check
@@ -715,20 +706,34 @@ void BaseInterpreter::interpret() {
                                  static_cast<uint8_t>(Code[Pc]));
         DISPATCH_NEXT;
       }
+      TARGET_POP:
       TARGET_DUPX : {
-        const uint32_t N = DispatchOpcodes[Pc] -
-                           static_cast<uint8_t>(evmc_opcode::OP_DUP1) + 1;
-        const size_t Source = sp - N;
-        // Unsigned underflow also puts Source outside this range.
-        if (INTX_UNLIKELY(Source >= MAXSTACK - N)) {
-          Context.setStatus(sp < N ? EVMC_STACK_UNDERFLOW
-                                   : EVMC_STACK_OVERFLOW);
-          goto cgoto_error;
-        }
-        Frame->Stack[sp] = Frame->Stack[Source];
-        ++sp;
-        ++Pc;
-        DISPATCH_NEXT;
+        // Dispatch contiguous stack copies and drops without an indirect
+        // branch.
+        uint8_t Op = DispatchOpcodes[Pc];
+        do {
+          if (Op == evmc_opcode::OP_POP) {
+            if (INTX_UNLIKELY(sp == 0)) {
+              Context.setStatus(EVMC_STACK_UNDERFLOW);
+              goto cgoto_error;
+            }
+            --sp;
+          } else {
+            const size_t N = Op - evmc_opcode::OP_DUP1 + 1;
+            const size_t Source = sp - N;
+            if (INTX_UNLIKELY(Source >= MAXSTACK - N)) {
+              Context.setStatus(sp < N ? EVMC_STACK_UNDERFLOW
+                                       : EVMC_STACK_OVERFLOW);
+              goto cgoto_error;
+            }
+            Frame->Stack[sp++] = Frame->Stack[Source];
+          }
+          if (++Pc >= ChunkEnd)
+            goto cgoto_chunk_done;
+          Op = DispatchOpcodes[Pc];
+        } while (Op == evmc_opcode::OP_POP ||
+                 (Op >= evmc_opcode::OP_DUP1 && Op <= evmc_opcode::OP_DUP16));
+        goto *cgoto_table[Op];
       }
       TARGET_SWAPX : {
         const uint32_t N = static_cast<uint8_t>(Code[Pc]) -
