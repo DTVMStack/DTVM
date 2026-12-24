@@ -89,6 +89,19 @@ The x64 backend can consume an integer comparison's flags directly in an
 integer `select`. It shares conditional move lowering with ordinary
 integer selects and preserves evaluation of both guest operands.
 
+With hardware bounds checks on x64, `FunctionLoader` may assign one integer
+loop local to `r12` starting at loop depth two (`MinIntLoopLocalDepth = 2`)
+when read before written.
+
+In software bounds-check mode (`UseSoftMemCheck`), both x64 and AArch64
+backends elide dynamic bounds checks for constant-base accesses when the module
+declares exactly one internal (non-imported) memory and
+`zext64(Base) + Offset + AccessSize <= InitSize * 64 KiB` (static `min_size`
+elimination, since linear memory can only grow). On x64, constant-base accesses
+with `End > UINT32_MAX` emit an unconditional trap; accesses that fit in signed
+32-bit immediate range compare 64-bit `r12` against `int32_t(End)` and larger
+in-range constants compare `r12d` against `uint32_t(End)`.
+
 ### Exceptions and Traps
 
 - **WASM traps**: Handled by software checks or CPU exception (`ZEN_ENABLE_CPU_EXCEPTION`)

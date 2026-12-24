@@ -205,7 +205,7 @@ public:
       return;
     }
 
-    std::vector<std::string> wasi_args = std::move(args);
+    std::vector<std::string> wasi_args = args;
     wasi_args.insert(wasi_args.begin(), wasm_name);
 
     _argv_buf_size = 0;

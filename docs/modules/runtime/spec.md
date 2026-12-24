@@ -47,7 +47,19 @@ The runtime module is DTVM's **core runtime**, responsible for:
   Ordered segments may be batched. Overlapping segments retain declaration
   order. Images that cannot be prepared or mapped use normal initialization.
 - **Software bounds checks**: Heap-backed memories use software checks in
-  both JITs. This includes disabled memory mapping and SGX.
+  both JITs. This includes disabled memory mapping and SGX. When fallback
+  `allocateZeros` returns null during `enlargeWasmMemory`, it returns empty
+  `WasmMemoryData` without mutating `OldAddress` so `memory.grow` returns `-1`
+  (note `SysMemPool::allocateZeros` itself aborts on host OOM).
+- **4 GiB (`65536`-page) instantiation limit**: `ModuleLoader` accepts up to
+  `65536` declared pages per the WebAssembly spec, while
+  `Instantiator::instantiateMemories` rejects `TotalMemSize >= UINT32_MAX` with
+  `ErrorCode::MmapFailed` (`ErrorPhase::Instantiation`), matching
+  `Instance::growLinearMemory`'s `NewMemSize >= UINT32_MAX` rejection and
+  DTVM's 32-bit `MemorySizeIdx` / `r12d` byte-size representation. Under
+  default `ZEN_ENABLE_DWASM` builds (`DWASM_DEFAULT_MAX_VM_LINEAR_MEMORY_PAGES
+  = 256`), `checkAndUpdateMemPages` rejects larger `CurPages` earlier with
+  `DWasmModuleTooLargeInitMemoryPages` (10099).
 - **dWasm memory growth**: Guest limit violations return `-1`. A host failure
   while opening pages for a permitted growth is fatal, matching host allocation
   failure for heap-backed memory.
@@ -65,6 +77,7 @@ The runtime module is DTVM's **core runtime**, responsible for:
   - Set Instance `JITStackBoundary`, `GlobalVarData`, `Memories`, etc. (Singlepass JIT)
 - **Platforms**: x86_64 (`callNative_x86_64.S`), aarch64 (`callNative_aarch64.S`)
 - **Helpers**: `rollbackWasmVirtualStack`, `startWasmFuncStack` (virtual stack)
+- **Trap-safe argument buffer cleanup**: `callNativeGeneral` keeps up to 23 arguments on the stack; larger argument lists heap-allocate `ArgvNative` from `SysMemPool` and register it on `CallThreadState` (`setPendingNativeArgv` / `clearPendingNativeArgv` with an inline single slot plus overflow vector for nested calls). On `siglongjmp` unwinding, `~CallThreadState()` runs `releasePendingNativeArgv()` after `stopHandler()` to release pending buffers deterministically.
 
 ## External Contracts
 

@@ -42,7 +42,8 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **ModuleLoader**: Inherits from `LoaderCommon`, parses Type/Import/Func/Table/Memory/Global/Export/Start/Elem/DataCount/Code/Data sections in WASM specification order.
 - **Export names**. Check each interned name against earlier declarations of every kind before reading its kind and index. Duplicate names retain error priority. The index never changes declaration order or JIT entry selection.
 - **Function signatures**. Equal parameter and result sequences use the smallest declared type index. The loader checks a bounded table of canonical signatures first and sorts the remaining declarations by signature and index.
-- **FunctionLoader**: Verifies control flow and stack types for each function body and computes `MaxStackSize`, `MaxBlockDepth`, and a compact immutable `FunctionSummary` stored on `CodeEntry`. `FunctionSummary` records exact reachable loop counts, maximum loop depth, memory/call/gas/checked-arithmetic flags, operation counters, and `LazyInitialRAPolicy` structural flags (`FS_initial_greedy_fp`, `FS_initial_greedy_word`, `FS_initial_greedy_loop_carried`) in the same validation pass without extra bytecode scans, and is published only after validation succeeds. For x64 Singlepass it also ranks non-parameter locals for register homes. It selects one `f64` local when eligible, or two to three `f32` locals with reads and writes in loops. With hardware bounds checks it can also select one integer local with a read before an update at loop depth three or greater. Loop depth, access count and local index determine the order.
+- **FunctionLoader**: Verifies control flow and stack types for each function body and computes `MaxStackSize`, `MaxBlockDepth`, and a compact immutable `FunctionSummary` stored on `CodeEntry`. `FunctionSummary` records exact reachable loop counts, maximum loop depth, memory/call/gas/checked-arithmetic flags, operation counters, and `LazyInitialRAPolicy` structural flags (`FS_initial_greedy_fp`, `FS_initial_greedy_word`, `FS_initial_greedy_loop_carried`) in the same validation pass without extra bytecode scans, and is published only after validation succeeds. For x64 Singlepass it also ranks non-parameter locals for register homes. It selects one `f64` local when eligible, or two to three `f32` locals with reads and writes in loops. With hardware bounds checks it can also select one integer local with a read before an update at loop depth two or greater (`MinIntLoopLocalDepth = 2`). Loop depth, access count and local index determine the order.
+- **WasmFeatures gating**: `common::WasmFeatures` (`src/common/wasm_features.h`) centralizes profile-based feature checks (`WasmProfile::{DWasmStrict, Wasm1_0, CommunityDefault}`; `defaultForBuild()` selects `DWasmStrict` under `ZEN_ENABLE_DWASM` and `CommunityDefault` otherwise). Beyond `SignExt` (enabled in all profiles), `CommunityDefault` enables `NonTrappingFloatToInt`, `BulkMemory`, `MutableGlobals` (mutable imported/exported globals), `ExtendedConst` (constant expression arithmetic bounded by `MaxExtendedConstOps = 64` and `MaxExtendedConstStack = 64`), and `TypedSelect` (`0x1c`, result arity 1).
 - **Validation hot paths**. The loader decodes one-byte LEB128 operands directly and uses the validating decoder for longer encodings. Branch and block type checks read the operand stack suffix in place.
 - **EVMModuleLoader**: Copies raw EVM bytecode by length; supports empty bytecode (retains non-null code pointer).
 
@@ -62,7 +63,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 
 1. `instantiateGlobals`: Copy import/internal globals, initialize per `InitExpr`.
 2. `instantiateFunctions`: Fill `FunctionInstance` (Native uses FuncPtr, ByteCode uses CodePtr).
-3. `instantiateTables`: Set table size and initialize element segment.
+3. `instantiateTables`: Set table size, advance element slice pointer per table, and initialize element segments.
 4. `instantiateMemories`: Allocate linear memory and run data segment initialization.
 5. (Optional) `instantiateWasi`: If WASI is enabled, initialize WASI context.
 6. If `StartFuncIdx` exists, execute start function.
@@ -130,7 +131,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 | Phase | Error Code Examples |
 |-------|---------------------|
 | Load | `MagicNotDetected`, `UnknownBinaryVersion`, `UnexpectedEnd`, `TooLongName`, `InvalidUTF8Encoding`, `UnknownTypeIdx`, `UnknownFunction`, `IncompatibleImportType`, `TypeMismatch*`, `FuncCodeInconsistent`, `SectionSizeTooLarge`, `ModuleSizeTooLarge`, `UnsupportedOpcode`, `InvalidRawData`, etc. |
-| Instantiation | `DataSegmentDoesNotFit`, `ElementsSegmentDoesNotFit`, `MemorySizeTooLarge`, `DWasmModuleFormatInvalid` |
+| Instantiation | `DataSegmentDoesNotFit`, `ElementsSegmentDoesNotFit`, `MemorySizeTooLarge`, `MmapFailed`, `DWasmModuleFormatInvalid` |
 | Execution | `IntegerOverflow`, `IntegerDivByZero`, `OutOfBoundsMemory`, `InvalidConversionToInteger`, `CallStackExhausted`, `IndirectCallTypeMismatch`, `UndefinedElement`, `Unreachable`, `UninitializedElement`, `GasLimitExceeded`, `EVMStackOverflow`, `EVMStackUnderflow`, `DWasmCallStackExceed` |
 
 ## Compatibility Strategy

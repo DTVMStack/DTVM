@@ -256,6 +256,7 @@ void Instantiator::instantiateTables(Instance &Inst) {
 
     std::memset(TableElemStart, -1, TableInst.CurSize * sizeof(uint32_t));
     TableInst.Elements = TableElemStart;
+    TableElemStart += TableInst.CurSize;
   }
 
   for (uint32_t I = 0; I < Mod.NumElementSegments; ++I) {
@@ -295,8 +296,15 @@ static void checkAndUpdateMemPages(uint32_t VmMaxMemPages, uint32_t CurMemPages,
                                    uint32_t *MaxMemPages) {
   if (VmMaxMemPages > 0) {
     if (CurMemPages > VmMaxMemPages) {
+#ifdef ZEN_ENABLE_DWASM
+      // getError maps MemorySizeTooLarge to DWasmModuleTooLargeInitMemoryPages
+      // (isDWasm() == true), which trips ZEN_ASSERT(!Err.isDWasm()) in
+      // getErrorWithPhase (src/common/errors.cpp:180).
+      throw getError(ErrorCode::MemorySizeTooLarge);
+#else
       throw getErrorWithPhase(ErrorCode::MemorySizeTooLarge,
                               ErrorPhase::Instantiation);
+#endif
     }
     *MaxMemPages = std::min(*MaxMemPages, VmMaxMemPages);
   }
@@ -383,7 +391,14 @@ void Instantiator::instantiateMemories(Instance &Inst) {
 
     uint64_t TotalMemSize =
         MemInst.CurPages * uint64_t(common::DefaultBytesNumPerPage);
-    ZEN_ASSERT(TotalMemSize <= UINT32_MAX);
+    // WebAssembly Linear Memory spec allows declaring up to 65536 pages
+    // (4 GiB), while DTVM stores byte size in 32-bit fields (MemorySizeIdx is
+    // I32Type and x64 Singlepass SoftMemCheck caches r12d). Match
+    // Instance::growLinearMemory (instance.cpp:227) and fail instantiation
+    // cleanly with MmapFailed rather than aborting or wrapping at 4 GiB.
+    if (TotalMemSize >= UINT32_MAX) {
+      throw getErrorWithPhase(ErrorCode::MmapFailed, ErrorPhase::Instantiation);
+    }
 
     auto *MemAllocator = Inst.getWasmMemoryAllocator();
     bool DataSegsInited = false;
