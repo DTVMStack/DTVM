@@ -854,26 +854,32 @@ LazyJITCompiler::~LazyJITCompiler() {
   if (Config.EnableStatistics &&
       OSRQueuedCount.load(std::memory_order_relaxed) > 0) {
     const auto O = getOSRStats();
-    ZEN_LOG_INFO("Loop OSR: queued=%u compiled=%u failed=%u", O.QueuedSites,
-                 O.CompiledSites, O.FailedSites);
+    ZEN_LOG_INFO("Loop OSR: queued=%u compiled=%u promoted=%u failed=%u",
+                 O.QueuedSites, O.CompiledSites, O.PromotedFunctions,
+                 O.FailedSites);
   }
   MainContext->ThreadMemPool.deleteObject(Mod);
   delete MainContext;
 }
 
-void LazyJITCompiler::dispatchCompileTask(uint32_t FuncIdx) {
+bool LazyJITCompiler::tryDispatchCompileTask(uint32_t FuncIdx) {
   if (!ThreadPool || !CompileStatuses || FuncIdx >= NumInternalFunctions) {
-    return;
+    return false;
   }
   CompileStatus Expected = CompileStatus::None;
   if (!CompileStatuses[FuncIdx].compare_exchange_strong(
           Expected, CompileStatus::Pending, std::memory_order_acq_rel)) {
-    return;
+    return false;
   }
   ThreadPool->pushTask([this, FuncIdx](WasmFrontendContext *Ctx) {
     compileFunctionInBackgroud(*Ctx, FuncIdx);
   });
   ZEN_LOG_DEBUG("push function %d compile task into thread pool", FuncIdx);
+  return true;
+}
+
+void LazyJITCompiler::dispatchCompileTask(uint32_t FuncIdx) {
+  (void)tryDispatchCompileTask(FuncIdx);
 }
 
 void LazyJITCompiler::dispatchEntryCompileTasks(WasmFrontendContext &Ctx) {
@@ -1218,15 +1224,48 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
     platform::mprotect(OSRPtr, TO_MPROTECT_CODE_SIZE(Ctx.CodeSize),
                        PROT_READ | PROT_EXEC);
 
-    Site->OSRCodePtr.store(OSRPtr, std::memory_order_release);
+    // Gate ready OSR continuations behind a Tier-0 re-entry counter so short
+    // runs pay zero wasted background GreedyRA compiles while sustained loops
+    // promote the enclosing function stub once and then bypass the gate.
+    // Design references:
+    // - D'Elia & Demetrescu, "On-Stack Replacement, Distilled" (PLDI 2018)
+    // - HotSpot C1/C2 OSR-to-method promotion counters (Paleczny et al., 2001)
+    // - V8 Maglev/TurboFan invocation feedback before full-function tier-up
+    uint8_t *PublishPtr = OSRPtr;
+    if (!PrivateFunctions && Config.LazyLoopOSRPromoteThreshold > 0 &&
+        Config.LazyLoopOSRPromoteMaxFunctionBytes > 0 &&
+        FuncCode->CodeSize <= Config.LazyLoopOSRPromoteMaxFunctionBytes &&
+        !Config.DisableMultipassGreedyRA && ThreadPool && CompileStatuses &&
+        FuncIdx < NumInternalFunctions &&
+        CompileStatuses[FuncIdx].load(std::memory_order_acquire) ==
+            CompileStatus::None) {
+      static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t));
+      static_assert(std::atomic<uint64_t>::is_always_lock_free);
+      std::lock_guard<std::mutex> Lock(OSRPromoteMutex);
+      if (CompileStatuses[FuncIdx].load(std::memory_order_acquire) ==
+          CompileStatus::None) {
+        OSRPromoteRecords.emplace_back();
+        OSRPromoteRecord &Rec = OSRPromoteRecords.back();
+        Rec.Owner = this;
+        Rec.Site = Site;
+        Rec.RealOSRPtr = OSRPtr;
+        Rec.FuncIdx = FuncIdx;
+        Rec.Remaining.store(Config.LazyLoopOSRPromoteThreshold,
+                            std::memory_order_relaxed);
+        if (uint8_t *Gate = StubBuilder.compileOSREntryPromoteGate(
+                reinterpret_cast<uint64_t *>(&Rec.Remaining), OSRPtr, &Rec,
+                &LazyJITCompiler::osrPromoteCallback)) {
+          PublishPtr = Gate;
+        } else {
+          OSRPromoteRecords.pop_back();
+        }
+      }
+    }
+
+    Site->OSRCodePtr.store(PublishPtr, std::memory_order_release);
     Site->State.store(2, std::memory_order_release);
     Site->Countdown.store(0, std::memory_order_release);
     OSRCompiledCount.fetch_add(1, std::memory_order_release);
-    // Keep OSR-compiled loops on their GreedyRA continuation without immediate
-    // full-function background promotion until a Tier-0 call/OSR-hit counter is
-    // added (immediate promotion regresses single-core short runs).
-    // Design references: D'Elia & Demetrescu, "On-Stack Replacement, Distilled"
-    // (PLDI 2018); HotSpot C1/C2 tiered compilation; V8 Maglev + TurboFan.
   } catch (...) {
     Ctx.OSRLoopOrdinal = WasmFrontendContext::NoOSRLoop;
     Ctx.ExternRelocs.clear();
@@ -1235,6 +1274,26 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
     OSRFailedCount.fetch_add(1, std::memory_order_relaxed);
     Site->State.store(3, std::memory_order_release);
     Site->Countdown.store(1000000000LL, std::memory_order_release);
+  }
+}
+
+void LazyJITCompiler::osrPromoteCallback(void *Cookie) noexcept {
+  if (!Cookie) {
+    return;
+  }
+  auto *Rec = static_cast<OSRPromoteRecord *>(Cookie);
+  try {
+    // Bypass the gate immediately so steady-state OSR entries jump directly
+    // to RealOSRPtr with zero counter overhead.
+    if (Rec->Site && Rec->RealOSRPtr) {
+      Rec->Site->OSRCodePtr.store(Rec->RealOSRPtr, std::memory_order_release);
+    }
+    if (!Rec->Dispatched.exchange(true, std::memory_order_acq_rel) &&
+        Rec->Owner && Rec->Owner->tryDispatchCompileTask(Rec->FuncIdx)) {
+      Rec->Owner->OSRPromotedCount.fetch_add(1, std::memory_order_release);
+    }
+  } catch (...) {
+    // No C++ exception may unwind through the generated OSR promotion gate.
   }
 }
 #endif
@@ -1687,6 +1746,7 @@ LazyJITCompiler::OSRStats LazyJITCompiler::getOSRStats() const {
   OSRStats S;
   S.QueuedSites = OSRQueuedCount.load(std::memory_order_acquire);
   S.CompiledSites = OSRCompiledCount.load(std::memory_order_acquire);
+  S.PromotedFunctions = OSRPromotedCount.load(std::memory_order_acquire);
   S.FailedSites = OSRFailedCount.load(std::memory_order_acquire);
   return S;
 }

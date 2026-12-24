@@ -38,6 +38,13 @@ public:
   static void stopLoopCounterGate(uint8_t *Gate) {
     updateStubJmpTargetPtr(Gate, Gate + 29); // normal RET in the gate template
   }
+  // OSR entry gate: atomically decrements *Counter and tail-jumps to RealOSRPtr
+  // via movabs+jmp (safe beyond 2 GiB). On the exact 1->0 transition, saves
+  // SysV caller-saved GPRs, calls Callback(Cookie), restores GPRs, and jumps
+  // to RealOSRPtr.
+  uint8_t *compileOSREntryPromoteGate(uint64_t *Counter, uint8_t *RealOSRPtr,
+                                      void *Cookie,
+                                      void (*Callback)(void *) noexcept);
 
   void allocateStubSpace(uint32_t NumInternalFunctions);
 
