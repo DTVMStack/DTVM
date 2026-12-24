@@ -1503,7 +1503,8 @@ static bool buildGasChunksSPP(
     const std::vector<intx::uint256> &PushValueMap,
     const std::unordered_map<uint32_t, uint32_t> &ResolvedJumpTargets,
     std::vector<uint32_t> &GasChunkEnd, std::vector<uint64_t> &GasChunkCost,
-    std::vector<uint64_t> &GasChunkCostSPP, bool EnableSPP) {
+    std::vector<uint64_t> &GasChunkCostSPP,
+    std::vector<uint16_t> &DispatchOpcodes, bool EnableSPP) {
   std::vector<GasBlock> Blocks;
   std::vector<uint32_t> BlockAtPc;
   std::vector<uint32_t> JumpDestBlocks;
@@ -1514,6 +1515,15 @@ static bool buildGasChunksSPP(
 
   if (Blocks.empty()) {
     return true;
+  }
+
+  for (const auto &Block : Blocks) {
+    uint32_t Dest;
+    if (resolveConstantJumpTarget(JumpDestMap, PushValueMap, CodeSize, Block,
+                                  Dest)) {
+      DispatchOpcodes[Block.PrevPc] =
+          Block.LastOpcode == evmc_opcode::OP_JUMP ? STATIC_JUMP : STATIC_JUMPI;
+    }
   }
 
   if (!EnableSPP) {
@@ -1788,6 +1798,10 @@ void buildBytecodeCache(EVMBytecodeCache &Cache, const common::Byte *Code,
                         size_t CodeSize, evmc_revision Rev, bool EnableSPP) {
   Cache.JumpDestMap.assign(CodeSize, 0);
   Cache.PushValueMap.resize(CodeSize);
+  Cache.DispatchOpcodes.resize(CodeSize);
+  for (size_t Pc = 0; Pc < CodeSize; ++Pc) {
+    Cache.DispatchOpcodes[Pc] = static_cast<uint8_t>(Code[Pc]);
+  }
   Cache.GasChunkEnd.assign(CodeSize, 0);
   Cache.GasChunkCost.assign(CodeSize, 0);
   if (EnableSPP) {
@@ -1819,7 +1833,7 @@ void buildBytecodeCache(EVMBytecodeCache &Cache, const common::Byte *Code,
   buildGasChunksSPP(Code, CodeSize, MetricsTable, Cache.JumpDestMap,
                     Cache.PushValueMap, Cache.ResolvedJumpTargets,
                     Cache.GasChunkEnd, Cache.GasChunkCost,
-                    Cache.GasChunkCostSPP, EnableSPP);
+                    Cache.GasChunkCostSPP, Cache.DispatchOpcodes, EnableSPP);
 }
 
 namespace for_testing {

@@ -402,6 +402,13 @@ void BaseInterpreter::interpret() {
       const uint32_t ChunkEnd = GasChunkEnd[ChunkStartPc];
       Frame->Msg.gas -= GasChunkCost[ChunkStartPc];
 #if defined(__GNUC__)
+      // A standalone JUMPDEST has no effect beyond the charge above.
+      if (ChunkEnd == ChunkStartPc + 1 &&
+          static_cast<uint8_t>(Code[ChunkStartPc]) ==
+              evmc_opcode::OP_JUMPDEST) {
+        Frame->Pc = ChunkEnd;
+        continue;
+      }
       // =================== COMPUTED GOTO FAST PATH ===================
       // Uses computed goto (GCC/Clang extension) for better branch
       // prediction (one indirect branch predictor entry per opcode),
@@ -410,6 +417,7 @@ void BaseInterpreter::interpret() {
       {
         uint64_t Pc = Frame->Pc;
         size_t sp = Frame->Sp;
+        const auto *DispatchOpcodes = Cache.DispatchOpcodes.data();
 
         // Per-revision dispatch tables: opcodes not available in a given
         // revision map to TARGET_UNDEFINED.  Initialized once on first
@@ -417,7 +425,7 @@ void BaseInterpreter::interpret() {
         // no data race in practice.  std::call_once cannot be used here
         // because &&label (GCC/Clang extension) requires labels to be in
         // the same function, and a lambda creates a separate function.
-        static void *cgoto_tables[EVMC_MAX_REVISION + 1][256];
+        static void *cgoto_tables[EVMC_MAX_REVISION + 1][STATIC_JUMPI + 1];
         static bool cgoto_initialized = false;
         if (!cgoto_initialized) {
           void *undef = &&TARGET_UNDEFINED;
@@ -519,6 +527,8 @@ void BaseInterpreter::interpret() {
                 static_cast<evmc_revision>(rev));
             for (int i = 0; i < 256; i++)
               cgoto_tables[rev][i] = names[i] ? base[i] : undef;
+            cgoto_tables[rev][STATIC_JUMP] = &&TARGET_STATIC_JUMP;
+            cgoto_tables[rev][STATIC_JUMPI] = &&TARGET_STATIC_JUMPI;
           }
           cgoto_initialized = true;
         }
@@ -529,7 +539,7 @@ void BaseInterpreter::interpret() {
   do {                                                                         \
     if (INTX_UNLIKELY(Pc >= ChunkEnd))                                         \
       goto cgoto_chunk_done;                                                   \
-    goto *cgoto_table[static_cast<uint8_t>(Code[Pc])];                         \
+    goto *cgoto_table[DispatchOpcodes[Pc]];                                    \
   } while (0)
 
 // Write back local sp/Pc, set EVMResource, call handler, reload sp,
@@ -605,7 +615,7 @@ void BaseInterpreter::interpret() {
 #endif
 
         // Initial dispatch
-        goto *cgoto_table[static_cast<uint8_t>(Code[Pc])];
+        goto *cgoto_table[DispatchOpcodes[Pc]];
 
       // ---- Binary arithmetic/logic ops (inlined on local sp) ----
       TARGET_ADD:
@@ -731,6 +741,26 @@ void BaseInterpreter::interpret() {
         DISPATCH_NEXT;
       }
       // ---- Inline control flow ops ----
+      TARGET_STATIC_JUMPI:
+        if (INTX_UNLIKELY(sp == 0))
+          goto TARGET_PUSHX;
+        if (INTX_UNLIKELY(sp >= MAXSTACK)) {
+          Context.setStatus(EVMC_STACK_OVERFLOW);
+          goto cgoto_error;
+        }
+        if (!Frame->Stack[--sp]) {
+          Pc = ChunkEnd;
+          goto cgoto_chunk_done;
+        }
+        Pc = PushValueMap[Pc][0];
+        goto cgoto_chunk_done;
+      TARGET_STATIC_JUMP:
+        if (INTX_UNLIKELY(sp >= MAXSTACK)) {
+          Context.setStatus(EVMC_STACK_OVERFLOW);
+          goto cgoto_error;
+        }
+        Pc = PushValueMap[Pc][0];
+        goto cgoto_chunk_done;
       TARGET_JUMP : {
         if (INTX_UNLIKELY(sp < 1)) {
           Context.setStatus(EVMC_STACK_UNDERFLOW);

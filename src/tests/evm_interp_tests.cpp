@@ -144,7 +144,6 @@ ExpectedResult readExpectedResult(const std::string &FilePath) {
   return Result;
 }
 
-#ifdef ZEN_ENABLE_MULTIPASS_JIT
 struct EVMExecutionResult {
   evmc_status_code Status = EVMC_INTERNAL_ERROR;
   std::string OutputHex;
@@ -229,6 +228,7 @@ EVMExecutionResult executeEvmBytecode(const std::string &ModuleName,
   return Exec;
 }
 
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
 EVMExecutionResult executeEvmBytecodeFile(const std::string &FilePath,
                                           common::RunMode Mode,
                                           std::vector<uint8_t> CallData = {}) {
@@ -547,6 +547,34 @@ INSTANTIATE_TEST_SUITE_P(
                             ? std::vector<std::string>{"NoEvmHexFiles"}
                             : EvmFiles),
     GetTestName);
+
+TEST(EVMRegressionTest, StaticJumpGasAndStack) {
+  auto Run = [](const std::vector<uint8_t> &Code, uint64_t Gas) {
+    return executeEvmBytecode("static_jump", Code, common::RunMode::InterpMode,
+                              {}, Gas);
+  };
+  const std::vector<uint8_t> Jump = {0x60, 3, 0x56, 0x5b, 0};
+  EXPECT_EQ(Run(Jump, 10).Status, EVMC_OUT_OF_GAS);
+  EXPECT_EQ(Run(Jump, 11).Status, EVMC_OUT_OF_GAS);
+  const auto Exact = Run(Jump, 12);
+  EXPECT_EQ(Exact.Status, EVMC_SUCCESS);
+  EXPECT_EQ(Exact.GasLeft, 0);
+  EXPECT_EQ(Run({0x60, 3, 0x57, 0x5b, 0}, 13).Status, EVMC_STACK_UNDERFLOW);
+  EXPECT_EQ(Run({0x60, 4, 0x56, 0x60, 0x5b}, 11).Status,
+            EVMC_BAD_JUMP_DESTINATION);
+
+  std::vector<uint8_t> Branch = {0x60, 0, 0x60, 6, 0x57, 0, 0x5b, 0};
+  EXPECT_EQ(Run(Branch, 16).Status, EVMC_SUCCESS);
+  Branch[1] = 1;
+  EXPECT_EQ(Run(Branch, 16).Status, EVMC_OUT_OF_GAS);
+  EXPECT_EQ(Run(Branch, 17).Status, EVMC_SUCCESS);
+
+  std::vector<uint8_t> Full(1024, 0x5f); // PUSH0
+  Full.insert(Full.end(), {0x61, 4, 4, 0x56, 0x5b, 0});
+  EXPECT_EQ(Run(Full, 3000).Status, EVMC_STACK_OVERFLOW);
+  Full[1027] = 0x57;
+  EXPECT_EQ(Run(Full, 3000).Status, EVMC_STACK_OVERFLOW);
+}
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
 TEST(EVMRegressionTest, SubWideConstPreservesLowLimbBorrow) {

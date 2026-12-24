@@ -25,6 +25,7 @@ This module does not include: module loading (runtime), JIT compilation (compile
 - `buildBytecodeCache()` called before first interpretation or JIT execution (`EVMModule::getBytecodeCache()` lazy init)
 - **JumpDestMap**: PC-indexed; marks valid JUMPDEST (excludes PUSH data region)
 - **PushValueMap**: PC-indexed; stores PUSHn immediates (big-endian, zero-padded)
+- **DispatchOpcodes**: PC-indexed computed-goto indices. Only adjacent PUSH1–PUSH32 and JUMP/JUMPI with a validated target in one prepaid block may use fused dispatch. Original bytecode remains authoritative for PC, CODECOPY and per-opcode metering.
 - **GasChunkEnd / GasChunkCost**: SPP (safe per-path placement; Mitenkov, ETH Zurich MSc thesis, 2023, Section 6.5, https://doi.org/10.3929/ethz-b-000638680) chunked Gas metering; pre-charge straight-line Gas; block boundaries at JUMPDEST, control-flow terminators, SSTORE, CALL/CREATE, etc.
 
 ### 3. Interpretation Context and Stack Safety

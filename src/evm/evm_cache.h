@@ -16,9 +16,14 @@
 
 namespace zen::evm {
 
+inline constexpr uint16_t STATIC_JUMP = 256;
+inline constexpr uint16_t STATIC_JUMPI = 257;
+
 struct EVMBytecodeCache {
   std::vector<uint8_t> JumpDestMap;
   std::vector<intx::uint256> PushValueMap;
+  // Interpreter dispatch opcodes; only prepaid PUSH + JUMP[I] is rewritten.
+  std::vector<uint16_t> DispatchOpcodes;
   std::vector<uint32_t> GasChunkEnd;
   // Per-chunk-start unshifted gas cost. Interpreter reads this — it must
   // equal the original block base cost (see PR #371).
