@@ -46,6 +46,14 @@ EVMBytecodeCache buildNoSPPCache(const std::vector<uint8_t> &Code) {
   return Cache;
 }
 
+TEST(EVMCacheDispatch, PreservesDupDepth) {
+  std::vector<uint8_t> Code;
+  for (uint8_t Op = evmc_opcode::OP_DUP1; Op <= evmc_opcode::OP_DUP16; ++Op)
+    Code.push_back(Op);
+  for (auto Build : {buildSPPCache, buildNoSPPCache})
+    EXPECT_EQ(Build(Code).DispatchOpcodes, Code);
+}
+
 TEST(EVMCacheDispatch, FusesOnlyValidatedAdjacentJumps) {
   const std::vector<uint8_t> Code = {OP_PUSH1, 3, OP_JUMP,  OP_JUMPDEST,
                                      OP_PUSH1, 3, OP_JUMPI, OP_STOP};

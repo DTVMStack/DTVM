@@ -716,17 +716,16 @@ void BaseInterpreter::interpret() {
         DISPATCH_NEXT;
       }
       TARGET_DUPX : {
-        const uint32_t N = static_cast<uint8_t>(Code[Pc]) -
+        const uint32_t N = DispatchOpcodes[Pc] -
                            static_cast<uint8_t>(evmc_opcode::OP_DUP1) + 1;
-        if (INTX_UNLIKELY(sp < N)) {
-          Context.setStatus(EVMC_STACK_UNDERFLOW);
+        const size_t Source = sp - N;
+        // Unsigned underflow also puts Source outside this range.
+        if (INTX_UNLIKELY(Source >= MAXSTACK - N)) {
+          Context.setStatus(sp < N ? EVMC_STACK_UNDERFLOW
+                                   : EVMC_STACK_OVERFLOW);
           goto cgoto_error;
         }
-        if (INTX_UNLIKELY(sp >= MAXSTACK)) {
-          Context.setStatus(EVMC_STACK_OVERFLOW);
-          goto cgoto_error;
-        }
-        Frame->Stack[sp] = Frame->Stack[sp - N];
+        Frame->Stack[sp] = Frame->Stack[Source];
         ++sp;
         ++Pc;
         DISPATCH_NEXT;

@@ -548,6 +548,34 @@ INSTANTIATE_TEST_SUITE_P(
                             : EvmFiles),
     GetTestName);
 
+TEST(EVMRegressionTest, PrepaidDupStackBounds) {
+  for (uint8_t Depth = 1; Depth <= 16; ++Depth) {
+    SCOPED_TRACE(static_cast<int>(Depth));
+    const auto Dup = static_cast<uint8_t>(OP_DUP1 + Depth - 1);
+    auto Run = [](const std::vector<uint8_t> &Code) {
+      return executeEvmBytecode("dup_bounds", Code, common::RunMode::InterpMode,
+                                {}, 3000);
+    };
+    std::vector<uint8_t> Code(Depth - 1, OP_PUSH0);
+    Code.push_back(Dup);
+    EXPECT_EQ(Run(Code).Status, EVMC_STACK_UNDERFLOW);
+
+    Code.insert(Code.begin(), {OP_PUSH1, 0x42});
+    Code.insert(Code.end(),
+                {OP_PUSH0, OP_MSTORE8, OP_PUSH1, 1, OP_PUSH0, OP_RETURN});
+    const auto Result = Run(Code);
+    ASSERT_EQ(Result.Status, EVMC_SUCCESS);
+    EXPECT_EQ(Result.OutputHex, "42");
+    EXPECT_EQ(Result.GasLeft, 3000 - 19 - 2 * (Depth - 1));
+
+    Code.assign(MAXSTACK - 1, OP_PUSH0);
+    Code.push_back(Dup);
+    EXPECT_EQ(Run(Code).Status, EVMC_SUCCESS);
+    Code.push_back(Dup);
+    EXPECT_EQ(Run(Code).Status, EVMC_STACK_OVERFLOW);
+  }
+}
+
 TEST(EVMRegressionTest, StaticJumpGasAndStack) {
   auto Run = [](const std::vector<uint8_t> &Code, uint64_t Gas) {
     return executeEvmBytecode("static_jump", Code, common::RunMode::InterpMode,

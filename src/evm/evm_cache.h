@@ -26,7 +26,8 @@ inline constexpr uint8_t STATIC_JUMPI = evmc_opcode::OP_PUSH3;
 struct EVMBytecodeCache {
   std::vector<uint8_t> JumpDestMap;
   std::vector<intx::uint256> PushValueMap;
-  // Internal dispatch indices, never used for decoding or gas accounting.
+  // DUP indices retain their opcode so the handler can read the stack depth.
+  // Metering and PUSH widths always use the original bytecode.
   std::vector<uint8_t> DispatchOpcodes;
   std::vector<uint32_t> GasChunkEnd;
   // Per-chunk-start unshifted gas cost. Interpreter reads this — it must
