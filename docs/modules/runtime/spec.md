@@ -24,7 +24,7 @@ The runtime module is DTVM's **core runtime**, responsible for:
 
 ### Module and Instance
 
-- **Module**: Parsed WASM bytecode; type table, import/export table, code segment, data segment, JIT metadata
+- **Module**: Parsed WASM bytecode; type table, import/export table, code segment, data segment, JIT metadata. `Module::InstanceLayout::getGlobalTypeAndOffset(GlobalIdx)` resolves both imported globals (`GlobalIdx < Mod.getNumImportGlobals()`) and module-defined globals within the unified contiguous `Instance::GlobalVarData` region across Interpreter, Singlepass, and Multipass JITs. Cross-module runtime global linking remains unimplemented (imported global slots are zero-initialized per instance in `Instantiator::instantiateGlobals()`), and `ZEN_ENABLE_DWASM` strictly rejects mutable global imports.
 - **Export lookup**. At 64 or more exports a module builds a private symbol index in declaration order. Lookup verifies the full symbol and export kind. The index is read-only after loading.
 - **Interpreter bodies**. Modules loaded in interpreter mode may own same-size execution copies of validated bodies. Their lifetimes match the module. Instances read the copies without modifying them. JIT compilation uses the validated code entries.
 - **HostModule**: Native host module; described by `BuiltinModuleDesc`; load/unload functions via VNMI
@@ -172,3 +172,30 @@ build flags, and host CPU feature digest. Cached entries hold an immutable `RX`
 (`ModuleType::AOT`) remain executable after creator `Module`/`Runtime` destruction
 and cache eviction. Lazy compilation modes (`EnableMultipassLazy`, `LazySinglepass`)
 are excluded from shared stub caching.
+
+### Deterministic WASI
+
+When `Runtime::setWASIDeterministic(true, base_time_ns, seed)` is enabled,
+`wasi_snapshot_preview1` avoids host entropy and wall-clock nondeterminism
+(cf. WASI Preview 1 and Wasmtime deterministic virtual clock guidance):
+
+- `clock_res_get` returns a fixed `1000` ns (`1 us`) resolution for valid WASI
+  clock IDs and `__WASI_EINVAL` otherwise.
+- `clock_time_get` advances a per-instance monotonic virtual tick by `1 us` per
+  call, saturating at `UINT64_MAX` to prevent `uint64_t` wraparound.
+- `random_get` fills output bytes from a per-instance SplitMix64 PRNG seeded
+  with `seed` in little-endian order.
+- `poll_oneoff` validates all subscription tags (`CLOCK`, `FD_READ`, `FD_WRITE`,
+  returning `__WASI_EINVAL` for unknown tags), snapshots overlapping input/output
+  ranges, emits per-event `__WASI_EINVAL` errors immediately for invalid clock
+  IDs without advancing virtual time, and never calls host `clock_nanosleep()`
+  or blocking `poll(..., -1)`. For clock-only waits, it computes overflow-safe
+  saturated deadlines, advances virtual time to the earliest deadline (rounding
+  up to `1 us` ticks without overflow and saturating past `max_ticks` at
+  `UINT64_MAX`), and emits all due events in input order with zeroed union and
+  padding bytes. When FD subscriptions are present, it executes a strictly
+  non-blocking (`timeout = 0`) SSP poll via a trailing synthetic `0`-ns
+  relative clock subscription, returning ready/errored FD events immediately
+  without advancing virtual time; if no FD is ready, clock-bearing calls fall
+  through to deterministic clock advancement and FD-only calls return
+  `__WASI_ENOSYS`.
