@@ -23,11 +23,32 @@ void X86CgLowering::lowerWasmCheckMemoryAccessStmt(
   //     return;
   // }
 
-  const uint64_t BaseOffset = Inst.getOffset();
+  uint64_t BaseOffset = Inst.getOffset();
   const uint64_t Size = uint64_t(Inst.getSize());
   MBasicBlock *ExceptionSetBB =
       _mir_func.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
   CgBasicBlock *ExceptionSetMBB = getOrCreateCgBB(ExceptionSetBB);
+
+  const MInstruction *Base = Inst.getBase();
+  // Fold post-optimization constant Base into BaseOffset (cf. LLVM
+  // X86ISelDAGToDAG::selectAddr and Cranelift x64 Amode displacement folding).
+  // WasmCheckMemoryAccess Base is i32 and zero-extended to 64 bits.
+  if (Base) {
+    if (const auto *ConstBase = dyn_cast<ConstantInstruction>(Base)) {
+      if (const auto *IntConst =
+              dyn_cast<MConstantInt>(&ConstBase->getConstant());
+          IntConst && Base->getType()->isI32()) {
+        const uint64_t BaseVal = IntConst->getValue().getZExtValue();
+        if (BaseVal > UINT64_MAX - BaseOffset) {
+          fastEmitBranch(ExceptionSetMBB);
+          startNewBlockAfterBranch();
+          return;
+        }
+        BaseOffset += BaseVal;
+        Base = nullptr;
+      }
+    }
+  }
 
   if (BaseOffset > UINT64_MAX - Size) {
     fastEmitBranch(ExceptionSetMBB);
@@ -35,7 +56,6 @@ void X86CgLowering::lowerWasmCheckMemoryAccessStmt(
     return;
   }
 
-  const MInstruction *Base = Inst.getBase();
   const uint64_t Offset = BaseOffset + Size;
   if (!Base && Offset <= static_cast<uint64_t>(INT32_MAX)) {
     const MInstruction *Boundary = Inst.getBoundary();

@@ -11,6 +11,7 @@
 #include "compiler/mir/function.h"
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/pass/peephole.h"
+#include "compiler/mir/pointer.h"
 #include "compiler/mir/variable.h"
 #include "compiler/target/x86/scalar_avx_policy.h"
 #include "compiler/target/x86/x86_cg_loop_opt.h"
@@ -2097,4 +2098,371 @@ TEST(X86CgLowering, SoftMemCheckOffsetSizeOverflowBranchesToOob) {
   EXPECT_GE(countOpcode(MF, X86::JMP_1), 1u) << Dump;
   EXPECT_EQ(collectJcc(MF).size(), 0u) << Dump;
   finishLitmus(F);
+}
+
+TEST(X86CgLowering, LoadConstIndexFoldsIntoDisp32) {
+  struct Case {
+    bool I64Idx;
+    uint32_t Scale;
+    int32_t Offset;
+    uint64_t Idx;
+    int64_t ExpectedDisp;
+  };
+  const Case Cases[] = {
+      {false, 1, 8, 16, 24},
+      {false, 4, 8, 10, 48},
+      {false, 8, -16, 2, 0},
+      {false, 1, 0, 0, 0},
+      {false, 1, -1, 0x80000000ull, INT32_MAX},
+      {false, 4, 3, 0x1fffffffull, INT32_MAX},
+      {true, 4, 0, static_cast<uint64_t>(-16), -64},
+      {true, 8, -2147483640, static_cast<uint64_t>(-1), INT32_MIN},
+      {true, 1, 0, static_cast<uint64_t>(-1), -1},
+  };
+  for (const Case &C : Cases) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MType *Ptr = MPointerType::create(Ctx, *I32);
+    MType *IdxTy = C.I64Idx ? I64 : I32;
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I64}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+
+    auto *BaseInt =
+        F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+    auto *Base = F.createInstruction<ConversionInstruction>(
+        false, *Entry, OP_inttoptr, Ptr, BaseInt);
+    MInstruction *Idx = makeInt(F, *Entry, IdxTy, C.Idx);
+    auto *Ld = F.createInstruction<LoadInstruction>(false, *Entry, I32, Base,
+                                                    C.Scale, Idx, C.Offset);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Ld);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::MOV32ri), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::MOV64ri), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, TargetOpcode::SUBREG_TO_REG), 0u) << Dump;
+
+    bool FoundLoad = false;
+    for (CgBasicBlock *BB : MF) {
+      for (auto &MI : *BB) {
+        if (MI.getOpcode() == X86::MOV32rm) {
+          FoundLoad = true;
+          ASSERT_GE(MI.getNumOperands(), 6u) << Dump;
+          EXPECT_EQ(MI.getOperand(2).getImm(), 1) << Dump;
+          EXPECT_EQ(MI.getOperand(3).getReg(), X86::NoRegister) << Dump;
+          EXPECT_EQ(MI.getOperand(4).getImm(), C.ExpectedDisp) << Dump;
+          EXPECT_EQ(MI.getOperand(5).getReg(), X86::NoRegister) << Dump;
+        }
+      }
+    }
+    EXPECT_TRUE(FoundLoad) << Dump;
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, LoadConstIndexOutOfDisp32DoesNotFold) {
+  struct Case {
+    bool I64Idx;
+    uint32_t Scale;
+    int32_t Offset;
+    uint64_t Idx;
+  };
+  const Case Cases[] = {
+      {false, 1, 0, 0x80000000ull},
+      {false, 1, 0, 0xffffffffull},
+      {false, 4, 0, 0x20000000ull},
+      {true, 1, -1, static_cast<uint64_t>(INT32_MIN)},
+      {true, 4, 0, 0x4000000000000000ull},
+      {true, 1, 0, 0x8000000000000000ull},
+  };
+  for (const Case &C : Cases) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MType *Ptr = MPointerType::create(Ctx, *I32);
+    MType *IdxTy = C.I64Idx ? I64 : I32;
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I64}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+
+    auto *BaseInt =
+        F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+    auto *Base = F.createInstruction<ConversionInstruction>(
+        false, *Entry, OP_inttoptr, Ptr, BaseInt);
+    MInstruction *Idx = makeInt(F, *Entry, IdxTy, C.Idx);
+    auto *Ld = F.createInstruction<LoadInstruction>(false, *Entry, I32, Base,
+                                                    C.Scale, Idx, C.Offset);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Ld);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    if (!C.I64Idx) {
+      EXPECT_GE(countOpcode(MF, TargetOpcode::SUBREG_TO_REG), 1u) << Dump;
+    }
+
+    bool FoundLoad = false;
+    for (CgBasicBlock *BB : MF) {
+      for (auto &MI : *BB) {
+        if (MI.getOpcode() == X86::MOV32rm) {
+          FoundLoad = true;
+          ASSERT_GE(MI.getNumOperands(), 6u) << Dump;
+          EXPECT_EQ(MI.getOperand(2).getImm(), static_cast<int64_t>(C.Scale))
+              << Dump;
+          EXPECT_NE(MI.getOperand(3).getReg(), X86::NoRegister) << Dump;
+          EXPECT_EQ(MI.getOperand(4).getImm(), static_cast<int64_t>(C.Offset))
+              << Dump;
+        }
+      }
+    }
+    EXPECT_TRUE(FoundLoad) << Dump;
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, StoreConstIndexFoldsAndKeepsDynAddSeparate) {
+  struct Case {
+    bool I64Idx;
+    uint32_t Scale;
+    int32_t Offset;
+    uint64_t Idx;
+    bool ExpectFold;
+    int64_t ExpectedDisp;
+  };
+  const Case Cases[] = {
+      {false, 4, 12, 5, true, 32},
+      {true, 8, 0, static_cast<uint64_t>(-4), true, -32},
+      {false, 1, 0, 0xffffffffull, false, 0},
+  };
+  for (const Case &C : Cases) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MType *Void = &CompileContext::VoidType;
+    MType *Ptr = MPointerType::create(Ctx, *I32);
+    MType *IdxTy = C.I64Idx ? I64 : I32;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {I64, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+
+    auto *BaseInt =
+        F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+    auto *Val = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Base = F.createInstruction<ConversionInstruction>(
+        false, *Entry, OP_inttoptr, Ptr, BaseInt);
+    MInstruction *Idx = makeInt(F, *Entry, IdxTy, C.Idx);
+    F.createInstruction<StoreInstruction>(true, *Entry, Void, Val, Base,
+                                          C.Scale, Idx, C.Offset);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    if (C.ExpectFold) {
+      EXPECT_EQ(countOpcode(MF, X86::MOV32ri), 0u) << Dump;
+      EXPECT_EQ(countOpcode(MF, X86::MOV64ri), 0u) << Dump;
+      EXPECT_EQ(countOpcode(MF, TargetOpcode::SUBREG_TO_REG), 0u) << Dump;
+    } else {
+      EXPECT_GE(countOpcode(MF, TargetOpcode::SUBREG_TO_REG), 1u) << Dump;
+    }
+
+    bool FoundStore = false;
+    for (CgBasicBlock *BB : MF) {
+      for (auto &MI : *BB) {
+        if (MI.getOpcode() == X86::MOV32mr) {
+          FoundStore = true;
+          ASSERT_GE(MI.getNumOperands(), 6u) << Dump;
+          if (C.ExpectFold) {
+            EXPECT_EQ(MI.getOperand(1).getImm(), 1) << Dump;
+            EXPECT_EQ(MI.getOperand(2).getReg(), X86::NoRegister) << Dump;
+            EXPECT_EQ(MI.getOperand(3).getImm(), C.ExpectedDisp) << Dump;
+          } else {
+            EXPECT_EQ(MI.getOperand(1).getImm(), static_cast<int64_t>(C.Scale))
+                << Dump;
+            EXPECT_NE(MI.getOperand(2).getReg(), X86::NoRegister) << Dump;
+            EXPECT_EQ(MI.getOperand(3).getImm(), static_cast<int64_t>(C.Offset))
+                << Dump;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(FoundStore) << Dump;
+    finishLitmus(F);
+  }
+
+  // Non-constant Add(dyn, imm) must NOT fold into Displacement (wrap32).
+  {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MType *Ptr = MPointerType::create(Ctx, *I32);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I64, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+
+    auto *BaseInt =
+        F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+    auto *Dyn = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Base = F.createInstruction<ConversionInstruction>(
+        false, *Entry, OP_inttoptr, Ptr, BaseInt);
+    auto *AddIdx = F.createInstruction<BinaryInstruction>(
+        false, *Entry, OP_add, I32, Dyn, makeInt(F, *Entry, I32, 16));
+    auto *Ld = F.createInstruction<LoadInstruction>(false, *Entry, I32, Base,
+                                                    1u, AddIdx, 4);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Ld);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    bool FoundLoad = false;
+    for (CgBasicBlock *BB : MF) {
+      for (auto &MI : *BB) {
+        if (MI.getOpcode() == X86::MOV32rm) {
+          FoundLoad = true;
+          ASSERT_GE(MI.getNumOperands(), 6u) << Dump;
+          EXPECT_NE(MI.getOperand(3).getReg(), X86::NoRegister) << Dump;
+          EXPECT_EQ(MI.getOperand(4).getImm(), 4) << Dump;
+        }
+      }
+    }
+    EXPECT_TRUE(FoundLoad) << Dump;
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, SoftMemCheckPostOptConstBaseFoldsIntoBaseOffset) {
+  // Small combined offset folds to CMP64ri32 + COND_B.
+  for (const std::pair<uint64_t, uint64_t> &P :
+       {std::pair<uint64_t, uint64_t>{0x100u, 0x200u},
+        std::pair<uint64_t, uint64_t>{0x7ffffffbu, 0u}}) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    MBasicBlock *OobBB =
+        F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+    F.appendBlock(Entry);
+    F.appendBlock(OobBB);
+    Entry->addSuccessor(OobBB);
+
+    MInstruction *Base = makeInt(F, *Entry, I32, P.first);
+    auto *Boundary =
+        F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *Entry, Ctx, Base, P.second, 4u, Boundary);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+    F.createInstruction<ReturnInstruction>(true, *OobBB, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::CMP64ri32), 1u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::LEA64r), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::ADD64rr), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::MOV32ri), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::MOV64ri), 0u) << Dump;
+    const auto Jccs = collectJcc(MF);
+    ASSERT_EQ(Jccs.size(), 1u) << Dump;
+    EXPECT_EQ(Jccs[0].CC, X86::COND_B) << Dump;
+
+    bool FoundCmp = false;
+    for (CgBasicBlock *BB : MF) {
+      for (auto &MI : *BB) {
+        if (MI.getOpcode() == X86::CMP64ri32) {
+          FoundCmp = true;
+          EXPECT_EQ(MI.getOperand(1).getImm(),
+                    static_cast<int64_t>(P.first + P.second + 4u))
+              << Dump;
+        }
+      }
+    }
+    EXPECT_TRUE(FoundCmp) << Dump;
+    finishLitmus(F);
+  }
+
+  // Combined offset > INT32_MAX folds into materialized CMP64rr + COND_A.
+  for (uint64_t BaseVal : {uint64_t(0x7ffffffcu), uint64_t(0xffffffffu)}) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    MBasicBlock *OobBB =
+        F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+    F.appendBlock(Entry);
+    F.appendBlock(OobBB);
+    Entry->addSuccessor(OobBB);
+
+    MInstruction *Base = makeInt(F, *Entry, I32, BaseVal);
+    auto *Boundary =
+        F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *Entry, Ctx, Base, 0u, 4u, Boundary);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+    F.createInstruction<ReturnInstruction>(true, *OobBB, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::CMP64ri32), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::LEA64r), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::ADD64rr), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::CMP64rr), 1u) << Dump;
+    const auto Jccs = collectJcc(MF);
+    ASSERT_EQ(Jccs.size(), 1u) << Dump;
+    EXPECT_EQ(Jccs[0].CC, X86::COND_A) << Dump;
+    finishLitmus(F);
+  }
+
+  // Overflow on BaseVal + BaseOffset or (BaseVal + BaseOffset) + Size -> JMP_1.
+  for (const std::pair<uint64_t, uint64_t> &P :
+       {std::pair<uint64_t, uint64_t>{16u, UINT64_MAX - 8u},
+        std::pair<uint64_t, uint64_t>{4u, UINT64_MAX - 6u}}) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    MType *I32 = &CompileContext::I32Type;
+    MType *Void = &CompileContext::VoidType;
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    MBasicBlock *OobBB =
+        F.getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+    F.appendBlock(Entry);
+    F.appendBlock(OobBB);
+    Entry->addSuccessor(OobBB);
+
+    MInstruction *Base = makeInt(F, *Entry, I32, P.first);
+    auto *Boundary =
+        F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    F.createInstruction<WasmCheckMemoryAccessInstruction>(
+        true, *Entry, Ctx, Base, P.second, 4u, Boundary);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+    F.createInstruction<ReturnInstruction>(true, *OobBB, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    const std::string Dump = dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::CMP64ri32), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::CMP64rr), 0u) << Dump;
+    EXPECT_EQ(countOpcode(MF, X86::LEA64r), 0u) << Dump;
+    EXPECT_GE(countOpcode(MF, X86::JMP_1), 1u) << Dump;
+    EXPECT_EQ(collectJcc(MF).size(), 0u) << Dump;
+    finishLitmus(F);
+  }
 }
