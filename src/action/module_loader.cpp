@@ -567,7 +567,7 @@ static bool compareTypeEntries(const TypeEntry *LHS, const TypeEntry *RHS) {
   if (Params != 0) {
     return Params < 0;
   }
-  int Returns = std::memcmp(LHS->ReturnTypes, RHS->ReturnTypes,
+  int Returns = std::memcmp(LHS->getReturnTypes(), RHS->getReturnTypes(),
                             sizeof(WASMType) * LHS->NumReturns);
   // Before sorting, every remaining entry holds its own declaration index.
   return Returns != 0 ? Returns < 0
@@ -601,6 +601,9 @@ void ModuleLoader::loadTypeSection() {
     WASMType *ParamTypes = nullptr;
     if (NumParams > (__WORDSIZE / 8)) {
       ParamTypes = Entry->ParamTypes = Mod.initParamTypes(NumParams);
+      // Record count before reading valtypes so destroyTypeTable frees on
+      // error.
+      Entry->NumParams = static_cast<uint16_t>(NumParams);
     } else {
       ParamTypes = Entry->ParamTypesVec;
     }
@@ -616,10 +619,30 @@ void ModuleLoader::loadTypeSection() {
       throw getError(ErrorCode::TooManyParams);
     }
 
+    // WebAssembly 2.0 Core Specification (Multi-Value Proposal): allow
+    // multi-result signatures in the type section for block/loop/if block types
+    // when MultiValue is enabled; function signatures remain capped at
+    // PresetMaxNumReturns in
+    // loadImportSection/loadFunctionSection/CALL_INDIRECT.
+    const bool AllowMultiValue = Mod.getFeatures().MultiValue;
+    const size_t MaxReturns =
+        AllowMultiValue ? PresetMaxBlockReturns : PresetMaxNumReturns;
+    const size_t MaxReturnCells =
+        AllowMultiValue ? PresetMaxBlockReturnCells : PresetMaxNumReturnCells;
+
     uint32_t NumReturns = readU32();
-    WASMType *ReturnTypes = Entry->ReturnTypes;
-    if (NumReturns > PresetMaxNumReturns) {
+    if (NumReturns > MaxReturns) {
       throw getError(ErrorCode::TooManyReturns);
+    }
+    WASMType *ReturnTypes = nullptr;
+    if (NumReturns > 2) {
+      ReturnTypes = Entry->ExtReturnTypes = Mod.initParamTypes(NumReturns);
+      // Record count before reading valtypes so destroyTypeTable frees on
+      // error.
+      Entry->NumReturns = static_cast<uint16_t>(NumReturns);
+    } else {
+      Entry->ExtReturnTypes = nullptr;
+      ReturnTypes = Entry->ReturnTypes;
     }
     uint32_t NumReturnCells = 0;
     for (uint32_t J = 0; J < NumReturns; ++J) {
@@ -630,14 +653,14 @@ void ModuleLoader::loadTypeSection() {
       }
       ReturnTypes[J] = Type;
     }
-    if (NumReturnCells > PresetMaxNumReturnCells) {
+    if (NumReturnCells > MaxReturnCells) {
       throw getError(ErrorCode::TooManyReturns);
     }
 
     Entry->NumParams = static_cast<uint16_t>(NumParams);
     Entry->NumParamCells = static_cast<uint16_t>(NumParamCells);
-    Entry->NumReturns = static_cast<uint8_t>(NumReturns);
-    Entry->NumReturnCells = static_cast<uint8_t>(NumReturnCells);
+    Entry->NumReturns = static_cast<uint16_t>(NumReturns);
+    Entry->NumReturnCells = static_cast<uint16_t>(NumReturnCells);
     Entry->SmallestTypeIdx = I;
 
     for (size_t J = 0; J < NumCommonTypes; ++J) {
@@ -702,6 +725,11 @@ void ModuleLoader::loadImportSection() {
         TypeEntry *Type = Mod.getDeclaredType(TypeIdx);
         if (!Type) {
           throw getError(ErrorCode::UnknownTypeIdx);
+        }
+        // Phase 1 supports multi-value block types only; multi-return function
+        // signatures remain rejected until Phase 2 calling-convention support.
+        if (Type->NumReturns > PresetMaxNumReturns) {
+          throw getError(ErrorCode::TooManyReturns);
         }
 
         const void *FuncPtr = nullptr;
@@ -825,6 +853,11 @@ void ModuleLoader::loadFunctionSection() {
     TypeEntry *Type = Mod.getDeclaredType(TypeIdx);
     if (!Type) {
       throw getError(ErrorCode::UnknownTypeIdx);
+    }
+    // Phase 1 supports multi-value block types only; multi-return function
+    // signatures remain rejected until Phase 2 calling-convention support.
+    if (Type->NumReturns > PresetMaxNumReturns) {
+      throw getError(ErrorCode::TooManyReturns);
     }
 
     Entry->OriginTypeIdx = TypeIdx;

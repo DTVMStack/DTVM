@@ -103,10 +103,11 @@ class HoistSpillHelper : private CgLiveRangeEdit::Delegate {
                  DenseMap<CgDomTreeNode *, unsigned> &SpillsToKeep,
                  DenseMap<CgDomTreeNode *, CgInstruction *> &SpillBBToSpill);
 
-  void runHoistSpills(CgLiveInterval &OrigLI, CgVNInfo &OrigVNI,
-                      SmallPtrSet<CgInstruction *, 16> &Spills,
-                      SmallVectorImpl<CgInstruction *> &SpillsToRm,
-                      DenseMap<CgBasicBlock *, unsigned> &SpillsToIns);
+  [[maybe_unused]] void
+  runHoistSpills(CgLiveInterval &OrigLI, CgVNInfo &OrigVNI,
+                 SmallPtrSet<CgInstruction *, 16> &Spills,
+                 SmallVectorImpl<CgInstruction *> &SpillsToRm,
+                 DenseMap<CgBasicBlock *, unsigned> &SpillsToIns);
 
 public:
   HoistSpillHelper(CgFunction &mf, CgVirtRegMap &vrm)

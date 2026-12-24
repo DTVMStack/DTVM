@@ -1203,7 +1203,8 @@ unsigned CgRAGreedy::tryInstructionSplit(const CgLiveInterval &VirtReg,
 void CgRAGreedy::calcGapWeights(MCRegister PhysReg,
                                 SmallVectorImpl<float> &GapWeight) {
   assert(SA->getUseBlocks().size() == 1 && "Not a local interval");
-  const CgSplitAnalysis::BlockInfo &BI = SA->getUseBlocks().front();
+  ArrayRef<CgSplitAnalysis::BlockInfo> UseBlocks = SA->getUseBlocks();
+  const CgSplitAnalysis::BlockInfo &BI = UseBlocks.front();
   ArrayRef<CgSlotIndex> Uses = SA->getUseSlots();
   const unsigned NumGaps = Uses.size() - 1;
 
@@ -1283,10 +1284,11 @@ unsigned CgRAGreedy::tryLocalSplit(const CgLiveInterval &VirtReg,
                                    SmallVectorImpl<Register> &NewVRegs) {
   // TODO: the function currently only handles a single UseBlock; it should be
   // possible to generalize.
-  if (SA->getUseBlocks().size() != 1)
+  ArrayRef<CgSplitAnalysis::BlockInfo> UseBlocks = SA->getUseBlocks();
+  if (UseBlocks.size() != 1)
     return 0;
 
-  const CgSplitAnalysis::BlockInfo &BI = SA->getUseBlocks().front();
+  const CgSplitAnalysis::BlockInfo &BI = UseBlocks.front();
 
   // Note that it is possible to have an interval that is live-in or live-out
   // while only covering a single block - A phi-def can use undef values from

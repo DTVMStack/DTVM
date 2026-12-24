@@ -20,7 +20,7 @@ enum class WasmProfile : uint8_t {
 // Centralized Wasm feature profile and gating flags, modeled after Wasmtime's
 // `wasmparser::WasmFeatures` and `wasmtime::Config` feature configuration,
 // covering the WebAssembly mutable-globals, extended-const (Wasm 3.0), and
-// Wasm 2.0 core proposals (including typed select 0x1c).
+// Wasm 2.0 core proposals (typed select 0x1c and multi-value block types).
 struct WasmFeatures {
   bool SignExt = true;
   bool NonTrappingFloatToInt = false;
@@ -28,17 +28,21 @@ struct WasmFeatures {
   bool MutableGlobals = false;
   bool ExtendedConst = false;
   bool TypedSelect = false;
+  // Phase 1 covers multi-value `block`/`loop`/`if` block types (`s33 >= 0`);
+  // multi-return function signatures (`NumReturns > 1`) remain rejected in
+  // `module_loader.cpp` until calling-convention Phase 2.
+  bool MultiValue = false;
 
   static constexpr WasmFeatures dwasmStrict() {
-    return WasmFeatures{true, false, false, false, false, false};
+    return WasmFeatures{true, false, false, false, false, false, false};
   }
 
   static constexpr WasmFeatures wasm1_0() {
-    return WasmFeatures{true, false, false, false, false, false};
+    return WasmFeatures{true, false, false, false, false, false, false};
   }
 
   static constexpr WasmFeatures communityDefault() {
-    return WasmFeatures{true, true, true, true, true, true};
+    return WasmFeatures{true, true, true, true, true, true, true};
   }
 
   static constexpr WasmFeatures defaultForBuild() {
@@ -67,7 +71,7 @@ struct WasmFeatures {
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
-           TypedSelect == Other.TypedSelect;
+           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

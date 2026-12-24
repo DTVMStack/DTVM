@@ -11,6 +11,7 @@
 #include "compiler/mir/instructions.h"
 #include "compiler/mir/opcode.h"
 #include "compiler/mir/pointer.h"
+#include "llvm/ADT/SmallVector.h"
 #include <initializer_list>
 
 namespace COMPILER {
@@ -120,7 +121,19 @@ public:
     BlockInfo(CtrlBlockKind Kind, Operand Result, uint32_t StackSize,
               MBasicBlock *JumpBlock, MBasicBlock *NextBlock,
               BrIfInstruction *BranchInst)
-        : Kind(Kind), Result(Result), StackSize(StackSize),
+        : Kind(Kind), StackSize(StackSize), JumpBlock(JumpBlock),
+          NextBlock(NextBlock), BranchInstr(BranchInst) {
+      if (Result.getType() != WASMType::VOID) {
+        ResultVars.push_back(Result);
+      }
+    }
+
+    BlockInfo(CtrlBlockKind Kind, llvm::SmallVector<Operand, 2> ParamVars,
+              llvm::SmallVector<Operand, 2> ResultVars, uint32_t StackSize,
+              MBasicBlock *JumpBlock, MBasicBlock *NextBlock,
+              BrIfInstruction *BranchInst)
+        : Kind(Kind), ParamVars(std::move(ParamVars)),
+          ResultVars(std::move(ResultVars)), StackSize(StackSize),
           JumpBlock(JumpBlock), NextBlock(NextBlock), BranchInstr(BranchInst) {}
 
     // Compile-time effects are merged upwards when a structured block ends.
@@ -147,11 +160,40 @@ public:
 
     CtrlBlockKind getKind() const { return Kind; }
 
-    Operand getResult() const { return Result; }
+    Operand getResult() const {
+      return ResultVars.empty() ? Operand() : ResultVars[0];
+    }
 
-    WASMType getType() const { return Result.getType(); }
+    WASMType getType() const {
+      return ResultVars.empty() ? WASMType::VOID : ResultVars[0].getType();
+    }
+
+    uint32_t getParamCount() const {
+      return static_cast<uint32_t>(ParamVars.size());
+    }
+
+    uint32_t getResultCount() const {
+      return static_cast<uint32_t>(ResultVars.size());
+    }
+
+    uint32_t getBranchCount(bool JumpBack) const {
+      return JumpBack ? getParamCount() : getResultCount();
+    }
+
+    WASMType getBranchType(bool JumpBack, uint32_t I) const {
+      return JumpBack ? ParamVars[I].getType() : ResultVars[I].getType();
+    }
+
+    const llvm::SmallVector<Operand, 2> &getParams() const { return ParamVars; }
+    const llvm::SmallVector<Operand, 2> &getResults() const {
+      return ResultVars;
+    }
 
     uint32_t getStackSize() const { return StackSize; }
+
+    void setHasElseBlock() { HasElseBlock = true; }
+
+    bool hasElseBlock() const { return HasElseBlock; }
 
     void setReachable(bool V) { Reachable = V; }
 
@@ -168,12 +210,14 @@ public:
 
   private:
     CtrlBlockKind Kind;
-    Operand Result;
+    llvm::SmallVector<Operand, 2> ParamVars;
+    llvm::SmallVector<Operand, 2> ResultVars;
     uint32_t StackSize;
     MBasicBlock *JumpBlock = nullptr;
     MBasicBlock *NextBlock = nullptr;
     BrIfInstruction *BranchInstr = nullptr;
     bool Reachable = true;
+    bool HasElseBlock = false;
     bool HasFPArithmetic = false;
     bool HasGuestCall = false;
     uint8_t WordLoads = 0;
@@ -224,20 +268,35 @@ public:
   void handleUnreachable();
 
   void handleBlock(WASMType Type, uint32_t Estack);
+  void handleBlock(const TypeEntry *Type, const std::vector<Operand> &Params,
+                   uint32_t Estack, std::vector<Operand> &OutPushedParams);
 
   void handleLoop(WASMType Type, uint32_t Estack);
+  void handleLoop(const TypeEntry *Type, const std::vector<Operand> &Params,
+                  uint32_t Estack, std::vector<Operand> &OutPushedParams);
 
   void handleIf(Operand CondOp, WASMType Type, uint32_t Estack);
+  void handleIf(Operand CondOp, const TypeEntry *Type,
+                const std::vector<Operand> &Params, uint32_t Estack,
+                std::vector<Operand> &OutPushedParams);
 
   void handleElse(const BlockInfo &Info);
+  void handleElse(const BlockInfo &Info, std::vector<Operand> &OutPushedParams);
 
   void handleEnd(const BlockInfo &Info);
+  void handleEnd(const BlockInfo &Info, std::vector<Operand> &OutResults);
+
+  void assignBlockResults(const BlockInfo &Info,
+                          const std::vector<Operand> &Vals,
+                          bool ReleaseSources);
+  void assignBranchValues(const BlockInfo &Info, bool JumpBack,
+                          const std::vector<Operand> &Vals);
 
   void handleBranch(uint32_t Level, const BlockInfo &Info);
 
   void handleBranchIf(Operand CondOp, uint32_t Level, const BlockInfo &Info);
 
-  void handleBranchTable(Operand Index, Operand StackTop,
+  void handleBranchTable(Operand Index, const std::vector<Operand> &StackTops,
                          const std::vector<uint32_t> &Levels);
 
   void handleReturn(Operand Opnd);
@@ -884,6 +943,22 @@ private:
     ControlStack.emplace_back(Kind, BlockResult, StackSize, JumpBlock,
                               NextBlock, BranchInst);
   }
+
+  void enterBlock(CtrlBlockKind Kind, const TypeEntry *Type,
+                  const std::vector<Operand> &EntryParams, uint32_t StackSize,
+                  MBasicBlock *JumpBlock, MBasicBlock *NextBlock = nullptr,
+                  BrIfInstruction *BranchInst = nullptr);
+
+  void assignOperands(const llvm::SmallVectorImpl<Operand> &Dsts,
+                      const llvm::SmallVectorImpl<Operand> &Srcs,
+                      bool NeedsStaging = true);
+
+  void assignOperands(const llvm::SmallVectorImpl<Operand> &Dsts,
+                      const std::vector<Operand> &Srcs,
+                      bool NeedsStaging = true);
+
+  void pushParamReads(const llvm::SmallVectorImpl<Operand> &ParamVars,
+                      std::vector<Operand> &OutPushedParams);
 
   template <typename CallInst, typename Callee>
   Operand

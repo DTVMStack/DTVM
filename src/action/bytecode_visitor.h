@@ -114,20 +114,23 @@ private:
         break;
 
       case Opcode::BLOCK: {
-        WASMType BlockType = getWASMBlockTypeFromOpcode(*Ip++);
-        handleBlock(BlockType);
+        BlockTypeDesc BT;
+        Ip = readBlockType(Ip, IpEnd, BT);
+        handleBlock(BT);
         break;
       }
 
       case Opcode::LOOP: {
-        WASMType BlockType = getWASMBlockTypeFromOpcode(*Ip++);
-        handleLoop(BlockType);
+        BlockTypeDesc BT;
+        Ip = readBlockType(Ip, IpEnd, BT);
+        handleLoop(BT);
         break;
       }
 
       case Opcode::IF: {
-        WASMType BlockType = getWASMBlockTypeFromOpcode(*Ip++);
-        handleIf(BlockType);
+        BlockTypeDesc BT;
+        Ip = readBlockType(Ip, IpEnd, BT);
+        handleIf(BT);
         break;
       }
 
@@ -862,54 +865,181 @@ private:
 
   // ==================== Control Instruction Handlers ====================
 
+  struct BlockTypeDesc {
+    WASMType ValType = WASMType::VOID;
+    const TypeEntry *FuncType = nullptr;
+  };
+
+  // Decode WebAssembly 2.0 blocktype (`0x40 | valtype | s33` with `s33 >= 0`).
+  // Validation already ran in FunctionLoader; guard malformed inputs cleanly.
+  [[gnu::noinline]] const uint8_t *readBlockTypeSlow(const uint8_t *Ip,
+                                                     const uint8_t *IpEnd,
+                                                     BlockTypeDesc &Out) const {
+    if (!CurMod->getFeatures().MultiValue) {
+      throw common::getError(ErrorCode::InvalidType);
+    }
+    uint64_t Result = 0;
+    uint32_t Shift = 0;
+    uint32_t Count = 0;
+    uint8_t ByteVal = 0;
+    while (true) {
+      if (Ip >= IpEnd) {
+        throw common::getError(ErrorCode::UnexpectedEnd);
+      }
+      if (Count >= 5) {
+        throw common::getError(ErrorCode::LEBIntTooLong);
+      }
+      ByteVal = *Ip++;
+      Result |= static_cast<uint64_t>(ByteVal & 0x7fu) << Shift;
+      Shift += 7;
+      ++Count;
+      if ((ByteVal & 0x80u) == 0) {
+        break;
+      }
+    }
+    if (Count == 5) {
+      const bool SignBitSet = (ByteVal & 0x10u) != 0;
+      const uint8_t TopBits = ByteVal & 0x60u;
+      if ((SignBitSet && TopBits != 0x60u) || (!SignBitSet && TopBits != 0)) {
+        throw common::getError(ErrorCode::LEBIntTooLarge);
+      }
+      if (SignBitSet) {
+        Result |= (~uint64_t(0) << Shift);
+      }
+    } else if ((ByteVal & 0x40u) != 0) {
+      Result |= (~uint64_t(0) << Shift);
+    }
+    int64_t TypeIdx = static_cast<int64_t>(Result);
+    if (TypeIdx < 0) {
+      throw common::getError(ErrorCode::InvalidType);
+    }
+    if (static_cast<uint64_t>(TypeIdx) > UINT32_MAX ||
+        !CurMod->isValidType(static_cast<uint32_t>(TypeIdx))) {
+      throw common::getError(ErrorCode::UnknownTypeIdx);
+    }
+    Out =
+        BlockTypeDesc{WASMType::VOID,
+                      CurMod->getDeclaredType(static_cast<uint32_t>(TypeIdx))};
+    return Ip;
+  }
+
+  const uint8_t *readBlockType(const uint8_t *Ip, const uint8_t *IpEnd,
+                               BlockTypeDesc &Out) const {
+    if (Ip >= IpEnd) {
+      throw common::getError(ErrorCode::UnexpectedEnd);
+    }
+    WASMType Type = getWASMBlockTypeFromOpcode(*Ip);
+    if (Type != WASMType::ERROR_TYPE) {
+      Out = BlockTypeDesc{Type, nullptr};
+      return Ip + 1;
+    }
+    return readBlockTypeSlow(Ip, IpEnd, Out);
+  }
+
+  void popRawOperands(uint32_t Count, std::vector<Operand> &Out) {
+    Out.resize(Count);
+    for (int32_t I = static_cast<int32_t>(Count) - 1; I >= 0; --I) {
+      Out[I] = Stack.pop();
+    }
+  }
+
+  void peekRawOperands(uint32_t Count, std::vector<Operand> &Out) {
+    Out.resize(Count);
+    for (int32_t I = static_cast<int32_t>(Count) - 1; I >= 0; --I) {
+      Out[I] = Stack.pop();
+    }
+    for (uint32_t I = 0; I < Count; ++I) {
+      Stack.push(Out[I]);
+    }
+  }
+
   void handleUnreachable() { Builder.handleUnreachable(); }
 
-  void handleBlock(WASMType BlockType) {
-    Builder.handleBlock(BlockType, Stack.getSize());
+  void handleBlock(const BlockTypeDesc &BT) {
+    if (!BT.FuncType) {
+      Builder.handleBlock(BT.ValType, Stack.getSize());
+      return;
+    }
+    std::vector<Operand> Params;
+    popRawOperands(BT.FuncType->NumParams, Params);
+    std::vector<Operand> PushedParams;
+    Builder.handleBlock(BT.FuncType, Params, Stack.getSize(), PushedParams);
+    for (const Operand &Op : PushedParams) {
+      push(Op);
+    }
   }
 
-  void handleLoop(WASMType BlockType) {
-    Builder.handleLoop(BlockType, Stack.getSize());
+  void handleLoop(const BlockTypeDesc &BT) {
+    if (!BT.FuncType) {
+      Builder.handleLoop(BT.ValType, Stack.getSize());
+      return;
+    }
+    std::vector<Operand> Params;
+    popRawOperands(BT.FuncType->NumParams, Params);
+    std::vector<Operand> PushedParams;
+    Builder.handleLoop(BT.FuncType, Params, Stack.getSize(), PushedParams);
+    for (const Operand &Op : PushedParams) {
+      push(Op);
+    }
   }
 
-  void handleIf(WASMType BlockType) {
-    Operand Cond = pop();
-    Builder.handleIf(Cond, BlockType, Stack.getSize());
+  void handleIf(const BlockTypeDesc &BT) {
+    if (!BT.FuncType) {
+      Operand Cond = pop();
+      Builder.handleIf(Cond, BT.ValType, Stack.getSize());
+      return;
+    }
+    Operand Cond = Stack.pop();
+    std::vector<Operand> Params;
+    popRawOperands(BT.FuncType->NumParams, Params);
+    std::vector<Operand> PushedParams;
+    Builder.handleIf(Cond, BT.FuncType, Params, Stack.getSize(), PushedParams);
+    for (const Operand &Op : PushedParams) {
+      push(Op);
+    }
   }
 
   void handleElse() {
     const CtrlBlockInfo &Info = Builder.getCurrentBlockInfo();
     ZEN_ASSERT(verifyCtrlInstValType(Info));
     ZEN_ASSERT(Info.getKind() == CtrlBlockKind::IF);
-    if (Info.getType() != WASMType::VOID && Info.reachable()) {
-      // make an assignment to copy stack top to block info result
-      Operand BlockResult = Info.getResult();
-      Builder.makeAssignment(Info.getType(), BlockResult, pop());
+    const uint32_t ResultCount = Info.getResultCount();
+    if (ResultCount > 0 && Info.reachable()) {
+      std::vector<Operand> Vals;
+      popRawOperands(ResultCount, Vals);
+      Builder.assignBlockResults(Info, Vals, /*ReleaseSources=*/true);
     }
-    Builder.handleElse(Info);
+    while (Stack.getSize() > Info.getStackSize()) {
+      Stack.pop();
+    }
+    std::vector<Operand> PushedParams;
+    Builder.handleElse(Info, PushedParams);
+    for (const Operand &Op : PushedParams) {
+      push(Op);
+    }
   }
 
   void handleEnd() {
     const CtrlBlockInfo &Info = Builder.getCurrentBlockInfo();
     ZEN_ASSERT(verifyCtrlInstValType(Info));
 
-    Operand BlockResult = Info.getResult();
-    if (Info.getType() != WASMType::VOID && Info.reachable()) {
-      // make an assignment to copy stack top to block info result
-      Builder.makeAssignment(Info.getType(), BlockResult, pop());
+    const uint32_t ResultCount = Info.getResultCount();
+    if (ResultCount > 0 && Info.reachable()) {
+      std::vector<Operand> Vals;
+      popRawOperands(ResultCount, Vals);
+      Builder.assignBlockResults(Info, Vals, /*ReleaseSources=*/true);
     }
     // value stack may have excess elements after an unconditional branch;
-    // we need to pop them out before returing to the outer block
+    // we need to pop them out before returning to the outer block
     while (Stack.getSize() > Info.getStackSize()) {
       Stack.pop();
     }
 
-    // NOTE: `info` is popped off its container after this call
-    Builder.handleEnd(Info);
-
-    if (BlockResult.getType() != WASMType::VOID) {
-      // save return register to temp location
-      push(BlockResult);
+    // NOTE: `Info` is popped off its container after this call
+    std::vector<Operand> BlockResults;
+    Builder.handleEnd(Info, BlockResults);
+    for (const Operand &Res : BlockResults) {
+      push(Res);
     }
   }
 
@@ -917,25 +1047,28 @@ private:
     const CtrlBlockInfo &Info = Builder.getBlockInfo(Level);
     bool JumpBack = (Info.getKind() == CtrlBlockKind::LOOP);
     ZEN_ASSERT(verifyCtrlInstValType(Info, JumpBack));
-    if (Info.getType() != WASMType::VOID && !JumpBack) {
-      // make an assignment to copy stack top to block info result
-      Operand BlockResult = Info.getResult();
-      Builder.makeAssignment(Info.getType(), BlockResult, getTop());
+    const uint32_t Arity = Info.getBranchCount(JumpBack);
+    if (Arity > 0) {
+      std::vector<Operand> Vals;
+      peekRawOperands(Arity, Vals);
+      Builder.assignBranchValues(Info, JumpBack, Vals);
     }
     Builder.handleBranch(Level, Info);
   }
 
   void handleBranchIf(uint32_t Level) {
-    Operand Opnd = pop();
+    Operand Cond = Stack.pop();
     const CtrlBlockInfo &Info = Builder.getBlockInfo(Level);
     bool JumpBack = (Info.getKind() == CtrlBlockKind::LOOP);
     ZEN_ASSERT(verifyCtrlInstValType(Info, JumpBack));
-    if (Info.getType() != WASMType::VOID && !JumpBack) {
-      // make an assignment to copy stack top to block info result
-      Operand BlockResult = Info.getResult();
-      Builder.makeAssignment(Info.getType(), BlockResult, getTop());
+    const uint32_t Arity = Info.getBranchCount(JumpBack);
+    if (Arity > 0) {
+      std::vector<Operand> Vals;
+      peekRawOperands(Arity, Vals);
+      Builder.assignBranchValues(Info, JumpBack, Vals);
     }
-    Builder.handleBranchIf(Opnd, Level, Info);
+    Builder.handleBranchIf(Cond, Level, Info);
+    Builder.releaseOperand(Cond);
   }
 
   const uint8_t *handleBranchTable(const uint8_t *Ip, const uint8_t *End,
@@ -947,7 +1080,7 @@ private:
       return End;
     }
     Levels.reserve(TotalTargets);
-    WASMType Type = WASMType::VOID;
+    uint32_t Arity = 0;
     for (uint32_t I = 0; I < TotalTargets; ++I) {
       uint32_t TargetLevel;
       Ip = readSafeLEBNumber(Ip, End, TargetLevel);
@@ -955,13 +1088,12 @@ private:
         break;
       }
       const auto &Info = Builder.getBlockInfo(TargetLevel);
-      WASMType BlockType = (Info.getKind() == CtrlBlockKind::LOOP)
-                               ? WASMType::VOID
-                               : Info.getType();
+      const bool JumpBack = (Info.getKind() == CtrlBlockKind::LOOP);
+      const uint32_t TargetArity = Info.getBranchCount(JumpBack);
       if (I == 0) {
-        Type = BlockType;
+        Arity = TargetArity;
       } else {
-        ZEN_ASSERT(BlockType == Type);
+        ZEN_ASSERT(TargetArity == Arity);
       }
       Levels.push_back(TargetLevel);
     }
@@ -971,9 +1103,13 @@ private:
     while (TrimmedSize > 1 && Levels[TrimmedSize - 2] == Levels.back())
       --TrimmedSize;
     Levels.resize(TrimmedSize);
-    Operand Opnd = pop();
-    Operand StackTop = (Type == WASMType::VOID) ? Operand() : getTop();
-    Builder.handleBranchTable(Opnd, StackTop, Levels);
+    Operand Opnd = Stack.pop();
+    std::vector<Operand> StackTops;
+    if (Arity > 0) {
+      peekRawOperands(Arity, StackTops);
+    }
+    Builder.handleBranchTable(Opnd, StackTops, Levels);
+    Builder.releaseOperand(Opnd);
     return Ip;
   }
 
@@ -1201,24 +1337,40 @@ private:
     uint32_t U32Val;
     switch (Opcode) {
     case Opcode::IF: {
-      // bounds check
-      Ip += 2;
-      if (Ip < End) {
-        WASMType BlockType = getWASMBlockTypeFromOpcode(*(Ip - 1));
-        Builder.template handleFusedCompareIfa<Type, Opr>(
-            CmpLHS, CmpRHS, BlockType, Stack.getSize());
+      // bounds check; skip fusion for s33 multi-value block types.
+      if (Ip + 1 < End &&
+          getWASMBlockTypeFromOpcode(*(Ip + 1)) != WASMType::ERROR_TYPE) {
+        Ip += 2;
+        if (Ip < End) {
+          WASMType BlockType = getWASMBlockTypeFromOpcode(*(Ip - 1));
+          Builder.template handleFusedCompareIfa<Type, Opr>(
+              CmpLHS, CmpRHS, BlockType, Stack.getSize());
+          break;
+        }
       }
+      Operand Result =
+          Builder.template handleCompareOp<Type, Opr>(CmpLHS, CmpRHS);
+      push(Result);
       break;
     }
 
     case Opcode::BR_IF: {
+      const uint8_t *SavedIp = Ip;
       Ip = readSafeLEBNumber(Ip + 1, End, U32Val);
       // bounds check
       if (Ip < End) {
         const CtrlBlockInfo &Info = Builder.getBlockInfo(U32Val);
         bool JumpBack = (Info.getKind() == CtrlBlockKind::LOOP);
+        const uint32_t Arity = Info.getBranchCount(JumpBack);
+        if (Arity > 1 || (JumpBack && Arity > 0)) {
+          Ip = SavedIp;
+          Operand Result =
+              Builder.template handleCompareOp<Type, Opr>(CmpLHS, CmpRHS);
+          push(Result);
+          break;
+        }
         ZEN_ASSERT(verifyCtrlInstValType(Info, JumpBack));
-        if (Info.getType() != WASMType::VOID && !JumpBack) {
+        if (Arity == 1 && !JumpBack) {
           // make an assignment to copy stack top to block info
           Builder.makeAssignment(Info.getType(), Info.getResult(), getTop());
         }
@@ -1378,13 +1530,13 @@ private:
       // value stack becomes unconstrained after an unconditional branch
       return true;
     }
-    if (Info.getType() == WASMType::VOID || JumpBack) {
-      // on an unconditional branch, value stack may have excess elements
-      ZEN_ASSERT(Info.getStackSize() <= Stack.getSize());
-    } else {
-      ZEN_ASSERT(Info.getStackSize() + 1 <= Stack.getSize());
-      // info type == stack top type
-      ZEN_ASSERT(Info.getType() == Stack.getTop().getType());
+    const uint32_t Arity = Info.getBranchCount(JumpBack);
+    ZEN_ASSERT(Info.getStackSize() + Arity <= Stack.getSize());
+    if (Arity <= 255) {
+      for (uint32_t I = 0; I < Arity; ++I) {
+        ZEN_ASSERT(Info.getBranchType(JumpBack, I) ==
+                   Stack.peek(static_cast<uint8_t>(Arity - 1 - I)).getType());
+      }
     }
     return true;
   }

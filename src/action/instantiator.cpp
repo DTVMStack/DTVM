@@ -348,8 +348,15 @@ void Instantiator::instantiateMemories(Instance &Inst) {
   const Module &Mod = *Inst.Mod;
   const uint32_t NumMemories = Mod.getNumTotalMemories();
   if (NumMemories > 1) {
+#ifdef ZEN_ENABLE_DWASM
+    // getError maps TooManyMemories to DWasmModuleElementTooLarge
+    // (isDWasm() == true), which trips ZEN_ASSERT(!Err.isDWasm()) in
+    // getErrorWithPhase (src/common/errors.cpp:180).
+    throw getError(ErrorCode::TooManyMemories);
+#else
     throw getErrorWithPhase(ErrorCode::TooManyMemories,
                             ErrorPhase::Instantiation);
+#endif
   }
 
   Inst.NumTotalMemories = NumMemories;

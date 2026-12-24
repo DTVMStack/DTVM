@@ -138,20 +138,32 @@ private:
 struct TypeEntry final {
   uint16_t NumParams;
   uint16_t NumParamCells;
-  uint8_t NumReturns : 2;
-  uint8_t NumReturnCells : 6;
+  uint16_t NumReturns;
+  uint16_t NumReturnCells;
+  // Keep inline ReturnTypes[2] so 0..1-return FunctionInstance copies stay
+  // compatible; >2-return multi-value block types store results out-of-line.
   WASMType ReturnTypes[2];
   union {
     WASMType *ParamTypes;
     WASMType ParamTypesVec[__WORDSIZE / 8];
   };
   uint32_t SmallestTypeIdx;
+  // Kept at the end so existing designated initializers in singlepass codegen
+  // remain valid and zero-initialize ExtReturnTypes.
+  WASMType *ExtReturnTypes;
 
   const WASMType *getParamTypes() const {
     if (NumParams > (__WORDSIZE / 8)) {
       return ParamTypes;
     }
     return ParamTypesVec;
+  }
+
+  const WASMType *getReturnTypes() const {
+    if (NumReturns > 2) {
+      return ExtReturnTypes;
+    }
+    return ReturnTypes;
   }
 
   WASMType getReturnType() const {
