@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdint>
@@ -1901,6 +1902,426 @@ TEST(LazyJitGreedyOndemand, LoopOSRV2LargeMultiLoopAndFloatLoopLocals) {
   float F32Val = Call("run_float_f32", 300).Value.F32;
   std::memcpy(&F32Bits, &F32Val, sizeof(F32Bits));
   EXPECT_EQ(F32Bits, RefF32Bits);
+}
+
+namespace {
+std::atomic<uint32_t> gDirectGateHits{0};
+std::atomic<uint64_t> gDirectGateAlignRem{0};
+uint64_t gDirectGateCookieVal = 0;
+
+uint64_t directGateTarget(uint64_t A, uint64_t B, uint64_t C, uint64_t D,
+                          uint64_t E, uint64_t F) {
+  return A * 31u + B * 17u + C * 13u + D * 11u + E * 7u + F + 5u;
+}
+
+void directGateCallback(void *Cookie) noexcept {
+  struct alignas(16) AlignedSlot {
+    uint64_t V[2];
+  };
+  volatile AlignedSlot Slot{};
+  gDirectGateAlignRem.store(reinterpret_cast<uintptr_t>(&Slot) & 15u,
+                            std::memory_order_relaxed);
+  gDirectGateCookieVal = *static_cast<uint64_t *>(Cookie);
+  gDirectGateHits.fetch_add(1, std::memory_order_acq_rel);
+}
+} // namespace
+
+TEST(LazyJitGreedyOndemand,
+     OSREntryPromoteGatePreservesArgsAlignmentAndSingleShot) {
+  zen::common::CodeMemPool Pool;
+  COMPILER::JITStubBuilder Builder(Pool);
+  std::atomic<uint64_t> Remaining{3};
+  uint64_t Cookie = 0x5a5a1234deadbeefULL;
+  gDirectGateHits.store(0, std::memory_order_relaxed);
+  gDirectGateAlignRem.store(99, std::memory_order_relaxed);
+  gDirectGateCookieVal = 0;
+
+  uint8_t *Gate = Builder.compileOSREntryPromoteGate(
+      reinterpret_cast<uint64_t *>(&Remaining),
+      reinterpret_cast<uint8_t *>(&directGateTarget), &Cookie,
+      &directGateCallback);
+  ASSERT_NE(Gate, nullptr);
+  using FnT =
+      uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+  auto Fn = reinterpret_cast<FnT>(Gate);
+
+  EXPECT_EQ(Fn(10, 20, 30, 40, 50, 60),
+            directGateTarget(10, 20, 30, 40, 50, 60));
+  EXPECT_EQ(gDirectGateHits.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(Fn(3, 4, 5, 6, 7, 8), directGateTarget(3, 4, 5, 6, 7, 8));
+  EXPECT_EQ(gDirectGateHits.load(std::memory_order_acquire), 0u);
+  // Exact 3rd call triggers callback once, preserves rdi/rsi/rdx/rcx/r8/r9,
+  // and keeps the stack 16-byte aligned.
+  EXPECT_EQ(Fn(100, 200, 300, 400, 500, 600),
+            directGateTarget(100, 200, 300, 400, 500, 600));
+  EXPECT_EQ(gDirectGateHits.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(gDirectGateAlignRem.load(std::memory_order_acquire), 0u);
+  EXPECT_EQ(gDirectGateCookieVal, Cookie);
+  // Subsequent call after counter wraps must not re-fire callback.
+  EXPECT_EQ(Fn(7, 8, 9, 10, 11, 12), directGateTarget(7, 8, 9, 10, 11, 12));
+  EXPECT_EQ(gDirectGateHits.load(std::memory_order_acquire), 1u);
+
+  // Concurrent stress: 8 threads x 64 calls against a single counter of 5.
+  Remaining.store(5, std::memory_order_relaxed);
+  gDirectGateHits.store(0, std::memory_order_relaxed);
+  std::vector<std::thread> Threads;
+  for (unsigned T = 0; T < 8; ++T) {
+    Threads.emplace_back([Fn, T] {
+      for (unsigned I = 0; I < 64; ++I) {
+        EXPECT_EQ(Fn(T + 1, I + 3, T + 5, I + 7, T + 11, I + 13),
+                  directGateTarget(T + 1, I + 3, T + 5, I + 7, T + 11, I + 13));
+      }
+    });
+  }
+  for (auto &Th : Threads) {
+    Th.join();
+  }
+  EXPECT_EQ(gDirectGateHits.load(std::memory_order_acquire), 1u);
+}
+
+TEST(LazyJitGreedyOndemand,
+     LoopOSRReentryGateThresholdsDeduplicatesAndPropagatesTraps) {
+  auto AppendU32 = [](std::vector<uint8_t> &Out, uint32_t V) {
+    do {
+      uint8_t B = static_cast<uint8_t>(V & 0x7fu);
+      V >>= 7;
+      if (V != 0) {
+        B |= 0x80u;
+      }
+      Out.push_back(B);
+    } while (V != 0);
+  };
+  auto AppendSection = [&](std::vector<uint8_t> &Out, uint8_t Id,
+                           const std::vector<uint8_t> &Payload) {
+    Out.push_back(Id);
+    AppendU32(Out, static_cast<uint32_t>(Payload.size()));
+    Out.insert(Out.end(), Payload.begin(), Payload.end());
+  };
+  auto AppendStr = [&](std::vector<uint8_t> &Out, const char *S) {
+    const uint32_t Len = static_cast<uint32_t>(std::strlen(S));
+    AppendU32(Out, Len);
+    Out.insert(Out.end(), S, S + Len);
+  };
+  auto WrapBody = [&](const std::vector<uint8_t> &Body) {
+    std::vector<uint8_t> Out;
+    AppendU32(Out, static_cast<uint32_t>(Body.size()));
+    Out.insert(Out.end(), Body.begin(), Body.end());
+    return Out;
+  };
+
+  // Module 1:
+  //   0: priv_twoloop(n) -> runs two sequential loops of length n
+  //   1: run_twoloop(n) -> call 0
+  std::vector<uint8_t> TwoLoopWasm = {0x00, 0x61, 0x73, 0x6d,
+                                      0x01, 0x00, 0x00, 0x00};
+  AppendSection(TwoLoopWasm, 1, {1, 0x60, 1, 0x7f, 1, 0x7f});
+  AppendSection(TwoLoopWasm, 3, {2, 0, 0});
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 1);
+    AppendStr(Sec, "run_twoloop");
+    Sec.insert(Sec.end(), {0x00, 0x01});
+    AppendSection(TwoLoopWasm, 7, Sec);
+  }
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 2);
+    auto B0 = WrapBody(
+        {0x01, 0x02, 0x7f, 0x03, 0x40, 0x20, 0x02, 0x20, 0x01, 0x6a, 0x21, 0x02,
+         0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00, 0x49, 0x0d, 0x00,
+         0x0b, 0x41, 0x00, 0x21, 0x01, 0x03, 0x40, 0x20, 0x02, 0x20, 0x01, 0x41,
+         0x01, 0x74, 0x6a, 0x21, 0x02, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01,
+         0x20, 0x00, 0x49, 0x0d, 0x00, 0x0b, 0x20, 0x02, 0x0b});
+    auto B1 = WrapBody({0x00, 0x20, 0x00, 0x10, 0x00, 0x0b});
+    Sec.insert(Sec.end(), B0.begin(), B0.end());
+    Sec.insert(Sec.end(), B1.begin(), B1.end());
+    AppendSection(TwoLoopWasm, 10, Sec);
+  }
+  auto ExpectedTwoLoop = [](int32_t N) -> int32_t {
+    uint32_t Acc = 0;
+    for (int32_t I = 0; I < N; ++I) {
+      Acc += static_cast<uint32_t>(I);
+    }
+    for (int32_t I = 0; I < N; ++I) {
+      Acc += static_cast<uint32_t>(I) << 1;
+    }
+    return static_cast<int32_t>(Acc);
+  };
+
+  // 1) Exact threshold gating + gate bypass + single BG promotion.
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.EnableMultipassLazy = true;
+    Cfg.EnableLazyLoopOSR = true;
+    Cfg.LazyLoopOSRThreshold = 32;
+    Cfg.LazyLoopOSRCooldown = 1000000;
+    Cfg.LazyLoopOSRPromoteThreshold = 4;
+    Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 768;
+    Cfg.NumMultipassThreads = 2;
+    auto RT = Runtime::newRuntime(Cfg);
+    ASSERT_NE(RT, nullptr);
+    auto ModRet = RT->loadModule("osr_promote_thresh", TwoLoopWasm.data(),
+                                 TwoLoopWasm.size());
+    ASSERT_TRUE(ModRet);
+    auto *Mod = *ModRet;
+    auto *Lazy = Mod->getLazyJITCompiler();
+    ASSERT_NE(Lazy, nullptr);
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 1, 5000));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto InstRet = Iso->createInstance(*Mod);
+    ASSERT_TRUE(InstRet);
+    auto *Inst = *InstRet;
+
+    // First call queues both loop OSR sites while huge cooldown prevents
+    // entering the gate before compilation finishes.
+    EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", 40), ExpectedTwoLoop(40));
+    for (unsigned I = 0; I < 5000 && Lazy->getOSRCompiledCount() < 2u; ++I) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(Lazy->getOSRCompiledCount(), 2u);
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), 0u);
+    EXPECT_EQ(Lazy->getGreedyRACodePtr(0), nullptr);
+
+    // Three calls re-enter loop1 gate 3 times (4->3->2->1): must NOT promote.
+    for (unsigned Hit = 1; Hit <= 3; ++Hit) {
+      EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", 40), ExpectedTwoLoop(40));
+      EXPECT_EQ(Lazy->getOSRPromotedCount(), 0u) << "hit=" << Hit;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), 0u);
+    EXPECT_EQ(Lazy->getGreedyRACodePtr(0), nullptr);
+
+    // 4th re-entry triggers callback synchronously -> bypass + single BG task.
+    EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", 40), ExpectedTwoLoop(40));
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), 1u);
+    EXPECT_EQ(Lazy->getOSRStats().PromotedFunctions, 1u);
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 2, 5000));
+    const uint8_t *GreedyPtr = Lazy->getGreedyRACodePtr(0);
+    ASSERT_NE(GreedyPtr, nullptr);
+    EXPECT_EQ(resolvedJitBody(Mod->getCodeEntry(0)->JITCodePtr), GreedyPtr);
+    EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", 200), ExpectedTwoLoop(200));
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), 1u);
+    EXPECT_EQ(Lazy->getBackgroundPublishCount(), 2u);
+  }
+
+  // 2) Disabled by threshold == 0 or body size > MaxFunctionBytes.
+  for (unsigned Mode = 0; Mode < 2; ++Mode) {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.EnableMultipassLazy = true;
+    Cfg.EnableLazyLoopOSR = true;
+    Cfg.LazyLoopOSRThreshold = 32;
+    Cfg.LazyLoopOSRCooldown = 16;
+    if (Mode == 0) {
+      Cfg.LazyLoopOSRPromoteThreshold = 0;
+    } else {
+      Cfg.LazyLoopOSRPromoteThreshold = 1;
+      Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 8;
+    }
+    Cfg.NumMultipassThreads = 2;
+    auto RT = Runtime::newRuntime(Cfg);
+    ASSERT_NE(RT, nullptr);
+    auto ModRet = RT->loadModule("osr_promote_skip", TwoLoopWasm.data(),
+                                 TwoLoopWasm.size());
+    ASSERT_TRUE(ModRet);
+    auto *Mod = *ModRet;
+    auto *Lazy = Mod->getLazyJITCompiler();
+    ASSERT_NE(Lazy, nullptr);
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 1, 5000));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto InstRet = Iso->createInstance(*Mod);
+    ASSERT_TRUE(InstRet);
+    auto *Inst = *InstRet;
+
+    for (unsigned I = 0; I < 1000 && Lazy->getOSRCompiledCount() < 1u; ++I) {
+      EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", 64), ExpectedTwoLoop(64));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GE(Lazy->getOSRCompiledCount(), 1u);
+    for (unsigned I = 0; I < 16; ++I) {
+      EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", 64), ExpectedTwoLoop(64));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), 0u);
+    EXPECT_EQ(Lazy->getBackgroundPublishCount(), 1u);
+    EXPECT_EQ(Lazy->getGreedyRACodePtr(0), nullptr);
+  }
+
+  // 3) Multi-instance concurrency across 4 threads sharing one Module.
+  {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.EnableMultipassLazy = true;
+    Cfg.EnableLazyLoopOSR = true;
+    Cfg.LazyLoopOSRThreshold = 32;
+    Cfg.LazyLoopOSRCooldown = 1000000;
+    Cfg.LazyLoopOSRPromoteThreshold = 8;
+    Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 768;
+    Cfg.NumMultipassThreads = 2;
+    auto RT = Runtime::newRuntime(Cfg);
+    ASSERT_NE(RT, nullptr);
+    auto ModRet = RT->loadModule("osr_promote_mt", TwoLoopWasm.data(),
+                                 TwoLoopWasm.size());
+    ASSERT_TRUE(ModRet);
+    auto *Mod = *ModRet;
+    auto *Lazy = Mod->getLazyJITCompiler();
+    ASSERT_NE(Lazy, nullptr);
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 1, 5000));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    std::vector<Instance *> Instances;
+    for (unsigned T = 0; T < 4; ++T) {
+      auto InstRet = Iso->createInstance(*Mod);
+      ASSERT_TRUE(InstRet);
+      Instances.push_back(*InstRet);
+    }
+    // Wait until both OSR gates are live before releasing the 4-thread race.
+    EXPECT_EQ(callI32(*RT, *Instances[0], "run_twoloop", 40),
+              ExpectedTwoLoop(40));
+    for (unsigned I = 0; I < 5000 && Lazy->getOSRCompiledCount() < 2u; ++I) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(Lazy->getOSRCompiledCount(), 2u);
+    std::atomic<uint32_t> Ready{0};
+    std::atomic<bool> Go{false};
+    std::vector<std::thread> Threads;
+    for (unsigned T = 0; T < 4; ++T) {
+      Threads.emplace_back([&, T] {
+        Instance *Inst = Instances[T];
+        Ready.fetch_add(1, std::memory_order_release);
+        while (!Go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        for (unsigned I = 0; I < 64; ++I) {
+          const int32_t N = 64 + static_cast<int32_t>((T * 7 + I) & 31);
+          EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", N), ExpectedTwoLoop(N));
+        }
+      });
+    }
+    while (Ready.load(std::memory_order_acquire) < 4u) {
+      std::this_thread::yield();
+    }
+    Go.store(true, std::memory_order_release);
+    for (auto &Th : Threads) {
+      Th.join();
+    }
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 2, 5000));
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), 1u);
+    EXPECT_EQ(Lazy->getBackgroundPublishCount(), 2u);
+    EXPECT_NE(Lazy->getGreedyRACodePtr(0), nullptr);
+  }
+
+  // 4) Exception propagation on the exact threshold-hitting OSR entry and
+  //    again after GreedyRA promotion (both Guarded and SoftMemCheck/dWasm).
+  {
+    std::vector<uint8_t> MemWasm = {0x00, 0x61, 0x73, 0x6d,
+                                    0x01, 0x00, 0x00, 0x00};
+    AppendSection(MemWasm, 1, {1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f});
+    AppendSection(MemWasm, 3, {2, 0, 0});
+    AppendSection(MemWasm, 5, {1, 0x01, 1, 2});
+    {
+      std::vector<uint8_t> Sec;
+      AppendU32(Sec, 1);
+      AppendStr(Sec, "run_mem");
+      Sec.insert(Sec.end(), {0x00, 0x01});
+      AppendSection(MemWasm, 7, Sec);
+    }
+    {
+      std::vector<uint8_t> Sec;
+      AppendU32(Sec, 2);
+      auto B0 = WrapBody({1,    2,    0x7f, 0x02, 0x40, 0x03, 0x40, 0x20, 0x02,
+                          0x20, 0x01, 0x4f, 0x0d, 0x01, 0x20, 0x00, 0x20, 0x02,
+                          0x6a, 0x41, 0x05, 0x3a, 0x00, 0x00, 0x20, 0x03, 0x20,
+                          0x00, 0x20, 0x02, 0x6a, 0x2d, 0x00, 0x00, 0x6a, 0x21,
+                          0x03, 0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02, 0x0c,
+                          0x00, 0x0b, 0x0b, 0x20, 0x03, 0x0b});
+      auto B1 = WrapBody({0, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x0b});
+      Sec.insert(Sec.end(), B0.begin(), B0.end());
+      Sec.insert(Sec.end(), B1.begin(), B1.end());
+      AppendSection(MemWasm, 10, Sec);
+    }
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.EnableMultipassLazy = true;
+    Cfg.EnableLazyLoopOSR = true;
+    Cfg.LazyLoopOSRThreshold = 32;
+    Cfg.LazyLoopOSRCooldown = 1000000;
+    Cfg.LazyLoopOSRPromoteThreshold = 1;
+    Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 768;
+    Cfg.NumMultipassThreads = 2;
+    auto RT = Runtime::newRuntime(Cfg);
+    ASSERT_NE(RT, nullptr);
+    auto ModRet =
+        RT->loadModule("osr_promote_trap", MemWasm.data(), MemWasm.size());
+    ASSERT_TRUE(ModRet);
+    auto *Mod = *ModRet;
+    auto *Lazy = Mod->getLazyJITCompiler();
+    ASSERT_NE(Lazy, nullptr);
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 1, 5000));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto InstRet = Iso->createInstance(*Mod);
+    ASSERT_TRUE(InstRet);
+    auto *Inst = *InstRet;
+
+    // Compile OSR site without hitting the promotion gate yet.
+    std::vector<TypedValue> Res;
+    Inst->setGas(1000000000ULL);
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "run_mem", {"0", "64"}, Res));
+    EXPECT_EQ(Res[0].Value.I32, 320);
+    for (unsigned I = 0; I < 5000 && Lazy->getOSRCompiledCount() < 1u; ++I) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(Lazy->getOSRCompiledCount(), 1u);
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), 0u);
+
+    // Exact threshold-hitting entry triggers callback AND traps OOB cleanly.
+    Res.clear();
+    Inst->setGas(1000000000ULL);
+    EXPECT_FALSE(RT->callWasmFunction(*Inst, "run_mem", {"65500", "100"}, Res));
+#ifdef ZEN_ENABLE_DWASM
+    EXPECT_EQ(Inst->getError().getCode(),
+              zen::common::ErrorCode::DWasmOutOfBoundsMemory);
+#else
+    EXPECT_EQ(Inst->getError().getCode(),
+              zen::common::ErrorCode::OutOfBoundsMemory);
+#endif
+    Inst->clearError();
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), 1u);
+
+    // Recovery + trap on promoted GreedyRA whole-function body.
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 2, 5000));
+    Res.clear();
+    Inst->setGas(1000000000ULL);
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "run_mem", {"0", "64"}, Res));
+    EXPECT_EQ(Res[0].Value.I32, 320);
+    Res.clear();
+    Inst->setGas(1000000000ULL);
+    EXPECT_FALSE(RT->callWasmFunction(*Inst, "run_mem", {"65500", "100"}, Res));
+#ifdef ZEN_ENABLE_DWASM
+    EXPECT_EQ(Inst->getError().getCode(),
+              zen::common::ErrorCode::DWasmOutOfBoundsMemory);
+#else
+    EXPECT_EQ(Inst->getError().getCode(),
+              zen::common::ErrorCode::OutOfBoundsMemory);
+#endif
+    Inst->clearError();
+  }
 }
 #endif
 
