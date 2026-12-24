@@ -831,7 +831,9 @@ public:
     }
     auto Addr = asmjit::a64::ptr(ABI.getMemoryBaseReg(), Reg);
 
-    checkMemoryOverflow<SrcType, ScopedTempReg2>(Reg);
+    if (!isStaticMemAccessInBounds<SrcType>(Base, Offset)) {
+      checkMemoryOverflow<SrcType, ScopedTempReg2>(Reg);
+    }
 
     typename A64TypeAttr<A64DestType>::RegNum ValRegNum;
     bool HasTempReg = Layout.hasAvailTempReg<A64DestType>(ValRegNum);
@@ -913,7 +915,9 @@ public:
     }
     auto Addr = asmjit::a64::ptr(ABI.getMemoryBaseReg(), Reg);
 
-    checkMemoryOverflow<Type, ScopedTempReg1>(Reg);
+    if (!isStaticMemAccessInBounds<Type>(Base, Offset)) {
+      checkMemoryOverflow<Type, ScopedTempReg1>(Reg);
+    }
 
     mov<A64Type, ScopedTempReg2>(Addr, Value);
   }
@@ -1802,6 +1806,24 @@ private:
   }
 
   void checkCallIndirectException() { checkCallException(true); }
+
+  template <WASMType Type>
+  bool isStaticMemAccessInBounds(Operand Base, uint32_t Offset) const {
+    if (!Ctx->UseSoftMemCheck || !Base.isImm()) {
+      return false;
+    }
+    // Static min_size bounds-check elimination (cf. Wasmtime/Cranelift):
+    // Wasm linear memory starts at InitSize * 64 KiB and can only grow.
+    uint64_t MinMemBytes = 0;
+    if (Ctx->Mod->getNumInternalMemories() == 1 &&
+        Ctx->Mod->getNumTotalMemories() == 1) {
+      MinMemBytes = uint64_t(Ctx->Mod->getDefaultMemoryEntry().InitSize) *
+                    common::DefaultBytesNumPerPage;
+    }
+    const uint64_t End = uint64_t(static_cast<uint32_t>(Base.getImm())) +
+                         uint64_t(Offset) + uint64_t(getWASMTypeSize<Type>());
+    return End <= MinMemBytes;
+  }
 
   template <WASMType Type, uint32_t TmpRegIdx>
   void checkMemoryOverflow(asmjit::a64::GpX Offset) {

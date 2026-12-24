@@ -1226,14 +1226,26 @@ FunctionMirBuilder::getMemoryLocation(MInstruction *Base, uint32_t Offset,
   }
 
   if (Ctx.UseSoftMemCheck) {
-    ZEN_ASSERT(MemorySizeIdx != (VariableIdx)-1);
-    MInstruction *MemorySize =
-        createInstruction<DreadInstruction>(false, &Ctx.I32Type, MemorySizeIdx);
-    createInstruction<WasmCheckMemoryAccessInstruction>(
-        true, Ctx, CheckBase, CheckOffset, Type->getNumBytes(), MemorySize);
-    MBasicBlock *OutOfBoundsMemoryBB =
-        getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
-    addUniqueSuccessor(OutOfBoundsMemoryBB);
+    // Static min_size bounds-check elimination (cf. Wasmtime/Cranelift):
+    // Wasm linear memory starts at InitSize * 64 KiB and can only grow.
+    const auto &WasmMod = Ctx.getWasmMod();
+    const uint64_t MinMemBytes =
+        (WasmMod.getNumInternalMemories() == 1 &&
+         WasmMod.getNumTotalMemories() == 1)
+            ? uint64_t(WasmMod.getDefaultMemoryEntry().InitSize) *
+                  common::DefaultBytesNumPerPage
+            : 0;
+    const uint64_t End = CheckOffset + uint64_t(Type->getNumBytes());
+    if (CheckBase != nullptr || End > MinMemBytes) {
+      ZEN_ASSERT(MemorySizeIdx != (VariableIdx)-1);
+      MInstruction *MemorySize = createInstruction<DreadInstruction>(
+          false, &Ctx.I32Type, MemorySizeIdx);
+      createInstruction<WasmCheckMemoryAccessInstruction>(
+          true, Ctx, CheckBase, CheckOffset, Type->getNumBytes(), MemorySize);
+      MBasicBlock *OutOfBoundsMemoryBB =
+          getOrCreateExceptionSetBB(ErrorCode::OutOfBoundsMemory);
+      addUniqueSuccessor(OutOfBoundsMemoryBB);
+    }
   }
 
   MInstruction *MemoryBaseAddr =
