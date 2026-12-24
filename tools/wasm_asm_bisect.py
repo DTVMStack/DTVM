@@ -1006,9 +1006,277 @@ def load_cases_from_args(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 "cwd": (paper_root / entry["cwd"]).resolve() if entry.get("cwd") else REPO_ROOT,
                 "stdin": entry.get("stdin"),
                 "dirs": list(entry.get("dirs") or []),
+                "expected_exit": entry.get("expected_exit", 0),
+                "deterministic_output": entry.get("deterministic_output", True),
             }
         )
     return cases
+
+
+COMPARE_SCHEMA_VERSION = "wasm-asm-bisect-compare-v1"
+STAGE_KEYS = ("load_ms", "compile_ms", "instantiation_ms", "exec_ms", "total_ms")
+
+
+def _expected_exit_ok(exit_code: Optional[int], expected_exit: Any) -> bool:
+    if exit_code is None:
+        return False
+    if isinstance(expected_exit, (list, tuple, set)):
+        return exit_code in expected_exit
+    return exit_code == int(expected_exit)
+
+
+def compute_stage_deltas(
+    base_stats: Optional[Dict[str, Any]],
+    cand_stats: Optional[Dict[str, Any]],
+) -> Dict[str, Dict[str, Optional[float]]]:
+    """Compute per-stage Load/Compile/Inst/Exec/Total deltas from two stats dicts."""
+    if not base_stats or not cand_stats:
+        return {}
+    deltas: Dict[str, Dict[str, Optional[float]]] = {}
+    for key in STAGE_KEYS:
+        if key not in base_stats or key not in cand_stats:
+            continue
+        b_val = float(base_stats[key])
+        c_val = float(cand_stats[key])
+        diff = c_val - b_val
+        pct = (diff / b_val * 100.0) if b_val > 0.0 else None
+        deltas[key] = {
+            "base_ms": round(b_val, 4),
+            "cand_ms": round(c_val, 4),
+            "diff_ms": round(diff, 4),
+            "delta_pct": round(pct, 2) if pct is not None else None,
+        }
+    return deltas
+
+
+def compare_binaries_abba(
+    base_bin: Path,
+    cand_bin: Path,
+    cases: Sequence[Dict[str, Any]],
+    modes: Sequence[str],
+    taskset_prefix: Sequence[str],
+    warmup: int,
+    repeats: int,
+    timeout: float,
+    bootstrap_resamples: int,
+    bootstrap_seed: int,
+    cpu: int,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Compare two dtvm binaries using interleaved ABBA rounds (A, B, B, A).
+
+    Wall timings run without ``--enable-statistics``; stage breakdown deltas
+    are collected in a separate pass afterward.
+    """
+    rows: List[Dict[str, Any]] = []
+    for case in cases:
+        cwd = case["cwd"]
+        stdin = case.get("stdin")
+        expected_exit = case.get("expected_exit", 0)
+        det_out = case.get("deterministic_output", True)
+        for mode in modes:
+            mode_flags = MODE_SPECS[mode]
+            base_cmd = list(taskset_prefix) + [str(base_bin)] + build_dtvm_args(case, mode_flags, [], stats=False)
+            cand_cmd = list(taskset_prefix) + [str(cand_bin)] + build_dtvm_args(case, mode_flags, [], stats=False)
+            base_stats_cmd = list(taskset_prefix) + [str(base_bin)] + build_dtvm_args(case, mode_flags, [], stats=True)
+            cand_stats_cmd = list(taskset_prefix) + [str(cand_bin)] + build_dtvm_args(case, mode_flags, [], stats=True)
+
+            if dry_run:
+                rows.append(
+                    {
+                        "id": case["id"],
+                        "wasm": str(case["wasm_path"]),
+                        "mode": mode,
+                        "status": "dry-run",
+                        "base_cmd": base_cmd,
+                        "cand_cmd": cand_cmd,
+                        "base_stats_cmd": base_stats_cmd,
+                        "cand_stats_cmd": cand_stats_cmd,
+                        "base_samples_ms": [],
+                        "cand_samples_ms": [],
+                        "ci": None,
+                        "match": None,
+                        "base_stats": None,
+                        "cand_stats": None,
+                        "stage_deltas": {},
+                    }
+                )
+                continue
+
+            ok = True
+            err = ""
+            match_ok: Optional[bool] = True
+            ref_stdout: Optional[str] = None
+            base_samples: List[float] = []
+            cand_samples: List[float] = []
+            mismatch_detail: Optional[Dict[str, str]] = None
+
+            for _ in range(warmup):
+                rb = run_once(base_cmd, cwd, stdin, timeout)
+                rc = run_once(cand_cmd, cwd, stdin, timeout)
+                if not _expected_exit_ok(rb["exit"], expected_exit) or not _expected_exit_ok(rc["exit"], expected_exit):
+                    ok = False
+                    err = f"warmup base_rc={rb['exit']} cand_rc={rc['exit']}"
+                    break
+                if det_out and rb["stdout"] != rc["stdout"]:
+                    match_ok = False
+                    mismatch_detail = {
+                        "phase": "warmup",
+                        "base_tail": rb["stdout"][-120:],
+                        "cand_tail": rc["stdout"][-120:],
+                    }
+                    break
+
+            if ok and match_ok:
+                # Interleaved ABBA schedule: each round measures (A, B, B, A).
+                for rnd in range(repeats):
+                    schedule = (
+                        ("base", base_cmd, base_samples),
+                        ("cand", cand_cmd, cand_samples),
+                        ("cand", cand_cmd, cand_samples),
+                        ("base", base_cmd, base_samples),
+                    )
+                    for tag, cmd, sink in schedule:
+                        r = run_once(cmd, cwd, stdin, timeout)
+                        if not _expected_exit_ok(r["exit"], expected_exit):
+                            ok = False
+                            err = f"round={rnd} {tag} rc={r['exit']}"
+                            break
+                        if ref_stdout is None:
+                            ref_stdout = r["stdout"]
+                        elif det_out and r["stdout"] != ref_stdout:
+                            match_ok = False
+                            mismatch_detail = {
+                                "phase": f"round={rnd}/{tag}",
+                                "base_tail": ref_stdout[-120:],
+                                "cand_tail": r["stdout"][-120:],
+                            }
+                            break
+                        sink.append(r["wall_ms"])
+                    if not ok or not match_ok:
+                        break
+
+            base_stats = None
+            cand_stats = None
+            stage_deltas: Dict[str, Dict[str, Optional[float]]] = {}
+            if ok and match_ok:
+                bsr = run_once(base_stats_cmd, cwd, stdin, timeout)
+                csr = run_once(cand_stats_cmd, cwd, stdin, timeout)
+                if _expected_exit_ok(bsr["exit"], expected_exit):
+                    base_stats = parse_dtvm_statistics(bsr["output"])
+                if _expected_exit_ok(csr["exit"], expected_exit):
+                    cand_stats = parse_dtvm_statistics(csr["output"])
+                stage_deltas = compute_stage_deltas(base_stats, cand_stats)
+
+            ci = (
+                bootstrap_paired_ci(
+                    base_samples,
+                    cand_samples,
+                    resamples=bootstrap_resamples,
+                    seed=bootstrap_seed,
+                )
+                if (ok and match_ok and base_samples and cand_samples)
+                else None
+            )
+            status = "ok" if (ok and match_ok) else ("mismatch" if ok else f"fail:{err}")
+            row: Dict[str, Any] = {
+                "id": case["id"],
+                "wasm": str(case["wasm_path"]),
+                "mode": mode,
+                "status": status,
+                "base_cmd": base_cmd,
+                "cand_cmd": cand_cmd,
+                "base_samples_ms": [round(x, 4) for x in base_samples],
+                "cand_samples_ms": [round(x, 4) for x in cand_samples],
+                "ci": ci,
+                "match": match_ok if ok else False,
+                "base_stats": base_stats,
+                "cand_stats": cand_stats,
+                "stage_deltas": stage_deltas,
+            }
+            if mismatch_detail is not None:
+                row["mismatch_detail"] = mismatch_detail
+            rows.append(row)
+
+    return {
+        "schema": COMPARE_SCHEMA_VERSION,
+        "schedule": "abba",
+        "base_bin": str(base_bin),
+        "cand_bin": str(cand_bin),
+        "cpu": cpu,
+        "warmup": warmup,
+        "rounds": repeats,
+        "samples_per_binary": repeats * 2,
+        "bootstrap_resamples": bootstrap_resamples,
+        "bootstrap_seed": bootstrap_seed,
+        "rows": rows,
+    }
+
+
+def _fmt_stage_cell(entry: Optional[Dict[str, Optional[float]]]) -> str:
+    if not entry:
+        return "—"
+    b_ms = entry["base_ms"]
+    c_ms = entry["cand_ms"]
+    diff = entry["diff_ms"]
+    pct = entry["delta_pct"]
+    if b_ms is None or c_ms is None or diff is None:
+        return "—"
+    pct_s = f" ({pct:+.1f}%)" if pct is not None else ""
+    return f"{b_ms:.3f}->{c_ms:.3f} ({diff:+.3f}{pct_s})"
+
+
+def format_compare_markdown(report: Dict[str, Any]) -> str:
+    lines: List[str] = [
+        "# Binary ABBA Comparison Report",
+        "",
+        f"- **Base binary**: `{report['base_bin']}`",
+        f"- **Cand binary**: `{report['cand_bin']}`",
+        f"- **Schedule**: `ABBA` (interleaved `A, B, B, A` × `{report['rounds']}` rounds = `{report['samples_per_binary']}` samples/binary)",
+        f"- **CPU pin**: `{report['cpu']}`",
+        f"- **Warmup**: `{report['warmup']}`",
+        f"- **Bootstrap**: `{report['bootstrap_resamples']}` resamples (seed `{report['bootstrap_seed']}`)",
+        "",
+        "## Wall Time (no `--enable-statistics`)",
+        "",
+        "| case | mode | base_ms | cand_ms | diff_ms | delta | speedup (95% CI) | match | status |",
+        "|---|---|---:|---:|---:|---:|---|---|---|",
+    ]
+    for r in report["rows"]:
+        ci = r.get("ci") or {}
+        b_s = f"{ci['base_median_ms']:.3f}" if ci.get("base_median_ms") is not None else "—"
+        c_s = f"{ci['cand_median_ms']:.3f}" if ci.get("cand_median_ms") is not None else "—"
+        d_s = f"{ci['diff_ms']:+.3f}" if ci.get("diff_ms") is not None else "—"
+        p_s = f"{ci['delta_pct']:+.2f}%" if ci.get("delta_pct") is not None else "—"
+        if ci.get("speedup") is not None:
+            sp = f"{ci['speedup']:.3f}x"
+            if ci.get("speedup_ci95_lo") is not None and ci.get("speedup_ci95_hi") is not None:
+                sp += f" [{ci['speedup_ci95_lo']:.3f}, {ci['speedup_ci95_hi']:.3f}]"
+        else:
+            sp = "—"
+        match_s = "—" if r.get("match") is None else str(r["match"])
+        lines.append(
+            f"| {r['id']} | {r['mode']} | {b_s} | {c_s} | {d_s} | {p_s} | {sp} | {match_s} | {r['status']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Stage Breakdown Delta (`--enable-statistics`, separate pass)",
+            "",
+            "| case | mode | load_ms | compile_ms | inst_ms | exec_ms | total_ms |",
+            "|---|---|---|---|---|---|---|",
+        ]
+    )
+    for r in report["rows"]:
+        sd = r.get("stage_deltas") or {}
+        lines.append(
+            f"| {r['id']} | {r['mode']} | {_fmt_stage_cell(sd.get('load_ms'))} | "
+            f"{_fmt_stage_cell(sd.get('compile_ms'))} | {_fmt_stage_cell(sd.get('instantiation_ms'))} | "
+            f"{_fmt_stage_cell(sd.get('exec_ms'))} | {_fmt_stage_cell(sd.get('total_ms'))} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def format_markdown_report(report: Dict[str, Any]) -> str:
@@ -1086,6 +1354,13 @@ def build_argparser() -> argparse.ArgumentParser:
         description="Automated DTVM stage breakdown, flag ablation, and loop-hotspot bisect tool"
     )
     p.add_argument("--dtvm", default="/tmp/dtvm-w9-base/dtvm", help="Path to dtvm binary")
+    p.add_argument(
+        "--compare-binaries",
+        nargs=2,
+        metavar=("BASE_BIN", "CAND_BIN"),
+        default=None,
+        help="Compare two dtvm binaries using interleaved ABBA rounds and separate --enable-statistics stage deltas",
+    )
     p.add_argument("--preset", default=None, help="Catalog preset (e.g. realworld, smoke)")
     p.add_argument("--cases", default=None, help="Comma-separated catalog case ids")
     p.add_argument("--wasm", default=None, help="Single .wasm path (overrides --preset/--cases)")
@@ -1120,23 +1395,61 @@ def build_argparser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_argparser().parse_args(argv)
     cases = load_cases_from_args(args)
-    dtvm_bin = Path(args.dtvm)
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     for m in modes:
         if m not in MODE_SPECS:
             raise SystemExit(f"error: unknown mode {m!r}; known: {sorted(MODE_SPECS)}")
-
-    supported_flags: Set[str] = set()
-    if not args.dry_run:
-        if not dtvm_bin.is_file():
-            raise SystemExit(f"error: dtvm binary not found: {dtvm_bin}")
-        supported_flags = probe_supported_flags(dtvm_bin)
 
     taskset_prefix: List[str] = []
     if args.cpu >= 0:
         ts = shutil.which("taskset")
         if ts:
             taskset_prefix = [ts, "-c", str(args.cpu)]
+
+    if args.compare_binaries is not None:
+        base_bin = Path(args.compare_binaries[0])
+        cand_bin = Path(args.compare_binaries[1])
+        if not args.dry_run:
+            if not base_bin.is_file():
+                raise SystemExit(f"error: base dtvm binary not found: {base_bin}")
+            if not cand_bin.is_file():
+                raise SystemExit(f"error: candidate dtvm binary not found: {cand_bin}")
+        report = compare_binaries_abba(
+            base_bin=base_bin,
+            cand_bin=cand_bin,
+            cases=cases,
+            modes=modes,
+            taskset_prefix=taskset_prefix,
+            warmup=args.warmup,
+            repeats=args.repeats,
+            timeout=args.timeout,
+            bootstrap_resamples=args.bootstrap_resamples,
+            bootstrap_seed=args.bootstrap_seed,
+            cpu=args.cpu,
+            dry_run=args.dry_run,
+        )
+        md = format_compare_markdown(report)
+        if args.out_json:
+            out_p = Path(args.out_json)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.out_md:
+            out_m = Path(args.out_md)
+            out_m.parent.mkdir(parents=True, exist_ok=True)
+            out_m.write_text(md, encoding="utf-8")
+        print(md, end="")
+        if not args.dry_run:
+            for r in report["rows"]:
+                if r["status"].startswith("fail:") or r["status"] == "mismatch":
+                    return 1
+        return 0
+
+    dtvm_bin = Path(args.dtvm)
+    supported_flags: Set[str] = set()
+    if not args.dry_run:
+        if not dtvm_bin.is_file():
+            raise SystemExit(f"error: dtvm binary not found: {dtvm_bin}")
+        supported_flags = probe_supported_flags(dtvm_bin)
 
     ablations: List[AblationSpec] = []
     if not args.no_ablations:

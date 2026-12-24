@@ -15,6 +15,13 @@ arithmetic are derived mathematically from their public specifications:
   - json_scanner: RFC 8259 structural byte-class FSM + bracket depth stack.
   - coremark_mix: Clean-room synthetic mix (linked-list sort, 16x16 integer
     matmul, CRC-16/CCITT-FALSE FSM). Not official EEMBC CoreMark.
+  - chacha20_stream: RFC 8439 section 2.1-2.4 ChaCha20 quarter-round stream
+    cipher (constant derived from b"expand 32-byte k").
+  - fe25519_arith: RFC 7748 section 5 / RFC 8032 section 5.1 GF(2^255 - 19)
+    5x51-bit limb modular multiply/square/reduce chain.
+  - wasm2_bulk_ops: WebAssembly 2.0 bulk-memory (memory.copy overlapping and
+    non-overlapping, memory.fill, memory.init, data.drop) and saturating
+    float-to-int (i32/i64.trunc_sat_f64_s/u) workload.
 """
 
 from __future__ import annotations
@@ -773,6 +780,318 @@ def ref_coremark_mix(iters: int) -> int:
     return ((crc << 32) | (it if iters > 0 else 0) ^ (crc * 0x9E3779B1 & MASK32)) & MASK64
 
 
+# ---------------------------------------------------------------------------
+# 8. chacha20_stream (RFC 8439 §2.1-2.4)
+# ---------------------------------------------------------------------------
+
+CHACHA20_SIGMA = struct.unpack("<4I", b"expand 32-byte k")
+CHACHA20_INIT_KEY = bytes((i * 7 + 3) & 0xFF for i in range(32))
+CHACHA20_INIT_NONCE = bytes((i * 11 + 5) & 0xFF for i in range(12))
+CHACHA20_INIT_BUF = bytes((i * 29 + 13) & 0xFF for i in range(64))
+
+
+def _rotl32(x: int, r: int) -> int:
+    x &= MASK32
+    return ((x << r) | (x >> (32 - r))) & MASK32
+
+
+def chacha20_quarter_round(st: List[int], a: int, b: int, c: int, d: int) -> None:
+    st[a] = (st[a] + st[b]) & MASK32
+    st[d] = _rotl32(st[d] ^ st[a], 16)
+    st[c] = (st[c] + st[d]) & MASK32
+    st[b] = _rotl32(st[b] ^ st[c], 12)
+    st[a] = (st[a] + st[b]) & MASK32
+    st[d] = _rotl32(st[d] ^ st[a], 8)
+    st[c] = (st[c] + st[d]) & MASK32
+    st[b] = _rotl32(st[b] ^ st[c], 7)
+
+
+def chacha20_block(key_words: List[int], counter: int, nonce_words: List[int]) -> List[int]:
+    init = [
+        CHACHA20_SIGMA[0], CHACHA20_SIGMA[1], CHACHA20_SIGMA[2], CHACHA20_SIGMA[3],
+        key_words[0], key_words[1], key_words[2], key_words[3],
+        key_words[4], key_words[5], key_words[6], key_words[7],
+        counter & MASK32,
+        nonce_words[0], nonce_words[1], nonce_words[2],
+    ]
+    w = list(init)
+    for _ in range(10):
+        chacha20_quarter_round(w, 0, 4, 8, 12)
+        chacha20_quarter_round(w, 1, 5, 9, 13)
+        chacha20_quarter_round(w, 2, 6, 10, 14)
+        chacha20_quarter_round(w, 3, 7, 11, 15)
+        chacha20_quarter_round(w, 0, 5, 10, 15)
+        chacha20_quarter_round(w, 1, 6, 11, 12)
+        chacha20_quarter_round(w, 2, 7, 8, 13)
+        chacha20_quarter_round(w, 3, 4, 9, 14)
+    return [(w[i] + init[i]) & MASK32 for i in range(16)]
+
+
+def ref_chacha20_stream(iters: int) -> int:
+    key = list(struct.unpack("<8I", CHACHA20_INIT_KEY))
+    nonce = list(struct.unpack("<3I", CHACHA20_INIT_NONCE))
+    buf = list(struct.unpack("<16I", CHACHA20_INIT_BUF))
+    for it in range(iters):
+        ks = chacha20_block(key, it + 1, nonce)
+        for j in range(16):
+            buf[j] = (buf[j] ^ ks[j]) & MASK32
+        # Chain output back into one key word so iterations cannot be hoisted.
+        key[it & 7] = (key[it & 7] ^ buf[it & 15]) & MASK32
+    h = FNV1A_OFFSET
+    for word in buf:
+        for shift in (0, 8, 16, 24):
+            h = fnv1a_update(h, (word >> shift) & 0xFF)
+    return h
+
+
+# ---------------------------------------------------------------------------
+# 9. fe25519_arith (RFC 7748 §5 / RFC 8032 §5.1, GF(2^255 - 19) 5x51-bit)
+# ---------------------------------------------------------------------------
+
+FE25519_P = (1 << 255) - 19
+FE25519_MASK51 = (1 << 51) - 1
+FE25519_INIT_A = (
+    0x1B93A4D62F501C8E7A11C3D49B28E05F6341A2C8B7D9E102F3546789ABCDEF01 % FE25519_P
+)
+FE25519_INIT_B = (
+    0x07F1E2D3C4B5A69788796A5B4C3D2E1F0A1B2C3D4E5F60718293A4B5C6D7E8F9 % FE25519_P
+)
+
+
+def _fe25519_mul51_add(acc_lo: int, acc_hi: int, a: int, b: int) -> Tuple[int, int]:
+    a0, a1 = a & MASK32, a >> 32
+    b0, b1 = b & MASK32, b >> 32
+    p0 = a0 * b0
+    p1 = a0 * b1
+    p2 = a1 * b0
+    p3 = a1 * b1
+    mid = (p0 >> 32) + (p1 & MASK32) + (p2 & MASK32)
+    plo = ((p0 & MASK32) | ((mid & MASK32) << 32)) & MASK64
+    phi = ((mid >> 32) + (p1 >> 32) + (p2 >> 32) + p3) & MASK64
+    nlo = (acc_lo + plo) & MASK64
+    carry = 1 if nlo < acc_lo else 0
+    nhi = (acc_hi + phi + carry) & MASK64
+    return nlo, nhi
+
+
+def _fe25519_from_int(v: int) -> List[int]:
+    v %= FE25519_P
+    return [(v >> (51 * i)) & FE25519_MASK51 for i in range(5)]
+
+
+def _fe25519_to_int(h: List[int]) -> int:
+    return sum(h[i] << (51 * i) for i in range(5)) % FE25519_P
+
+
+def fe25519_reduce(h: List[int]) -> List[int]:
+    h0, h1, h2, h3, h4 = h
+    for _ in range(2):
+        c = h0 >> 51
+        h0 &= FE25519_MASK51
+        h1 += c
+        c = h1 >> 51
+        h1 &= FE25519_MASK51
+        h2 += c
+        c = h2 >> 51
+        h2 &= FE25519_MASK51
+        h3 += c
+        c = h3 >> 51
+        h3 &= FE25519_MASK51
+        h4 += c
+        c = h4 >> 51
+        h4 &= FE25519_MASK51
+        h0 += c * 19
+    # Branchless canonical subtraction of p = 2^255 - 19 when h >= p.
+    q = (h0 + 19) >> 51
+    q = (h1 + q) >> 51
+    q = (h2 + q) >> 51
+    q = (h3 + q) >> 51
+    q = (h4 + q) >> 51
+    h0 += 19 * q
+    c = h0 >> 51
+    h0 &= FE25519_MASK51
+    h1 += c
+    c = h1 >> 51
+    h1 &= FE25519_MASK51
+    h2 += c
+    c = h2 >> 51
+    h2 &= FE25519_MASK51
+    h3 += c
+    c = h3 >> 51
+    h3 &= FE25519_MASK51
+    h4 = (h4 + c) & FE25519_MASK51
+    return [h0, h1, h2, h3, h4]
+
+
+def fe25519_mul(a: List[int], b: List[int]) -> List[int]:
+    b1_19, b2_19, b3_19, b4_19 = b[1] * 19, b[2] * 19, b[3] * 19, b[4] * 19
+    terms = [
+        ((a[0], b[0]), (a[1], b4_19), (a[2], b3_19), (a[3], b2_19), (a[4], b1_19)),
+        ((a[0], b[1]), (a[1], b[0]), (a[2], b4_19), (a[3], b3_19), (a[4], b2_19)),
+        ((a[0], b[2]), (a[1], b[1]), (a[2], b[0]), (a[3], b4_19), (a[4], b3_19)),
+        ((a[0], b[3]), (a[1], b[2]), (a[2], b[1]), (a[3], b[0]), (a[4], b4_19)),
+        ((a[0], b[4]), (a[1], b[3]), (a[2], b[2]), (a[3], b[1]), (a[4], b[0])),
+    ]
+    lo: List[int] = []
+    hi: List[int] = []
+    for group in terms:
+        acc_lo = 0
+        acc_hi = 0
+        for x, y in group:
+            acc_lo, acc_hi = _fe25519_mul51_add(acc_lo, acc_hi, x, y)
+        lo.append(acc_lo)
+        hi.append(acc_hi)
+
+    r = [0] * 5
+    r[0] = lo[0] & FE25519_MASK51
+    c = ((lo[0] >> 51) | (hi[0] << 13)) & MASK64
+    for k in range(1, 5):
+        nlo = (lo[k] + c) & MASK64
+        nhi = (hi[k] + (1 if nlo < c else 0)) & MASK64
+        r[k] = nlo & FE25519_MASK51
+        c = ((nlo >> 51) | (nhi << 13)) & MASK64
+    r[0] += c * 19
+    return fe25519_reduce(r)
+
+
+def fe25519_sqr(a: List[int]) -> List[int]:
+    return fe25519_mul(a, a)
+
+
+def fe25519_add(a: List[int], b: List[int]) -> List[int]:
+    return fe25519_reduce([a[i] + b[i] for i in range(5)])
+
+
+def fe25519_sub(a: List[int], b: List[int]) -> List[int]:
+    # Add 2*p = [0xFFFFFFFFFFFDA, 0xFFFFFFFFFFFFE, ...] (each limb > 2^51) before subtracting.
+    two_p = [
+        2 * (FE25519_MASK51 - 18),
+        2 * FE25519_MASK51,
+        2 * FE25519_MASK51,
+        2 * FE25519_MASK51,
+        2 * FE25519_MASK51,
+    ]
+    return fe25519_reduce([a[i] + two_p[i] - b[i] for i in range(5)])
+
+
+def ref_fe25519_arith(iters: int) -> int:
+    x = _fe25519_from_int(FE25519_INIT_A)
+    y = _fe25519_from_int(FE25519_INIT_B)
+    for it in range(iters):
+        t = fe25519_mul(x, y)
+        s = fe25519_sqr(x)
+        x = fe25519_add(t, s)
+        y = fe25519_sub(s, y)
+        if (it & 3) == 3:
+            y = fe25519_sqr(y)
+        else:
+            y = fe25519_mul(y, _fe25519_from_int(it + 9))
+    out = fe25519_reduce(x)
+    y_out = fe25519_reduce(y)
+    h = FNV1A_OFFSET
+    for limb in out + y_out:
+        for shift in range(0, 64, 8):
+            h = fnv1a_update(h, (limb >> shift) & 0xFF)
+    return h
+
+
+# ---------------------------------------------------------------------------
+# 10. wasm2_bulk_ops (WebAssembly 2.0 bulk-memory + trunc_sat)
+# ---------------------------------------------------------------------------
+
+# Exact IEEE-754 binary64 bit patterns covering normal, negative, rounding,
+# exact 2^63/2^64 boundaries, +/-inf, and canonical quiet NaN.
+WASM2_F64_HEX_VALUES = [
+    0x0000000000000000,  # +0.0
+    0x8000000000000000,  # -0.0
+    0x4045400000000000,  # 42.5
+    0xC045400000000000,  # -42.5
+    0x41DFFFFFFFC00000,  # 2147483647.0 (INT32_MAX)
+    0x41E0000000000000,  # 2147483648.0 (saturates i32_s)
+    0xC1E0000000000000,  # -2147483648.0 (INT32_MIN)
+    0xC1E0000000200000,  # -2147483649.0 (saturates i32_s)
+    0x41EFFFFFFFE00000,  # 4294967295.0 (UINT32_MAX)
+    0x41F0000000000000,  # 4294967296.0 (saturates i32_u)
+    0x43E0000000000000,  # 2^63 (saturates i64_s)
+    0xC3E0000000000000,  # -2^63 (INT64_MIN)
+    0x43F0000000000000,  # 2^64 (saturates i64_u)
+    0x46293E5939A08CEA,  # 1e30
+    0x7FF0000000000000,  # +inf
+    0x7FF8000000000000,  # canonical quiet NaN
+]
+WASM2_SEED_LEN = 1024
+WASM2_SEED_BYTES = bytes((i * 73 + 41) & 0xFF for i in range(WASM2_SEED_LEN))
+
+
+def _trunc_sat_f64(bits: int, width: int, signed: bool) -> int:
+    import math
+
+    val = struct.unpack("<d", struct.pack("<Q", bits))[0]
+    if math.isnan(val):
+        return 0
+    if signed:
+        lo = -(1 << (width - 1))
+        hi = (1 << (width - 1)) - 1
+        if math.isinf(val):
+            return (hi if val > 0 else lo) & ((1 << width) - 1)
+        t = math.trunc(val)
+        if t < lo:
+            return lo & ((1 << width) - 1)
+        if t > hi:
+            return hi & ((1 << width) - 1)
+        return t & ((1 << width) - 1)
+    hi = (1 << width) - 1
+    if math.isinf(val):
+        return hi if val > 0 else 0
+    t = math.trunc(val)
+    if t <= 0:
+        return 0
+    if t > hi:
+        return hi
+    return t
+
+
+def ref_wasm2_bulk_ops(iters: int) -> int:
+    # Mirror memory layout:
+    #   0..1023     src (populated via memory.init from passive data seg 0)
+    #   1024..2047  dst (memory.fill + memory.copy non-overlapping + overlapping)
+    #   2048..2175  f64 table (populated once via memory.init from passive seg 1, then data.drop 1)
+    mem = bytearray(4096)
+    sat_acc = 0
+    for it in range(iters):
+        # 1. memory.init src <- passive_seg0 (1024 bytes)
+        mem[0:1024] = WASM2_SEED_BYTES
+        # 2. memory.fill dst with iteration-dependent byte pattern
+        fill_val = (it * 17 + 0x5A) & 0xFF
+        mem[1024:2048] = bytes([fill_val]) * 1024
+        # 3. memory.copy non-overlapping: dst[0..512] <- src[(it&3)*64 .. +512]
+        off = (it & 3) * 64
+        mem[1024:1536] = mem[off : off + 512]
+        # 4. memory.copy overlapping forward (dst > src): dst[19..531] <- dst[0..512]
+        mem[1043:1555] = bytes(mem[1024:1536])
+        # 5. memory.copy overlapping backward (dst < src): dst[64..576] <- dst[77..589]
+        mem[1088:1600] = bytes(mem[1101:1613])
+        # 6. memory.fill tail slice dst[896..1024]
+        mem[1920:2048] = bytes([(fill_val ^ 0xA5) & 0xFF]) * 128
+
+        # 7. saturating float-to-int conversions over all 16 f64 values
+        for idx, bits in enumerate(WASM2_F64_HEX_VALUES):
+            v32s = _trunc_sat_f64(bits, 32, True)
+            v32u = _trunc_sat_f64(bits, 32, False)
+            v64s = _trunc_sat_f64(bits, 64, True)
+            v64u = _trunc_sat_f64(bits, 64, False)
+            sat_acc = (sat_acc + v64s + v64u + ((v32s ^ v32u) & MASK32) + idx) & MASK64
+            # Fold sat result into dst[0..7] byte slot so buffer checksum depends on it.
+            b_idx = 1024 + ((it + idx) & 63)
+            mem[b_idx] ^= (sat_acc >> ((idx & 7) * 8)) & 0xFF
+
+    h = FNV1A_OFFSET
+    for i in range(1024, 2048, 8):
+        word = struct.unpack_from("<Q", mem, i)[0]
+        h = ((h ^ word) * FNV1A_PRIME) & MASK64
+    return (h ^ sat_acc) & MASK64
+
+
 WORKLOAD_REFS = {
     "sha256": ref_sha256,
     "keccak256": ref_keccak256,
@@ -781,6 +1100,9 @@ WORKLOAD_REFS = {
     "lz4_roundtrip": ref_lz4_roundtrip,
     "json_scanner": ref_json_scanner,
     "coremark_mix": ref_coremark_mix,
+    "chacha20_stream": ref_chacha20_stream,
+    "fe25519_arith": ref_fe25519_arith,
+    "wasm2_bulk_ops": ref_wasm2_bulk_ops,
 }
 
 
@@ -837,3 +1159,44 @@ def verify_spec_vectors() -> None:
 
     # CRC-16/CCITT-FALSE("123456789") == 0x29B1
     assert crc16_ccitt_false(b"123456789") == 0x29B1
+
+    # RFC 8439 §2.1.1 ChaCha20 quarter-round vector
+    qr_state = [0x11111111, 0x01020304, 0x9B8D6F43, 0x01234567]
+    chacha20_quarter_round(qr_state, 0, 1, 2, 3)
+    assert qr_state == [0xEA2A92F4, 0xCB1CF8CE, 0x4581472E, 0x5881C4BB], "ChaCha20 QR vector mismatch"
+
+    # RFC 8439 §2.3.2 ChaCha20 block function vector (verified against OpenSSL 3.0.13)
+    rfc_key = list(struct.unpack("<8I", bytes(range(32))))
+    rfc_nonce = list(struct.unpack("<3I", bytes.fromhex("000000090000004a00000000")))
+    rfc_blk = struct.pack("<16I", *chacha20_block(rfc_key, 1, rfc_nonce)).hex()
+    assert rfc_blk == (
+        "10f1e7e4d13b5915500fdd1fa32071c4"
+        "c7d1f4c733c068030422aa9ac3d46c4e"
+        "d2826446079faa0914c2d705d98b02a2"
+        "b5129cd1de164eb9cbd083e8a2503c4e"
+    ), "ChaCha20 block vector mismatch"
+
+    # RFC 7748 §5 fe25519 5x51-bit identities: mul, sqr, add, sub, and Fermat inv
+    fa = _fe25519_from_int(FE25519_INIT_A)
+    fb = _fe25519_from_int(FE25519_INIT_B)
+    assert _fe25519_to_int(fe25519_mul(fa, fb)) == (FE25519_INIT_A * FE25519_INIT_B) % FE25519_P
+    assert _fe25519_to_int(fe25519_sqr(fa)) == (FE25519_INIT_A * FE25519_INIT_A) % FE25519_P
+    assert _fe25519_to_int(fe25519_sub(fb, fa)) == (FE25519_INIT_B - FE25519_INIT_A) % FE25519_P
+    assert _fe25519_to_int(fe25519_mul(_fe25519_from_int(FE25519_P - 1), _fe25519_from_int(FE25519_P - 1))) == 1
+    # Check Fermat inverse for basepoint u = 9: 9^(p-2) * 9 == 1 mod p
+    inv = _fe25519_from_int(1)
+    base = _fe25519_from_int(9)
+    exp = FE25519_P - 2
+    for bit in range(exp.bit_length() - 1, -1, -1):
+        inv = fe25519_sqr(inv)
+        if (exp >> bit) & 1:
+            inv = fe25519_mul(inv, base)
+    assert _fe25519_to_int(fe25519_mul(inv, base)) == 1, "fe25519 Fermat inverse mismatch"
+
+    # Wasm 2.0 trunc_sat boundary checks
+    assert _trunc_sat_f64(0x7FF8000000000000, 32, True) == 0
+    assert _trunc_sat_f64(0x7FF0000000000000, 32, True) == 0x7FFFFFFF
+    assert _trunc_sat_f64(0x7FF0000000000000, 64, False) == MASK64
+    assert _trunc_sat_f64(0xC3E0000000000000, 64, True) == (1 << 63)
+    assert _trunc_sat_f64(0x43E0000000000000, 64, True) == (1 << 63) - 1
+    assert _trunc_sat_f64(0xC1E0000000200000, 32, False) == 0

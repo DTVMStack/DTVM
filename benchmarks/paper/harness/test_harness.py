@@ -708,6 +708,8 @@ class HarnessTests(unittest.TestCase):
             "lz4_roundtrip",
             "json_scanner",
             "coremark_mix",
+            "chacha20_stream",
+            "fe25519_arith",
         ]
         cases = self.select("realworld", "dev")
         self.assertEqual([c["id"] for c in cases], expected)
@@ -738,8 +740,7 @@ class HarnessTests(unittest.TestCase):
                 with patch.object(harness, "find_wasmtime", return_value=Path("/fake/wasmtime")), \
                         patch.object(harness, "resolve_dtvm", return_value=Path("/fake/dtvm")):
                     code = harness.main([
-                        "--preset", "all",
-                        "--suites", "realworld",
+                        "--preset", "realworld",
                         "--runtimes", "dtvm,wasmtime",
                         "--dtvm-modes", "singlepass,multipass-G-ST",
                         "--dry-run", "--out", out,
@@ -751,6 +752,52 @@ class HarnessTests(unittest.TestCase):
                 if entry["runtime"] == "wasmtime":
                     self.assertIn("--invoke", entry["command"])
                     self.assertNotIn("--", entry["command"])
+
+    def test_wasm2_preset_and_dynamic_run_presets(self):
+        self.assertEqual(
+            harness.available_presets(self.catalog),
+            list(self.catalog["presets"].keys()),
+        )
+        parser = harness.build_argparser(self.catalog)
+        for preset in self.catalog["presets"]:
+            self.assertEqual(parser.parse_args(["--preset", preset]).preset, preset)
+
+        cases = self.select("wasm2", "dev")
+        self.assertEqual([c["id"] for c in cases], ["wasm2_bulk_ops", "swap_pool_non_dtvm_O2"])
+        for case in cases:
+            self.assertEqual(case["suite"], "wasm2")
+            self.assertEqual(case["fairness"], "same-wasm")
+            self.assertEqual(case["runtimes"], ["dtvm", "wasmtime"])
+            self.assertEqual(case["kind"], "reactor")
+            wasm_path = harness.paper_join(case["wasm"])
+            if case["id"] == "swap_pool_non_dtvm_O2":
+                # Tracked in Git LFS; CI checks out with lfs: false.
+                self.assertTrue(
+                    harness.wasm_looks_valid(wasm_path)
+                    or harness.is_git_lfs_pointer(wasm_path),
+                    case["wasm"],
+                )
+            else:
+                self.assertTrue(harness.wasm_looks_valid(wasm_path), case["wasm"])
+        swap = next(c for c in cases if c["id"] == "swap_pool_non_dtvm_O2")
+        self.assertEqual(swap["function"], "test_traditional")
+        self.assertEqual(swap["args"], ["1000000", "2000000"])
+        self.assertTrue(harness.allowed_runtime(swap, "dtvm"))
+        self.assertTrue(harness.allowed_runtime(swap, "wasmtime"))
+
+        with tempfile.TemporaryDirectory() as out:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(harness, "find_wasmtime", return_value=Path("/fake/wasmtime")), \
+                        patch.object(harness, "resolve_dtvm", return_value=Path("/fake/dtvm")):
+                    code = harness.main([
+                        "--preset", "wasm2",
+                        "--runtimes", "dtvm,wasmtime",
+                        "--dtvm-modes", "singlepass,multipass-G-ST",
+                        "--dry-run", "--out", out,
+                    ])
+            self.assertEqual(code, 0)
+            payload = json.loads((Path(out) / "commands.json").read_text())
+            self.assertEqual(len(payload["commands"]), 2 * 3)
 
 
 if __name__ == "__main__":

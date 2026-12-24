@@ -247,6 +247,201 @@ class WasmAsmBisectTests(unittest.TestCase):
         no_rwx = gdb15_maps.replace("rwxp", "rw-p")
         self.assertEqual(bisect.select_jit_mapping(no_rwx), (0x7FFFF7100000, 0x7FFFF7104000))
 
+    def test_compare_binaries_dry_run_and_abba_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "cmp.json"
+            out_md = Path(tmp) / "cmp.md"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = bisect.main(
+                    [
+                        "--compare-binaries",
+                        "/fake/base",
+                        "/fake/cand",
+                        "--wasm",
+                        "/fake/sample.wasm",
+                        "--function",
+                        "run",
+                        "--args",
+                        "10",
+                        "--modes",
+                        "singlepass,multipass-G",
+                        "--warmup",
+                        "1",
+                        "--repeats",
+                        "2",
+                        "--cpu",
+                        "0",
+                        "--dry-run",
+                        "--out-json",
+                        str(out_json),
+                        "--out-md",
+                        str(out_md),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["schema"], bisect.COMPARE_SCHEMA_VERSION)
+            self.assertEqual(rep["schedule"], "abba")
+            self.assertEqual(rep["rounds"], 2)
+            self.assertEqual(rep["samples_per_binary"], 4)
+            self.assertEqual(len(rep["rows"]), 2)
+            self.assertIn("--enable-statistics", rep["rows"][0]["base_stats_cmd"])
+            self.assertIn("--enable-statistics", rep["rows"][0]["cand_stats_cmd"])
+            md = out_md.read_text(encoding="utf-8")
+            self.assertIn("# Binary ABBA Comparison Report", md)
+            self.assertIn("## Stage Breakdown Delta", md)
+
+            base_bin = Path(tmp) / "base_dtvm"
+            cand_bin = Path(tmp) / "cand_dtvm"
+            base_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            cand_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            calls = []
+
+            def fake_run(cmd, cwd, stdin, timeout):
+                is_cand = str(cand_bin) in cmd
+                is_stats = "--enable-statistics" in cmd
+                calls.append(("cand" if is_cand else "base", is_stats))
+                if is_stats:
+                    if is_cand:
+                        txt = (
+                            "ZetaEngine Statistics\n"
+                            "Load:\t1 times, avg 0.500ms, total 0.500ms, 1.0%\n"
+                            "JIT Compilation:\t1 times, avg 2.000ms, total 2.000ms, 10.0%\n"
+                            "Instantiation:\t1 times, avg 0.200ms, total 0.200ms, 1.0%\n"
+                            "Execution:\t1 times, avg 15.000ms, total 15.000ms, 88.0%\n"
+                            "Total:\t17.700ms\n"
+                        )
+                    else:
+                        txt = (
+                            "ZetaEngine Statistics\n"
+                            "Load:\t1 times, avg 0.500ms, total 0.500ms, 1.0%\n"
+                            "JIT Compilation:\t1 times, avg 2.500ms, total 2.500ms, 10.0%\n"
+                            "Instantiation:\t1 times, avg 0.200ms, total 0.200ms, 1.0%\n"
+                            "Execution:\t1 times, avg 20.000ms, total 20.000ms, 88.0%\n"
+                            "Total:\t23.200ms\n"
+                        )
+                    return {"ok": True, "exit": 0, "wall_ms": 99.0, "stdout": "0x2a:i64\n", "stderr": txt, "output": txt}
+                return {
+                    "ok": True,
+                    "exit": 0,
+                    "wall_ms": 15.0 if is_cand else 20.0,
+                    "stdout": "0x2a:i64\n",
+                    "stderr": "",
+                    "output": "0x2a:i64\n",
+                }
+
+            with patch.object(bisect, "run_once", side_effect=fake_run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = bisect.main(
+                    [
+                        "--compare-binaries",
+                        str(base_bin),
+                        str(cand_bin),
+                        "--wasm",
+                        str(tmp + "/x.wasm"),
+                        "--function",
+                        "run",
+                        "--modes",
+                        "multipass-G",
+                        "--warmup",
+                        "1",
+                        "--repeats",
+                        "2",
+                        "--cpu",
+                        "-1",
+                        "--out-json",
+                        str(out_json),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            # 1 warmup (A, B), 2 ABBA rounds (A, B, B, A, A, B, B, A), then 1 stats pair (A, B)
+            self.assertEqual(
+                calls,
+                [
+                    ("base", False), ("cand", False),
+                    ("base", False), ("cand", False), ("cand", False), ("base", False),
+                    ("base", False), ("cand", False), ("cand", False), ("base", False),
+                    ("base", True), ("cand", True),
+                ],
+            )
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            row = rep["rows"][0]
+            self.assertEqual(row["status"], "ok")
+            self.assertTrue(row["match"])
+            self.assertEqual(row["ci"]["base_median_ms"], 20.0)
+            self.assertEqual(row["ci"]["cand_median_ms"], 15.0)
+            self.assertAlmostEqual(row["ci"]["delta_pct"], -25.0)
+            self.assertEqual(row["stage_deltas"]["exec_ms"]["diff_ms"], -5.0)
+            self.assertEqual(row["stage_deltas"]["compile_ms"]["diff_ms"], -0.5)
+
+    def test_compare_binaries_bit_exact_mismatch_and_expected_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_bin = Path(tmp) / "base_dtvm"
+            cand_bin = Path(tmp) / "cand_dtvm"
+            base_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            cand_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            out_json = Path(tmp) / "mismatch.json"
+
+            # Same numeric value but different formatting must fail bit-exact check.
+            def fake_mismatch(cmd, cwd, stdin, timeout):
+                out = "0x2a:i64\n" if str(base_bin) in cmd else "42\n"
+                return {"ok": True, "exit": 0, "wall_ms": 10.0, "stdout": out, "stderr": "", "output": out}
+
+            with patch.object(bisect, "run_once", side_effect=fake_mismatch), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = bisect.main(
+                    [
+                        "--compare-binaries",
+                        str(base_bin),
+                        str(cand_bin),
+                        "--wasm",
+                        str(tmp + "/x.wasm"),
+                        "--function",
+                        "run",
+                        "--modes",
+                        "singlepass",
+                        "--warmup",
+                        "0",
+                        "--repeats",
+                        "1",
+                        "--cpu",
+                        "-1",
+                        "--out-json",
+                        str(out_json),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["rows"][0]["status"], "mismatch")
+            self.assertFalse(rep["rows"][0]["match"])
+
+            # Verify expected_exit=1 and deterministic_output=False pass cleanly.
+            case = {
+                "id": "sam-like",
+                "wasm_path": Path(tmp) / "sam.wasm",
+                "kind": "wasi-main",
+                "function": None,
+                "args": [],
+                "cwd": Path(tmp),
+                "stdin": None,
+                "dirs": [],
+                "expected_exit": 1,
+                "deterministic_output": False,
+            }
+            seq = {"i": 0}
+
+            def fake_nondet(cmd, cwd, stdin, timeout):
+                seq["i"] += 1
+                out = f"run-{seq['i']}\n"
+                return {"ok": False, "exit": 1, "wall_ms": 4.0, "stdout": out, "stderr": "", "output": out}
+
+            with patch.object(bisect, "run_once", side_effect=fake_nondet):
+                res = bisect.compare_binaries_abba(
+                    base_bin, cand_bin, [case], ["singlepass"], [], 1, 1, 5.0, 100, 7, -1
+                )
+            self.assertEqual(res["rows"][0]["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
