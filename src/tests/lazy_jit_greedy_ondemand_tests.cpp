@@ -1229,6 +1229,217 @@ TEST(LazyJitGreedyOndemand, LoopOSRPromotesHotSingleCallLoopAndRespectsFlags) {
 }
 
 TEST(LazyJitGreedyOndemand,
+     LoopOSRCompilesCompactBrTableFSMWithoutDuplicateBGCompile) {
+  auto AppendU32 = [](std::vector<uint8_t> &Out, uint32_t V) {
+    do {
+      uint8_t B = static_cast<uint8_t>(V & 0x7fu);
+      V >>= 7;
+      if (V != 0) {
+        B |= 0x80u;
+      }
+      Out.push_back(B);
+    } while (V != 0);
+  };
+  auto AppendSection = [&](std::vector<uint8_t> &Out, uint8_t Id,
+                           const std::vector<uint8_t> &Payload) {
+    Out.push_back(Id);
+    AppendU32(Out, static_cast<uint32_t>(Payload.size()));
+    Out.insert(Out.end(), Payload.begin(), Payload.end());
+  };
+  auto AppendStr = [&](std::vector<uint8_t> &Out, const char *S) {
+    const uint32_t Len = static_cast<uint32_t>(std::strlen(S));
+    AppendU32(Out, Len);
+    Out.insert(Out.end(), S, S + Len);
+  };
+
+  // Functions:
+  //   0: leaf_step(x: i32) -> i32  (x * 3 + 7)
+  //   1: priv_callful(n: i32) -> i32 (compact 2-call loop -> OSR only)
+  //   2: priv_callfree(n: i32) -> i32 (compact call-free loop -> OSR only)
+  //   3: priv_fsm_bbs(n: i32) -> i32 (br_table FSM, >48 && <=96 BBs, <800
+  //   stmts) 4: run_callful(n: i32) -> i32 5: run_callfree(n: i32) -> i32 6:
+  //   run_fsm(n: i32) -> i32
+  std::vector<uint8_t> Wasm = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
+  {
+    std::vector<uint8_t> Sec = {1, 0x60, 1, 0x7f, 1, 0x7f};
+    AppendSection(Wasm, 1, Sec);
+  }
+  {
+    std::vector<uint8_t> Sec = {7, 0, 0, 0, 0, 0, 0, 0};
+    AppendSection(Wasm, 3, Sec);
+  }
+  {
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, 3);
+    AppendStr(Sec, "run_callful");
+    Sec.insert(Sec.end(), {0x00, 0x04});
+    AppendStr(Sec, "run_callfree");
+    Sec.insert(Sec.end(), {0x00, 0x05});
+    AppendStr(Sec, "run_fsm");
+    Sec.insert(Sec.end(), {0x00, 0x06});
+    AppendSection(Wasm, 7, Sec);
+  }
+  {
+    std::vector<std::vector<uint8_t>> Bodies;
+    // 0: leaf_step(x) -> x * 3 + 7
+    Bodies.push_back(
+        {0x00, 0x20, 0x00, 0x41, 0x03, 0x6c, 0x41, 0x07, 0x6a, 0x0b});
+    // 1: priv_callful(n): i=0, acc=0; loop { acc = leaf_step(leaf_step(acc +
+    // i)); i++; }
+    Bodies.push_back({0x01, 0x02, 0x7f, 0x03, 0x40, 0x20, 0x02, 0x20,
+                      0x01, 0x6a, 0x10, 0x00, 0x10, 0x00, 0x21, 0x02,
+                      0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20,
+                      0x00, 0x49, 0x0d, 0x00, 0x0b, 0x20, 0x02, 0x0b});
+    // 2: priv_callfree(n): i=0, acc=0; loop { acc = acc * 3 + i; i++; }
+    Bodies.push_back({0x01, 0x02, 0x7f, 0x03, 0x40, 0x20, 0x02, 0x41,
+                      0x03, 0x6c, 0x20, 0x01, 0x6a, 0x21, 0x02, 0x20,
+                      0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00,
+                      0x49, 0x0d, 0x00, 0x0b, 0x20, 0x02, 0x0b});
+    // 3: priv_fsm_bbs(n): 28 nested blocks + br_table -> >48 live BBs, <800
+    // stmts (tests MaxOSRLiveBBs=96 unlocking br_table FSM loops).
+    {
+      constexpr uint32_t Cases = 28;
+      std::vector<uint8_t> B = {0x01, 0x02, 0x7f}; // i=1, acc=2
+      B.insert(B.end(), {0x03, 0x40});             // loop
+      // Open Cases + 1 nested blocks (innermost holds br_table).
+      for (uint32_t K = 0; K <= Cases; ++K) {
+        B.insert(B.end(), {0x02, 0x40});
+      }
+      // Dispatch on (i & 31) across Cases targets + default.
+      B.insert(B.end(), {0x20, 0x01, 0x41, 0x1f, 0x71, 0x0e});
+      AppendU32(B, Cases);
+      for (uint32_t K = 0; K <= Cases; ++K) {
+        AppendU32(B, K);
+      }
+      B.push_back(0x0b); // end innermost block
+      for (uint32_t K = 0; K < Cases; ++K) {
+        B.insert(B.end(), {0x20, 0x02, 0x41});
+        AppendU32(B, (K + 1) & 0x3fu);
+        B.insert(B.end(), {0x6a, 0x21, 0x02}); // acc += (K + 1)
+        B.insert(B.end(), {0x0c});
+        AppendU32(B, Cases - 1 - K); // br out of remaining case blocks
+        B.push_back(0x0b);
+      }
+      B.insert(B.end(), {0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00,
+                         0x49, 0x0d, 0x00, 0x0b, 0x20, 0x02, 0x0b});
+      Bodies.push_back(std::move(B));
+    }
+    for (uint8_t Target : {1u, 2u, 3u}) {
+      Bodies.push_back({0x00, 0x20, 0x00, 0x10, Target, 0x0b});
+    }
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, static_cast<uint32_t>(Bodies.size()));
+    for (const auto &B : Bodies) {
+      AppendU32(Sec, static_cast<uint32_t>(B.size()));
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
+    AppendSection(Wasm, 10, Sec);
+  }
+
+  auto ExpectedCallful = [](int32_t N) {
+    uint32_t Acc = 0;
+    for (int32_t I = 0; I < N; ++I) {
+      Acc = (Acc + static_cast<uint32_t>(I)) * 3u + 7u;
+      Acc = Acc * 3u + 7u;
+    }
+    return static_cast<int32_t>(Acc);
+  };
+  auto ExpectedCallfree = [](int32_t N) {
+    uint32_t Acc = 0;
+    for (int32_t I = 0; I < N; ++I) {
+      Acc = Acc * 3u + static_cast<uint32_t>(I);
+    }
+    return static_cast<int32_t>(Acc);
+  };
+  auto ExpectedFsm = [](int32_t N) {
+    uint32_t Acc = 0;
+    for (int32_t I = 0; I < N; ++I) {
+      const uint32_t C = static_cast<uint32_t>(I) & 31u;
+      if (C < 28u) {
+        Acc += (C + 1u);
+      }
+    }
+    return static_cast<int32_t>(Acc);
+  };
+
+  for (auto RefMode : {RunMode::InterpMode, RunMode::MultipassMode}) {
+    RuntimeConfig RefCfg;
+    RefCfg.Mode = RefMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    RefCfg.DisableWASI = true;
+#endif
+    auto RefRT = Runtime::newRuntime(RefCfg);
+    ASSERT_NE(RefRT, nullptr);
+    auto RefMod = RefRT->loadModule("osr_fsm_ref", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(RefMod);
+    auto *RefIso = RefRT->createManagedIsolation();
+    ASSERT_NE(RefIso, nullptr);
+    auto RefInst = RefIso->createInstance(**RefMod);
+    ASSERT_TRUE(RefInst);
+    EXPECT_EQ(callI32(*RefRT, **RefInst, "run_callful", 1024),
+              ExpectedCallful(1024));
+    EXPECT_EQ(callI32(*RefRT, **RefInst, "run_callfree", 1024),
+              ExpectedCallfree(1024));
+    EXPECT_EQ(callI32(*RefRT, **RefInst, "run_fsm", 1024), ExpectedFsm(1024));
+  }
+
+  RuntimeConfig Cfg;
+  Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Cfg.DisableWASI = true;
+#endif
+  Cfg.EnableMultipassLazy = true;
+  Cfg.EnableLazyLoopOSR = true;
+  Cfg.LazyLoopOSRThreshold = 64;
+  Cfg.LazyLoopOSRCooldown = 32;
+  Cfg.NumMultipassThreads = 2;
+  auto RT = Runtime::newRuntime(Cfg);
+  ASSERT_NE(RT, nullptr);
+  auto ModRet = RT->loadModule("osr_fsm_lazy", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(ModRet);
+  auto *Mod = *ModRet;
+  auto *Lazy = Mod->getLazyJITCompiler();
+  ASSERT_NE(Lazy, nullptr);
+  ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 3, 5000));
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(1), nullptr);
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(2), nullptr);
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(3), nullptr);
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto InstRet = Iso->createInstance(*Mod);
+  ASSERT_TRUE(InstRet);
+  auto *Inst = *InstRet;
+
+  for (unsigned I = 0; I < 1000; ++I) {
+    EXPECT_EQ(callI32(*RT, *Inst, "run_callful", 256), ExpectedCallful(256));
+    EXPECT_EQ(callI32(*RT, *Inst, "run_callfree", 256), ExpectedCallfree(256));
+    EXPECT_EQ(callI32(*RT, *Inst, "run_fsm", 256), ExpectedFsm(256));
+    if (Lazy->getOSRCompiledCount() >= 3u) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const auto Stats = Lazy->getOSRStats();
+  ASSERT_GE(Stats.CompiledSites, 3u);
+  EXPECT_EQ(Stats.FailedSites, 0u);
+  // All three private helpers remain on their OSR continuations without
+  // duplicate full-function background GreedyRA compilation.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(Lazy->getBackgroundPublishCount(), 3u);
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(1), nullptr);
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(2), nullptr);
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(3), nullptr);
+
+  const auto QueuedBefore = Lazy->getOSRStats().QueuedSites;
+  const auto Tier0Before = Lazy->getForegroundTier0CompileCount();
+  EXPECT_EQ(callI32(*RT, *Inst, "run_callful", 1024), ExpectedCallful(1024));
+  EXPECT_EQ(callI32(*RT, *Inst, "run_callfree", 1024), ExpectedCallfree(1024));
+  EXPECT_EQ(callI32(*RT, *Inst, "run_fsm", 1024), ExpectedFsm(1024));
+  EXPECT_EQ(Lazy->getForegroundTier0CompileCount(), Tier0Before);
+  EXPECT_EQ(Lazy->getOSRStats().QueuedSites, QueuedBefore);
+}
+
+TEST(LazyJitGreedyOndemand,
      LoopOSRHandlesSoftwareBoundsChecksNestedLoopsAndTraps) {
   auto AppendU32 = [](std::vector<uint8_t> &Out, uint32_t V) {
     do {
