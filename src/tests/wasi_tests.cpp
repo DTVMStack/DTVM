@@ -1239,6 +1239,232 @@ TEST_P(WASITest, ManyArgsTrapNoMemPoolLeak) {
 #endif
 }
 
+TEST_P(WASITest, DeterministicPollOneoff) {
+  RunMode Mode = GetParam();
+  constexpr uint64_t kBaseTime = 1700000000000000000ULL;
+  constexpr uint64_t kSeed = 0x5A454E5741534931ULL;
+  constexpr uint32_t kEventTypeClock = 0;
+  constexpr uint32_t kEventTypeFdRead = 1;
+  constexpr uint32_t kEventTypeFdWrite = 2;
+  constexpr uint16_t kSubClockAbstime = 1;
+
+  auto WriteClockSub = [](WasiHarness &H, uint32_t Off, uint64_t Userdata,
+                          uint32_t ClockId, uint64_t Timeout, uint16_t Flags) {
+    std::memset(H.mem() + Off, 0, kWasiSubSize);
+    H.writeMem<uint64_t>(Off + 0, Userdata);
+    H.writeMem<uint8_t>(Off + 8, static_cast<uint8_t>(kEventTypeClock));
+    H.writeMem<uint32_t>(Off + 16, ClockId);
+    H.writeMem<uint64_t>(Off + 24, Timeout);
+    H.writeMem<uint64_t>(Off + 32, 0ULL);
+    H.writeMem<uint16_t>(Off + 40, Flags);
+  };
+  auto WriteFdSub = [](WasiHarness &H, uint32_t Off, uint64_t Userdata,
+                       uint8_t Type, uint32_t Fd) {
+    std::memset(H.mem() + Off, 0, kWasiSubSize);
+    H.writeMem<uint64_t>(Off + 0, Userdata);
+    H.writeMem<uint8_t>(Off + 8, Type);
+    H.writeMem<uint32_t>(Off + 16, Fd);
+  };
+  auto ReadClockNow = [](WasiHarness &H, uint32_t Ptr, uint64_t &NowOut) {
+    uint32_t Err = 999;
+    ASSERT_TRUE(H.callU32("clock_time_get",
+                          {H.i32(kWasiClockMonotonic), H.i64(0), H.i32(Ptr)},
+                          Err));
+    ASSERT_EQ(Err, kWasiESuccess);
+    NowOut = H.readMem<uint64_t>(Ptr);
+  };
+
+  WasiHarness H;
+  ASSERT_TRUE(H.init(Mode, {}, {}, {}, true, kBaseTime, kSeed))
+      << modeName(Mode);
+
+  uint32_t Err = 999;
+  constexpr uint32_t kIn = 0;
+  constexpr uint32_t kOut = 512;
+  constexpr uint32_t kNEvents = 1024;
+  constexpr uint32_t kTime = 1040;
+
+  // nsubscriptions == 0 -> __WASI_EINVAL without advancing clock.
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(0), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiEInval);
+
+  // Unknown subscription tag -> __WASI_EINVAL without advancing clock.
+  std::memset(H.mem() + kIn, 0, kWasiSubSize);
+  H.writeMem<uint8_t>(kIn + 8, 3);
+  H.writeMem<uint32_t>(kNEvents, 0xdeadbeefU);
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(1), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiEInval);
+  EXPECT_EQ(H.readMem<uint32_t>(kNEvents), 0xdeadbeefU);
+
+  // OOB pointers trap with OutOfBoundsMemory; overflow nsubscriptions returns
+  // __WASI_EFAULT.
+  ASSERT_TRUE(H.callU32(
+      "poll_oneoff",
+      {H.i32(kIn), H.i32(kOut), H.i32(0x10000000U), H.i32(kNEvents)}, Err));
+  EXPECT_EQ(Err, kWasiEFault);
+  {
+    H.Inst->clearError();
+    std::vector<TypedValue> Results;
+    EXPECT_FALSE(H.callByName(
+        "poll_oneoff",
+        {H.i32(kMemPageSize - 16), H.i32(kOut), H.i32(1), H.i32(kNEvents)},
+        Results));
+    EXPECT_EQ(H.Inst->getError().getCode(),
+              zen::common::getError(ErrorCode::OutOfBoundsMemory).getCode());
+  }
+
+  // Relative 60-second clock sleep advances virtual clock instantaneously and
+  // zeroes all event union/padding bytes.
+  WriteClockSub(H, kIn, 0x1111ULL, kWasiClockMonotonic, 60000000000ULL, 0);
+  std::memset(H.mem() + kOut, 0xaa, kWasiEventSize);
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(1), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  EXPECT_EQ(H.readMem<uint32_t>(kNEvents), 1u);
+  EXPECT_EQ(H.readMem<uint64_t>(kOut + 0), 0x1111ULL);
+  EXPECT_EQ(H.readMem<uint16_t>(kOut + 8),
+            static_cast<uint16_t>(kWasiESuccess));
+  EXPECT_EQ(H.readMem<uint8_t>(kOut + 10),
+            static_cast<uint8_t>(kEventTypeClock));
+  for (uint32_t B = 11; B < kWasiEventSize; ++B) {
+    EXPECT_EQ(H.readMem<uint8_t>(kOut + B), 0u) << "padding byte " << B;
+  }
+  uint64_t Now = 0;
+  ReadClockNow(H, kTime, Now);
+  EXPECT_EQ(Now, kBaseTime + 60000000000ULL);
+  // clock_time_get above advanced tick by 1 us -> current time is Now + 1000.
+
+  // Unaligned relative timeout (1234 ns) rounds up to 2 ticks (2000 ns).
+  WriteClockSub(H, kIn, 0x2222ULL, kWasiClockRealtime, 1234ULL, 0);
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(1), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  EXPECT_EQ(H.readMem<uint32_t>(kNEvents), 1u);
+  ReadClockNow(H, kTime, Now);
+  EXPECT_EQ(Now, kBaseTime + 60000000000ULL + 3000ULL);
+
+  // Past absolute deadline fires immediately without advancing virtual clock.
+  // Current virtual time is kBaseTime + 60000000000 + 4000.
+  WriteClockSub(H, kIn, 0x3333ULL, kWasiClockMonotonic, kBaseTime + 1000ULL,
+                kSubClockAbstime);
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(1), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  EXPECT_EQ(H.readMem<uint32_t>(kNEvents), 1u);
+  EXPECT_EQ(H.readMem<uint64_t>(kOut + 0), 0x3333ULL);
+  ReadClockNow(H, kTime, Now);
+  EXPECT_EQ(Now, kBaseTime + 60000000000ULL + 4000ULL);
+
+  // Multiple clock subscriptions select the earliest deadline and preserve
+  // input order for ties. Current virtual time is kBaseTime + 60000000000 +
+  // 5000.
+  const uint64_t BaseBeforeMulti = kBaseTime + 60000000000ULL + 5000ULL;
+  WriteClockSub(H, kIn + 0 * kWasiSubSize, 100ULL, kWasiClockMonotonic, 9000ULL,
+                0);
+  WriteClockSub(H, kIn + 1 * kWasiSubSize, 200ULL, kWasiClockRealtime, 2000ULL,
+                0);
+  WriteClockSub(H, kIn + 2 * kWasiSubSize, 300ULL, kWasiClockMonotonic,
+                BaseBeforeMulti + 2000ULL, kSubClockAbstime);
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(3), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  ASSERT_EQ(H.readMem<uint32_t>(kNEvents), 2u);
+  EXPECT_EQ(H.readMem<uint64_t>(kOut + 0 * kWasiEventSize), 200ULL);
+  EXPECT_EQ(H.readMem<uint64_t>(kOut + 1 * kWasiEventSize), 300ULL);
+  ReadClockNow(H, kTime, Now);
+  EXPECT_EQ(Now, BaseBeforeMulti + 2000ULL);
+
+  // Invalid clock ID emits __WASI_EINVAL event immediately without advancing
+  // virtual time, even when paired with a long valid clock subscription.
+  const uint64_t BaseBeforeInvalid = BaseBeforeMulti + 3000ULL;
+  WriteClockSub(H, kIn + 0 * kWasiSubSize, 400ULL, kWasiClockMonotonic,
+                60000000000ULL, 0);
+  WriteClockSub(H, kIn + 1 * kWasiSubSize, 500ULL, 99u, 0ULL, 0);
+  std::memset(H.mem() + kOut, 0xbb, kWasiEventSize);
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(2), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  ASSERT_EQ(H.readMem<uint32_t>(kNEvents), 1u);
+  EXPECT_EQ(H.readMem<uint64_t>(kOut + 0), 500ULL);
+  EXPECT_EQ(H.readMem<uint16_t>(kOut + 8), static_cast<uint16_t>(kWasiEInval));
+  EXPECT_EQ(H.readMem<uint8_t>(kOut + 10),
+            static_cast<uint8_t>(kEventTypeClock));
+  for (uint32_t B = 11; B < kWasiEventSize; ++B) {
+    EXPECT_EQ(H.readMem<uint8_t>(kOut + B), 0u) << "invalid padding " << B;
+  }
+  ReadClockNow(H, kTime, Now);
+  EXPECT_EQ(Now, BaseBeforeInvalid);
+
+  // Mixed FD + clock: invalid fd returns EBADF immediately without advancing
+  // virtual time or blocking.
+  const uint64_t BaseBeforeFd = BaseBeforeInvalid + 1000ULL;
+  WriteFdSub(H, kIn + 0 * kWasiSubSize, 600ULL,
+             static_cast<uint8_t>(kEventTypeFdRead), 99u);
+  WriteClockSub(H, kIn + 1 * kWasiSubSize, 700ULL, kWasiClockMonotonic,
+                60000000000ULL, 0);
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(2), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  ASSERT_EQ(H.readMem<uint32_t>(kNEvents), 1u);
+  EXPECT_EQ(H.readMem<uint64_t>(kOut + 0), 600ULL);
+  EXPECT_EQ(H.readMem<uint16_t>(kOut + 8), static_cast<uint16_t>(kWasiEBadf));
+  EXPECT_EQ(H.readMem<uint8_t>(kOut + 10),
+            static_cast<uint8_t>(kEventTypeFdRead));
+  ReadClockNow(H, kTime, Now);
+  EXPECT_EQ(Now, BaseBeforeFd);
+
+  // FD-only invalid fd returns EBADF immediately; valid stdout FD_WRITE returns
+  // ready event without blocking.
+  WriteFdSub(H, kIn, 800ULL, static_cast<uint8_t>(kEventTypeFdWrite), 1u);
+  ASSERT_TRUE(H.callU32("poll_oneoff",
+                        {H.i32(kIn), H.i32(kOut), H.i32(1), H.i32(kNEvents)},
+                        Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  ASSERT_EQ(H.readMem<uint32_t>(kNEvents), 1u);
+  EXPECT_EQ(H.readMem<uint64_t>(kOut + 0), 800ULL);
+  EXPECT_EQ(H.readMem<uint8_t>(kOut + 10),
+            static_cast<uint8_t>(kEventTypeFdWrite));
+
+  // Overlapping input and output ranges snapshot inputs cleanly.
+  WriteClockSub(H, 2048 + 0 * kWasiSubSize, 901ULL, kWasiClockMonotonic,
+                1000ULL, 0);
+  WriteClockSub(H, 2048 + 1 * kWasiSubSize, 902ULL, kWasiClockMonotonic,
+                1000ULL, 0);
+  ASSERT_TRUE(H.callU32(
+      "poll_oneoff", {H.i32(2048), H.i32(2048 + 16), H.i32(2), H.i32(kNEvents)},
+      Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  ASSERT_EQ(H.readMem<uint32_t>(kNEvents), 2u);
+  EXPECT_EQ(H.readMem<uint64_t>(2048 + 16 + 0 * kWasiEventSize), 901ULL);
+  EXPECT_EQ(H.readMem<uint64_t>(2048 + 16 + 1 * kWasiEventSize), 902ULL);
+
+  // Overflow timeout saturation with non-1000-aligned base time does not wrap
+  // uint64_t; subsequent clock_time_get saturates cleanly at UINT64_MAX.
+  WasiHarness HSat;
+  ASSERT_TRUE(HSat.init(Mode, {}, {}, {}, true, 123ULL, kSeed));
+  WriteClockSub(HSat, kIn, 0xaaaaULL, kWasiClockMonotonic, UINT64_MAX, 0);
+  ASSERT_TRUE(HSat.callU32("poll_oneoff",
+                           {H.i32(kIn), H.i32(kOut), H.i32(1), H.i32(kNEvents)},
+                           Err));
+  EXPECT_EQ(Err, kWasiESuccess);
+  EXPECT_EQ(HSat.readMem<uint32_t>(kNEvents), 1u);
+  EXPECT_EQ(HSat.readMem<uint64_t>(kOut + 0), 0xaaaaULL);
+  ReadClockNow(HSat, kTime, Now);
+  EXPECT_EQ(Now, UINT64_MAX);
+  ReadClockNow(HSat, kTime, Now);
+  EXPECT_EQ(Now, UINT64_MAX);
+}
+
 INSTANTIATE_TEST_SUITE_P(AllEngines, WASITest,
                          ::testing::ValuesIn(supportedModes()),
                          [](const ::testing::TestParamInfo<RunMode> &Info) {

@@ -88,6 +88,45 @@ static inline bool is_valid_wasi_clock_id(wasi_clockid_t clock_id) {
 // mode is enabled, avoiding host clock_getres nondeterminism.
 static constexpr wasi_timestamp_t kDetClockResolutionNs = 1000ULL;
 
+static inline wasi_timestamp_t saturating_add_u64(wasi_timestamp_t a,
+                                                  wasi_timestamp_t b) {
+  return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+static inline wasi_timestamp_t det_clock_now_ns(const WASIContext *wasi_ctx) {
+  wasi_timestamp_t max_ticks =
+      (UINT64_MAX - wasi_ctx->det_base_time_ns) / kDetClockResolutionNs;
+  if (wasi_ctx->det_clock_tick > max_ticks) {
+    return UINT64_MAX;
+  }
+  return wasi_ctx->det_base_time_ns +
+         wasi_ctx->det_clock_tick * kDetClockResolutionNs;
+}
+
+static inline void det_clock_advance_to(WASIContext *wasi_ctx,
+                                        wasi_timestamp_t target_ns) {
+  wasi_timestamp_t now = det_clock_now_ns(wasi_ctx);
+  if (target_ns <= now) {
+    return;
+  }
+  wasi_timestamp_t delta = target_ns - now;
+  // Overflow-safe ceil(delta / kDetClockResolutionNs).
+  wasi_timestamp_t ticks = (delta / kDetClockResolutionNs) +
+                           ((delta % kDetClockResolutionNs) != 0 ? 1ULL : 0ULL);
+  wasi_timestamp_t max_ticks =
+      (UINT64_MAX - wasi_ctx->det_base_time_ns) / kDetClockResolutionNs;
+  if (wasi_ctx->det_clock_tick <= max_ticks) {
+    wasi_timestamp_t avail = max_ticks - wasi_ctx->det_clock_tick;
+    if (ticks <= avail) {
+      wasi_ctx->det_clock_tick += ticks;
+    } else {
+      // Saturate past max_ticks so det_clock_now_ns() / clock_time_get() report
+      // UINT64_MAX without wrapping uint64_t.
+      wasi_ctx->det_clock_tick = max_ticks + 1;
+    }
+  }
+}
+
 // SplitMix64 PRNG (Steele, Lea, and Flood, "Fast Splittable Pseudorandom
 // Number Generators", OOPSLA 2014). Used for deterministic WASI random_get
 // without reading OS entropy sources.
@@ -426,8 +465,14 @@ wasi_clock_time_get(Instance *instance,
     (void)precision;
     if (!is_valid_wasi_clock_id(clock_id))
       return __WASI_EINVAL;
-    *native_time =
-        wasi_ctx->det_base_time_ns + wasi_ctx->det_clock_tick++ * 1000ULL;
+    wasi_timestamp_t max_ticks =
+        (UINT64_MAX - wasi_ctx->det_base_time_ns) / kDetClockResolutionNs;
+    if (wasi_ctx->det_clock_tick > max_ticks) {
+      *native_time = UINT64_MAX;
+    } else {
+      *native_time = wasi_ctx->det_base_time_ns +
+                     wasi_ctx->det_clock_tick++ * kDetClockResolutionNs;
+    }
     return __WASI_ESUCCESS;
   }
 
@@ -1383,6 +1428,190 @@ static wasi_errno_t wasi_poll_oneoff(Instance *instance,
       (wasi_subscription_t *)ADDR_APP_TO_NATIVE((uint32_t)(uintptr_t)in);
   wasi_event_t *native_out =
       (wasi_event_t *)ADDR_APP_TO_NATIVE((uint32_t)(uintptr_t)out);
+
+  if (wasi_ctx->deterministic) {
+    // Deterministic WASI Preview 1 poll_oneoff (cf. WASI snapshot preview1
+    // poll_oneoff specification and Wasmtime deterministic virtual clock
+    // design): never invoke host clock_nanosleep() or blocking poll().
+    // 1. Validate every subscription tag before mutating output or clock state.
+    uint32_t fd_count = 0;
+    uint32_t clock_count = 0;
+    bool has_invalid_clock = false;
+    wasi_timestamp_t now = det_clock_now_ns(wasi_ctx);
+    wasi_timestamp_t min_deadline = UINT64_MAX;
+    for (uint32_t i = 0; i < nsubscriptions; ++i) {
+      const wasi_subscription_t &sub = native_in[i];
+      if (sub.u.type == __WASI_EVENTTYPE_CLOCK) {
+        ++clock_count;
+        if (!is_valid_wasi_clock_id(sub.u.u.clock.clock_id)) {
+          has_invalid_clock = true;
+          continue;
+        }
+        wasi_timestamp_t deadline =
+            (sub.u.u.clock.flags & __WASI_SUBSCRIPTION_CLOCK_ABSTIME) != 0
+                ? sub.u.u.clock.timeout
+                : saturating_add_u64(now, sub.u.u.clock.timeout);
+        if (deadline < min_deadline) {
+          min_deadline = deadline;
+        }
+      } else if (sub.u.type == __WASI_EVENTTYPE_FD_READ ||
+                 sub.u.type == __WASI_EVENTTYPE_FD_WRITE) {
+        ++fd_count;
+      } else {
+        return __WASI_EINVAL;
+      }
+    }
+
+    uint32_t *native_events_app =
+        (uint32_t *)ADDR_APP_TO_NATIVE((uint32_t)(uintptr_t)nevents_app);
+    // Snapshot inputs if guest input and output arrays overlap so emitting
+    // events cannot clobber unread subscriptions.
+    uint64_t in_addr = (uint32_t)(uintptr_t)in;
+    uint64_t out_addr = (uint32_t)(uintptr_t)out;
+    bool overlaps =
+        (in_addr < out_addr + out_size) && (out_addr < in_addr + in_size);
+    VNMIEnv *vmenv = wasi_ctx->vnmi_env;
+    wasi_subscription_t *in_copy = nullptr;
+    const wasi_subscription_t *subs = native_in;
+    if (overlaps) {
+      in_copy = (wasi_subscription_t *)runtime_malloc((uint32_t)in_size);
+      if (!in_copy) {
+        return __WASI_ENOMEM;
+      }
+      std::memcpy(in_copy, native_in, (size_t)in_size);
+      subs = in_copy;
+    }
+
+    // Emit invalid clock errors immediately without advancing virtual time or
+    // touching host FDs (mirrors SSP's per-event error reporting while using
+    // __WASI_EINVAL to match clock_res_get/clock_time_get).
+    if (has_invalid_clock) {
+      uint32_t emitted = 0;
+      for (uint32_t i = 0; i < nsubscriptions; ++i) {
+        const wasi_subscription_t &sub = subs[i];
+        if (sub.u.type == __WASI_EVENTTYPE_CLOCK &&
+            !is_valid_wasi_clock_id(sub.u.u.clock.clock_id)) {
+          wasi_event_t ev;
+          std::memset(&ev, 0, sizeof(ev));
+          ev.userdata = sub.userdata;
+          ev.error = __WASI_EINVAL;
+          ev.type = __WASI_EVENTTYPE_CLOCK;
+          native_out[emitted++] = ev;
+        }
+      }
+      if (in_copy) {
+        runtime_free(in_copy);
+      }
+      *native_events_app = emitted;
+      return __WASI_ESUCCESS;
+    }
+
+    // Mixed FD + clock or FD-only subscriptions: perform a strictly
+    // non-blocking (timeout = 0) SSP poll on the FD entries by appending a
+    // synthetic 0-ns relative clock subscription (preventing SSP from calling
+    // clock_nanosleep() or blocking in poll(..., -1)). Ready/errored FD events
+    // are returned immediately without advancing the virtual clock; otherwise,
+    // clock subscriptions advance virtual time to min_deadline and FD-only
+    // waits return __WASI_ENOSYS rather than blocking nondeterministically.
+    if (fd_count > 0) {
+      uint64_t tmp_count = uint64_t(fd_count) + 1;
+      uint64_t tmp_in_bytes = tmp_count * sizeof(wasi_subscription_t);
+      uint64_t tmp_out_bytes = tmp_count * sizeof(wasi_event_t);
+      if (tmp_in_bytes >= UINT32_MAX || tmp_out_bytes >= UINT32_MAX) {
+        if (in_copy) {
+          runtime_free(in_copy);
+        }
+        return __WASI_EOVERFLOW;
+      }
+      auto *tmp_in =
+          (wasi_subscription_t *)runtime_malloc((uint32_t)tmp_in_bytes);
+      auto *tmp_out = (wasi_event_t *)runtime_malloc((uint32_t)tmp_out_bytes);
+      if (!tmp_in || !tmp_out) {
+        if (tmp_in) {
+          runtime_free(tmp_in);
+        }
+        if (tmp_out) {
+          runtime_free(tmp_out);
+        }
+        if (in_copy) {
+          runtime_free(in_copy);
+        }
+        return __WASI_ENOMEM;
+      }
+      uint32_t idx = 0;
+      for (uint32_t i = 0; i < nsubscriptions; ++i) {
+        if (subs[i].u.type == __WASI_EVENTTYPE_FD_READ ||
+            subs[i].u.type == __WASI_EVENTTYPE_FD_WRITE) {
+          tmp_in[idx++] = subs[i];
+        }
+      }
+      std::memset(&tmp_in[idx], 0, sizeof(wasi_subscription_t));
+      tmp_in[idx].u.type = __WASI_EVENTTYPE_CLOCK;
+      tmp_in[idx].u.u.clock.clock_id = __WASI_CLOCK_MONOTONIC;
+      tmp_in[idx].u.u.clock.timeout = 0;
+      tmp_in[idx].u.u.clock.flags = 0;
+      size_t fd_nevents = 0;
+      err = wasmtime_ssp_poll_oneoff(curfds, tmp_in, tmp_out, (size_t)tmp_count,
+                                     &fd_nevents);
+      if (err) {
+        runtime_free(tmp_in);
+        runtime_free(tmp_out);
+        if (in_copy) {
+          runtime_free(in_copy);
+        }
+        return err;
+      }
+      uint32_t fd_emitted = 0;
+      for (size_t i = 0; i < fd_nevents; ++i) {
+        if (tmp_out[i].type != __WASI_EVENTTYPE_CLOCK) {
+          native_out[fd_emitted++] = tmp_out[i];
+        }
+      }
+      runtime_free(tmp_in);
+      runtime_free(tmp_out);
+      if (fd_emitted > 0) {
+        if (in_copy) {
+          runtime_free(in_copy);
+        }
+        *native_events_app = fd_emitted;
+        return __WASI_ESUCCESS;
+      }
+      if (clock_count == 0) {
+        if (in_copy) {
+          runtime_free(in_copy);
+        }
+        return __WASI_ENOSYS;
+      }
+    }
+
+    // All valid clock subscriptions due at or before min_deadline fire in
+    // input order after advancing the virtual clock without host sleeping.
+    det_clock_advance_to(wasi_ctx, min_deadline);
+    uint32_t emitted = 0;
+    for (uint32_t i = 0; i < nsubscriptions; ++i) {
+      const wasi_subscription_t &sub = subs[i];
+      if (sub.u.type != __WASI_EVENTTYPE_CLOCK) {
+        continue;
+      }
+      wasi_timestamp_t deadline =
+          (sub.u.u.clock.flags & __WASI_SUBSCRIPTION_CLOCK_ABSTIME) != 0
+              ? sub.u.u.clock.timeout
+              : saturating_add_u64(now, sub.u.u.clock.timeout);
+      if (deadline <= min_deadline) {
+        wasi_event_t ev;
+        std::memset(&ev, 0, sizeof(ev));
+        ev.userdata = sub.userdata;
+        ev.error = __WASI_ESUCCESS;
+        ev.type = __WASI_EVENTTYPE_CLOCK;
+        native_out[emitted++] = ev;
+      }
+    }
+    if (in_copy) {
+      runtime_free(in_copy);
+    }
+    *native_events_app = emitted;
+    return __WASI_ESUCCESS;
+  }
 
   err = wasmtime_ssp_poll_oneoff(curfds, native_in, native_out, nsubscriptions,
                                  &nevents);
