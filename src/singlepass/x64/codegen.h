@@ -221,6 +221,52 @@ private:
   uint32_t CurFuncLoopOrdinal = 0;
   std::vector<OSRLoopStubInfo> OSRStubs;
 
+#if defined(ZEN_ENABLE_MULTIPASS_JIT) && !defined(ZEN_ENABLE_DWASM)
+  void emitLoopEntryCounter() {
+    // Sample only the first loop, before its backedge label. Reaching this
+    // point again requires a fresh invocation. A long single invocation
+    // cannot benefit from replacing its function stub.
+    if (CurFuncLoopOrdinal || !Ctx->EnableLoopOSR || !Ctx->SelfContainedABI ||
+        !Ctx->OSRSites || !Ctx->RequestOSR || Ctx->OSRThreshold <= 0 ||
+        Ctx->Func->Summary.hasIndirectCall() ||
+        Ctx->Func->Summary.LoopCount > 64)
+      return;
+    const auto &Config = Ctx->Mod->getRuntime()->getConfig();
+    const uint64_t Reentries = Config.osrPromotionReentries(
+        Ctx->Func->CodeSize, Ctx->Func->Summary.LoopCount);
+    if (!Reentries || Reentries > INT64_MAX ||
+        Ctx->OSRSites->size() >= Config.LazyLoopOSRMaxSites)
+      return;
+    Ctx->OSRSites->emplace_back();
+    auto &Site = Ctx->OSRSites->back();
+    Site.FuncIdx = Ctx->InternalFuncIdx;
+    Site.LoopOrdinal = OSRLoopSite::PromotionOnly;
+    Site.Countdown.store(static_cast<int64_t>(Reentries),
+                         std::memory_order_relaxed);
+
+    // One atomic update per entry, never per iteration. Only the thread
+    // crossing zero requests promotion. The callback also deduplicates
+    // competing promotions from regular OSR sites.
+    const auto Resume = createLabel();
+    _ mov(asmjit::x86::rax, reinterpret_cast<uint64_t>(&Site.Countdown));
+    _ lock().dec(asmjit::x86::qword_ptr(asmjit::x86::rax));
+    _ jnz(asmjit::Label(Resume));
+    // Preserve the caller's live temporaries. No live values enter an OSR
+    // continuation. Only future invocations use the promoted function.
+    TypeEntry Sig{};
+    X64ArgumentInfo ArgInfo(&Sig);
+    emitCall(ArgInfo, {}, []{},
+             [this, &Site] {
+               _ mov(asmjit::x86::rsi, reinterpret_cast<uint64_t>(&Site));
+               _ mov(asmjit::x86::rax,
+                     reinterpret_cast<uint64_t>(Ctx->RequestOSR));
+               _ call(asmjit::x86::rax);
+             },
+             []{});
+    bindLabel(Resume);
+  }
+#endif
+
   // Continuation-based loop OSR from Tier-0 Singlepass to Multipass Greedy.
   // Design reference:
   //   Daniele Cono D'Elia and Camil Demetrescu, "On-stack replacement,

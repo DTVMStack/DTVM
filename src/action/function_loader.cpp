@@ -1370,6 +1370,12 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       Mod.getRuntime()->getConfig().Mode == RunMode::SinglepassMode;
   TrackIntLoopLocals = TrackLoopLocals && !Mod.checkUseSoftLinearMemoryCheck();
 #endif
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_ENABLE_MULTIPASS_JIT) && \
+    defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+  const auto &Config = Mod.getRuntime()->getConfig();
+  bool FindCursor = Config.Mode == RunMode::MultipassMode &&
+                    Config.EnableMultipassLazy && FuncCodeEntry.NumLocals;
+#endif
   bool EligibleForPreparation = PrepareInterpreter;
   bool SmallLoopCallFunc =
       EligibleForPreparation && FuncCodeEntry.CodeSize <= 64 &&
@@ -1608,6 +1614,25 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     }
     case GET_LOCAL: {
       WASMType LocalType = readLocal(Opcode);
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_ENABLE_MULTIPASS_JIT) && \
+    defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+      // For a loop-carried pointer p = load(p + offset), keep the cursor
+      // across the back edge. Match only compact immediates and leave all
+      // decoding, validation and memory checks to the usual handlers.
+      if (FindCursor && SummaryLoopDepth && SummaryReachable &&
+          LocalType == WASMType::I32 && Ptr == OpcodePtr + 2 &&
+          to_underlying(OpcodePtr[1]) >= FuncTypeEntry.NumParams &&
+          End - Ptr >= 5 && to_underlying(Ptr[0]) == I32_LOAD &&
+          to_underlying(Ptr[1]) < 128 && to_underlying(Ptr[2]) < 128 &&
+          (to_underlying(Ptr[3]) == SET_LOCAL ||
+           to_underlying(Ptr[3]) == TEE_LOCAL) &&
+          to_underlying(Ptr[4]) == to_underlying(OpcodePtr[1])) {
+        auto Selected = Module::NoLoopLocals;
+        Selected.Int[1] = to_underlying(OpcodePtr[1]) - FuncTypeEntry.NumParams;
+        Mod.setLoopLocals(FuncIdx - Mod.getNumImportFunctions(), Selected);
+        FindCursor = false;
+      }
+#endif
       pushValueType(LocalType);
       break;
     }

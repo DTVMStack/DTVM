@@ -900,7 +900,8 @@ LazyJITCompiler::~LazyJITCompiler() {
     }
   }
   if (Config.EnableStatistics &&
-      OSRQueuedCount.load(std::memory_order_relaxed) > 0) {
+      (OSRQueuedCount.load(std::memory_order_relaxed) > 0 ||
+       OSRPromotedCount.load(std::memory_order_relaxed) > 0)) {
     const auto O = getOSRStats();
     ZEN_LOG_INFO("Loop OSR: queued=%u compiled=%u promoted=%u failed=%u",
                  O.QueuedSites, O.CompiledSites, O.PromotedFunctions,
@@ -1119,6 +1120,17 @@ LazyJITCompiler::requestLoopOSR(runtime::Instance *Inst,
     uint8_t Expected = 0; // Cold
     if (Site->State.compare_exchange_strong(Expected, 1,
                                             std::memory_order_acq_rel)) {
+#ifndef ZEN_ENABLE_DWASM
+      if (Site->LoopOrdinal == zen::singlepass::OSRLoopSite::PromotionOnly) {
+        // Heat-only sites never request or publish a continuation. The
+        // function-level CAS also deduplicates normal OSR promotions.
+        Site->State.store(3, std::memory_order_release);
+        if (!Compiler->CompactReactor && !Compiler->PrivateFunctions &&
+            Compiler->tryDispatchCompileTask(Site->FuncIdx))
+          Compiler->OSRPromotedCount.fetch_add(1, std::memory_order_release);
+        return nullptr;
+      }
+#endif
       uint32_t PrevQueued =
           Compiler->OSRQueuedCount.load(std::memory_order_relaxed);
       bool Admitted = false;

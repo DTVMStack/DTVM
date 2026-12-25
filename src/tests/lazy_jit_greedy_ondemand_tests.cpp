@@ -2077,6 +2077,69 @@ TEST(LazyJitGreedyOndemand,
   EXPECT_EQ(gDirectGateHits.load(std::memory_order_acquire), 1u);
 }
 
+#ifndef ZEN_ENABLE_DWASM
+TEST(LazyJitGreedyOndemand, NonemptyLoopCountsEntriesAndPreservesStack) {
+  // private walk(n) leaves n ^ 17 below a countdown loop and adds its
+  // final zero. Use a table to prevent inlining into the export.
+  const uint8_t Input[] = {
+      0x0,  0x61, 0x73, 0x6d, 0x1,  0x0,  0x0,  0x0,  0x1,  0x6,  0x1,  0x60,
+      0x1,  0x7f, 0x1,  0x7f, 0x3,  0x3,  0x2,  0x0,  0x0,  0x4,  0x4,  0x1,
+      0x70, 0x0,  0x1,  0x7,  0x7,  0x1,  0x3,  0x72, 0x75, 0x6e, 0x0,  0x1,
+      0x9,  0x7,  0x1,  0x0,  0x41, 0x0,  0xb,  0x1,  0x0,  0xa,  0x22, 0x2,
+      0x16, 0x0,  0x20, 0x0,  0x41, 0x11, 0x73, 0x3,  0x40, 0x20, 0x0,  0x41,
+      0x1,  0x6b, 0x22, 0x0,  0xd,  0x0,  0xb,  0x20, 0x0,  0x6a, 0xb,  0x9,
+      0x0,  0x20, 0x0,  0x41, 0x0,  0x11, 0x0,  0x0,  0xb};
+  for (uint32_t Threshold : {0u, 8u}) {
+    RuntimeConfig Cfg;
+    Cfg.Mode = RunMode::MultipassMode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.EnableMultipassLazy = true;
+    Cfg.EnableLazyLoopOSR = true;
+    Cfg.LazyLoopOSRThreshold = 32;
+    Cfg.LazyLoopOSRPromoteThreshold = Threshold;
+    Cfg.NumMultipassThreads = 2;
+    auto RT = Runtime::newRuntime(Cfg);
+    ASSERT_NE(RT, nullptr);
+    auto ModRet = RT->loadModule("loop_entry", Input, sizeof(Input));
+    ASSERT_TRUE(ModRet);
+    auto *Mod = *ModRet;
+    auto *Lazy = Mod->getLazyJITCompiler();
+    ASSERT_NE(Lazy, nullptr);
+    ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 1, 5000));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    std::vector<Instance *> Instances;
+    for (unsigned I = 0; I < 4; ++I) {
+      auto Inst = Iso->createInstance(*Mod);
+      ASSERT_TRUE(Inst);
+      Instances.push_back(*Inst);
+    }
+    // Thousands of backedges must not count as new invocations.
+    for (int N = 1000; N < 1007; ++N) {
+      EXPECT_EQ(callI32(*RT, *Instances.front(), "run", N), N ^ 17);
+    }
+    ASSERT_EQ(Lazy->getOSRPromotedCount(), 0u);
+    std::vector<std::thread> Threads;
+    for (auto *Inst : Instances) {
+      Threads.emplace_back([&, Inst] {
+        for (int N = 32; N < 96; ++N)
+          EXPECT_EQ(callI32(*RT, *Inst, "run", N), N ^ 17);
+      });
+    }
+    for (auto &T : Threads)
+      T.join();
+    EXPECT_EQ(Lazy->getOSRStats().QueuedSites, 0u);
+    EXPECT_EQ(Lazy->getOSRPromotedCount(), Threshold ? 1u : 0u);
+    if (Threshold) {
+      ASSERT_TRUE(waitForBackgroundPublishes(*Lazy, 2, 5000));
+    }
+    EXPECT_EQ(callI32(*RT, *Instances.front(), "run", 123), 123 ^ 17);
+  }
+}
+#endif
+
 TEST(LazyJitGreedyOndemand, LoopOSRPromotionSizeAndLoopCount) {
   RuntimeConfig Cfg;
   EXPECT_EQ(Cfg.osrPromotionReentries(768, 1), 4096u);
