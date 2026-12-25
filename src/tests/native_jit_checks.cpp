@@ -7,10 +7,13 @@
 #include <evmc/mocked_host.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -28,7 +31,13 @@ void require(bool Condition, const char *Message) {
   }
 }
 
-void checkWasm(const std::vector<uint8_t> &Bytes, RunMode Mode, bool Lazy) {
+std::vector<uint8_t> readFixture(const std::string &Dir, const char *Name) {
+  std::ifstream File(Dir + "/" + Name + ".wasm", std::ios::binary);
+  require(File.good(), Name);
+  return std::vector<uint8_t>((std::istreambuf_iterator<char>(File)), {});
+}
+
+void checkWasm(const std::string &Dir, RunMode Mode, bool Lazy) {
   RuntimeConfig Config;
   Config.Mode = Mode;
   Config.EnableMultipassLazy = Lazy;
@@ -38,6 +47,7 @@ void checkWasm(const std::vector<uint8_t> &Bytes, RunMode Mode, bool Lazy) {
   Config.DisableMultipassMultithread = true;
   auto RT = Runtime::newRuntime(Config);
   require(RT && RT->getConfig().Mode == Mode, "unexpected Wasm runtime mode");
+  auto Bytes = readFixture(Dir, "fib_iter_onefn");
   auto Mod = RT->loadModule("fib", Bytes.data(), Bytes.size());
   require(bool(Mod), "cannot load fib");
   auto *Iso = RT->createManagedIsolation();
@@ -75,7 +85,107 @@ void checkWasm(const std::vector<uint8_t> &Bytes, RunMode Mode, bool Lazy) {
   }
 }
 
-void checkEVM(RunMode Mode) {
+int32_t callI32(Runtime &RT, zen::runtime::Instance &Inst, const char *Name,
+                int Arg) {
+  std::vector<TypedValue> Results;
+  require(RT.callWasmFunction(Inst, Name, {std::to_string(Arg)}, Results) &&
+              Results.size() == 1,
+          Name);
+  return Results[0].Value.I32;
+}
+
+void checkCallsAndMemory(const std::string &Dir, RunMode Mode, bool Lazy) {
+  RuntimeConfig Config;
+  Config.Mode = Mode;
+  Config.EnableMultipassLazy = Lazy;
+  Config.DisableMultipassMultithread = !Lazy;
+  Config.NumMultipassThreads = 2;
+  Config.DisableWasmMemoryMap = true;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Config.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Config);
+  require(RT && RT->getConfig().Mode == Mode, "unexpected Wasm runtime mode");
+  auto *Iso = RT->createManagedIsolation();
+  require(Iso, "cannot create Wasm isolation");
+
+  auto Calls = readFixture(Dir, "lazy_entry_seeds");
+  auto Seeds = RT->loadModule("calls", Calls.data(), Calls.size());
+  require(bool(Seeds), "cannot load calls");
+  if (Lazy) {
+    auto *Compiler = (*Seeds)->getLazyJITCompiler();
+    require(Compiler && Compiler->hasBackgroundCompilePool(),
+            "missing background compiler");
+    // Start and the exported entry (including its alias) are the two seeds.
+    auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (Compiler->getBackgroundPublishCount() < 2) {
+      require(std::chrono::steady_clock::now() < Deadline,
+              "lazy code publication timed out");
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    require(Compiler->getForegroundCompileCount() == 0,
+            "unexpected foreground compile before instantiation");
+  }
+  auto Entry = Iso->createInstance(**Seeds);
+  require(bool(Entry), "cannot instantiate calls");
+  auto CheckEntry = [&](zen::runtime::Instance &Inst, int X) {
+    require(callI32(*RT, Inst, "entry", X) == 3 * X + 11 &&
+                callI32(*RT, Inst, "entry_alias", X) == 3 * X + 11,
+            "wrong direct or indirect call result");
+  };
+  for (int X : {0, 7, 42}) {
+    CheckEntry(**Entry, X);
+  }
+  if (Lazy) {
+    auto *Compiler = (*Seeds)->getLazyJITCompiler();
+    const auto Compiles = Compiler->getForegroundCompileCount();
+    require(Compiles > 0, "private callees never compiled on demand");
+    auto Peer = Iso->createInstance(**Seeds);
+    require(bool(Peer), "cannot instantiate second caller");
+    // Share published code, not mutable instance state.
+    std::atomic<unsigned> Ready{0};
+    auto Run = [&](zen::runtime::Instance *Inst, int Base) {
+      ++Ready;
+      while (Ready.load() != 2) {
+        std::this_thread::yield();
+      }
+      for (int I = 0; I < 64; ++I) {
+        CheckEntry(*Inst, Base + I);
+      }
+    };
+    std::thread Worker(Run, *Peer, 100);
+    Run(*Entry, 0);
+    Worker.join();
+    require(Compiler->getForegroundCompileCount() == Compiles,
+            "concurrent callers recompiled published bodies");
+    std::cout << "background publication and concurrent reuse passed\n";
+  }
+
+  auto Bytes = readFixture(Dir, "bucket_memory_grow");
+  auto Mod = RT->loadModule("memory", Bytes.data(), Bytes.size());
+  require(bool(Mod), "cannot load memory");
+  auto Inst = Iso->createInstance(**Mod);
+  require(bool(Inst), "cannot instantiate memory");
+  require(callI32(*RT, **Inst, "read", 0) == 42, "wrong initial memory");
+  std::vector<TypedValue> Results;
+  require(RT->callWasmFunction(**Inst, "write", {"65535", "173"}, Results),
+          "last-byte write failed");
+  require(!RT->callWasmFunction(**Inst, "read", {"65536"}, Results) &&
+              (*Inst)->getError().getCode() ==
+                  zen::common::ErrorCode::OutOfBoundsMemory,
+          "missing out-of-bounds trap");
+  (*Inst)->clearError();
+  require(callI32(*RT, **Inst, "grow", 1) == 1 &&
+              callI32(*RT, **Inst, "read", 65535) == 173 &&
+              callI32(*RT, **Inst, "read", 65536) == 0,
+          "memory recovery or growth failed");
+  std::cout << "direct and indirect calls, memory trap and growth passed\n";
+}
+
+// 64 JUMPDEST, eight very-low operations and one word of memory.
+constexpr int64_t CarryGas = 64 + 8 * 3 + 3;
+
+void checkEVM(RunMode Mode, int64_t Gas) {
   RuntimeConfig Config;
   Config.Mode = Mode;
   Config.DisableMultipassMultithread = true;
@@ -94,7 +204,6 @@ void checkEVM(RunMode Mode) {
   require(bool(Mod), "cannot load EVM bytecode");
   auto *Iso = RT->createManagedIsolation();
   require(Iso, "cannot create EVM isolation");
-  constexpr int64_t Gas = 1000000;
   auto Inst = Iso->createEVMInstance(**Mod, Gas);
   require(bool(Inst), "cannot instantiate EVM contract");
   (*Inst)->setRevision(Revision);
@@ -112,30 +221,36 @@ void checkEVM(RunMode Mode) {
             "EVM would dispatch to interpreter");
   }
   RT->callEVMMain(**Inst, Msg, Result);
+  if (Gas < CarryGas) {
+    require(Result.status_code == EVMC_OUT_OF_GAS && !Result.output_size,
+            "expected EVM out-of-gas with no output");
+    std::cout << "EVM out of gas at " << Gas << '\n';
+    return;
+  }
   require(Result.status_code == EVMC_SUCCESS, "EVM call failed");
   std::vector<uint8_t> Expected(32);
   Expected[23] = 1;
   require(Result.output_size == Expected.size() &&
               std::equal(Expected.begin(), Expected.end(), Result.output_data),
           "wrong EVM return data");
-  // 64 JUMPDEST, eight very-low operations and one word of memory.
-  require(Gas - Result.gas_left == 64 + 8 * 3 + 3, "wrong EVM gas");
+  require(Gas - Result.gas_left == CarryGas, "wrong EVM gas");
   std::cout << "EVM carry, gas=" << Gas - Result.gas_left << '\n';
 }
 
 } // namespace
 
 int main(int Argc, char **Argv) {
-  require(Argc == 2, "usage: nativeJitChecks fib_iter_onefn.wasm");
-  std::ifstream File(Argv[1], std::ios::binary);
-  require(File.good(), "cannot open fib fixture");
-  std::vector<uint8_t> Bytes((std::istreambuf_iterator<char>(File)), {});
+  require(Argc == 2, "usage: nativeJitChecks <fixture-directory>");
   for (auto Mode : {RunMode::InterpMode, RunMode::MultipassMode}) {
     std::cout << (Mode == RunMode::InterpMode ? "interpreter" : "multipass")
               << std::endl;
-    checkWasm(Bytes, Mode, false);
-    checkEVM(Mode);
+    checkWasm(Argv[1], Mode, false);
+    checkCallsAndMemory(Argv[1], Mode, false);
+    checkEVM(Mode, 1000000);
+    checkEVM(Mode, CarryGas);
+    checkEVM(Mode, CarryGas - 1);
   }
   std::cout << "lazy" << std::endl;
-  checkWasm(Bytes, RunMode::MultipassMode, true);
+  checkWasm(Argv[1], RunMode::MultipassMode, true);
+  checkCallsAndMemory(Argv[1], RunMode::MultipassMode, true);
 }
