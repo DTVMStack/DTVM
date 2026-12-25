@@ -36,3 +36,24 @@
 (assert_return (invoke "side") (i32.const 18))
 (assert_trap (invoke "trap") "integer divide by zero")
 (assert_return (invoke "pressure" (i32.const 5)) (i32.const 45))
+
+;; Each $step body is 24 bytes including end. Six sites exceed the 128-byte
+;; caller budget. A two-byte signed constant also pushes $wide over the
+;; individual limit. The live addend must survive either lowering.
+(module
+  (func $step (param i32) (result i32)
+    local.get 0
+    i32.const 1 i32.add i32.const 1 i32.add i32.const 1 i32.add
+    i32.const 1 i32.add i32.const 1 i32.add i32.const 1 i32.add
+    i32.const 1 i32.add)
+  (func $wide (param i32) (result i32)
+    local.get 0
+    i32.const 64 i32.add i32.const 1 i32.add i32.const 1 i32.add
+    i32.const 1 i32.add i32.const 1 i32.add i32.const 1 i32.add
+    i32.const 1 i32.add)
+  (func (export "budget") (param i32) (result i32)
+    local.get 0 local.get 0
+    call $step call $step call $step call $step call $step call $step
+    call $wide i32.add))
+(assert_return (invoke "budget" (i32.const 9)) (i32.const 130))
+(assert_return (invoke "budget" (i32.const -1)) (i32.const 110))
