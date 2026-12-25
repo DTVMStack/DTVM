@@ -1868,6 +1868,144 @@ TEST(X86CgLowering, DirectDispatchOnlyBypassesSharedEmptyBackedges) {
   }
 }
 
+TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
+  enum Scenario {
+    Known,
+    Conditional,
+    Memory,
+    Clobber,
+    Unknown,
+    Overwrite,
+    Stop,
+    Early,
+    WrongCC
+  };
+  for (auto Case : {Known, Conditional, Memory, Clobber, Unknown, Overwrite,
+                    Stop, Early, WrongCC}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    const auto &TII = MF.getTargetInstrInfo();
+    auto Block = [&]() {
+      auto *BB = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(BB);
+      return BB;
+    };
+    auto *Header = Block(), *First = Block(), *Second = Block(),
+         *Third = Block();
+    auto *Default = Block(), *From = Block(), *Other = Block(),
+         *Latch = Block();
+    auto *Back = Block(), *Exit = Block();
+    auto Guard = [&](CgBasicBlock *BB, unsigned Reg, int Value,
+                     CgBasicBlock *Taken, CgBasicBlock *Fall,
+                     X86::CondCode CC = X86::COND_E) {
+      SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Reg, false),
+                                    CgOperand::createImmOperand(Value)};
+      MF.createCgInstruction(*BB, TII.get(X86::CMP32ri8), Ops);
+      emitCondBr(MF, *BB, Taken, CC);
+      BB->addSuccessorWithoutProb(Fall);
+    };
+    Guard(Header, X86::EDI, 9, Exit, First);
+    Guard(First, X86::EDX, 0, From, Second);
+    Guard(Second, X86::EDX, 1, Other, Third,
+          Case == WrongCC ? X86::COND_NE : X86::COND_E);
+    Guard(Third, X86::EDX, 2, From, Default);
+    emitRet(MF, *Default);
+    if (Case != Unknown) {
+      SmallVector<CgOperand, 2> Set{CgOperand::createRegOperand(X86::EDX, true),
+                                    CgOperand::createImmOperand(Case == Stop ? 3
+                                                                : Case == Early
+                                                                    ? 1
+                                                                    : 2)};
+      MF.createCgInstruction(*From, TII.get(X86::MOV32ri), Set);
+    }
+    if (Case == Conditional)
+      Guard(From, X86::ECX, 6, Latch, Other, X86::COND_NE);
+    else
+      emitUncondBr(MF, *From, Latch);
+    emitUncondBr(MF, *Other, Latch);
+    if (Case == Overwrite) {
+      SmallVector<CgOperand, 6> Ops{
+          CgOperand::createRegOperand(X86::RDX, true),
+          CgOperand::createRegOperand(X86::RSI, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false)};
+      MF.createCgInstruction(*Latch, TII.get(X86::LEA64r), Ops);
+    }
+    if (Case == Memory || Case == Clobber) {
+      // Store the known state, then reload through a potentially aliasing
+      // pointer. Writing the state register must abort the staged copy.
+      SmallVector<CgOperand, 6> Store{
+          CgOperand::createRegOperand(X86::RDI, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createImmOperand(0),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createRegOperand(X86::EDX, false)};
+      MF.createCgInstruction(*Latch, TII.get(X86::MOV32mr), Store);
+      SmallVector<CgOperand, 6> Load{
+          CgOperand::createRegOperand(Case == Memory ? X86::ESI : X86::EDX,
+                                      true),
+          CgOperand::createRegOperand(X86::RAX, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createImmOperand(0),
+          CgOperand::createRegOperand(0, false)};
+      MF.createCgInstruction(*Latch, TII.get(X86::MOV32rm), Load);
+    }
+    Guard(Latch, X86::ESI, 7, Exit, Back);
+    Guard(Back, X86::EDX, 3, Header, Exit, X86::COND_NE);
+    emitRet(MF, *Exit);
+
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    auto Dest = [&](int P) { return P + 2 + int8_t(Bytes[P + 1]); };
+    ASSERT_GT(Bytes.size(), 22u);
+    const int Source = Dest(8);
+    ASSERT_EQ(Source, 21);
+    const int Branch =
+        Source + (Case == Unknown ? 0 : 5) + (Case == Conditional ? 3 : 0);
+    ASSERT_GE(Bytes.size(), size_t(Branch + 2));
+    if (Case == Known || Case == Conditional || Case == Memory) {
+      // Latch exit, header exit, selected compare and jump to its body.
+      int Copy = Branch + (Case == Conditional ? 2 : 0);
+      if (Case == Memory) {
+        ASSERT_GE(Bytes.size(), size_t(Copy + 4));
+        // mov [rdi], edx followed by mov esi, [rax].
+        EXPECT_EQ(uint8_t(Bytes[Copy]), 0x89);
+        EXPECT_EQ(uint8_t(Bytes[Copy + 1]), 0x17);
+        EXPECT_EQ(uint8_t(Bytes[Copy + 2]), 0x8b);
+        EXPECT_EQ(uint8_t(Bytes[Copy + 3]), 0x30);
+        Copy += 4;
+      }
+      ASSERT_GE(Bytes.size(), size_t(Copy + 15));
+      EXPECT_EQ(Dest(Copy + 3), Dest(3));
+      EXPECT_EQ(Dest(Copy + 8), Dest(3));
+      EXPECT_EQ(uint8_t(Bytes[Copy + 12]), 2);
+      EXPECT_EQ(Dest(Copy + 13), Source);
+      if (Case == Conditional) {
+        EXPECT_EQ(uint8_t(Bytes[Branch]), 0x74);
+        EXPECT_EQ(Dest(Branch), Copy + 15);
+      }
+    } else {
+      EXPECT_EQ(uint8_t(Bytes[Branch]), 0xeb);
+      EXPECT_EQ(Dest(Branch), Dest(13) + 2);
+    }
+    EXPECT_EQ(From->back().getOperand(0).getMBB(), Latch);
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, DirectDispatchRequiresKnownStateAcrossLoopPrefix) {
   enum Scenario {
     Unchanged,
