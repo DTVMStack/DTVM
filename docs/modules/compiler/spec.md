@@ -56,6 +56,21 @@ positions give the case values. Its text dump includes those values. EVM and
 text MIR use explicit case operands. MC lowering can reuse offset expressions
 within a jump table while emitting every entry in order.
 
+On x86, a dense switch of four or five cases can use a compare chain
+when at least one entry aliases the default. Omit the default aliases
+and compare the original i32 selector with the original case indices.
+The remaining chain has at most four comparisons. Use short immediates
+for dense compare chains. Explicit case lists keep their previous rules.
+
+In Linux x86-64 Lazy Wasm direct text with a jump table, a trailing direct
+branch can bypass a shared loop latch marked for backedge alignment.
+The latch must be later in layout and consist of exactly one unconditional
+jump to a block at or before the source. Redirect just the branch fixup
+before relaxation and apply the usual backedge padding to the new branch
+and its fusible comparison. Preserve the original latch, fallthrough,
+table entries and both IR graphs during this step. The ELF fallback keeps
+its original targets.
+
 ### Compilation Entry Points
 
 - **EagerJITCompiler**: WASM full compilation

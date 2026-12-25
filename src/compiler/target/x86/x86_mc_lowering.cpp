@@ -8,6 +8,7 @@
 #include "MCTargetDesc/X86BaseInfo.h"
 #include "compiler/mir/function.h"
 #include "compiler/target/x86/x86_mc_inst_lower.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
@@ -26,17 +27,36 @@ bool isMetaInstruction(const CgInstruction &MI) {
          Opc == llvm::TargetOpcode::IMPLICIT_DEF;
 }
 
+// A shared loop latch can be the common destination of many switch arms.
+// Only bypass a single real jump. The original latch stays in the layout
+// for fallthrough and jump-table entries.
+const CgBasicBlock *dispatchHeader(const CgBasicBlock &From,
+                                   const CgBasicBlock &Latch) {
+  if (!Latch.shouldAlignBackedge() || Latch.getNumber() <= From.getNumber() ||
+      Latch.pred_size() < 2 || !llvm::hasSingleElement(Latch))
+    return nullptr;
+  const auto &Jump = Latch.front();
+  if (Jump.getOpcode() != llvm::X86::JMP_1 || Jump.getNumOperands() != 1 ||
+      !Jump.getOperand(0).isMBB())
+    return nullptr;
+  const auto *Header = Jump.getOperand(0).getMBB();
+  return Header && Header->getNumber() <= From.getNumber() ? Header : nullptr;
+}
+
+struct BackedgeBoundary {
+  const CgInstruction *Start;
+  const CgInstruction *Branch;
+  const CgBasicBlock *Redirect;
+};
+
 // Find the trailing backward branch (JMP_1/JCC_1) and optional immediately
 // preceding macro-fusible compare (for JCC_1) so a 32-byte boundary alignment
 // guard keeps the branch (or fused cmp/test+jcc pair) from crossing or ending
 // on a 32-byte boundary (Intel JCC erratum / DSB line split mitigation).
-void findBackedgeBoundaryPair(CgBasicBlock &MBB,
-                              const CgInstruction *&BoundaryStart,
-                              const CgInstruction *&BackedgeBranch) {
-  BoundaryStart = nullptr;
-  BackedgeBranch = nullptr;
-  if (!MBB.shouldAlignBackedge()) {
-    return;
+BackedgeBoundary findBackedgeBoundaryPair(CgBasicBlock &MBB,
+                                          bool ThreadDispatch = false) {
+  if (!MBB.shouldAlignBackedge() && !ThreadDispatch) {
+    return {};
   }
   auto It = MBB.rbegin();
   const auto End = MBB.rend();
@@ -44,19 +64,22 @@ void findBackedgeBoundaryPair(CgBasicBlock &MBB,
     ++It;
   }
   if (It == End) {
-    return;
+    return {};
   }
   const unsigned Opc = It->getOpcode();
   if ((Opc != llvm::X86::JMP_1 && Opc != llvm::X86::JCC_1) ||
       It->getNumOperands() == 0 || !It->getOperand(0).isMBB()) {
-    return;
+    return {};
   }
   const CgBasicBlock *Target = It->getOperand(0).getMBB();
-  if (!Target || Target->getNumber() > MBB.getNumber()) {
-    return;
+  const auto *Header =
+      ThreadDispatch && Target ? dispatchHeader(MBB, *Target) : nullptr;
+  if (!Header && (!MBB.shouldAlignBackedge() || !Target ||
+                  Target->getNumber() > MBB.getNumber())) {
+    return {};
   }
-  BackedgeBranch = &*It;
-  BoundaryStart = BackedgeBranch;
+  const auto *BackedgeBranch = &*It;
+  const auto *BoundaryStart = BackedgeBranch;
   if (Opc == llvm::X86::JCC_1) {
     ++It;
     while (It != End && isMetaInstruction(*It)) {
@@ -66,6 +89,7 @@ void findBackedgeBoundaryPair(CgBasicBlock &MBB,
       BoundaryStart = &*It;
     }
   }
+  return {BoundaryStart, BackedgeBranch, Header};
 }
 
 } // namespace
@@ -89,9 +113,7 @@ void X86MCLowering::runOnCgFunction(CgFunction &Function,
 }
 
 void X86MCLowering::emitBasicBlockInstructions(CgBasicBlock *MBB) {
-  const CgInstruction *BoundaryStart = nullptr;
-  const CgInstruction *BackedgeBranch = nullptr;
-  findBackedgeBoundaryPair(*MBB, BoundaryStart, BackedgeBranch);
+  const auto Boundary = findBackedgeBoundaryPair(*MBB);
 
   llvm::MCBoundaryAlignFragment *BoundaryFrag = nullptr;
   auto &ObjStreamer = static_cast<llvm::MCObjectStreamer &>(*Streamer);
@@ -100,7 +122,7 @@ void X86MCLowering::emitBasicBlockInstructions(CgBasicBlock *MBB) {
     if (isMetaInstruction(MI)) {
       continue;
     }
-    if (&MI == BoundaryStart) {
+    if (&MI == Boundary.Start) {
       if (llvm::MCSection *CurSec = ObjStreamer.getCurrentSectionOnly()) {
         if (CurSec->getAlignment() < 32) {
           CurSec->setAlignment(llvm::Align(32));
@@ -110,7 +132,7 @@ void X86MCLowering::emitBasicBlockInstructions(CgBasicBlock *MBB) {
       ObjStreamer.insert(BoundaryFrag);
     }
     emitInstruction(&MI);
-    if (BoundaryFrag && &MI == BackedgeBranch) {
+    if (BoundaryFrag && &MI == Boundary.Branch) {
       llvm::MCFragment *LastFrag = ObjStreamer.getCurrentFragment();
       if (LastFrag && LastFrag != BoundaryFrag &&
           llvm::isa<llvm::MCRelaxableFragment>(LastFrag)) {
@@ -1191,14 +1213,14 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     BlockMaxPads.push_back(BB->getMaxBytesForAlignment());
     HasLayoutPadding |= AlignBytes != 0;
 
-    const CgInstruction *BoundaryStart = nullptr;
-    const CgInstruction *BackedgeBranch = nullptr;
-    findBackedgeBoundaryPair(*BB, BoundaryStart, BackedgeBranch);
+    const auto Boundary = findBackedgeBoundaryPair(*BB, !JumpTables.empty());
+    if (Boundary.Redirect && !ValidBlock(Boundary.Redirect))
+      return false;
     uint32_t BoundaryStartOffset = 0;
     bool TrackingBoundary = false;
 
     for (auto &MI : *BB) {
-      if (&MI == BoundaryStart) {
+      if (&MI == Boundary.Start) {
         BoundaryStartOffset = uint32_t(Bytes.size());
         TrackingBoundary = true;
       }
@@ -1219,9 +1241,11 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
           Kind = FixupKind::CondJump;
           Opcode = 0x70 | uint8_t(MI.getOperand(1).getImm());
         }
-        Fixups.push_back({uint32_t(Bytes.size()),
-                          MI.getOperand(0).getMBB()->getNumber(), Kind});
-        if (TrackingBoundary && &MI == BackedgeBranch) {
+        const auto *Target = Boundary.Redirect && &MI == Boundary.Branch
+                                 ? Boundary.Redirect
+                                 : MI.getOperand(0).getMBB();
+        Fixups.push_back({uint32_t(Bytes.size()), Target->getNumber(), Kind});
+        if (TrackingBoundary && &MI == Boundary.Branch) {
           Backedges.push_back(
               {BoundaryStartOffset, uint32_t(Fixups.size() - 1), 0});
           HasLayoutPadding = true;
