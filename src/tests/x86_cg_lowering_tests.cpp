@@ -1689,6 +1689,79 @@ void runCgLoopOpt(CgFunction &MF) {
 #if defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
     !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+TEST(X86CgLowering, CountedAffineLoopPreservesAddressWrapAndExit) {
+  enum Scenario { Valid, Large, ExtraUse, NonzeroStart, WrongStep };
+  for (auto Case : {Valid, Large, ExtraUse, NonzeroStart, WrongStep}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Pre = MF.createCgBasicBlock();
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    for (auto *BB : {Pre, Loop, Exit})
+      MF.appendCgBasicBlock(BB);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](CgBasicBlock *BB, unsigned Op,
+                    SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*BB, MF.getTargetInstrInfo().get(Op), Args);
+    };
+    if (Case == NonzeroStart)
+      Emit(Pre, X86::MOV32ri, {Def(X86::ECX), Imm(1)});
+    else
+      Emit(Pre, X86::XOR32rr, {Def(X86::ECX), Reg(X86::ECX), Reg(X86::ECX)});
+    Pre->addSuccessorWithoutProb(Loop);
+    Emit(Loop, X86::MOV32rr, {Def(X86::EAX), Reg(X86::ECX)});
+    Emit(Loop, X86::SHL32ri, {Def(X86::EAX), Reg(X86::EAX), Imm(2)});
+    Emit(Loop, X86::LEA64_32r,
+         {Def(X86::EAX), Reg(X86::RAX), Imm(1), Reg(X86::RDI), Imm(0), Reg(0)});
+    Emit(Loop, X86::LEA64_32r,
+         {Def(X86::EAX), Reg(0), Imm(4), Reg(X86::RAX), Imm(-16), Reg(0)});
+    Emit(Loop, X86::MOV32rm,
+         {Def(X86::EAX), Reg(X86::RDX), Imm(1), Reg(X86::RAX), Imm(0), Reg(0)});
+    Emit(Loop, X86::ADD32rr,
+         {Def(X86::ESI), Reg(X86::ESI),
+          Reg(Case == ExtraUse ? X86::ECX : X86::EAX)});
+    Emit(Loop, X86::LEA64_32r,
+         {Def(X86::ECX), Reg(X86::RCX), Imm(1), Reg(0),
+          Imm(Case == WrongStep ? 2 : 1), Reg(0)});
+    Emit(Loop, X86::CMP32ri8, {Reg(X86::ECX), Imm(Case == Large ? 17 : 4)});
+    emitCondBr(MF, *Loop, Loop, X86::COND_B);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    if (Case == Valid) {
+      // XOR, four copies of LEA/MOV/ADD, MOV ECX,4, CMP ECX,4, RET.
+      ASSERT_EQ(Bytes.size(), 2 + 4 * 12 + 5 + 3 + 1u);
+      for (unsigned I = 0; I < 4; ++I) {
+        const unsigned Off = 2 + 12 * I;
+        EXPECT_EQ(uint8_t(Bytes[Off]), 0x8d);
+        EXPECT_EQ(support::endian::read32le(Bytes.data() + Off + 3),
+                  16u * I - 16u);
+      }
+      EXPECT_EQ(uint8_t(Bytes[50]), 0xb9);
+      EXPECT_EQ(support::endian::read32le(Bytes.data() + 51), 4u);
+      EXPECT_EQ(uint8_t(Bytes[55]), 0x83);
+      EXPECT_EQ(uint8_t(Bytes[57]), 4u);
+    } else {
+      ASSERT_GE(Bytes.size(), 3u);
+      EXPECT_EQ(uint8_t(Bytes[Bytes.size() - 3]), 0x72);
+    }
+    EXPECT_EQ(Loop->back().getOperand(0).getMBB(), Loop);
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, DirectDispatchOnlyBypassesSharedEmptyBackedges) {
   for (bool Table : {false, true}) {
     for (bool StoreValue : {false, true}) {

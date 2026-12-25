@@ -42,6 +42,17 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 - **WasmFrontendContext**: WASM module reference, thread context
 - **EVMFrontendContext**: EVM bytecode, Gas metering toggle, Gas chunk metadata, `evmc_revision`
 
+### Bounded counted loops
+
+For a single-block loop with a proven zero-based unit i32 induction and
+an unsigned limit of 4 to 16, the direct emitter may expand one loop per
+function into at most 512 bytes. This requires a fallthrough preheader,
+an isolated self-edge and a straight-line scalar body. Keep each load in
+its original order. Fold known indices into 32-bit address calculations
+with modular displacement arithmetic, then restore the exit induction
+value and flags. Any unaccounted induction use, branch or store prevents
+the expansion. Preserve dMIR and the machine CFG.
+
 ### Wasm branch tables
 
 Decode every branch depth before removing a suffix that targets the default.

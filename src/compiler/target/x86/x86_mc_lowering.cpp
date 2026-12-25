@@ -692,6 +692,198 @@ static inline bool emitMemOp(llvm::SmallVectorImpl<char> &Out,
 }
 
 static bool tryFastEncodeInstruction(const CgInstruction &MI,
+                                     llvm::SmallVectorImpl<char> &Out);
+
+struct AddressStep {
+  unsigned Offset;
+  uint32_t Stride;
+};
+
+// Fold an i32 affine address for one known induction value. The original
+// shift and additions wrap before zero extension. A 32-bit LEA with an
+// adjusted displacement has the same low word, even on overflow.
+static unsigned foldIterationAddress(ArrayRef<const CgInstruction *> Body,
+                                     unsigned IV,
+                                     SmallVectorImpl<AddressStep> &Steps,
+                                     SmallVectorImpl<char> &Out) {
+  if (Body.size() < 2)
+    return 0;
+  unsigned Shift = 0;
+  unsigned Index = encodeGPR32(IV);
+  if (Body.front()->getOpcode() == X86::MOV32rr) {
+    if (Body.size() < 4 || Body[0]->getOperand(1).getReg() != IV ||
+        Body[1]->getOpcode() != X86::SHL32ri)
+      return 0;
+    auto Tmp = Body[0]->getOperand(0).getReg();
+    if (Tmp == IV || encodeGPR32(Tmp) == 0xff ||
+        Body[1]->getOperand(0).getReg() != Tmp ||
+        Body[1]->getOperand(1).getReg() != Tmp ||
+        !Body[1]->getOperand(2).isImm())
+      return 0;
+    Shift = unsigned(Body[1]->getOperand(2).getImm()) & 31;
+    Index = encodeGPR32(Tmp);
+    Body = Body.drop_front(2);
+  }
+
+  const auto &Add = *Body[0];
+  const auto &Scale = *Body[1];
+  if (Add.getOpcode() != X86::LEA64_32r ||
+      Scale.getOpcode() != X86::LEA64_32r || !Add.getOperand(4).isImm() ||
+      !Scale.getOperand(4).isImm() || Add.getOperand(2).getImm() != 1 ||
+      Add.getOperand(5).getReg() || Scale.getOperand(5).getReg() ||
+      Scale.getOperand(1).getReg())
+    return 0;
+  const auto Tmp = Add.getOperand(0).getReg();
+  const unsigned Dst = encodeGPR32(Tmp);
+  if (Tmp == IV || Dst == 0xff || Dst == 4 ||
+      (Index != encodeGPR32(IV) && Index != Dst) ||
+      Scale.getOperand(0).getReg() != Tmp ||
+      encodeGPR64(Scale.getOperand(3).getReg()) != Dst)
+    return 0;
+  unsigned Base = encodeGPR64(Add.getOperand(1).getReg());
+  unsigned Other = encodeGPR64(Add.getOperand(3).getReg());
+  if (Base == Index)
+    std::swap(Base, Other);
+  if (Other != Index || Base == Index || Base == encodeGPR32(IV) ||
+      Base == 0xff || Base == 4)
+    return 0;
+  unsigned Mult = unsigned(Scale.getOperand(2).getImm());
+  if (!isPowerOf2_32(Mult) || Mult > 8)
+    return 0;
+  const uint32_t Disp = uint32_t(Scale.getOperand(4).getImm()) +
+                        uint32_t(Add.getOperand(4).getImm()) * Mult;
+  // lea dst32, [base64 * Mult + Disp32] (no SIB base).
+  if (Dst >= 8 || Base >= 8)
+    Out.push_back(char(0x40 | ((Dst >> 3) << 2) | ((Base >> 3) << 1)));
+  Out.push_back(char(0x8d));
+  Out.push_back(char(((Dst & 7) << 3) | 4));
+  Out.push_back(char((Log2_32(Mult) << 6) | ((Base & 7) << 3) | 5));
+  Steps.push_back({unsigned(Out.size()), (uint32_t(1) << Shift) * Mult});
+  appendU32LE(Out, Disp);
+  return Index == encodeGPR32(IV) ? 2 : 4;
+}
+
+// Permit one small, fixed-trip, branch-free reduction in a function. A
+// fallthrough preheader zeroes the induction register. The sole other
+// predecessor is the loop itself. Never move or merge memory accesses.
+static bool tryExpandCountedLoop(const CgBasicBlock &BB,
+                                 SmallVectorImpl<char> &Bytes) {
+  if (!BB.getNumber() || BB.pred_size() != 2 || BB.empty() ||
+      BB.back().getOpcode() != X86::JCC_1 || BB.back().getNumOperands() < 2 ||
+      !BB.back().getOperand(0).isMBB() || !BB.back().getOperand(1).isImm() ||
+      BB.back().getOperand(0).getMBB() != &BB ||
+      BB.back().getOperand(1).getImm() != X86::COND_B)
+    return false;
+  auto *MF = BB.getParent();
+  auto *Pre = MF->getCgBasicBlock(BB.getNumber() - 1);
+  if (Pre->succ_size() != 1 || !Pre->isSuccessor(&BB) || !BB.isSuccessor(&BB) ||
+      Pre->empty() || Pre->back().getOpcode() != X86::XOR32rr)
+    return false;
+  unsigned N = 0;
+  for (const auto &MI : *Pre)
+    if (++N > 16 || MI.isTerminator())
+      return false;
+  const auto &Zero = Pre->back();
+  const unsigned IV = Zero.getOperand(0).getReg();
+  if (Zero.getOperand(1).getReg() != IV || Zero.getOperand(2).getReg() != IV ||
+      encodeGPR32(IV) == 0xff || encodeGPR32(IV) == 4)
+    return false;
+
+  SmallVector<const CgInstruction *, 16> Ops;
+  for (const auto &MI : BB) {
+    if (Ops.size() == 16)
+      return false;
+    Ops.push_back(&MI);
+  }
+  if (Ops.size() < 8)
+    return false;
+  const auto &Inc = *Ops[Ops.size() - 3];
+  const auto &Cmp = *Ops[Ops.size() - 2];
+  if (Inc.getOpcode() != X86::LEA64_32r || Inc.getOperand(0).getReg() != IV ||
+      encodeGPR64(Inc.getOperand(1).getReg()) != encodeGPR32(IV) ||
+      Inc.getOperand(3).getReg() || !Inc.getOperand(4).isImm() ||
+      Inc.getOperand(4).getImm() != 1 || Inc.getOperand(5).getReg() ||
+      Cmp.getOpcode() != X86::CMP32ri8 || Cmp.getOperand(0).getReg() != IV ||
+      !Cmp.getOperand(1).isImm())
+    return false;
+  const uint64_t Count = Cmp.getOperand(1).getImm();
+  if (Count < 4 || Count > 16)
+    return false;
+
+  SmallVector<char, 64> Out;
+  SmallVector<AddressStep, 4> Steps;
+  const auto *TRI = &MF->getRegisterInfo();
+
+  auto Body = ArrayRef<const CgInstruction *>(Ops).drop_back(3);
+  unsigned Folded = 0;
+  while (!Body.empty()) {
+    if (unsigned Used = foldIterationAddress(Body, IV, Steps, Out)) {
+      Folded += Used - 1;
+      Body = Body.drop_front(Used);
+      continue;
+    }
+    const auto &MI = *Body.front();
+    Body = Body.drop_front();
+    for (unsigned I = 0; I < MI.getNumOperands(); ++I) {
+      auto &Op = MI.getOperand(I);
+      if (Op.isReg() && Op.getReg() && TRI->regsOverlap(Op.getReg(), IV))
+        return false;
+    }
+    switch (MI.getOpcode()) {
+    case X86::MOV32rm:
+    case X86::MOVZX32rm8:
+    case X86::MOVZX32rm16:
+      if (!tryFastEncodeInstruction(MI, Out))
+        return false;
+      break;
+    case X86::ADD32rr:
+    case X86::SUB32rr:
+    case X86::XOR32rr:
+    case X86::OR32rr:
+    case X86::AND32rr:
+      if (MI.getOperand(0).getReg() != MI.getOperand(1).getReg() ||
+          !tryFastEncodeInstruction(MI, Out))
+        return false;
+      break;
+    case X86::IMUL32rr: {
+      const auto Dst = encodeGPR32(MI.getOperand(0).getReg());
+      const auto Src = encodeGPR32(MI.getOperand(2).getReg());
+      if (Dst == 0xff || Src == 0xff ||
+          MI.getOperand(0).getReg() != MI.getOperand(1).getReg())
+        return false;
+      emitRR(Out, 0, 0x0f, 0xaf, Dst, Src, false);
+      break;
+    }
+    default:
+      return false;
+    }
+  }
+  const unsigned BodySize = Out.size();
+  if (Folded < 3)
+    return false;
+  // Restore both the final IV and the flags left by the exit comparison.
+  const unsigned Reg = encodeGPR32(IV);
+  if (Reg >= 8)
+    Out.push_back(0x41);
+  Out.push_back(char(0xb8 | (Reg & 7)));
+  appendU32LE(Out, Count);
+  if (!tryFastEncodeInstruction(Cmp, Out) ||
+      (Count - 1) * BodySize + Out.size() > 512)
+    return false;
+  // Encode once, then advance each displacement modulo 2^32. The only
+  // memory operations accepted above are non-PC-relative scalar loads.
+  for (unsigned K = 0; K < Count; ++K) {
+    Bytes.append(Out.begin(), Out.begin() + BodySize);
+    for (const auto &Step : Steps) {
+      char *P = Out.data() + Step.Offset;
+      support::endian::write32le(P, support::endian::read32le(P) + Step.Stride);
+    }
+  }
+  Bytes.append(Out.begin() + BodySize, Out.end());
+  return true;
+}
+
+static bool tryFastEncodeInstruction(const CgInstruction &MI,
                                      llvm::SmallVectorImpl<char> &Out) {
   switch (MI.getOpcode()) {
   case X86::MOV32rm: {
@@ -1362,6 +1554,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   bool HasLayoutPadding = false;
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
+  bool Expanded = false;
   constexpr unsigned TableDisplacement = 1 + X86::AddrDisp;
   auto ValidBlock = [&](const CgBasicBlock *BB) {
     return BB && BB->getNumber() < MF->size() &&
@@ -1376,6 +1569,13 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     BlockAlignBytes.push_back(AlignBytes);
     BlockMaxPads.push_back(BB->getMaxBytesForAlignment());
     HasLayoutPadding |= AlignBytes != 0;
+
+    if (!Expanded && tryExpandCountedLoop(*BB, Bytes)) {
+      Expanded = true;
+      if (Bytes.size() > MaxTextBytes)
+        return false;
+      continue;
+    }
 
     const auto Boundary = findBackedgeBoundaryPair(*BB, !JumpTables.empty());
     if (Boundary.Redirect && !ValidBlock(Boundary.Redirect))
