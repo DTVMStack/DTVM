@@ -112,8 +112,11 @@ public:
 #if defined(ZEN_ENABLE_MULTIPASS_JIT) && !defined(ZEN_ENABLE_DWASM)
     // Tier-0 may reuse R10 for a cursor. Unlike R11 (continuation target)
     // and R12 (software bounds), this home is free in both memory modes.
-    if (Ctx->SelfContainedABI)
+    if (Ctx->SelfContainedABI) {
       IntLoopLocals[1] = LoopLocals.Int[1];
+      if (!Ctx->UseSoftMemCheck)
+        IntLoopLocals[0] = LoopLocals.Int[0];
+    }
 #endif
     const auto &FloatLoopLocals = LoopLocals.Float;
     HasIntLoopLocal = IntLoopLocals[0] != Module::NoLoopLocal;
@@ -128,7 +131,7 @@ public:
     uint32_t FpParamCnt = 0;
     uint32_t UpStackOffset = X64OnePassABI::FormalStackOffset;
     uint32_t StackTop = GpPresSavedArea + FpPresSavedArea;
-    if (HasIntLoopLocal) {
+    if (HasIntLoopLocal && !Ctx->SelfContainedABI) {
       StackTop += X64OnePassABI::GpRegWidth;
     }
     const auto *ParamTypes = FuncType->getParamTypes();

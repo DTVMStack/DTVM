@@ -20,10 +20,20 @@ to the frame on every traversal step.
 
 ## Impact
 
-This affects x64 Lazy Tier-0 outside dWasm. The entry counter uses the
+The loop policy affects x64 Lazy Tier-0 outside dWasm. The entry counter uses the
 configured promotion policy. It never transfers the live frame. The
 cursor stays in a caller-saved register handled by existing call and OSR
 save/restore code. No guest loads are removed or reordered.
+
+Tier-0 can use a register local directly as a load index. The hardware
+bounds path can also retain a comparison key in the callee-saved R12.
+This is a register allocation hint. Correctness does not depend on the
+key being invariant.
+
+The x64 Multipass backend can replace a temporary XOR and self-test
+with CMP before an equality branch. The result must have no other uses
+and successors must not require the old flags. This changes native
+instruction selection after dMIR construction.
 
 ## Checklist
 

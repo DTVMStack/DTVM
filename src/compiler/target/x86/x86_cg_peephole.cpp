@@ -101,6 +101,68 @@ bool isPureVirtCopy(const CgInstruction &MI) {
          !MI.getOperand(0).getSubReg() && !MI.getOperand(1).getSubReg();
 }
 
+// A tied XOR whose only result use is a zero branch is an equality
+// comparison. Replace both operations to keep CMP/Jcc macro-fusion.
+void foldXorBranch(CgBasicBlock &BB, CgBasicBlock::iterator &It) {
+  const bool Is64 = It->getOpcode() == X86::XOR64rr;
+  auto Test = std::next(It);
+  if (Test == BB.end() ||
+      Test->getOpcode() != (Is64 ? X86::TEST64rr : X86::TEST32rr) ||
+      It == BB.begin() || It->getFlags() || Test->getFlags())
+    return;
+  const auto Branch = std::next(Test);
+  unsigned CC;
+  if (Branch == BB.end() || Branch->getOpcode() != X86::JCC_1 ||
+      !getFlagConsumerCC(*Branch, CC) ||
+      (CC != X86::COND_E && CC != X86::COND_NE))
+    return;
+  // Only ZF agrees. Exclude any other use of the outgoing flags.
+  auto End = std::next(Branch);
+  if (End != BB.end() &&
+      (End->getOpcode() != X86::JMP_1 || std::next(End) != BB.end()))
+    return;
+  for (const auto *Succ : BB.successors())
+    if (Succ->isLiveIn(X86::EFLAGS))
+      return;
+
+  auto Copy = std::prev(It);
+  if (!isPureVirtCopy(*Copy))
+    return;
+  const auto Tmp = Copy->getOperand(0).getReg();
+  const auto &LHS = Copy->getOperand(1);
+  const auto &RHS = It->getOperand(2);
+  if (LHS.getReg() == Tmp || RHS.getReg() == Tmp || RHS.getSubReg() ||
+      !RHS.getReg().isVirtual() || It->getOperand(0).getReg() != Tmp ||
+      It->getOperand(1).getReg() != Tmp ||
+      Test->getOperand(0).getReg() != Tmp ||
+      Test->getOperand(1).getReg() != Tmp)
+    return;
+
+  auto &MF = *BB.getParent();
+  auto &MRI = MF.getRegInfo();
+  const auto *RC = Is64 ? &X86::GR64RegClass : &X86::GR32RegClass;
+  if (!RC->hasSubClassEq(MRI.getRegClass(LHS.getReg())) ||
+      !RC->hasSubClassEq(MRI.getRegClass(RHS.getReg())))
+    return;
+  unsigned Count = 0;
+  for (const auto &Op : MRI.reg_operands(Tmp)) {
+    auto *Parent = Op.getParent();
+    if (Op.getSubReg() ||
+        (Parent != &*Copy && Parent != &*It && Parent != &*Test))
+      return;
+    ++Count;
+  }
+  if (Count != 5)
+    return;
+
+  SmallVector<CgOperand, 2> Ops{LHS.detachedCopy(), RHS.detachedCopy()};
+  const auto &Desc =
+      MF.getTargetInstrInfo().get(Is64 ? X86::CMP64rr : X86::CMP32rr);
+  Copy->eraseFromParent();
+  Test->eraseFromParent();
+  It = MF.replaceCgInstruction(&*It, Desc, Ops)->getIterator();
+}
+
 bool clobbersEFlags(const CgInstruction &MI, const TargetRegisterInfo *TRI) {
   if (MI.isCall() || MI.modifiesRegister(X86::EFLAGS, TRI))
     return true;
@@ -127,6 +189,10 @@ void X86CgPeephole::peepholeOptimize(CgBasicBlock &MBB,
                                      CgBasicBlock::iterator &MII) {
   auto &Inst = *MII;
   const unsigned Opc = Inst.getOpcode();
+  if (Opc == X86::XOR32rr || Opc == X86::XOR64rr) {
+    foldXorBranch(MBB, MII);
+    return;
+  }
   if (Opc == X86::MOVSDrm || Opc == X86::MOVSSrm || Opc == X86::MOV32rm ||
       Opc == X86::MOV64rm) {
     foldScalarLoad(MBB, MII);

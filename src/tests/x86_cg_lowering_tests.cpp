@@ -3294,6 +3294,60 @@ TEST(X86CgPeephole, EliminatesRedundantTestAndCmpZeroAfterAddSubAnd) {
   }
 }
 
+TEST(X86CgPeephole, FoldsOnlyDeadXorEqualityBranches) {
+  auto Check = [](bool Is64, unsigned CC, bool Used, bool FlagsLive,
+                  bool Fold) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *Void = &CompileContext::VoidType;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *Void, {}));
+    auto *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Void, nullptr);
+
+    CgFunction MF(Ctx, F);
+    auto *BB = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(BB);
+    MF.appendCgBasicBlock(Exit);
+    BB->addSuccessorWithoutProb(Exit);
+    if (FlagsLive)
+      Exit->addLiveIn(X86::EFLAGS);
+    auto &MRI = MF.getRegInfo();
+    const auto *RC = Is64 ? &X86::GR64RegClass : &X86::GR32RegClass;
+    auto LHS = MRI.createVirtualRegister(RC);
+    auto RHS = MRI.createVirtualRegister(RC);
+    auto Tmp = MRI.createVirtualRegister(RC);
+    const auto Xor = Is64 ? X86::XOR64rr : X86::XOR32rr;
+    MF.createCgInstruction(*BB, MF.getTargetInstrInfo().get(Xor), LHS, RHS,
+                           Tmp);
+    emitTestOrCmpZero(MF, *BB, Is64, false, Tmp);
+    emitFlagConsumer(MF, *BB, *Exit, 0, CC);
+    if (Used)
+      addCopyUse(MF, *Exit, Tmp, RC);
+
+    X86CgPeephole Peep(MF);
+    EXPECT_EQ(countOpcode(MF, Xor), Fold ? 0u : 1u) << dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, Is64 ? X86::TEST64rr : X86::TEST32rr),
+              Fold ? 0u : 1u)
+        << dumpCg(MF);
+    if (Fold) {
+      ASSERT_EQ(BB->front().getOpcode(), Is64 ? X86::CMP64rr : X86::CMP32rr);
+      EXPECT_EQ(BB->front().getOperand(0).getReg(), LHS);
+      EXPECT_EQ(BB->front().getOperand(1).getReg(), RHS);
+    }
+    finishLitmus(F);
+  };
+  for (bool Is64 : {false, true}) {
+    Check(Is64, X86::COND_E, false, false, true);
+    Check(Is64, X86::COND_NE, false, false, true);
+    Check(Is64, X86::COND_L, false, false, false);
+    Check(Is64, X86::COND_E, true, false, false);
+    Check(Is64, X86::COND_NE, false, true, false);
+  }
+}
+
 TEST(X86CgPeephole, KeepsTestAfterOrXorLeaMovOrUnsafeCondOrMultiUse) {
   auto RunCase = [](unsigned AluOpc, bool Is64, unsigned CC, bool UseCmp0,
                     bool ExtraConsumer, bool NoConsumer, bool InterveningMov,

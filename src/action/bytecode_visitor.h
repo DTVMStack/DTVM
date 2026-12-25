@@ -428,6 +428,18 @@ private:
             push(--In.Uses[U32] ? Builder.copyToTemp(Arg) : Arg);
             break;
           }
+          if (Ctx->SelfContainedABI && Ip < IpEnd && *Ip >= Opcode::I32_LOAD &&
+              *Ip <= Opcode::I64_LOAD32_U && U32 >= Ctx->FuncType->NumParams) {
+            // Only the immediately following load may borrow a local home.
+            // It reads the address without modifying it, and releaseOperand
+            // ignores non-temporaries. Exclude ABI arguments whose upper
+            // bits may be unspecified when forming a 64-bit address.
+            auto Base = Builder.getLocalLoadBase(U32);
+            if (Base.isReg()) {
+              Stack.push(Base);
+              break;
+            }
+          }
         }
 #endif
         handleGetLocal(U32);

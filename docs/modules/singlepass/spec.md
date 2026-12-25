@@ -156,13 +156,19 @@ three integer locals read before an update in a loop in registers. The
 callee preserves the first home (`r12`); calls save and restore `r10` and
 `r11` as live temporaries when used for the other two.
 
-On x64 outside dWasm, the self-contained Tier-0 ABI
-can reserve only `r10` for the first i32 local that advances through
-`local.get p`, `i32.load`, and `local.set p` or `local.tee p` in a loop.
-The loader recognizes single-byte immediates. Ordinary calls and OSR
-requests preserve this home, and continuation entry copies its current
-value to the corresponding slot. No memory value is cached. Both memory
-modes use the ordinary load and bounds checks.
+On x64 outside dWasm, Tier-0 can reserve `r10` for the first declared
+i32 local that advances through `local.get p`, `i32.load`, and
+`local.set p` or `local.tee p` in a loop with single-byte immediates.
+With hardware bounds checks, a second local used in a nearby equality
+test, optionally after a constant mask, can occupy `r12`. The key may
+change between iterations. Assignments still update the register. With
+software checks, `r12` retains the memory size.
+
+Calls preserve these homes and OSR copies their current values to the
+continuation slots. An immediately following load can use the register
+directly as its address index. This shortcut excludes ABI parameters and
+inlined operands. Both memory modes retain the normal bounds checks.
+No guest memory value is cached across blocks.
 
 In software bounds-check mode (`UseSoftMemCheck`), both x64 and AArch64
 backends elide dynamic bounds checks for constant-base accesses when the module
