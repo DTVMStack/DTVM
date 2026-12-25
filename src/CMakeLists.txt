@@ -212,3 +212,8 @@ if(NOT ZEN_ENABLE_SGX)
     add_subdirectory(tests)
   endif()
 endif()
+
+if(ZEN_ENABLE_MULTIPASS_JIT AND ZEN_ENABLE_EVM)
+  add_executable(nativeJitChecks EXCLUDE_FROM_ALL tests/native_jit_checks.cpp)
+  target_link_libraries(nativeJitChecks PRIVATE dtvmcore)
+endif()
