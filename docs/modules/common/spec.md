@@ -114,7 +114,7 @@ constexpr CompareOperator getExchangedCompareOperator();
 | **MemPool** | `SysMemPool` tracks unfreed allocations under NDEBUG, asserting all freed on destruction; `CODE_POOL` is non-copyable |
 | **Error** | `ErrorCode` underlying type is fixed at `uint32_t`, used by JIT |
 | **TrapHandler** | `initPlatformTrapHandler` / `initEVMPlatformTrapHandler` should be called once in a single translation unit |
-| **ThreadPool** | Must call `waitForTasks()` or `interrupt()` before destruction; behavior is undefined otherwise |
+| **ThreadPool** | The owner serializes lifecycle calls. Close eager submission with `setNoNewTask()` before waiting for tasks and tail callbacks. Lazy `interrupt()` stops dequeuing and joins running workers. Publish stop and queue changes under the wait mutex and join outside it. |
 
 ## Error Codes
 

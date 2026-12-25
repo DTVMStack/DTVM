@@ -102,7 +102,8 @@ case $TestSuite in
         CMAKE_OPTIONS="$CMAKE_OPTIONS -DZEN_ENABLE_SPEC_TEST=ON -DZEN_ENABLE_EVM=ON -DZEN_ENABLE_LIBEVM=ON -DZEN_ENABLE_JIT_FALLBACK_TEST=ON"
         ;;
     "benchmarksuite")
-        CMAKE_OPTIONS="$CMAKE_OPTIONS -DZEN_ENABLE_EVM=ON -DZEN_ENABLE_LIBEVM=ON"
+        # Match the baseline library in dtvm_evm_test_x86.yml for both modes.
+        CMAKE_OPTIONS="$CMAKE_OPTIONS -DZEN_ENABLE_EVM=ON -DZEN_ENABLE_LIBEVM=ON -DZEN_ENABLE_JIT_PRECOMPILE_FALLBACK=ON"
         ;;
     *) echo "Unknown TestSuite: $TestSuite" >&2; exit 2 ;;
 esac
@@ -478,16 +479,24 @@ for STACK_TYPE in ${STACK_TYPES[@]}; do
                     --mode "$BENCHMARK_MODE" \
                     --benchmark-dir test/evm-benchmarks/benchmarks
             elif [ -n "$BENCHMARK_BASELINE_LIB" ]; then
-                # Alternate builds on the same runner instead of timing each
-                # library in a separate multi-minute window.
-                python3 check_performance_regression.py $PERF_ARGS \
-                    --baseline-lib "$BENCHMARK_BASELINE_LIB/libdtvmapi.so" \
-                    --save-baseline "${BASELINE_CACHE:-/tmp/perf_baseline.json}" \
-                    --threshold "$BENCHMARK_THRESHOLD" \
-                    --output-summary "$BENCHMARK_SUMMARY_FILE" \
-                    --lib ./libdtvmapi.so \
-                    --mode "$BENCHMARK_MODE" \
-                    --benchmark-dir test/evm-benchmarks/benchmarks
+                # EVMC puts the library path in both argv and the environment.
+                # Keep those lengths equal across interleaved samples so that
+                # path allocation sizes do not vary with the build under test.
+                (
+                    pair=$(mktemp -d)
+                    trap 'rm -rf -- "$pair"' EXIT
+                    mkdir "$pair/base" "$pair/head"
+                    cp -L "$BENCHMARK_BASELINE_LIB/libdtvmapi.so" "$pair/base/"
+                    cp -L ./libdtvmapi.so "$pair/head/"
+                    python3 check_performance_regression.py $PERF_ARGS \
+                        --baseline-lib "$pair/base/libdtvmapi.so" \
+                        --save-baseline "${BASELINE_CACHE:-/tmp/perf_baseline.json}" \
+                        --threshold "$BENCHMARK_THRESHOLD" \
+                        --output-summary "$BENCHMARK_SUMMARY_FILE" \
+                        --lib "$pair/head/libdtvmapi.so" \
+                        --mode "$BENCHMARK_MODE" \
+                        --benchmark-dir test/evm-benchmarks/benchmarks
+                )
             elif [ -n "$BENCHMARK_SAVE_BASELINE" ]; then
                 echo "Saving performance baseline..."
                 python3 check_performance_regression.py $PERF_ARGS \
