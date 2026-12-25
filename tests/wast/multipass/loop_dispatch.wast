@@ -45,3 +45,20 @@
     (local.get $acc)))
 (assert_return (invoke "sum" (i32.const 0)) (i32.const 0))
 (assert_return (invoke "sum" (i32.const 16)) (i32.const 180))
+
+;; An interior default alias must not renumber later cases. Repeated
+;; non-default targets must also retain the branch result.
+(module
+  (func (export "interior") (param $x i32) (result i32)
+    (block $default (result i32)
+      (block $one (result i32)
+        (block $two (result i32)
+          (br_table $one $default $two $one $default
+            (i32.const 40) (local.get $x)))
+        (return (i32.add (i32.const 2))))
+      (return (i32.add (i32.const 1))))))
+(assert_return (invoke "interior" (i32.const 0)) (i32.const 41))
+(assert_return (invoke "interior" (i32.const 1)) (i32.const 40))
+(assert_return (invoke "interior" (i32.const 2)) (i32.const 42))
+(assert_return (invoke "interior" (i32.const 3)) (i32.const 41))
+(assert_return (invoke "interior" (i32.const -1)) (i32.const 40))
