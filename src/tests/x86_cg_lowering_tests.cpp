@@ -188,6 +188,56 @@ void addCopyUse(CgFunction &MF, CgBasicBlock &BB, CgRegister Src,
 
 } // namespace
 
+TEST(X86CgLowering, SmallStateSwitchRequiresDistinctTransitionsAndAlias) {
+  auto Check = [](unsigned Size, bool Alias, bool Distinct, bool ExpectChain) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *I32 = &CompileContext::I32Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    MBasicBlock *A = F.createBasicBlock();
+    MBasicBlock *B = F.createBasicBlock();
+    MBasicBlock *Exit = F.createBasicBlock();
+    for (auto *BB : {Entry, A, B, Exit})
+      F.appendBlock(BB);
+
+    auto *Selector =
+        F.createInstruction<COMPILER::DreadInstruction>(false, *Entry, I32, 0);
+    SmallVector<MBasicBlock *, 9> Cases(Size, A);
+    Cases[1] = Alias ? Exit : A;
+    Cases.back() = B;
+    F.createInstruction<COMPILER::SwitchInstruction>(
+        true, *Entry, Ctx, Selector, Exit, ArrayRef<MBasicBlock *>(Cases));
+    for (auto *BB : {A, B, Exit})
+      Entry->addSuccessor(BB);
+    for (auto *BB : {A, B}) {
+      F.createInstruction<COMPILER::DassignInstruction>(
+          true, *BB, &Ctx.VoidType, makeInt(F, *BB, I32, Distinct && BB == B),
+          0);
+      F.createInstruction<COMPILER::BrInstruction>(true, *BB, Ctx, Exit);
+      BB->addSuccessor(Exit);
+    }
+    auto *Result =
+        F.createInstruction<COMPILER::DreadInstruction>(false, *Exit, I32, 0);
+    F.createInstruction<COMPILER::ReturnInstruction>(true, *Exit, I32, Result);
+
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF);
+    EXPECT_EQ(MF.getJumpTables().empty(), ExpectChain) << dumpCg(MF);
+    if (ExpectChain) {
+      EXPECT_EQ(countOpcode(MF, X86::CMP32ri8), Size - 1) << dumpCg(MF);
+    }
+    finishLitmus(F);
+  };
+  Check(5, true, false, true);
+  Check(6, true, true, true);
+  Check(8, true, true, true);
+  Check(8, true, false, false);
+  Check(8, false, true, false);
+  Check(9, true, true, false);
+}
+
 TEST(X86CgLowering, BrIfCmpEmitsDirectJccWithoutSetcc) {
   CompileContext Ctx;
   Ctx.initialize();
