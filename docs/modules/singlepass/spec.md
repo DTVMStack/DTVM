@@ -89,9 +89,11 @@ The x64 backend can consume an integer comparison's flags directly in an
 integer `select`. It shares conditional move lowering with ordinary
 integer selects and preserves evaluation of both guest operands.
 
-With hardware bounds checks on x64, `FunctionLoader` may assign one integer
-loop local to `r12` starting at loop depth two (`MinIntLoopLocalDepth = 2`)
-when read before written.
+With hardware bounds checks on x64, standalone Singlepass can keep up to
+three integer locals read before an update in a loop in registers. The
+callee preserves the first home (`r12`); calls save and restore `r10` and
+`r11` as live temporaries when used for the other two. The self-contained
+Tier-0 ABI does not use these homes.
 
 In software bounds-check mode (`UseSoftMemCheck`), both x64 and AArch64
 backends elide dynamic bounds checks for constant-base accesses when the module

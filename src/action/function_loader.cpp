@@ -251,7 +251,7 @@ const FunctionLoader::ControlBlock &FunctionLoader::checkBranch() {
 }
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
-static constexpr uint32_t MinIntLoopLocalDepth = 2;
+static constexpr uint32_t MinIntLoopLocalDepth = 1;
 #endif
 
 namespace {
@@ -1296,7 +1296,8 @@ void FunctionLoader::selectLoopLocals() {
     }
   };
 
-  RankedLocal BestInt, BestF64;
+  RankedLocal BestF64;
+  std::array<RankedLocal, Module::NoLoopLocals.Int.size()> BestInt;
   std::array<RankedLocal, Module::FloatLoopLocalIndices{}.size()> BestF32;
   for (uint32_t I = 0; I < LoopLocalUses.size(); ++I) {
     const auto &Use = LoopLocalUses[I];
@@ -1305,8 +1306,12 @@ void FunctionLoader::selectLoopLocals() {
     if (Type == WASMType::I32 || Type == WASMType::I64) {
       Depth = std::min(Depth, Use.ReadBeforeWriteDepth);
       RankedLocal Candidate{Depth, Use.Accesses, static_cast<uint16_t>(I)};
-      if (Depth >= MinIntLoopLocalDepth && Candidate.ranksBefore(BestInt)) {
-        BestInt = Candidate;
+      if (Depth >= MinIntLoopLocalDepth) {
+        for (auto &Selected : BestInt) {
+          if (Candidate.ranksBefore(Selected)) {
+            std::swap(Candidate, Selected);
+          }
+        }
       }
       continue;
     }
@@ -1333,7 +1338,9 @@ void FunctionLoader::selectLoopLocals() {
   }
 
   auto Selected = Module::NoLoopLocals;
-  Selected.Int = BestInt.Index;
+  for (size_t I = 0; I < BestInt.size(); ++I) {
+    Selected.Int[I] = BestInt[I].Index;
+  }
   if (BestF64.Depth != 0) {
     Selected.Float[0] = BestF64.Index;
   } else if (BestF32[1].Depth != 0) {
@@ -1341,7 +1348,7 @@ void FunctionLoader::selectLoopLocals() {
     for (size_t I = 0; I < Selected.Float.size(); ++I) {
       Selected.Float[I] = BestF32[I].Index;
     }
-  } else if (BestInt.Depth == 0) {
+  } else if (BestInt[0].Depth == 0) {
     return;
   }
   Mod.setLoopLocals(FuncIdx - Mod.getNumImportFunctions(), Selected);
