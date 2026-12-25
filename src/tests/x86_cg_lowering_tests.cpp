@@ -1872,14 +1872,16 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
   enum Scenario {
     Known,
     Conditional,
+    Memory,
+    Clobber,
     Unknown,
     Overwrite,
     Stop,
     Early,
     WrongCC
   };
-  for (auto Case :
-       {Known, Conditional, Unknown, Overwrite, Stop, Early, WrongCC}) {
+  for (auto Case : {Known, Conditional, Memory, Clobber, Unknown, Overwrite,
+                    Stop, Early, WrongCC}) {
     SCOPED_TRACE(Case);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -1937,6 +1939,27 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
           CgOperand::createRegOperand(0, false)};
       MF.createCgInstruction(*Latch, TII.get(X86::LEA64r), Ops);
     }
+    if (Case == Memory || Case == Clobber) {
+      // Store the known state, then reload through a potentially aliasing
+      // pointer. Writing the state register must abort the staged copy.
+      SmallVector<CgOperand, 6> Store{
+          CgOperand::createRegOperand(X86::RDI, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createImmOperand(0),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createRegOperand(X86::EDX, false)};
+      MF.createCgInstruction(*Latch, TII.get(X86::MOV32mr), Store);
+      SmallVector<CgOperand, 6> Load{
+          CgOperand::createRegOperand(Case == Memory ? X86::ESI : X86::EDX,
+                                      true),
+          CgOperand::createRegOperand(X86::RAX, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createImmOperand(0),
+          CgOperand::createRegOperand(0, false)};
+      MF.createCgInstruction(*Latch, TII.get(X86::MOV32rm), Load);
+    }
     Guard(Latch, X86::ESI, 7, Exit, Back);
     Guard(Back, X86::EDX, 3, Header, Exit, X86::COND_NE);
     emitRet(MF, *Exit);
@@ -1952,9 +1975,18 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     const int Branch =
         Source + (Case == Unknown ? 0 : 5) + (Case == Conditional ? 3 : 0);
     ASSERT_GE(Bytes.size(), size_t(Branch + 2));
-    if (Case == Known || Case == Conditional) {
+    if (Case == Known || Case == Conditional || Case == Memory) {
       // Latch exit, header exit, selected compare and jump to its body.
-      const int Copy = Branch + (Case == Conditional ? 2 : 0);
+      int Copy = Branch + (Case == Conditional ? 2 : 0);
+      if (Case == Memory) {
+        ASSERT_GE(Bytes.size(), size_t(Copy + 4));
+        // mov [rdi], edx followed by mov esi, [rax].
+        EXPECT_EQ(uint8_t(Bytes[Copy]), 0x89);
+        EXPECT_EQ(uint8_t(Bytes[Copy + 1]), 0x17);
+        EXPECT_EQ(uint8_t(Bytes[Copy + 2]), 0x8b);
+        EXPECT_EQ(uint8_t(Bytes[Copy + 3]), 0x30);
+        Copy += 4;
+      }
       ASSERT_GE(Bytes.size(), size_t(Copy + 15));
       EXPECT_EQ(Dest(Copy + 3), Dest(3));
       EXPECT_EQ(Dest(Copy + 8), Dest(3));
