@@ -126,6 +126,61 @@ private:
   std::vector<JumpTable> JumpTables;
   size_t FunctionStartOffset = 0;
 
+  // A self-contained Tier-0 leaf using only caller-saved temporaries needs
+  // neither fixed instance registers nor their callee-save traffic. Preserve
+  // the frame size and hardware stack probe. Software stack checks need r15.
+  bool SkipFixedRegs = false;
+
+  static bool canSkipFixedRegs([[maybe_unused]] const JITCompilerContext *Ctx) {
+#if defined(ZEN_ENABLE_STACK_CHECK_CPU) && !defined(ZEN_ENABLE_DWASM)
+    constexpr uint32_t MaxLeafBytes = 768;
+    const auto &F = *Ctx->Func;
+    if (!Ctx->SelfContainedABI || F.CodeSize > MaxLeafBytes ||
+        F.Summary.hasGuestCall() || F.Summary.hasLoop() ||
+        F.Summary.hasMemoryAccess() || F.Summary.hasGasCharge() ||
+        F.Summary.hasCheckedArithmetic())
+      return false;
+    using Op = common::Opcode;
+    const uint8_t *P = F.CodePtr, *End = P + F.CodeSize;
+    while (P < End) {
+      switch (*P++) {
+      case Op::GET_LOCAL:
+      case Op::SET_LOCAL:
+      case Op::TEE_LOCAL:
+      case Op::I32_CONST:
+      case Op::I64_CONST:
+        // The loader already validated each LEB. Skip its payload without
+        // interpreting immediate bytes as opcodes.
+        while (P < End && (*P++ & 0x80)) {
+        }
+        break;
+      case Op::SELECT:
+      case Op::I64_AND:
+      case Op::I64_OR:
+      case Op::I64_XOR:
+      case Op::I64_ADD:
+      case Op::I64_MUL:
+      case Op::I64_SUB:
+      case Op::I32_AND:
+      case Op::I32_OR:
+      case Op::I32_XOR:
+      case Op::I32_EQ:
+      case Op::I32_ADD:
+      case Op::I32_MUL:
+      case Op::I32_SUB:
+      case Op::I32_SHL:
+      case Op::I32_SHR_U:
+        break;
+      case Op::END:
+        return P == End;
+      default:
+        return false;
+      }
+    }
+#endif
+    return false;
+  }
+
   struct OSRLoopStubInfo {
     OSRLoopSite *Site = nullptr;
     uint32_t ColdLabel = InvalidLabelId;
@@ -365,7 +420,8 @@ private:
     CurFuncState.FrameSizePatchOffset = _ offset();
     _ long_().sub(ABI.getStackPointerReg(), 0); // to be patched later
 
-    if (Ctx->SelfContainedABI) {
+    SkipFixedRegs = canSkipFixedRegs(Ctx);
+    if (Ctx->SelfContainedABI && !SkipFixedRegs) {
       // Save callee-saved GPRs before initializing fixed registers or running
       // stack-overflow checks, so software-exception unwinding via emitEpilog
       // always restores the caller's registers.
@@ -495,7 +551,8 @@ private:
         ZEN_ASSERT(false);
       }
     }
-    for (uint32_t I = 0; I < Layout.getIntPresSavedCount(); ++I) {
+    for (uint32_t I = 0; !SkipFixedRegs && I < Layout.getIntPresSavedCount();
+         ++I) {
       const X64::GP Reg = ABI.getPresRegNum<X64::I64>(I);
       _ mov(X64Reg::getRegRef<X64::I64>(Reg),
             asmjit::x86::Mem(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth));

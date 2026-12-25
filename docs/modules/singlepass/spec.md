@@ -202,7 +202,15 @@ Update these assertions when changing `Instance` layout.
 - On Linux x64 (without SGX, Linux perf, JIT logging, or call-stack dumping), multithreaded Lazy Multipass may use `Tier0SinglepassCompiler` as an on-demand Tier-0 backend for cold demanded functions that do not qualify for initial Multipass GreedyRA or looping export compilation, decided in O(1) from validation-stage `CodeEntry::Summary`
 - Opt-in private tiering (`--enable-lazy-private-tiering`) cooperates with `Tier0SinglepassCompiler`: non-candidate cold helpers compile directly to Tier-0 without entry gates, while eligible private looping helpers start on Tier-0 behind an entry counter gate and promote to background Multipass profiling/GreedyRA when hot
 - Continuation-based Loop OSR (`RuntimeConfig::EnableLazyLoopOSR`) instruments eligible Tier-0 x64 loop headers (`Estack == 0`, `CodeSize <= 4096`, `LoopCount <= 8`, no indirect calls) with a countdown poll and a shared per-function stack-marshaling stub; on x64 `SelfContainedABI` with OSR enabled on an eligible function, `FloatLoopLocals` pinning is disabled so all Wasm parameters and locals reside in fixed `[rbp + Offset]` slots and can be handed off mid-invocation to a background-compiled Multipass GreedyRA continuation (`(Instance*, uint64_t *LiveLocals) -> RetType`) without mutating dWasm `StackCost`
-- `Tier0SinglepassCompiler` compiles with `SelfContainedABI = true`: it saves and restores SysV callee-saved GPRs (`rbx`, `r12`–`r15`), initializes pinned base registers from `rdi` (`Instance*`), updates `Instance::Gas` in memory, propagates traps via `Instance::Err.ErrCode`, reloads linear-memory base/size after calls, allocates bodies from `Module::getJITCodeMemPool()` in 64 KiB slabs, and patches direct internal calls to the Multipass lazy stubs so monotonic stub upgrades to background GreedyRA apply transparently
+- `Tier0SinglepassCompiler` compiles with `SelfContainedABI = true`: it normally saves and restores SysV callee-saved GPRs (`rbx`, `r12`–`r15`), initializes pinned base registers from `rdi` (`Instance*`), updates `Instance::Gas` in memory, propagates traps via `Instance::Err.ErrCode`, reloads linear-memory base/size after calls, allocates bodies from `Module::getJITCodeMemPool()` in 64 KiB slabs, and patches direct internal calls to the Multipass lazy stubs so monotonic stub upgrades to background GreedyRA apply transparently
+- With hardware stack probing and dWasm disabled, x64 Tier-0 may leave
+  `rbx` and `r12` through `r15` untouched for validated leaves of at most
+  768 bytes. The scan accepts only local access, integer constants, select
+  and a subset of non-trapping integer operations. The temporary registers
+  for these instructions are caller-saved. Calls, control flow, instance
+  access and any unrecognized opcode use the normal frame setup. The frame
+  size, stack probe, argument locations and result ABI stay unchanged.
+  Both memory bounds modes use this rule.
 
 ## Cross-References
 
