@@ -2397,7 +2397,12 @@ void X86CgLowering::lowerSwitchStmt(const SwitchInstruction &Inst) {
   MVT VT = getMVT(*Operand->getType());
   CgRegister OperandReg = lowerExpr(*Operand);
 
-  if (Dense ? NumCases > 3 : isJumpTableSuitable(CaseImmList)) {
+  // A short dispatch with a default alias needs at most four comparisons.
+  // Keep the table for larger or fully populated switches.
+  const bool ShortDispatch = Dense && NumCases <= 5 && NumCases > 3 &&
+                             llvm::is_contained(CaseMBBList, DefaultMBB);
+  if (Dense ? NumCases > 3 && !ShortDispatch
+            : isJumpTableSuitable(CaseImmList)) {
     const TargetRegisterClass *RC = TLI.getRegClassFor(VT);
     CgRegister CaseReg = OperandReg;
     const int64_t FirstCase = Dense ? 0 : CaseImmList.front();
@@ -2538,17 +2543,18 @@ void X86CgLowering::lowerSwitchStmt(const SwitchInstruction &Inst) {
   }
 #endif // ZEN_ENABLE_EVM
 
-  // Use naive compare and jump pattern
+  // A default alias needs no test, but subsequent indices must stay intact.
   for (uint32_t I = 0; I < NumCases; ++I) {
-    fastEmitNoDefInst_ri(X86::CMP32ri, OperandReg, Dense ? I : CaseImmList[I]);
+    if (ShortDispatch && CaseMBBList[I] == DefaultMBB)
+      continue;
+    fastEmitNoDefInst_ri(Dense ? X86::CMP32ri8 : X86::CMP32ri, OperandReg,
+                         Dense ? I : CaseImmList[I]);
     fastEmitCondBranch(CaseMBBList[I], X86::CondCode::COND_E);
 
-    if (I == NumCases - 1) {
-      fastEmitBranch(DefaultMBB);
-    } else {
+    if (I + 1 != NumCases)
       startNewBlockAfterBranch();
-    }
   }
+  fastEmitBranch(DefaultMBB);
 }
 
 static const MCPhysReg GPR8ArgRegs[] = {

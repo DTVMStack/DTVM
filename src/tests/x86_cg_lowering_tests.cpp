@@ -16,11 +16,13 @@
 #include "compiler/target/x86/scalar_avx_policy.h"
 #include "compiler/target/x86/x86_cg_loop_opt.h"
 #include "compiler/target/x86/x86_cg_peephole.h"
+#include "compiler/target/x86/x86_mc_lowering.h"
 #include "compiler/target/x86/x86lowering.h"
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <gtest/gtest.h>
@@ -1683,6 +1685,66 @@ void runCgLoopOpt(CgFunction &MF) {
 }
 
 } // namespace
+
+#if defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
+    !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+TEST(X86CgLowering, DirectDispatchOnlyBypassesSharedEmptyBackedges) {
+  for (bool Table : {false, true}) {
+    for (bool StoreValue : {false, true}) {
+      CompileContext Ctx;
+      Ctx.Lazy = true;
+      Ctx.initialize();
+      MFunction F(Ctx, 0);
+      F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+      F.appendBlock(F.createBasicBlock());
+      CgFunction MF(Ctx, F);
+      auto *Header = MF.createCgBasicBlock();
+      auto *Other = MF.createCgBasicBlock();
+      auto *Latch = MF.createCgBasicBlock();
+      for (auto *BB : {Header, Other, Latch})
+        MF.appendCgBasicBlock(BB);
+      emitCondBr(MF, *Header, Latch, X86::COND_E);
+      Header->addSuccessorWithoutProb(Other);
+      emitUncondBr(MF, *Other, Latch);
+      if (StoreValue) {
+        SmallVector<CgOperand, 2> Ops{
+            CgOperand::createRegOperand(X86::EAX, true),
+            CgOperand::createImmOperand(7)};
+        MF.createCgInstruction(*Latch,
+                               MF.getTargetInstrInfo().get(X86::MOV32ri), Ops);
+      }
+      emitUncondBr(MF, *Latch, Header);
+      Latch->setAlignBackedge(true);
+      if (Table) {
+        CompileVector<CgBasicBlock *> Entries(Ctx.MemPool);
+        Entries.push_back(Latch);
+        MF.createJumpTableIndex(Entries);
+      }
+      auto &MC = Ctx.getMCLowering();
+      MC.runOnCgFunction(MF, 1);
+      ASSERT_TRUE(MC.hasDirectText());
+      const auto &Bytes = Ctx.getObjBuffer();
+      ASSERT_GE(Bytes.size(), 6u);
+      // Two short branches, then the latch. Only the fixups should change.
+      const int Dest = Table && !StoreValue ? 0 : 4;
+      EXPECT_EQ(uint8_t(Bytes[0]), 0x74);
+      EXPECT_EQ(2 + int8_t(Bytes[1]), Dest);
+      EXPECT_EQ(uint8_t(Bytes[2]), 0xeb);
+      EXPECT_EQ(4 + int8_t(Bytes[3]), Dest);
+      EXPECT_EQ(Other->front().getOperand(0).getMBB(), Latch);
+      if (Table) {
+        const auto Base = Bytes.size() - 4;
+        EXPECT_EQ(int64_t(Base) +
+                      int32_t(support::endian::read32le(Bytes.data() + Base)),
+                  4);
+      }
+      Ctx.finalize();
+      finishLitmus(F);
+    }
+  }
+}
+#endif
 
 // Design reference: CVE-2026-156171 (Wasmtime before 51.0.1 fuel metering
 // bypass via Cranelift LICM).
