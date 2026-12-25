@@ -76,7 +76,34 @@ struct RuntimeConfig {
   // Re-entries through a ready OSR gate before promoting the enclosing Tier-0
   // function to background GreedyRA (0 disables whole-function promotion).
   uint64_t LazyLoopOSRPromoteThreshold = 4096;
-  uint32_t LazyLoopOSRPromoteMaxFunctionBytes = 768;
+  static constexpr uint32_t SmallOSRFunctionBytes = 768;
+#ifdef ZEN_ENABLE_DWASM
+  uint32_t LazyLoopOSRPromoteMaxFunctionBytes = SmallOSRFunctionBytes;
+#else
+  uint32_t LazyLoopOSRPromoteMaxFunctionBytes = 2048;
+#endif
+
+  // Return zero to publish the continuation without a promotion gate.
+  uint64_t osrPromotionReentries(uint32_t BodyBytes, uint32_t LoopCount) const {
+    if (!LazyLoopOSRPromoteMaxFunctionBytes ||
+        BodyBytes > LazyLoopOSRPromoteMaxFunctionBytes)
+      return 0;
+#ifdef ZEN_ENABLE_DWASM
+    (void)LoopCount;
+#else
+    // A single loop already runs in its optimized continuation. Larger
+    // helpers need another loop and more sustained demand to repay a
+    // whole-function compile. Saturate instead of wrapping the counter.
+    if (BodyBytes > SmallOSRFunctionBytes) {
+      if (LoopCount < 2)
+        return 0;
+      return LazyLoopOSRPromoteThreshold > UINT64_MAX / 2
+                 ? UINT64_MAX
+                 : 2 * LazyLoopOSRPromoteThreshold;
+    }
+#endif
+    return LazyLoopOSRPromoteThreshold;
+  }
 
   // Enable profile-guided JIT:
   // contracts start in interpreter mode; runtime profiling (sliding window

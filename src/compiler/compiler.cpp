@@ -1280,10 +1280,9 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
     // - HotSpot C1/C2 OSR-to-method promotion counters (Paleczny et al., 2001)
     // - V8 Maglev/TurboFan invocation feedback before full-function tier-up
     uint8_t *PublishPtr = OSRPtr;
-    if (!CompactReactor && !PrivateFunctions &&
-        Config.LazyLoopOSRPromoteThreshold > 0 &&
-        Config.LazyLoopOSRPromoteMaxFunctionBytes > 0 &&
-        FuncCode->CodeSize <= Config.LazyLoopOSRPromoteMaxFunctionBytes &&
+    const uint64_t Reentries = Config.osrPromotionReentries(
+        FuncCode->CodeSize, FuncCode->Summary.LoopCount);
+    if (!CompactReactor && !PrivateFunctions && Reentries &&
         !Config.DisableMultipassGreedyRA && ThreadPool && CompileStatuses &&
         FuncIdx < NumInternalFunctions &&
         CompileStatuses[FuncIdx].load(std::memory_order_acquire) ==
@@ -1299,8 +1298,7 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
         Rec.Site = Site;
         Rec.RealOSRPtr = OSRPtr;
         Rec.FuncIdx = FuncIdx;
-        Rec.Remaining.store(Config.LazyLoopOSRPromoteThreshold,
-                            std::memory_order_relaxed);
+        Rec.Remaining.store(Reentries, std::memory_order_relaxed);
         if (uint8_t *Gate = StubBuilder.compileOSREntryPromoteGate(
                 reinterpret_cast<uint64_t *>(&Rec.Remaining), OSRPtr, &Rec,
                 &LazyJITCompiler::osrPromoteCallback)) {

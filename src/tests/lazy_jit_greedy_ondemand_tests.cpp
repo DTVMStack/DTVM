@@ -2077,6 +2077,32 @@ TEST(LazyJitGreedyOndemand,
   EXPECT_EQ(gDirectGateHits.load(std::memory_order_acquire), 1u);
 }
 
+TEST(LazyJitGreedyOndemand, LoopOSRPromotionSizeAndLoopCount) {
+  RuntimeConfig Cfg;
+  EXPECT_EQ(Cfg.osrPromotionReentries(768, 1), 4096u);
+  EXPECT_FALSE(Cfg.osrPromotionReentries(769, 1));
+#ifdef ZEN_ENABLE_DWASM
+  EXPECT_FALSE(Cfg.osrPromotionReentries(769, 2));
+  Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 2048;
+  EXPECT_EQ(Cfg.osrPromotionReentries(769, 1), 4096u);
+#else
+  EXPECT_EQ(Cfg.osrPromotionReentries(769, 2), 8192u);
+  EXPECT_FALSE(Cfg.osrPromotionReentries(2048, 1));
+#endif
+  EXPECT_TRUE(Cfg.osrPromotionReentries(2048, 2));
+  EXPECT_FALSE(Cfg.osrPromotionReentries(2049, 2));
+  Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 1024;
+  EXPECT_FALSE(Cfg.osrPromotionReentries(1025, 2));
+  Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 0;
+  EXPECT_FALSE(Cfg.osrPromotionReentries(1, 2));
+  Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 2048;
+  Cfg.LazyLoopOSRPromoteThreshold = 0;
+  EXPECT_FALSE(Cfg.osrPromotionReentries(1, 2));
+  EXPECT_FALSE(Cfg.osrPromotionReentries(2048, 2));
+  Cfg.LazyLoopOSRPromoteThreshold = UINT64_MAX;
+  EXPECT_EQ(Cfg.osrPromotionReentries(2048, 2), UINT64_MAX);
+}
+
 TEST(LazyJitGreedyOndemand,
      LoopOSRReentryGateThresholdsDeduplicatesAndPropagatesTraps) {
   auto AppendU32 = [](std::vector<uint8_t> &Out, uint32_t V) {
@@ -2121,20 +2147,27 @@ TEST(LazyJitGreedyOndemand,
     Sec.insert(Sec.end(), {0x00, 0x01});
     AppendSection(TwoLoopWasm, 7, Sec);
   }
-  {
+  auto MakeLoops = [&, Header = TwoLoopWasm](size_t Padding) {
+    auto Module = Header;
     std::vector<uint8_t> Sec;
     AppendU32(Sec, 2);
-    auto B0 = WrapBody(
-        {0x01, 0x02, 0x7f, 0x03, 0x40, 0x20, 0x02, 0x20, 0x01, 0x6a, 0x21, 0x02,
-         0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00, 0x49, 0x0d, 0x00,
-         0x0b, 0x41, 0x00, 0x21, 0x01, 0x03, 0x40, 0x20, 0x02, 0x20, 0x01, 0x41,
-         0x01, 0x74, 0x6a, 0x21, 0x02, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01,
-         0x20, 0x00, 0x49, 0x0d, 0x00, 0x0b, 0x20, 0x02, 0x0b});
+    std::vector<uint8_t> Body = {
+        0x01, 0x02, 0x7f, 0x03, 0x40, 0x20, 0x02, 0x20, 0x01, 0x6a, 0x21, 0x02,
+        0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01, 0x20, 0x00, 0x49, 0x0d, 0x00,
+        0x0b, 0x41, 0x00, 0x21, 0x01, 0x03, 0x40, 0x20, 0x02, 0x20, 0x01, 0x41,
+        0x01, 0x74, 0x6a, 0x21, 0x02, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x22, 0x01,
+        0x20, 0x00, 0x49, 0x0d, 0x00, 0x0b, 0x20, 0x02, 0x0b};
+    Body.insert(Body.begin() + 3, Padding,
+                0x01); // nop after local declarations
+    auto B0 = WrapBody(Body);
     auto B1 = WrapBody({0x00, 0x20, 0x00, 0x10, 0x00, 0x0b});
     Sec.insert(Sec.end(), B0.begin(), B0.end());
     Sec.insert(Sec.end(), B1.begin(), B1.end());
-    AppendSection(TwoLoopWasm, 10, Sec);
-  }
+    AppendSection(Module, 10, Sec);
+    return Module;
+  };
+  const auto MediumLoops = MakeLoops(1024);
+  TwoLoopWasm = MakeLoops(0);
   auto ExpectedTwoLoop = [](int32_t N) -> int32_t {
     uint32_t Acc = 0;
     for (int32_t I = 0; I < N; ++I) {
@@ -2157,13 +2190,20 @@ TEST(LazyJitGreedyOndemand,
     Cfg.EnableLazyLoopOSR = true;
     Cfg.LazyLoopOSRThreshold = 32;
     Cfg.LazyLoopOSRCooldown = 1000000;
+#ifdef ZEN_ENABLE_DWASM
     Cfg.LazyLoopOSRPromoteThreshold = 4;
-    Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 768;
+    EXPECT_EQ(Cfg.LazyLoopOSRPromoteMaxFunctionBytes, 768u);
+    const auto &Input = TwoLoopWasm;
+#else
+    Cfg.LazyLoopOSRPromoteThreshold = 2; // doubled for the larger helper
+    EXPECT_EQ(Cfg.LazyLoopOSRPromoteMaxFunctionBytes, 2048u);
+    const auto &Input = MediumLoops;
+#endif
     Cfg.NumMultipassThreads = 2;
     auto RT = Runtime::newRuntime(Cfg);
     ASSERT_NE(RT, nullptr);
-    auto ModRet = RT->loadModule("osr_promote_thresh", TwoLoopWasm.data(),
-                                 TwoLoopWasm.size());
+    auto ModRet =
+        RT->loadModule("osr_promote_thresh", Input.data(), Input.size());
     ASSERT_TRUE(ModRet);
     auto *Mod = *ModRet;
     auto *Lazy = Mod->getLazyJITCompiler();
@@ -2222,13 +2262,13 @@ TEST(LazyJitGreedyOndemand,
       Cfg.LazyLoopOSRPromoteThreshold = 0;
     } else {
       Cfg.LazyLoopOSRPromoteThreshold = 1;
-      Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 8;
+      Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 768;
     }
     Cfg.NumMultipassThreads = 2;
     auto RT = Runtime::newRuntime(Cfg);
     ASSERT_NE(RT, nullptr);
-    auto ModRet = RT->loadModule("osr_promote_skip", TwoLoopWasm.data(),
-                                 TwoLoopWasm.size());
+    auto ModRet = RT->loadModule("osr_promote_skip", MediumLoops.data(),
+                                 MediumLoops.size());
     ASSERT_TRUE(ModRet);
     auto *Mod = *ModRet;
     auto *Lazy = Mod->getLazyJITCompiler();
