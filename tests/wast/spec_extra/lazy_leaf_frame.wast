@@ -1,0 +1,40 @@
+;; The caller must retain its instance, global and memory registers across
+;; direct and indirect calls, including when argument registers are exhausted.
+(module
+  (type $binary (func (param i32 i32) (result i32)))
+  (memory 1 2)
+  (global $g (mut i32) (i32.const 9))
+  (table 3 funcref)
+  (elem (i32.const 0) $mix $global $load)
+  (func $mix (type $binary) (local i32)
+    local.get 0 i32.const 3 i32.mul local.tee 2
+    local.get 1 i32.xor)
+  (func $global (type $binary)
+    local.get 0 global.get $g i32.add)
+  (func $load (type $binary)
+    local.get 1 i32.load)
+  (func (export "through_table") (param i32) (result i32)
+    i32.const 0 i32.const 17 i32.store
+    i32.const 5 i32.const 0 local.get 0 call_indirect (type $binary)
+    global.get $g i32.add i32.const 0 i32.load i32.add)
+  (func $stack (param i64 i64 i64 i64 i64 i64 i64) (result i64)
+    local.get 0 local.get 5 i64.mul local.get 6 i64.add
+    i64.const -9223372036854775808 i64.xor)
+  (func (export "stack") (result i64)
+    i64.const 3 i64.const 4 i64.const 5 i64.const 6
+    i64.const 7 i64.const 8 i64.const 9 call $stack)
+  (func (export "select") (param i32) (result i32)
+    i32.const -2147483648 i32.const 11 local.get 0 select)
+  (func (export "divide") (param i32) (result i32)
+    i32.const 23 local.get 0 i32.div_u)
+  (func (export "oob") (param i32) (result i32)
+    local.get 0 i32.load))
+(assert_return (invoke "through_table" (i32.const 0)) (i32.const 41))
+(assert_return (invoke "through_table" (i32.const 1)) (i32.const 40))
+(assert_return (invoke "through_table" (i32.const 2)) (i32.const 43))
+(assert_return (invoke "stack") (i64.const 0x8000000000000021))
+(assert_return (invoke "select" (i32.const 0)) (i32.const 11))
+(assert_return (invoke "select" (i32.const -1)) (i32.const -2147483648))
+(assert_trap (invoke "divide" (i32.const 0)) "integer divide by zero")
+(assert_trap (invoke "oob" (i32.const 65536)) "out of bounds memory access")
+(assert_return (invoke "through_table" (i32.const 0)) (i32.const 41))
