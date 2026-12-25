@@ -94,6 +94,20 @@ writes, ambiguous values and arms that do not immediately redefine flags.
 Keep unknown entries on the original path. A conditional edge must preserve
 its other successor. Limit specialization to the first candidate header,
 eight copies per function and 32 bytes per prefix before branch relaxation.
+
+For a function without a jump table, the same emitter can specialize a
+forward edge to a shared latch when the source writes a constant i32
+selector. Follow up to four fallthrough blocks and twelve instructions.
+Copy only supported register moves, scalar memory accesses, address
+calculations, comparisons and at most one conditional exit. Reject calls
+and selector alias writes. Require a proven taken inequality backedge
+whose target immediately compares and branches. Replay that guard, then
+match up to eight equality tests in order. Skip at least two mismatches
+and retain the selected comparison for its flags. Limit the linear
+instruction bytes to 40 before the final guards and specialize at most
+ten edges per function. All copies use the normal branch fixups. This
+changes only native text and leaves the shared path available to other
+predecessors.
 These bounds depend only on the generated instructions and block order.
 The transformation leaves dMIR and the shared machine CFG unchanged.
 
