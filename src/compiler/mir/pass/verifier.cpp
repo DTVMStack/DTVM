@@ -420,13 +420,15 @@ void MVerifier::visitConversionInstruction(ConversionInstruction &I) {
     CHECK(OperandType->isF64() && ResultType->isF32(),
           "The type pair of fptrunc instruction is invalid");
     break;
+  case OP_wasm_trunc_sat_s:
+  case OP_wasm_trunc_sat_u:
   case OP_wasm_fptosi:
   case OP_wasm_fptoui:
     CHECK(OperandType->isFloat(),
-          "The operand of wasm_fptosi/wasm_fptoui instruction must be float");
+          "The operand of a Wasm float-to-integer conversion must be float");
     CHECK(
         ResultType->isI32() || ResultType->isI64(),
-        "The result of wasm_fptosi/wasm_fptoui instruction must be i32 or i64");
+        "The result of a Wasm float-to-integer conversion must be i32 or i64");
     break;
   case OP_uitofp:
   case OP_sitofp:

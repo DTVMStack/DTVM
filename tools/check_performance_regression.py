@@ -20,6 +20,7 @@ Exit codes:
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass
+from statistics import median
 from typing import Dict, List, Optional, Tuple
 
 
@@ -103,8 +105,10 @@ def build_benchmark_cmd(
         "--benchmark_out_format=json",
     ])
 
+    # Google Benchmark also reads BENCHMARK_REPETITIONS from the CI
+    # environment. Override it even for a single interleaved sample.
+    cmd.append(f"--benchmark_repetitions={repetitions}")
     if repetitions > 1:
-        cmd.append(f"--benchmark_repetitions={repetitions}")
         cmd.append("--benchmark_report_aggregates_only=true")
         cmd.append("--benchmark_enable_random_interleaving=true")
 
@@ -400,6 +404,50 @@ def run_benchmark(
         benchmark_jobs,
         keep_json_outputs,
     )
+
+
+def run_interleaved(
+    baseline_lib: str, current_lib: str, repetitions: int, **options
+) -> Tuple[List[BenchmarkResult], List[BenchmarkResult]]:
+    """Alternate AB/BA rounds and reduce each library independently by name."""
+    if repetitions < 1:
+        raise ValueError("Interleaved benchmarks require at least one round")
+
+    samples = ({}, {})
+    expected = None
+    libraries = (baseline_lib, current_lib)
+    for index in range(repetitions):
+        for side in ((0, 1) if index % 2 == 0 else (1, 0)):
+            lib = libraries[side]
+            print(f"Round {index + 1}/{repetitions}: {lib}", flush=True)
+            results = run_benchmark(lib_path=lib, repetitions=1, **options)
+            names = {r.name for r in results}
+            if not names or len(names) != len(results):
+                raise ValueError(f"Empty or duplicate benchmark results for {lib}")
+            if expected is None:
+                expected = names
+            elif names != expected:
+                raise ValueError(f"Benchmark set changed for {lib}: {sorted(names ^ expected)}")
+            for result in results:
+                if not all(
+                    math.isfinite(t) and t > 0
+                    for t in (result.time_ns, result.cpu_time_ns)
+                ):
+                    raise ValueError(f"Invalid timing for {result.name} in {lib}")
+                samples[side].setdefault(result.name, []).append(result)
+
+    def summarize(groups):
+        return [
+            BenchmarkResult(
+                name,
+                median(r.time_ns for r in rows),
+                median(r.cpu_time_ns for r in rows),
+                sum(r.iterations for r in rows),
+            )
+            for name, rows in sorted(groups.items())
+        ]
+
+    return summarize(samples[0]), summarize(samples[1])
 
 
 def parse_benchmark_json(json_output: str) -> List[BenchmarkResult]:
@@ -705,9 +753,14 @@ Examples:
         help="Path to baseline JSON file for comparison",
     )
     parser.add_argument(
+        "--baseline-lib",
+        metavar="PATH",
+        help="Interleave baseline and current library runs before comparing medians",
+    )
+    parser.add_argument(
         "--save-baseline",
         metavar="PATH",
-        help="Run benchmarks and save results to file (use this to create baseline)",
+        help="Save baseline results (with --baseline-lib, also compare against them)",
     )
     parser.add_argument(
         "--threshold",
@@ -797,8 +850,10 @@ Examples:
     if args.raw_output and args.benchmark_jobs != 1:
         parser.error("--raw-output is only supported with --benchmark-jobs=1")
 
-    if not args.baseline and not args.save_baseline and not args.list_only:
-        parser.error("Either --baseline or --save-baseline must be specified")
+    if args.baseline_lib and (args.baseline or args.raw_output or args.list_only):
+        parser.error("--baseline-lib conflicts with --baseline, --raw-output and --list-only")
+    if not (args.baseline_lib or args.baseline or args.save_baseline or args.list_only):
+        parser.error("Specify --baseline-lib, --baseline or --save-baseline")
 
     bench_extra = None
     if args.benchmark_filter:
@@ -819,16 +874,22 @@ Examples:
 
     # Run benchmarks
     try:
-        current_results = run_benchmark(
-            lib_path=args.lib,
+        options = dict(
             mode=args.mode,
             benchmark_dir=args.benchmark_dir,
             extra_args=bench_extra,
-            repetitions=args.benchmark_repetitions,
             benchmark_min_time=args.benchmark_min_time,
             benchmark_jobs=args.benchmark_jobs,
             keep_json_outputs=bool(args.raw_output),
         )
+        if args.baseline_lib:
+            baseline_results, current_results = run_interleaved(
+                args.baseline_lib, args.lib, args.benchmark_repetitions, **options
+            )
+        else:
+            current_results = run_benchmark(
+                args.lib, repetitions=args.benchmark_repetitions, **options
+            )
     except Exception as e:
         print(f"::error::Failed to run benchmarks: {e}")
         sys.exit(2)
@@ -851,7 +912,7 @@ Examples:
         print(f"Wrote raw Google Benchmark JSON to {args.raw_output}")
 
     # Save baseline mode
-    if args.save_baseline:
+    if args.save_baseline and not args.baseline_lib:
         save_baseline(current_results, args.save_baseline)
         if args.output_summary:
             summary_md = generate_baseline_summary(current_results)
@@ -861,8 +922,11 @@ Examples:
         return 0
 
     # Compare mode
-    baseline_results = load_baseline(args.baseline)
-    print(f"Loaded {len(baseline_results)} baseline results from {args.baseline}")
+    if not args.baseline_lib:
+        baseline_results = load_baseline(args.baseline)
+        print(f"Loaded {len(baseline_results)} baseline results from {args.baseline}")
+    elif args.save_baseline:
+        save_baseline(baseline_results, args.save_baseline)
 
     has_regression, comparisons = compare_benchmarks(
         current_results,

@@ -3551,6 +3551,41 @@ TEST(WasmOptDiff, Wasm2TruncSatParity) {
   addTruncSatFunc("i64_f64_s", kF64, kI64, kFCI64TruncSatF64S);
   addTruncSatFunc("i64_f64_u", kF64, kI64, kFCI64TruncSatF64U);
 
+  // Keep all four results live across subsequent conversions of the same
+  // input. This also tests the zero extension of saturated u32 results.
+  FuncDef Mixed;
+  Mixed.Name = "mixed";
+  Mixed.Params = {kF64};
+  Mixed.Results = {kI64};
+  for (uint32_t Op : {kFCI32TruncSatF64S, kFCI32TruncSatF64U,
+                      kFCI64TruncSatF64S, kFCI64TruncSatF64U}) {
+    emitLocalGet(Mixed.Body, 0);
+    emitFCOp(Mixed.Body, Op);
+    if (Op == kFCI32TruncSatF64S || Op == kFCI32TruncSatF64U) {
+      Mixed.Body.push_back(kOpI64ExtendI32U);
+    }
+  }
+  // An XOR reduction cancels equal signed/unsigned results and cannot
+  // detect swapped outputs. Give each stack position a distinct weight.
+  constexpr uint64_t MixFactor = 31;
+  for (unsigned I = 0; I < 3; ++I) {
+    emitI64Const(Mixed.Body, MixFactor);
+    Mixed.Body.push_back(kOpI64Mul);
+    Mixed.Body.push_back(kOpI64Add);
+  }
+  M.addFunc(std::move(Mixed));
+
+  FuncDef Drop;
+  Drop.Name = "drop_load";
+  Drop.Params = {kI32};
+  Drop.Results = {kI32};
+  emitLocalGet(Drop.Body, 0);
+  emitMemOp(Drop.Body, kOpF64Load, 3, 0);
+  emitFCOp(Drop.Body, kFCI64TruncSatF64U);
+  Drop.Body.push_back(kOpDrop);
+  emitI32Const(Drop.Body, 0);
+  M.addFunc(std::move(Drop));
+
   const auto Wasm = M.finish();
   auto Engines = buildAllEngineSlots();
 
@@ -3690,9 +3725,31 @@ TEST(WasmOptDiff, Wasm2TruncSatParity) {
   addF64Cases("i64_f64_s", 64, true);
   addF64Cases("i64_f64_u", 64, false);
 
+  for (uint64_t Bits : F64Cases) {
+    double V;
+    std::memcpy(&V, &Bits, sizeof(V));
+    Calls.emplace_back(
+        "mixed",
+        std::vector<TypedValue>{TypedValue(UntypedValue(V), WASMType::F64)},
+        false, 1000000ULL);
+    uint64_t Digest = refTruncSat(Bits, true, 64, false);
+    Digest = Digest * MixFactor + refTruncSat(Bits, true, 64, true);
+    Digest = Digest * MixFactor + refTruncSat(Bits, true, 32, false);
+    Digest = Digest * MixFactor + refTruncSat(Bits, true, 32, true);
+    Oracle.push_back(Digest);
+  }
+  // A dropped saturating conversion must still evaluate its trapping input.
+  Calls.emplace_back("drop_load",
+                     std::vector<TypedValue>{TypedValue(
+                         UntypedValue(int32_t(65535)), WASMType::I32)},
+                     false, 1000000ULL);
+
   const auto Expected =
       runBatchOnEngine(*Engines[0], "w10_trunc_sat_ref", Wasm, Calls, 1);
-  ASSERT_EQ(Expected.size(), Oracle.size());
+  ASSERT_EQ(Expected.size(), Oracle.size() + 1);
+  ASSERT_FALSE(Expected.back().Ok);
+  ASSERT_EQ(Expected.back().Err,
+            zen::common::getError(ErrorCode::OutOfBoundsMemory).getCode());
   for (size_t I = 0; I < Oracle.size(); ++I) {
     ASSERT_TRUE(Expected[I].Ok) << "trunc_sat ref trapped case=" << I
                                 << " fn=" << std::get<0>(Calls[I]);

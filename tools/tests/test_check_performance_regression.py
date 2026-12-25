@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_DIR) not in sys.path:
@@ -72,3 +73,44 @@ class BenchmarkTimeTests(unittest.TestCase):
         row = {"name": "case", "run_type": "iteration", "time_unit": "min"}
         with self.assertRaisesRegex(ValueError, "min"):
             perf.parse_benchmark_json(json.dumps({"benchmarks": [row]}))
+
+
+class InterleavedBenchmarkTests(unittest.TestCase):
+    @patch.dict("os.environ", {"BENCHMARK_REPETITIONS": "5"})
+    def test_single_round_overrides_google_benchmark_environment(self):
+        cmd = perf.build_benchmark_cmd(
+            "./libdtvmapi.so", "interpreter", "bench", "out.json", ".*", 1, None, [], None
+        )
+        self.assertIn("--benchmark_repetitions=1", cmd)
+        self.assertNotIn("--benchmark_report_aggregates_only=true", cmd)
+
+    @staticmethod
+    def rows(time_ns):
+        return [
+            perf.BenchmarkResult(f"case{i}", time_ns + i, time_ns + i, 1)
+            for i in range(5)
+        ]
+
+    @patch.object(perf, "run_benchmark")
+    def test_rotates_order_and_keeps_persistent_regressions(self, run):
+        # AB BA AB. One slow baseline and one fast PR sample must not mask
+        # a sustained slowdown. Result order may differ between shards.
+        run.side_effect = [
+            self.rows(100000), self.rows(150000)[::-1],
+            self.rows(90000), self.rows(200000),
+            self.rows(100000), self.rows(150000),
+        ]
+        base, current = perf.run_interleaved("A", "B", 3)
+        self.assertEqual([c.kwargs["lib_path"] for c in run.call_args_list], list("ABBAAB"))
+        self.assertTrue(all(c.kwargs["repetitions"] == 1 for c in run.call_args_list))
+        self.assertEqual(base[0].time_ns, 100000)
+        self.assertEqual(current[0].cpu_time_ns, 150000)
+        self.assertTrue(perf.compare_benchmarks(current, base, 0.25)[0])
+
+    @patch.object(perf, "run_benchmark")
+    def test_rejects_incomplete_or_duplicate_samples(self, run):
+        rows = self.rows(100000)
+        for invalid in ([], rows[:-1], rows + rows[:1], self.rows(0)):
+            run.side_effect = [rows, rows, invalid]
+            with self.assertRaises(ValueError):
+                perf.run_interleaved("A", "B", 2)

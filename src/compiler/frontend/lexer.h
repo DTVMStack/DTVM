@@ -70,7 +70,7 @@ struct Token {
     TK_OP_OTHER_STMT_END = TK_OP_wasm_check_stack_boundary,
 
     TK_OP_START = TK_OP_UNARY_EXPR_START,
-    TK_OP_END = TK_OP_OTHER_STMT_END,
+    TK_OP_END = TK_OP_wasm_trunc_sat_u,
 
     TK_PT_START = TK_PT_i32,
     TK_PT_END = TK_PT_void,

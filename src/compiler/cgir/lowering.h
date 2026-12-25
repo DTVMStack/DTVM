@@ -509,6 +509,10 @@ protected:
     case OP_bitcast:
       ISDOpcode = ISD::BITCAST;
       break;
+    case OP_wasm_trunc_sat_s:
+    case OP_wasm_trunc_sat_u:
+      return SELF.lowerWasmTruncSat(VT, RetVT, OperandReg,
+                                    Opcode == OP_wasm_trunc_sat_s);
     case OP_wasm_fptosi:
       return SELF.lowerWasmFPToSIExpr(VT, RetVT, OperandReg);
     case OP_wasm_fptoui:
