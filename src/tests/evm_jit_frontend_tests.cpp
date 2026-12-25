@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "action/evm_bytecode_visitor.h"
+#ifndef ZEN_USE_LLVM_IR
 #include "compiler/cgir/cg_function.h"
 #include "compiler/cgir/pass/dead_cg_instruction_elim.h"
+#endif
 #include "compiler/evm_frontend/evm_analyzer.h"
 #include "compiler/evm_frontend/evm_imported.h"
 #include "compiler/evm_frontend/evm_memory_analysis.h"
@@ -233,6 +235,7 @@ TEST(EVMMirBuilderBasicBlockTest, InitDoesNotReappendEntryBlock) {
   EXPECT_EQ(Harness.Func.getNumBasicBlocks(), 1U);
 }
 
+#ifndef ZEN_USE_LLVM_IR
 TEST(CgDeadInstructionElimTest, PreservesExternalUsesAndDeletesSelfUses) {
   COMPILER::EVMFrontendContext Ctx;
   Ctx.initialize();
@@ -289,6 +292,8 @@ TEST(CgDeadInstructionElimTest, PreservesExternalUsesAndDeletesSelfUses) {
   EXPECT_TRUE(SelfCopyBB->empty());
   EXPECT_TRUE(UseBB->empty());
 }
+
+#endif
 
 void expectPCList(const std::vector<uint64_t> &Actual,
                   std::initializer_list<uint64_t> Expected) {

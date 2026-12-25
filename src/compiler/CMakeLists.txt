@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 set(EXECUTABLE_OUTPUT_PATH ${CMAKE_BINARY_DIR})
 
-if(LLVM_ENABLE_SHARED_LIBS)
+if(ZEN_USE_LLVM_IR)
+  llvm_map_components_to_libnames(llvm_libs native MCJIT TransformUtils)
+elseif(LLVM_ENABLE_SHARED_LIBS)
   llvm_map_components_to_libnames(
     llvm_libs
     Support
@@ -32,7 +34,6 @@ endif()
 set(COMPILER_SRCS
     compiler.cpp
     context.cpp
-    common/llvm_workaround.cpp
     frontend/parser.cpp
     frontend/lexer.cpp
     wasm_frontend/wasm_inliner.cpp
@@ -50,6 +51,12 @@ set(COMPILER_SRCS
     mir/pass/loop_opt.cpp
     mir/pass/peephole.cpp
     mir/pass/value_opt.cpp
+)
+if(ZEN_USE_LLVM_IR)
+  list(APPEND COMPILER_SRCS target/llvm/backend.cpp target/llvm/lowering.cpp)
+else()
+  list(APPEND COMPILER_SRCS
+    common/llvm_workaround.cpp
     cgir/cg_basic_block.cpp
     cgir/cg_instruction.cpp
     cgir/cg_function.cpp
@@ -99,7 +106,8 @@ set(COMPILER_SRCS
     stub/stub_x86_64.S
     stub/stub_builder.cpp
     cgir/pass/llvm_utils.cpp
-)
+  )
+endif()
 
 if(ZEN_ENABLE_EVM)
   list(APPEND COMPILER_SRCS evm_compiler.cpp evm_frontend/evm_imported.cpp
@@ -126,5 +134,8 @@ if(ZEN_ENABLE_EVM)
   target_link_libraries(compiler PUBLIC evmc::instructions)
 endif()
 
+if(NOT ZEN_USE_LLVM_IR)
 add_executable(ircompiler ircompiler.cpp)
 target_link_libraries(ircompiler PRIVATE compiler dtvmcore CLI11::CLI11)
+
+endif()

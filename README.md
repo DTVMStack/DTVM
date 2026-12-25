@@ -74,7 +74,7 @@ cmake --build build
 
 Consult: [docs/user-guide.md](docs/user-guide.md) for other CMake options.
 
-Note: Lazy JIT currently only supports the x86-64 target.
+MultiPass and Wasm Lazy JIT support x86-64 and ARM64. On Linux ARM64 and Apple Silicon, use LLVM 15 with the native AArch64 target and build with `-DZEN_ENABLE_SINGLEPASS_JIT=OFF`. The ARM64 backend uses explicit trap checks and atomic lazy dispatch slots. Private tiering and SinglePass OSR remain x86-only.
 
 Private WASM loop helpers can optionally upgrade from FastRA to Greedy using
 call heat, bounded loop sampling and a per-module compilation budget:

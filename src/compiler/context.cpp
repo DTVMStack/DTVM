@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "compiler/context.h"
+#ifndef ZEN_USE_LLVM_IR
 #include "compiler/cgir/cg_function.h"
 #include "compiler/cgir/pass/cg_register_class_info.h"
 #include "compiler/cgir/pass/fast_ra.h"
+#endif
 #include "compiler/mir/function.h"
 #include "compiler/mir/pointer.h"
+#ifndef ZEN_USE_LLVM_IR
 #include "compiler/target/x86/x86_llvm_workaround.h"
 #include "compiler/target/x86/x86_mc_lowering.h"
 #include "llvm/ADT/StringMap.h"
@@ -158,7 +161,13 @@ CompileContext::CompileContext() {
   }();
 }
 
+#else
+using namespace COMPILER;
+CompileContext::CompileContext() = default;
+#endif
+
 CompileContext::~CompileContext() {
+#ifndef ZEN_USE_LLVM_IR
   if (Inited) {
     ZEN_ASSERT(MCL);
     ThreadMemPool.deleteObject(MCL);
@@ -172,6 +181,7 @@ CompileContext::~CompileContext() {
     }
   }
 
+#endif
   /* Only need to delete the following objects when on debug mode or using a
    * SysMemPool */
 #ifndef NDEBUG
@@ -196,6 +206,7 @@ CompileContext::CompileContext(const CompileContext &OtherCtx) {
   CodeMPool = OtherCtx.CodeMPool;
 }
 
+#ifndef ZEN_USE_LLVM_IR
 void CompileContext::initialize() {
   initializeTargetMachine();
 
@@ -323,6 +334,11 @@ void CompileContext::initializeMC() {
 #error "Unsupported target"
 #endif
 }
+
+#else
+void CompileContext::initialize() { Inited = true; }
+void CompileContext::reinitialize() {}
+#endif
 
 FunctionTypeKeyInfo::KeyTy::KeyTy(const MFunctionType *FuncTypes)
     : Result(FuncTypes->getReturnType()),
