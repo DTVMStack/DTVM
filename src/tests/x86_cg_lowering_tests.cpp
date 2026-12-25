@@ -331,6 +331,44 @@ TEST(X86CgLowering, BrIfOfCmpValueStillUsesSetcc) {
   finishLitmus(F);
 }
 
+TEST(X86CgLowering, MaskedLocalDiamondOnlyFoldsForWasmLoops) {
+  for (bool Enable : {false, true}) {
+    CompileContext Ctx;
+    Ctx.initialize();
+    MType *I32 = &CompileContext::I32Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32}));
+    auto *Entry = F.createBasicBlock();
+    auto *T = F.createBasicBlock();
+    auto *B = F.createBasicBlock();
+    auto *Join = F.createBasicBlock();
+    for (auto *BB : {Entry, T, B, Join})
+      F.appendBlock(BB);
+    auto *X = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *Mask = F.createInstruction<BinaryInstruction>(
+        false, *Entry, OP_and, I32, X, makeInt(F, *Entry, I32, 4));
+    F.createInstruction<BrIfInstruction>(true, *Entry, Ctx, Mask, T, B);
+    auto *Result = F.createVariable(I32);
+    for (auto *Arm : {T, B}) {
+      Entry->addSuccessor(Arm);
+      F.createInstruction<DassignInstruction>(
+          true, *Arm, &Ctx.VoidType, makeInt(F, *Arm, I32, Arm == T ? 7 : 3),
+          Result->getVarIdx());
+      F.createInstruction<COMPILER::BrInstruction>(true, *Arm, Ctx, Join);
+      Arm->addSuccessor(Join);
+    }
+    auto *Value = F.createInstruction<DreadInstruction>(false, *Join, I32,
+                                                        Result->getVarIdx());
+    F.createInstruction<COMPILER::ReturnInstruction>(true, *Join, I32, Value);
+    CgFunction MF(Ctx, F);
+    X86CgLowering Lowering(MF, false, Enable);
+    EXPECT_EQ(countOpcode(MF, X86::CMOV32rr), Enable ? 1u : 0u) << dumpCg(MF);
+    EXPECT_EQ(countOpcode(MF, X86::JCC_1), Enable ? 0u : 1u) << dumpCg(MF);
+    EXPECT_EQ(F.getNumBasicBlocks(), 4u);
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, ShortDiamondInvertsCCToFalseEdge) {
   CompileContext Ctx;
   Ctx.initialize();

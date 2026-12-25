@@ -37,7 +37,8 @@ protected:
   static void compileMIRToCgIR(MModule &Mod, MFunction &MFunc,
                                CgFunction &CgFunc, bool DisableGreedyRA,
                                bool KeepFirstParamInRegister = false,
-                               bool VerifyMIR = true);
+                               bool VerifyMIR = true,
+                               bool WasmWithLoops = false);
   static void emitObjectBuffer(CompileContext *Ctx);
 };
 
@@ -268,6 +269,8 @@ private:
   // FastRA-first tiering).
   std::vector<WasmFrontendContext> AuxContexts;
   uint32_t DeferredWasiEntry = -1u;
+  bool CompactReactor = false;
+  uint8_t ProbedLoops = 0; // protected by ForegroundMutex
   // must be declared before ThreadPool
   std::unique_ptr<std::atomic<CompileStatus>[]> CompileStatuses;
   // must be declared before ThreadPool

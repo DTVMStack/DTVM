@@ -273,6 +273,39 @@ In multithread LazyJIT, each function stub's `jmp` target is published monotonic
   still lose throughput.
   Eager multipass still compiles the whole module.
 
+### Compact loop reactors
+
+On Linux x86-64 with Tier 0 available, Lazy MT skips entry prewarming
+for a bounded module with one result-producing function export,
+a direct call and nested loops in that entry, and a loop in another
+function. These are independent validation facts, not a reachability proof.
+Cap the scan at eight functions and the sum of body sizes at 2048 bytes.
+Exclude imported functions, a start function, indirect calls, memory growth,
+gas and checked arithmetic. Explicit FastRA, private tiering, dWasm, a
+nonzero auto-Greedy time budget or any failed auto-Greedy size or enable
+check retain the prior scheduling rules. Single-level drivers still use
+the background pool. A short invocation can spend more time before it
+starts executing because it pays for Greedy up front.
+
+The selected module retains its pool for loop OSR. Foreground callers
+serialize access to the compiler context and recheck the stub under the
+lock. They publish Greedy on first demand except for a private function
+with multiple loops and OSR enabled. For such a helper the first call
+runs Tier 0 and leaves the trampoline installed. A second demand publishes
+Greedy. OSR may accelerate the first call but cannot schedule a competing
+whole-function promotion. A per-module bitset tracks first demand.
+No clock readings or profile data select this policy.
+
+### Masked integer branches
+
+On x86 with CMOV, Wasm functions containing loops may lower a contiguous
+two-arm branch on an i32 mask to a conditional move. Each arm must have
+one predecessor, one assignment to the same local and a jump to the same
+immediate join without phis. Speculate only i32 constants, local reads and
+up to two constant shifts or bitwise operations. Memory, calls, trapping
+operations and accounting stay conditional. This happens during native
+lowering and preserves dMIR and its control-flow edges.
+
 ### Initial allocator for demanded numeric loops
 
 Lazy MT may choose Greedy for a demanded function's first invocation when its

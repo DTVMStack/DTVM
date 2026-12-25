@@ -827,6 +827,20 @@ if(ZEN_ENABLE_SPEC_TEST)
       DEPENDS "${LAZY_WASI_ENTRY_SPEC_DIR}/lazy_wasi_entry.json"
     )
     add_dependencies(lazyJitGreedyOndemandTests lazy_wasi_entry_wasm)
+    if(NOT ZEN_ENABLE_DWASM)
+      set(LAZY_LOOP_SPEC_DIR
+          "${CMAKE_BINARY_DIR}/wast/multipass/lazy_loop_reactor"
+      )
+      add_custom_target(
+        lazy_loop_reactor_wasm
+        DEPENDS "${LAZY_LOOP_SPEC_DIR}/lazy_loop_reactor.json"
+      )
+      add_dependencies(lazyJitGreedyOndemandTests lazy_loop_reactor_wasm)
+      target_compile_definitions(
+        lazyJitGreedyOndemandTests
+        PRIVATE LAZY_LOOP_SPEC_DIR="${LAZY_LOOP_SPEC_DIR}"
+      )
+    endif()
     target_compile_definitions(
       lazyJitGreedyOndemandTests
       PRIVATE FIB_ITER_ONEFN_WASM_PATH="${FIB_ITER_ONEFN_WASM}"

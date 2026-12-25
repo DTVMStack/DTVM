@@ -80,7 +80,7 @@ static inline bool isFuncNeedGreedyRA(uint32_t FuncIdx) {
 void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
                                        CgFunction &CgFunc, bool DisableGreedyRA,
                                        bool KeepFirstParamInRegister,
-                                       bool VerifyMIR) {
+                                       bool VerifyMIR, bool WasmWithLoops) {
 #ifdef ZEN_ENABLE_MULTIPASS_JIT_LOGGING
   llvm::DebugFlag = true;
   llvm::dbgs() << "\n########## MIR Dump ##########\n\n";
@@ -119,7 +119,7 @@ void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
   }
 
   // TODO: refactor to pass
-  X86CgLowering CgLowering(MF, UseFastRA);
+  X86CgLowering CgLowering(MF, UseFastRA, WasmWithLoops);
   X86CgPeephole CgPeephole(MF);
   CgPhiElimination PhiElimination;
   PhiElimination.runOnCgFunction(MF);
@@ -606,7 +606,8 @@ bool WasmJITCompiler::compileWasmToMC(
 #else
   constexpr bool VerifyWasmMIR = true;
 #endif
-  compileMIRToCgIR(Mod, MFunc, CgFunc, DisableGreedyRA, false, VerifyWasmMIR);
+  compileMIRToCgIR(Mod, MFunc, CgFunc, DisableGreedyRA, false, VerifyWasmMIR,
+                   Ctx.NumWasmLoops != 0);
   Ctx.getMCLowering().runOnCgFunction(CgFunc,
                                       Ctx.Lazy ? NumInternalFunctions : 0);
   return LoopGreedy;
@@ -759,6 +760,52 @@ void EagerJITCompiler::compile() {
   Stats.stopRecord(Timer);
 }
 
+// A small loop nest driving private loops is a poor fit for two concurrent
+// entry compilations and separate OSR compilations of the helpers. Reuse
+// serial lazy publication, still compiling only the functions actually called.
+static bool preferDemandOnlyLoops(runtime::Module &Module,
+                                  const LazyInitialRAPolicy &Policy) {
+#if defined(ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS) && !defined(ZEN_ENABLE_DWASM)
+  constexpr uint32_t MaxFunctions = std::numeric_limits<uint8_t>::digits;
+  constexpr uint32_t MaxTotalBytes = 2048;
+  const auto &Config = Module.getRuntime()->getConfig();
+  const auto &Exports = Module.getExportedFuncIdxs();
+  const auto Count = Module.getNumInternalFunctions();
+  if (Count > MaxFunctions || Exports.size() != 1 ||
+      Module.getNumImportFunctions() || Module.getStartFuncIdx() != -1u ||
+      Config.EnableLazyPrivateTiering || Config.DisableMultipassGreedyRA ||
+      Config.LazyAutoGreedyBudgetMs ||
+      !zen::singlepass::Tier0SinglepassCompiler::isSupported())
+    return false;
+
+  const auto Entry = Exports.front();
+  const auto &Root = Module.getCodeEntry(Entry)->Summary;
+  if (!Root.hasCall() || Root.MaxLoopDepth < 2 ||
+      !Module.getFunctionType(Entry)->NumReturns)
+    return false;
+
+  uint32_t Remaining = MaxTotalBytes;
+  bool PrivateLoop = false;
+  for (uint32_t I = 0; I < Count; ++I) {
+    const auto *Code = Module.getCodeEntry(I);
+    const auto &Summary = Code->Summary;
+    if (Code->CodeSize > Remaining || Summary.hasIndirectCall() ||
+        Summary.hasMemoryGrow() || Summary.hasGasCharge() ||
+        Summary.hasCheckedArithmetic() ||
+        Policy.eligibility(true, Code->CodeSize, 0) !=
+            LazyInitialRAPolicy::Decision::Eligible)
+      return false;
+    Remaining -= Code->CodeSize;
+    PrivateLoop |= I != Entry && Summary.hasLoop();
+  }
+  return PrivateLoop;
+#else
+  (void)Module;
+  (void)Policy;
+  return false;
+#endif
+}
+
 LazyJITCompiler::LazyJITCompiler(Module *WasmMod)
     : WasmJITCompiler(WasmMod), StubBuilder(WasmMod->getJITCodeMemPool()) {
   MainContext = new WasmFrontendContext(*WasmMod);
@@ -779,6 +826,7 @@ LazyJITCompiler::LazyJITCompiler(Module *WasmMod)
   const bool UseBackgroundGreedy =
       !Config.DisableMultipassMultithread && NumInternalFunctions > 1;
   if (UseBackgroundGreedy) {
+    CompactReactor = preferDemandOnlyLoops(*WasmMod, InitialRAPolicy);
     uint32_t MaxPoolThreads =
         std::min(Config.NumMultipassThreads, NumInternalFunctions);
     const uint32_t SeedTasks =
@@ -933,7 +981,7 @@ void LazyJITCompiler::precompile() {
   StubBuilder.finalizeStubs();
   if (ThreadPool) {
     DeferredWasiEntry = findDeferredWasiEntry();
-    if (DeferredWasiEntry == -1u)
+    if (DeferredWasiEntry == -1u && !CompactReactor)
       ThreadPool->pushTask([this](WasmFrontendContext *Ctx) {
         dispatchEntryCompileTasks(*Ctx);
       });
@@ -1204,7 +1252,7 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
     constexpr bool VerifyWasmMIR = true;
 #endif
     compileMIRToCgIR(*Mod, MFunc, CgFunc, /*DisableGreedyRA=*/false, false,
-                     VerifyWasmMIR);
+                     VerifyWasmMIR, Ctx.NumWasmLoops != 0);
     Ctx.getMCLowering().runOnCgFunction(CgFunc, NumInternalFunctions);
     emitObjectBufferImpl(&Ctx, NumInternalFunctions);
     uint8_t *JITCode = const_cast<uint8_t *>(Ctx.CodeMPool->getMemStart());
@@ -1232,7 +1280,8 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
     // - HotSpot C1/C2 OSR-to-method promotion counters (Paleczny et al., 2001)
     // - V8 Maglev/TurboFan invocation feedback before full-function tier-up
     uint8_t *PublishPtr = OSRPtr;
-    if (!PrivateFunctions && Config.LazyLoopOSRPromoteThreshold > 0 &&
+    if (!CompactReactor && !PrivateFunctions &&
+        Config.LazyLoopOSRPromoteThreshold > 0 &&
         Config.LazyLoopOSRPromoteMaxFunctionBytes > 0 &&
         FuncCode->CodeSize <= Config.LazyLoopOSRPromoteMaxFunctionBytes &&
         !Config.DisableMultipassGreedyRA && ThreadPool && CompileStatuses &&
@@ -1329,19 +1378,39 @@ uint8_t *LazyJITCompiler::installPrivateEntryGate(
 uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr) {
   uint32_t FuncIdx = StubBuilder.getFuncIdxByStubCodePtr(FuncStubCodePtr);
   std::unique_lock<std::mutex> ForegroundGuard;
-  if (PrivateFunctions)
+  if (CompactReactor || PrivateFunctions)
     ForegroundGuard = std::unique_lock<std::mutex>(ForegroundMutex);
+  if (CompactReactor) {
+    // Another foreground caller may have resolved this stub while we waited.
+    const int32_t Offset = stub_jmp::loadRel32(FuncStubCodePtr);
+    if (Offset != stub_jmp::kTrampolineRel32)
+      return FuncStubCodePtr + 5 + Offset;
+  }
   if (PrivateFunctions && PrivateFunctions[FuncIdx].OriginalFast)
     return handlePrivateEntry(FuncIdx);
-  if (!ThreadPool || FuncIdx == DeferredWasiEntry) {
+  if (!ThreadPool || CompactReactor || FuncIdx == DeferredWasiEntry) {
     // A deferred entry has no background compiler. Use Tier-0 Singlepass when
     // available and the small _start wrapper has no loop; otherwise use the
     // configured Multipass allocator directly, as in serial lazy.
-    // Attempt/start count: entered the no-pool on-request compile path.
+    // Compact reactors keep a pool for OSR only. All stub writes here
+    // are foreground writes.
     ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);
     auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
     uint8_t *JITFuncCodePtr = nullptr;
 #ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+    // Leave the trampoline installed after a multi-loop helper's first
+    // execution. A second demand pays for Greedy. Keep the pool for OSR
+    // during a long first call, but never queue a competing whole body.
+    if (CompactReactor && Config.EnableLazyLoopOSR &&
+        Config.LazyLoopOSRMaxSites &&
+        FuncIdx != WasmMod->getExportedFuncIdxs().front() &&
+        WasmMod->getCodeEntry(FuncIdx)->Summary.LoopCount > 1 &&
+        !(ProbedLoops & (1u << FuncIdx))) {
+      JITFuncCodePtr = compileTier0Function(FuncIdx);
+      ProbedLoops |= 1u << FuncIdx;
+      Stats.stopRecord(Timer);
+      return JITFuncCodePtr;
+    }
     if (FuncIdx == DeferredWasiEntry && canUseTier0Singlepass()) {
       const uint32_t RealFuncIdx = FuncIdx + WasmMod->getNumImportFunctions();
       const auto *FuncCode = WasmMod->getCodeEntry(RealFuncIdx);

@@ -15,7 +15,8 @@ using namespace llvm;
 
 class X86CgLowering : public CgLowering<X86CgLowering> {
 public:
-  explicit X86CgLowering(CgFunction &MF, bool UseFastRA = false);
+  explicit X86CgLowering(CgFunction &MF, bool UseFastRA = false,
+                         bool WasmWithLoops = false);
   CgRegister tryLowerScalarAVX(const MInstruction &Inst);
 
   // ==================== Unary Expressions ====================
@@ -162,6 +163,8 @@ private:
   const X86Subtarget *Subtarget;
   const TargetRegisterInfo *TRI;
   const bool UseBMI2Shifts;
+  const bool EnableBitSelect;
+  bool tryLowerBitSelect(const BrIfInstruction &Inst);
   llvm::DenseMap<const MInstruction *, CgRegister> Umul128HiRegs;
   llvm::DenseSet<const MInstruction *> Umul128NeedHi;
   llvm::DenseMap<const MInstruction *, std::array<CgRegister, 3>>
