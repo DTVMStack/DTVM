@@ -1739,6 +1739,136 @@ void runCgLoopOpt(CgFunction &MF) {
 #if defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
     !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
+#ifndef ZEN_ENABLE_DWASM
+TEST(X86CgLowering, ForwardOnlyStableLoopAccumulator) {
+  enum Scenario { Valid, Offset, Scale, AddressWrite, AliasWrite, SecondStore };
+  for (auto Case :
+       {Valid, Offset, Scale, AddressWrite, AliasWrite, SecondStore}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Loop);
+    MF.appendCgBasicBlock(Exit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](unsigned Op, SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
+    };
+
+    Emit(X86::MOV32rm,
+         {Def(X86::EAX), Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+    Emit(X86::ADD32rr, {Def(X86::EAX), Reg(X86::EAX), Reg(X86::ECX)});
+    auto Store = [&]() {
+      Emit(X86::MOV32mr,
+           {Reg(X86::RBX), Imm(Case == Scale ? 2 : 1), Reg(X86::RSI),
+            Imm(Case == Offset ? 4 : 0), Reg(0), Reg(X86::EAX)});
+    };
+    Store();
+    if (Case == SecondStore)
+      Store();
+    if (Case == AddressWrite || Case == AliasWrite)
+      Emit(X86::MOV32rr,
+           {Def(Case == AddressWrite ? X86::ESI : X86::EAX), Reg(X86::ECX)});
+    Emit(X86::TEST32rr, {Reg(X86::ECX), Reg(X86::ECX)});
+    emitCondBr(MF, *Loop, Loop, X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    ASSERT_GE(Bytes.size(), 10u);
+    EXPECT_EQ(uint8_t(Bytes[0]), 0x8b);
+    const int Branch = int(Bytes.size()) - 3;
+    ASSERT_EQ(uint8_t(Bytes[Branch]), 0x75);
+    // Only the proven recurrence bypasses the three-byte initial load.
+    EXPECT_EQ(Branch + 2 + int8_t(Bytes[Branch + 1]), Case == Valid ? 3 : 0);
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+#endif
+
+TEST(X86CgLowering, PairedReductionPreservesOddEntryAndExitFlags) {
+  enum Scenario { Valid, HighReg, Alias, CounterUse, Store, WrongStep };
+  for (auto Case : {Valid, HighReg, Alias, CounterUse, Store, WrongStep}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Loop);
+    MF.appendCgBasicBlock(Exit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](unsigned Op, SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
+    };
+    const auto IV = Case == HighReg ? X86::R9D : X86::EDI;
+    const auto Wide = Case == HighReg ? X86::R9 : X86::RDI;
+    Emit(X86::MOV32rm, {Def(X86::EAX), Reg(X86::RBX), Imm(1),
+                        Reg(Case == Alias ? Wide : X86::RSI), Imm(0), Reg(0)});
+    Emit(X86::MOV32rm,
+         {Def(X86::ECX), Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(4), Reg(0)});
+    Emit(X86::IMUL32rr, {Def(X86::EAX), Reg(X86::EAX), Reg(X86::ECX)});
+    Emit(X86::ADD32rr, {Def(X86::EDX), Reg(X86::EDX),
+                        Reg(Case == CounterUse ? IV : X86::EAX)});
+    if (Case == Store)
+      Emit(X86::MOV32mr, {Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0),
+                          Reg(X86::EDX)});
+    Emit(X86::LEA64_32r,
+         {Def(X86::ESI), Reg(X86::RSI), Imm(1), Reg(0), Imm(8), Reg(0)});
+    Emit(X86::LEA64_32r, {Def(IV), Reg(Wide), Imm(1), Reg(0),
+                          Imm(Case == WrongStep ? -2 : -1), Reg(0)});
+    Emit(X86::TEST32rr, {Reg(IV), Reg(IV)});
+    emitCondBr(MF, *Loop, Loop, X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    ASSERT_GE(Bytes.size(), 8u);
+    if (Case == Valid || Case == HighReg) {
+      // TEST low byte,1 / JE first / ADD counter,1 / JMP second.
+      const auto High = Case == HighReg ? 1u : 0u;
+      ASSERT_GE(Bytes.size(), 49u + High * 3);
+      EXPECT_EQ(uint8_t(Bytes[0]), 0x40u + High);
+      EXPECT_EQ(uint8_t(Bytes[1]), 0xf6);
+      EXPECT_EQ(uint8_t(Bytes[4]), 0x74);
+      const unsigned First = 6 + uint8_t(Bytes[5]);
+      ASSERT_EQ(First, 11u + High);
+      ASSERT_EQ(uint8_t(Bytes[First - 2]), 0xeb);
+      const unsigned Length = uint8_t(Bytes[First - 1]);
+      ASSERT_EQ(Length, 15u);
+      for (unsigned I = 0; I < Length; ++I)
+        EXPECT_EQ(Bytes[First + I], Bytes[First + Length + I]);
+      const unsigned Jump = First + 2 * Length + 3 + High;
+      EXPECT_EQ(uint8_t(Bytes[Jump]), 0x75);
+      EXPECT_EQ(int(Jump) + 2 + int8_t(Bytes[Jump + 1]), int(First));
+      EXPECT_EQ(uint8_t(Bytes[Jump + 2 + High]), 0x85);
+    } else {
+      EXPECT_EQ(uint8_t(Bytes[Bytes.size() - 3]), 0x75);
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, CountedAffineLoopPreservesAddressWrapAndExit) {
   enum Scenario { Valid, Large, ExtraUse, NonzeroStart, WrongStep };
   for (auto Case : {Valid, Large, ExtraUse, NonzeroStart, WrongStep}) {
@@ -1872,6 +2002,7 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
   enum Scenario {
     Known,
     Conditional,
+    SideTransition,
     Memory,
     Clobber,
     Unknown,
@@ -1880,8 +2011,8 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     Early,
     WrongCC
   };
-  for (auto Case : {Known, Conditional, Memory, Clobber, Unknown, Overwrite,
-                    Stop, Early, WrongCC}) {
+  for (auto Case : {Known, Conditional, SideTransition, Memory, Clobber,
+                    Unknown, Overwrite, Stop, Early, WrongCC}) {
     SCOPED_TRACE(Case);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -1898,8 +2029,9 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     };
     auto *Header = Block(), *First = Block(), *Second = Block(),
          *Third = Block();
-    auto *Default = Block(), *From = Block(), *Other = Block(),
-         *Latch = Block();
+    auto *Default = Block(), *From = Block(), *Other = Block();
+    auto *Fall = Case == SideTransition ? Block() : nullptr;
+    auto *Latch = Block();
     auto *Back = Block(), *Exit = Block();
     auto Guard = [&](CgBasicBlock *BB, unsigned Reg, int Value,
                      CgBasicBlock *Taken, CgBasicBlock *Fall,
@@ -1924,11 +2056,20 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
                                                                     : 2)};
       MF.createCgInstruction(*From, TII.get(X86::MOV32ri), Set);
     }
-    if (Case == Conditional)
+    if (Case == SideTransition)
+      Guard(From, X86::ECX, 6, Latch, Other);
+    else if (Case == Conditional)
       Guard(From, X86::ECX, 6, Latch, Other, X86::COND_NE);
     else
       emitUncondBr(MF, *From, Latch);
-    emitUncondBr(MF, *Other, Latch);
+    if (Case == SideTransition) {
+      SmallVector<CgOperand, 2> Set{CgOperand::createRegOperand(X86::EDX, true),
+                                    CgOperand::createImmOperand(2)};
+      MF.createCgInstruction(*Other, TII.get(X86::MOV32ri), Set);
+      Guard(Other, X86::ECX, 7, Latch, Fall, X86::COND_NE);
+      emitRet(MF, *Fall);
+    } else
+      emitUncondBr(MF, *Other, Latch);
     if (Case == Overwrite) {
       SmallVector<CgOperand, 6> Ops{
           CgOperand::createRegOperand(X86::RDX, true),
@@ -1962,6 +2103,15 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     }
     Guard(Latch, X86::ESI, 7, Exit, Back);
     Guard(Back, X86::EDX, 3, Header, Exit, X86::COND_NE);
+    // Force relaxation of both the branch to the private copy and its exits.
+    if (Case == SideTransition) {
+      for (unsigned N = 0; N < 32; ++N) {
+        SmallVector<CgOperand, 2> Set{
+            CgOperand::createRegOperand(X86::EAX, true),
+            CgOperand::createImmOperand(N)};
+        MF.createCgInstruction(*Exit, TII.get(X86::MOV32ri), Set);
+      }
+    }
     emitRet(MF, *Exit);
 
     auto &MC = Ctx.getMCLowering();
@@ -1972,12 +2122,40 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     ASSERT_GT(Bytes.size(), 22u);
     const int Source = Dest(8);
     ASSERT_EQ(Source, 21);
-    const int Branch =
-        Source + (Case == Unknown ? 0 : 5) + (Case == Conditional ? 3 : 0);
+    const int Branch = Source + (Case == Unknown ? 0 : 5) +
+                       (Case == Conditional || Case == SideTransition ? 3 : 0);
     ASSERT_GE(Bytes.size(), size_t(Branch + 2));
-    if (Case == Known || Case == Conditional || Case == Memory) {
+    if (Case == SideTransition) {
+      ASSERT_GE(Bytes.size(), size_t(Branch + 6));
+      ASSERT_EQ(uint8_t(Bytes[Branch]), 0x0f);
+      ASSERT_EQ(uint8_t(Bytes[Branch + 1]), 0x84);
+      auto Rel32 = [&](int P) {
+        return P + 4 +
+               int32_t(llvm::support::endian::read32le(Bytes.data() + P));
+      };
+      const int Side = Rel32(Branch + 2);
+      ASSERT_GT(Side, Dest(3) + 128);
+      ASSERT_GE(Bytes.size(), size_t(Side + 23));
+      EXPECT_EQ(uint8_t(Bytes[Side - 1]), 0xc3);
+      EXPECT_EQ(Rel32(Side + 5), Dest(3));
+      EXPECT_EQ(uint8_t(Bytes[Side + 13]), 0x85);
+      EXPECT_EQ(Rel32(Side + 14), Source);
+      EXPECT_EQ(Rel32(Side + 19), Dest(3));
+      // The recurring path starts immediately after the outlined transition.
+      EXPECT_EQ(uint8_t(Bytes[Branch + 6]), 0xba);
+    } else if (Case == Conditional) {
+      // The arm defines fresh flags, so the header can branch to it directly.
+      const int Copy = Branch + 2;
+      ASSERT_GE(Bytes.size(), size_t(Copy + 12));
+      EXPECT_EQ(uint8_t(Bytes[Branch]), 0x74);
+      EXPECT_EQ(Dest(Branch), Copy + 12);
+      EXPECT_EQ(Dest(Copy + 3), Dest(3));
+      EXPECT_EQ(uint8_t(Bytes[Copy + 8]), 0x75);
+      EXPECT_EQ(Dest(Copy + 8), Source);
+      EXPECT_EQ(Dest(Copy + 10), Dest(3));
+    } else if (Case == Known || Case == Memory) {
       // Latch exit, header exit, selected compare and jump to its body.
-      int Copy = Branch + (Case == Conditional ? 2 : 0);
+      int Copy = Branch;
       if (Case == Memory) {
         ASSERT_GE(Bytes.size(), size_t(Copy + 4));
         // mov [rdi], edx followed by mov esi, [rax].
@@ -1992,10 +2170,6 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
       EXPECT_EQ(Dest(Copy + 8), Dest(3));
       EXPECT_EQ(uint8_t(Bytes[Copy + 12]), 2);
       EXPECT_EQ(Dest(Copy + 13), Source);
-      if (Case == Conditional) {
-        EXPECT_EQ(uint8_t(Bytes[Branch]), 0x74);
-        EXPECT_EQ(Dest(Branch), Copy + 15);
-      }
     } else {
       EXPECT_EQ(uint8_t(Bytes[Branch]), 0xeb);
       EXPECT_EQ(Dest(Branch), Dest(13) + 2);

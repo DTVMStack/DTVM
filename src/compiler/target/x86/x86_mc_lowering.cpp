@@ -694,6 +694,181 @@ static inline bool emitMemOp(llvm::SmallVectorImpl<char> &Out,
 static bool tryFastEncodeInstruction(const CgInstruction &MI,
                                      llvm::SmallVectorImpl<char> &Out);
 
+#ifndef ZEN_ENABLE_DWASM
+// A single-block loop can carry a stored accumulator directly into the
+// next iteration. Every entry except the local backedge still loads it.
+// Keep all stores, including those observable by aliasing reads or traps.
+// This assumes ordinary unshared Wasm memory (ModuleLoader::readLimits).
+// Do not use it for atomics or shared memories if those are added.
+static bool tryForwardLoopStore(const CgBasicBlock &BB,
+                                SmallVectorImpl<char> &Bytes) {
+  if (BB.empty() || BB.front().getOpcode() != X86::MOV32rm ||
+      BB.back().getOpcode() != X86::JCC_1 || !BB.back().getOperand(0).isMBB() ||
+      BB.back().getOperand(0).getMBB() != &BB ||
+      !BB.back().getOperand(1).isImm() ||
+      uint64_t(BB.back().getOperand(1).getImm()) >= 16)
+    return false;
+  const auto &Load = BB.front();
+  auto Reg = Load.getOperand(0).getReg();
+  auto Base = Load.getOperand(1).getReg();
+  auto Index = Load.getOperand(3).getReg();
+  auto *TRI = &BB.getParent()->getRegisterInfo();
+  if (!Base || Base == X86::RSP || Base == X86::RBP ||
+      !Load.getOperand(4).isImm() || encodeGPR32(Reg) >= 16 || Reg == X86::ESP)
+    return false;
+  // A prior 32-bit definition also clears the upper half, like the
+  // eliminated reload. Reject writes to any alias after the store.
+  bool Stored = false, Defined = false;
+  unsigned Budget = 15;
+  SmallVector<char, 64> Out;
+  unsigned Start = 0;
+  for (const auto &MI : BB) {
+    if (&MI == &BB.back())
+      break;
+    if (!Budget-- || MI.modifiesRegister(Base, TRI) ||
+        (Index && MI.modifiesRegister(Index, TRI)))
+      return false;
+    if (Stored && MI.modifiesRegister(Reg, TRI))
+      return false;
+    switch (MI.getOpcode()) {
+    case X86::MOV32mr:
+      if (Stored || !Defined || MI.getOperand(5).getReg() != Reg ||
+          MI.getOperand(0).getReg() != Base ||
+          MI.getOperand(2).getReg() != Index || !MI.getOperand(3).isImm() ||
+          MI.getOperand(3).getImm() != Load.getOperand(4).getImm() ||
+          !MI.getOperand(1).isImm() ||
+          MI.getOperand(1).getImm() != Load.getOperand(2).getImm())
+        return false;
+      Stored = true;
+      break;
+    case X86::MOV32rm:
+    case X86::MOVZX32rm8:
+    case X86::MOVZX32rm16:
+    case X86::MOV32rr:
+    case X86::ADD32rr:
+    case X86::SUB32rr:
+    case X86::XOR32rr:
+    case X86::AND32ri:
+    case X86::AND32ri8:
+    case X86::LEA64_32r:
+      if (&MI != &Load && MI.getOperand(0).getReg() == Reg)
+        Defined = true;
+      break;
+    case X86::CMP32ri:
+    case X86::CMP32ri8:
+    case X86::CMP32rr:
+    case X86::TEST32rr:
+      break;
+    default:
+      return false;
+    }
+    if (!tryFastEncodeInstruction(MI, Out) || Out.size() > 96)
+      return false;
+    if (&MI == &Load)
+      Start = Out.size();
+  }
+  if (!Stored)
+    return false;
+  Bytes.append(Out.begin(), Out.end());
+  Bytes.push_back(char(0x70 | BB.back().getOperand(1).getImm()));
+  Bytes.push_back(char(-int(Out.size() - Start + 2)));
+  return true;
+}
+#endif
+
+// Pair adjacent iterations of a load-only reduction. The counter is otherwise
+// dead inside the loop, so preserve modulo-32 countdowns by entering halfway
+// through the first pair for odd counts. Keep loads and address updates in
+// program order, including the i32 wrap before each zero-extension.
+static bool tryPairReduction(const CgBasicBlock &BB,
+                             SmallVectorImpl<char> &Bytes) {
+  if (BB.empty() || BB.back().getOpcode() != X86::JCC_1 ||
+      !BB.back().getOperand(0).isMBB() ||
+      BB.back().getOperand(0).getMBB() != &BB ||
+      !BB.back().getOperand(1).isImm() ||
+      BB.back().getOperand(1).getImm() != X86::COND_NE)
+    return false;
+  SmallVector<const CgInstruction *, 16> Ops;
+  for (const auto &MI : BB) {
+    if (Ops.size() >= 16)
+      return false;
+    Ops.push_back(&MI);
+  }
+  unsigned N = Ops.size();
+  if (N < 8 || Ops[N - 3]->getOpcode() != X86::LEA64_32r ||
+      Ops[N - 2]->getOpcode() != X86::TEST32rr)
+    return false;
+  const auto &Step = *Ops[N - 3];
+  unsigned IV = Step.getOperand(0).getReg();
+  unsigned Reg = encodeGPR32(IV);
+  if (Reg >= 16 || Reg == 4 ||
+      encodeGPR64(Step.getOperand(1).getReg()) != Reg ||
+      Step.getOperand(3).getReg() || !Step.getOperand(4).isImm() ||
+      Step.getOperand(4).getImm() != -1 || Step.getOperand(5).getReg() ||
+      Ops[N - 2]->getOperand(0).getReg() != IV ||
+      Ops[N - 2]->getOperand(1).getReg() != IV)
+    return false;
+  auto *TRI = &BB.getParent()->getRegisterInfo();
+  SmallVector<char, 64> Body;
+  unsigned Loads = 0, Muls = 0;
+  for (unsigned I = 0; I < N - 3; ++I) {
+    const auto &MI = *Ops[I];
+    for (const auto &Op : MI.operands())
+      if (Op.isReg() && Op.getReg() && TRI->regsOverlap(Op.getReg(), IV))
+        return false;
+    switch (MI.getOpcode()) {
+    case X86::MOVZX32rm16:
+    case X86::MOVZX32rm8:
+    case X86::MOV32rm:
+      ++Loads;
+      break;
+    case X86::IMUL32rr: {
+      ++Muls;
+      auto D = encodeGPR32(MI.getOperand(0).getReg()),
+           S = encodeGPR32(MI.getOperand(2).getReg());
+      if (D >= 16 || S >= 16 ||
+          MI.getOperand(0).getReg() != MI.getOperand(1).getReg())
+        return false;
+      emitRR(Body, 0, 0x0f, 0xaf, D, S, false);
+      continue;
+    }
+    case X86::MOV32rr:
+    case X86::SHR32ri:
+    case X86::AND32ri8:
+    case X86::AND32ri:
+    case X86::LEA64_32r:
+    case X86::ADD32rr:
+      break;
+    default:
+      return false;
+    }
+    if (!tryFastEncodeInstruction(MI, Body))
+      return false;
+  }
+  if (Loads < 2 || !Muls || Body.size() > 56)
+    return false;
+  // TEST low byte, 1. For odd counts round up modulo 2^32, then
+  // skip the first body. The 56-byte limit keeps both jumps short.
+  emitRR(Bytes, 0, 0, 0xf6, 0, Reg, false, Reg >= 4);
+  Bytes.push_back(1);
+  Bytes.push_back(char(0x74));
+  Bytes.push_back(char(Reg >= 8 ? 6 : 5));
+  emitRR(Bytes, 0, 0, 0x83, 0, Reg, false);
+  Bytes.push_back(1);
+  Bytes.push_back(char(0xeb));
+  Bytes.push_back(char(Body.size()));
+  unsigned Start = Bytes.size();
+  Bytes.append(Body.begin(), Body.end());
+  Bytes.append(Body.begin(), Body.end());
+  emitRR(Bytes, 0, 0, 0x83, 5, Reg, false);
+  Bytes.push_back(2);
+  Bytes.push_back(char(0x75));
+  Bytes.push_back(char(-int(Bytes.size() - Start + 1)));
+  // Restore the original TEST flags on the only exit.
+  emitRR(Bytes, 0, 0, 0x85, Reg, Reg, false);
+  return true;
+}
+
 struct AddressStep {
   unsigned Offset;
   uint32_t Stride;
@@ -1530,6 +1705,39 @@ struct GuardedDispatch {
   unsigned State = 0;
   uint32_t Value = 0;
 
+  const CgBasicBlock *Selected = nullptr;
+
+  // An arm that immediately defines fresh flags does not need the state
+  // comparison. Invert the header guard to reach the arm on one branch.
+  static bool overwritesFlags(const CgBasicBlock &Body) {
+    unsigned Budget = 6;
+    for (const auto &MI : Body) {
+      if (!Budget--)
+        break;
+      if (LoopDispatch::isCmp(MI))
+        return true;
+      switch (MI.getOpcode()) {
+      case X86::MOV32ri:
+      case X86::MOV32rr:
+      case X86::LEA64_32r:
+      case X86::AND32ri:
+        break;
+      default:
+        return false;
+      }
+    }
+    return false;
+  }
+
+  void appendTo(SmallVectorImpl<char> &Bytes,
+                SmallVectorImpl<TextFixup> &Fixups) const {
+    for (auto F : Exits) {
+      F.Offset += Bytes.size();
+      Fixups.push_back(F);
+    }
+    Bytes.append(Code.begin(), Code.end());
+  }
+
   bool findAssignment(const CgBasicBlock &BB) {
     auto *TRI = &BB.getParent()->getRegisterInfo();
     unsigned Budget = 8;
@@ -1550,7 +1758,8 @@ struct GuardedDispatch {
 
   static bool isBranch(const CgInstruction &MI) {
     return MI.getOpcode() == X86::JCC_1 && MI.getOperand(0).isMBB() &&
-           MI.getOperand(1).isImm() && uint64_t(MI.getOperand(1).getImm()) < 16;
+           MI.getOperand(0).getMBB() && MI.getOperand(1).isImm() &&
+           uint64_t(MI.getOperand(1).getImm()) < 16;
   }
 
   bool isStateTest(const CgInstruction &MI) const {
@@ -1625,10 +1834,17 @@ struct GuardedDispatch {
           BB->back().getOperand(1).getImm() != X86::COND_E)
         return nullptr;
       if (uint32_t(BB->front().getOperand(1).getImm()) == Value) {
-        // Preserve the flags produced by the selected test.
-        if (N < 2 || !tryFastEncodeInstruction(BB->front(), Code))
+        if (N < 2)
           return nullptr;
-        return BB->back().getOperand(0).getMBB();
+        Selected = BB->back().getOperand(0).getMBB();
+        if (overwritesFlags(*Selected)) {
+          auto &Guard = Exits.back();
+          Code[Guard.Offset] ^= 1;
+          Guard.Target = Selected->getNumber();
+          return H.back().getOperand(0).getMBB();
+        }
+        // The original comparison may feed a flag consumer in the arm.
+        return tryFastEncodeInstruction(BB->front(), Code) ? Selected : nullptr;
       }
     }
     return nullptr;
@@ -1665,6 +1881,11 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   BlockMaxPads.reserve(MF->size());
   SmallVector<BackedgeBoundaryAlign, 8> Backedges;
   LoopDispatch Dispatch;
+  struct SideTrace {
+    GuardedDispatch Trace;
+    uint32_t Destination;
+  };
+  SmallVector<SideTrace, 0> Outlined;
   bool HasLayoutPadding = false;
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
@@ -1684,7 +1905,15 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     BlockMaxPads.push_back(BB->getMaxBytesForAlignment());
     HasLayoutPadding |= AlignBytes != 0;
 
-    if (!Expanded && tryExpandCountedLoop(*BB, Bytes)) {
+#ifndef ZEN_ENABLE_DWASM
+    if (tryForwardLoopStore(*BB, Bytes)) {
+      if (Bytes.size() > MaxTextBytes)
+        return false;
+      continue;
+    }
+#endif
+    if (!Expanded &&
+        (tryExpandCountedLoop(*BB, Bytes) || tryPairReduction(*BB, Bytes))) {
       Expanded = true;
       if (Bytes.size() > MaxTextBytes)
         return false;
@@ -1756,13 +1985,35 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
                      Target->pred_size() >= 2) {
             GuardedDispatch Trace;
             if (auto *Dest = Trace.match(*BB, Target)) {
-              if (!ValidBlock(Dest) || !BeginCopy())
+              if (!ValidBlock(Dest) || !ValidBlock(Trace.Selected))
                 return false;
-              for (auto F : Trace.Exits) {
-                F.Offset += Bytes.size();
-                Fixups.push_back(F);
+              // A repeated state follows the fallthrough edge back to this
+              // arm. Keep that cycle contiguous by moving the alternative
+              // transition to a private label after the regular blocks.
+              if (!TrackingBoundary && Kind == FixupKind::CondJump &&
+                  MI.getOperand(1).getImm() == X86::COND_E) {
+                auto *Next = LoopDispatch::next(*BB);
+                if (Next && !Next->empty() &&
+                    GuardedDispatch::isBranch(Next->back())) {
+                  auto *Latch = Next->back().getOperand(0).getMBB();
+                  GuardedDispatch Follow;
+                  if (ValidBlock(Latch) &&
+                      Latch->getNumber() > Next->getNumber() &&
+                      Latch->pred_size() >= 2 && Dispatch.Copies + 1 < 10 &&
+                      Follow.match(*Next, Latch) && Follow.Selected == BB) {
+                    const uint32_t Label = MF->size() + Outlined.size();
+                    Outlined.push_back({std::move(Trace), Dest->getNumber()});
+                    Fixups.push_back({uint32_t(Bytes.size()), Label, Kind});
+                    Bytes.push_back(char(Opcode));
+                    Bytes.push_back(0);
+                    ++Dispatch.Copies;
+                    break;
+                  }
+                }
               }
-              Bytes.append(Trace.Code.begin(), Trace.Code.end());
+              if (!BeginCopy())
+                return false;
+              Trace.appendTo(Bytes, Fixups);
               Target = Dest;
               BoundaryStartOffset = Bytes.size();
               ++Dispatch.Copies;
@@ -1855,6 +2106,24 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   }
   if (Bytes.empty())
     return false;
+
+  // Synthetic labels share the ordinary alignment and relaxation pass.
+  // Never allow the original text to fall through into an outlined copy.
+  if (!Outlined.empty()) {
+    auto *Last = MF->getCgBasicBlock(MF->size() - 1);
+    if (Last->empty() || !Last->back().isBarrier())
+      return false;
+    for (const auto &Side : Outlined) {
+      BlockOffsets.push_back(Bytes.size());
+      BlockAlignBytes.push_back(0);
+      BlockMaxPads.push_back(0);
+      Side.Trace.appendTo(Bytes, Fixups);
+      Fixups.push_back(
+          {uint32_t(Bytes.size()), Side.Destination, FixupKind::Jump});
+      Bytes.push_back(char(0xeb));
+      Bytes.push_back(0);
+    }
+  }
 
   SmallVector<uint32_t, 64> BlockPads(BlockOffsets.size(), 0);
   SmallVector<uint32_t, 64> FinalBlocks(BlockOffsets.size());
