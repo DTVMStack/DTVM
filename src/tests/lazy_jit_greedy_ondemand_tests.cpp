@@ -955,6 +955,74 @@ TEST(WasmGuardedMemory, ReleasedReservationsAndFreshImagesStayIndependent) {
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
     !defined(ZEN_ENABLE_SINGLEPASS_JIT_LOGGING) &&                             \
     !defined(ZEN_ENABLE_DUMP_CALL_STACK)
+#ifndef ZEN_ENABLE_DWASM
+TEST(LazyJitGreedyOndemand, CompactNestedLoopReactorCompilesOnceOnDemand) {
+  const auto Bytes =
+      loadWasmFile(LAZY_LOOP_SPEC_DIR "/lazy_loop_reactor.0.wasm");
+  auto LM = loadModule(Bytes, "compact", true, false, false);
+  ASSERT_TRUE(LM.Lazy->hasBackgroundCompilePool());
+  EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 0u);
+  EXPECT_TRUE(stubIsTrampoline(*LM.Mod, 2));
+  for (uint32_t X = 0; X < 256; ++X) {
+    uint32_t Expected = X;
+    for (unsigned I = 0; I < 3; ++I)
+      Expected = (Expected << 1) ^ ((Expected & 4) ? 7 : 0);
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "mix", X), Expected);
+  }
+  EXPECT_TRUE(stubIsTrampoline(*LM.Mod, 0));
+  EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 2u);
+  EXPECT_EQ(LM.Lazy->getBackgroundCompileCount(), 0u);
+  // A callback that raced publication must reuse the resolved body.
+  auto *Stub = const_cast<uint8_t *>(LM.Mod->getCodeEntry(2)->JITCodePtr);
+  EXPECT_NE(LM.Lazy->compileFunctionOnRequest(Stub), nullptr);
+  EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 2u);
+}
+
+TEST(LazyJitGreedyOndemand, CompactReactorHonorsPolicyOverrides) {
+  const auto Bytes =
+      loadWasmFile(LAZY_LOOP_SPEC_DIR "/lazy_loop_reactor.0.wasm");
+  auto Prewarms = [&](const RuntimeConfig &Cfg, bool Fast, bool Private) {
+    auto LM =
+        loadModule(Bytes, "guard", true, Fast, false, false, Private, &Cfg);
+    return waitForBackgroundPublishes(*LM.Lazy, 1, 5000);
+  };
+  RuntimeConfig Config;
+  EXPECT_TRUE(Prewarms(Config, true, false));
+  EXPECT_TRUE(Prewarms(Config, false, true));
+  Config.DisableLazyAutoGreedy = true;
+  EXPECT_TRUE(Prewarms(Config, false, false));
+  Config.DisableLazyAutoGreedy = false;
+  Config.LazyAutoGreedyBudgetMs = 1;
+  EXPECT_TRUE(Prewarms(Config, false, false));
+  Config.LazyAutoGreedyBudgetMs = 0;
+  Config.LazyAutoGreedyMaxFunctionBytes = 1;
+  EXPECT_TRUE(Prewarms(Config, false, false));
+  Config.LazyAutoGreedyMaxFunctionBytes = 0;
+  Config.LazyAutoGreedyMaxModuleBytes = 1;
+  EXPECT_TRUE(Prewarms(Config, false, false));
+
+  auto Flat =
+      loadModule(loadWasmFile(LAZY_LOOP_SPEC_DIR "/lazy_loop_reactor.1.wasm"),
+                 "flat", true, false, false);
+  EXPECT_TRUE(waitForBackgroundPublishes(*Flat.Lazy, 1, 5000));
+}
+
+TEST(LazyJitGreedyOndemand, MultiLoopHelperUsesTier0OnlyOnFirstDemand) {
+  auto LM =
+      loadModule(loadWasmFile(LAZY_LOOP_SPEC_DIR "/lazy_loop_reactor.3.wasm"),
+                 "probe", true, false, false);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "mix", 1), 20);
+  EXPECT_TRUE(stubIsTrampoline(*LM.Mod, 0));
+  EXPECT_EQ(LM.Lazy->getForegroundTier0CompileCount(), 1u);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "mix", 2), 25);
+  EXPECT_FALSE(stubIsTrampoline(*LM.Mod, 0));
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "mix", 3), 30);
+  EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 3u);
+  EXPECT_EQ(LM.Lazy->getForegroundTier0CompileCount(), 1u);
+  EXPECT_EQ(LM.Lazy->getBackgroundCompileCount(), 0u);
+}
+#endif
+
 TEST(LazyJitGreedyOndemand,
      Tier0SinglepassCompilesColdPrivateHelpersAndPreservesInitialGreedy) {
   {

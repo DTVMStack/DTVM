@@ -36,6 +36,10 @@ public:
 
     for (MBasicBlock *MIRBB : _mir_func) {
       ZEN_ASSERT(MIRBB);
+      if (FoldedBlocksRemaining) {
+        --FoldedBlocksRemaining;
+        continue;
+      }
 
       if (MIRBB == MEntryBB) {
         setInsertBlock(EntryMBB);
@@ -790,6 +794,8 @@ protected:
   bool shouldOptForSize(const CgFunction *_MF) { return false; }
 
   CompileMemPool _mpool;
+  // Consecutive blocks already emitted in the current block by if-conversion.
+  unsigned FoldedBlocksRemaining = 0;
   const MBasicBlock *CurrentMIRBB = nullptr;
   MInstruction *const *CurrentMIRPosition = nullptr;
   MFunction &_mir_func;

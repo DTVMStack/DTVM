@@ -53,10 +53,11 @@ CgRegister X86CgLowering::tryLowerScalarAVX(const MInstruction &Inst) {
                          LHS, RHS);
 }
 
-X86CgLowering::X86CgLowering(CgFunction &MF, bool UseFastRA)
+X86CgLowering::X86CgLowering(CgFunction &MF, bool UseFastRA, bool WasmWithLoops)
     : CgLowering(MF), Subtarget(&MF.getSubtarget<X86Subtarget>()),
       TRI(Subtarget->getRegisterInfo()),
-      UseBMI2Shifts(UseFastRA && Subtarget->hasBMI2()) {
+      UseBMI2Shifts(UseFastRA && Subtarget->hasBMI2()),
+      EnableBitSelect(WasmWithLoops && Subtarget->canUseCMOV()) {
   if (_mir_func.mayHaveEvmUmul128Hi()) {
     llvm::DenseSet<const MInstruction *> Visited;
     auto CollectUmul128Hi = [&](auto &&Self, const MInstruction *Inst) -> void {
@@ -2072,7 +2073,81 @@ static unsigned invertX86CC(unsigned CC) {
   return CC ^ 1u;
 }
 
+// Speculate only short, non-trapping integer expressions. In particular, do
+// not hoist loads, checked operations, gas accounting or calls out of an arm.
+static bool isCheapBitExpr(const MInstruction *I, unsigned Depth) {
+  if (!I->getType()->isI32() || I->hasLoweredReg())
+    return false;
+  switch (I->getOpcode()) {
+  case OP_const:
+  case OP_dread:
+    return true;
+  case OP_shl:
+  case OP_sshr:
+  case OP_ushr:
+  case OP_and:
+  case OP_or:
+  case OP_xor:
+    return Depth && isa<ConstantInstruction>(I->getOperand<1>()) &&
+           isCheapBitExpr(I->getOperand<0>(), Depth - 1);
+  default:
+    return false;
+  }
+}
+
+// For a masked bit test with two small assignments to the same local, emit
+// both results using the incoming variable registers, then one CMOV and COPY.
+// Keep the original MIR and its predecessor lists intact.
+bool X86CgLowering::tryLowerBitSelect(const BrIfInstruction &Inst) {
+  const auto *Cond = Inst.getOperand<0>();
+  if (!Inst.hasFalseBlock() || Cond->getOpcode() != OP_and ||
+      !isCheapBitExpr(Cond, 1) || CurrentMIRPosition + 1 != CurrentMIRBB->end())
+    return false;
+  const auto *T = Inst.getTrueBlock();
+  const auto *F = Inst.getFalseBlock();
+  const unsigned N = CurrentMIRBB->getIdx();
+  if (T->getIdx() != N + 1 || F->getIdx() != N + 2 || BBMap[N + 1] ||
+      BBMap[N + 2])
+    return false;
+  auto MatchArm = [&](const MBasicBlock *BB) -> const DassignInstruction * {
+    auto Preds = BB->predecessors();
+    if (BB->getNumStatements() != 2 || !llvm::hasSingleElement(Preds) ||
+        *Preds.begin() != CurrentMIRBB)
+      return nullptr;
+    return dyn_cast<DassignInstruction>(*BB->begin());
+  };
+  const auto *A = MatchArm(T);
+  const auto *B = MatchArm(F);
+  if (!A || !B || A->getVarIdx() != B->getVarIdx() ||
+      !isCheapBitExpr(A->getOperand<0>(), 2) ||
+      !isCheapBitExpr(B->getOperand<0>(), 2))
+    return false;
+  const auto *TB = dyn_cast<BrInstruction>(*std::prev(T->end()));
+  const auto *FB = dyn_cast<BrInstruction>(*std::prev(F->end()));
+  if (!TB || !FB || TB->getTargetBlock() != FB->getTargetBlock())
+    return false;
+  const auto *Join = TB->getTargetBlock();
+  if (Join->getIdx() != N + 3 || !Join->phis().empty())
+    return false;
+
+  auto TrueReg = lowerExpr(*A->getOperand<0>());
+  auto FalseReg = lowerExpr(*B->getOperand<0>());
+  auto Test = lowerExpr(*Cond);
+  fastEmitNoDefInst_rr(X86::TEST32rr, Test, Test);
+  const auto *RC = &X86::GR32RegClass;
+  auto Result = fastEmitInst_rri(X86::getCMovOpcode(4), RC, FalseReg, TrueReg,
+                                 X86::COND_NE);
+  auto Dest = getOrCreateVarReg(A->getVarIdx(), RC);
+  MF->createCgInstruction(*CurBB, TII.get(TargetOpcode::COPY), Result, Dest);
+  CurBB->addSuccessorWithoutProb(getOrCreateCgBB(Join));
+  FoldedBlocksRemaining = 2;
+  return true;
+}
+
 void X86CgLowering::lowerBrIfStmt(const BrIfInstruction &Inst) {
+  if (EnableBitSelect && tryLowerBitSelect(Inst))
+    return;
+
   const MInstruction *Operand = Inst.getOperand<0>();
   X86::CondCode TakenCC = X86::COND_NE;
   bool UsedCmpFlags = false;
