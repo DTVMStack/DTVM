@@ -750,7 +750,10 @@ public:
   // ==================== Variable Instruction Handlers ====================
 
   Operand handleGetLocal(uint32_t LocalIdx) {
-    auto Val = Layout.getLocal(LocalIdx);
+    return copyToTemp(Layout.getLocal(LocalIdx));
+  }
+
+  Operand copyToTemp(Operand Val) {
     auto Ret = getTempOperand(Val.getType());
     makeAssignment<ScopedTempReg0>(Val.getType(), Ret, Val);
     return Ret;
@@ -1272,6 +1275,10 @@ private:
     for (uint32_t I = 0; I < ParamCnt; ++I) {
       auto Info = Layout.getLocalInfo(I);
       if (Info.inReg()) {
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+        if (self().keepLeafParam(I, Info.getType(), Info.getReg()))
+          continue;
+#endif
         Mem Addr(ABI.getFrameBaseReg(), Info.getOffset());
         switch (Info.getType()) {
         case WASMType::I32:

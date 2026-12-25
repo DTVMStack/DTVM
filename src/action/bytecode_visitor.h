@@ -101,11 +101,34 @@ private:
         handleBinary<I, BinaryOperator::BO_AND>();
       }
     };
+    // Count uses after merging broadcasts. Keep a single owning operand
+    // outside the Wasm stack and copy it before destructive masks.
+    uint32_t Outputs[BitAffinePrefix::MaxTerms]{};
+    auto Shared = [](uint64_t Bits) {
+      return Bits != 0 && uint32_t(Bits) == uint32_t(Bits >> 32);
+    };
+    unsigned Uses = Shared(Plan.Parity);
+    for (unsigned J = 0; J < Plan.Count; ++J) {
+      Outputs[J] = Plan.collectBroadcast(J);
+      Uses += Shared(Plan.Terms[J].Mask);
+    }
+    Operand Common;
+    if (Uses >= 2) {
+      handleGetLocal(0);
+      handleGetLocal(1);
+      handleBinary<I, BinaryOperator::BO_XOR>();
+      Common = Stack.pop();
+    }
     // Equal masks allow one mask after XOR. Otherwise mask each
     // parameter independently before combining the two contributions.
     auto Masked = [&](uint64_t Bits) {
       const uint32_t A = static_cast<uint32_t>(Bits);
       const uint32_t B = static_cast<uint32_t>(Bits >> 32);
+      if (Common.isTempReg() && A == B) {
+        push(Builder.copyToTemp(Common));
+        Mask(A);
+        return;
+      }
       if (A) {
         handleGetLocal(0);
         if (A != B)
@@ -129,6 +152,8 @@ private:
     };
     for (unsigned J = 0; J < Plan.Count; ++J) {
       auto T = Plan.Terms[J];
+      if (!T.Mask)
+        continue;
       Masked(T.Mask);
       if (T.Shift > 0) {
         handleConst<I>(T.Shift);
@@ -136,6 +161,10 @@ private:
       } else if (T.Shift < 0) {
         handleConst<I>(-T.Shift);
         handleShift<I, BinaryOperator::BO_SHR_U>();
+      }
+      if (Outputs[J]) {
+        handleConst<I>(Outputs[J]);
+        handleBinary<I, BinaryOperator::BO_MUL>();
       }
       Accumulate();
     }
@@ -153,6 +182,7 @@ private:
       handleConst<I>(Plan.Bias);
       Accumulate();
     }
+    Builder.releaseOperand(Common);
     return Resume;
   }
 #endif

@@ -93,6 +93,28 @@ public:
   uint64_t Parity = 0;
   uint32_t Broadcast = 0;
 
+  // Terms with the same one-bit input can broadcast it with a single
+  // multiply. The shift of each diagonal maps that bit to a distinct output.
+  uint32_t collectBroadcast(unsigned J) {
+    auto &T = Terms[J];
+    const uint32_t Input = uint32_t(T.Mask) | uint32_t(T.Mask >> 32);
+    if (!Input || (Input & (Input - 1)))
+      return 0;
+    const int Bit = __builtin_ctz(Input);
+    uint32_t Outputs = 0;
+    for (unsigned K = J + 1; K < Count; ++K) {
+      if (Terms[K].Mask == T.Mask) {
+        Outputs |= 1u << (Bit + Terms[K].Shift);
+        Terms[K].Mask = 0;
+      }
+    }
+    if (!Outputs)
+      return 0;
+    Outputs |= 1u << (Bit + T.Shift);
+    T.Shift = -Bit;
+    return Outputs;
+  }
+
 private:
   // Factor a repeated dense row, then group residual coefficients by
   // diagonal. All members of a diagonal have the same shift distance.

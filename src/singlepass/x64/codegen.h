@@ -22,6 +22,7 @@
 #include "singlepass/x64/datalayout.h"
 #include "singlepass/x64/machine.h"
 #include "singlepass/x64/operand.h"
+#include "utils/wasm.h"
 #include <cstring>
 #include <type_traits>
 
@@ -131,7 +132,24 @@ private:
   // the frame size and hardware stack probe. Software stack checks need r15.
   bool SkipFixedRegs = false;
 
-  static bool canSkipFixedRegs([[maybe_unused]] const JITCompilerContext *Ctx) {
+  bool keepLeafParam(uint32_t I, WASMType Type, uint32_t Reg) {
+    if (!SkipFixedRegs || (Type != WASMType::I32 && Type != WASMType::I64))
+      return false;
+    // layoutParam reserved RSI. Keep it unavailable to temporary allocation.
+    // RDX is scoped scratch. Move it to caller-saved R10, which is never an
+    // incoming argument. The frame slots and stack probe stay unchanged.
+    if (Reg == X64::RSI)
+      return true;
+    if (Reg == X64::RDX) {
+      _ mov(asmjit::x86::r10, asmjit::x86::rdx);
+      Layout.rehomeParam(I, X64::R10);
+      return true;
+    }
+    return false;
+  }
+
+  static bool canSkipFixedRegs([[maybe_unused]] const JITCompilerContext *Ctx,
+                               [[maybe_unused]] uint32_t &ReadOnEntry) {
 #if defined(ZEN_ENABLE_STACK_CHECK_CPU) && !defined(ZEN_ENABLE_DWASM)
     constexpr uint32_t MaxLeafBytes = 768;
     const auto &F = *Ctx->Func;
@@ -140,13 +158,27 @@ private:
         F.Summary.hasMemoryAccess() || F.Summary.hasGasCharge() ||
         F.Summary.hasCheckedArithmetic())
       return false;
+    uint32_t Written = 0;
     using Op = common::Opcode;
     const uint8_t *P = F.CodePtr, *End = P + F.CodeSize;
     while (P < End) {
-      switch (*P++) {
+      const auto Code = *P++;
+      switch (Code) {
       case Op::GET_LOCAL:
       case Op::SET_LOCAL:
-      case Op::TEE_LOCAL:
+      case Op::TEE_LOCAL: {
+        uint32_t Index;
+        P = utils::readSafeLEBNumber(P, End, Index);
+        // Linear control flow makes every prior write unconditional.
+        if (Index < 32) {
+          const uint32_t Bit = 1u << Index;
+          if (Code == Op::GET_LOCAL)
+            ReadOnEntry |= Bit & ~Written;
+          else
+            Written |= Bit;
+        }
+        break;
+      }
       case Op::I32_CONST:
       case Op::I64_CONST:
         // The loader already validated each LEB. Skip its payload without
@@ -420,7 +452,25 @@ private:
     CurFuncState.FrameSizePatchOffset = _ offset();
     _ long_().sub(ABI.getStackPointerReg(), 0); // to be patched later
 
-    SkipFixedRegs = canSkipFixedRegs(Ctx);
+    uint32_t ReadOnEntry = 0;
+    SkipFixedRegs = canSkipFixedRegs(Ctx, ReadOnEntry);
+    if (SkipFixedRegs) {
+      // Keep slots and stack probing unchanged. Release dead argument registers
+      // before saveParamReg so it skips those stores without changing the ABI.
+      for (uint32_t I = 0; I < Ctx->FuncType->NumParams && I < 32; ++I) {
+        auto Info = Layout.getLocalInfo(I);
+        if (!Info.inReg() || (ReadOnEntry & (1u << I)))
+          continue;
+        const auto Mask = 1u << Info.getReg();
+        if (Info.getType() == WASMType::I32 || Info.getType() == WASMType::I64)
+          Layout.markAvailRegMask<X64::I64>(Mask &
+                                            ABI.getTempRegMask<X64::I64>());
+        else
+          Layout.markAvailRegMask<X64::F64>(Mask &
+                                            ABI.getTempRegMask<X64::F64>());
+        Layout.clearLocalInRegister(I);
+      }
+    }
     if (Ctx->SelfContainedABI && !SkipFixedRegs) {
       // Save callee-saved GPRs before initializing fixed registers or running
       // stack-overflow checks, so software-exception unwinding via emitEpilog
@@ -496,7 +546,10 @@ private:
 
     // initialize all locals to zero
     for (uint32_t I = 0; I < Ctx->Func->NumLocals; ++I) {
-      auto Local = Layout.getLocal(I + Ctx->FuncType->NumParams);
+      const auto Index = I + Ctx->FuncType->NumParams;
+      if (SkipFixedRegs && Index < 32 && !(ReadOnEntry & (1u << Index)))
+        continue;
+      auto Local = Layout.getLocal(Index);
       if (Local.isReg()) {
         if (Local.getType() == WASMType::I32 ||
             Local.getType() == WASMType::I64) {
