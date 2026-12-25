@@ -1,0 +1,264 @@
+// Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "runtime/module.h"
+#include "utils/wasm.h"
+#include <array>
+
+namespace zen::action {
+
+// Each output bit is a constant XOR the parity of a subset of input bits.
+// Bits 0..31 refer to parameter 0, bits 32..63 to parameter 1.
+struct BitAffinePrefix {
+  static constexpr unsigned MaxLocals = 4;
+  static constexpr unsigned MaxDepth = 8;
+  static constexpr unsigned MaxTerms = 6;
+
+  static bool eligible(const runtime::CodeEntry &F) {
+    const auto &S = F.Summary;
+    // Emitting a term needs at most the accumulator, two inputs and a mask.
+    return F.CodeSize <= 768 && F.MaxBlockDepth <= 1 && F.MaxStackSize >= 4 &&
+           S.IntArithCount >= 24 && !S.hasLoop() && !S.hasGuestCall() &&
+           !S.hasMemoryAccess() && !S.hasMemoryGrow() && !S.hasGasCharge() &&
+           !S.hasCheckedArithmetic();
+  }
+
+private:
+  using Opcode = common::Opcode;
+  struct Word {
+    std::array<uint64_t, 32> Rows{};
+    uint32_t Bias = 0;
+    // The truth value is affine when at most one bit can be nonzero.
+    bool boolean(uint64_t &Row, uint32_t &Bit) const {
+      uint32_t Possible = Bias;
+      for (unsigned I = 0; I < 32; ++I)
+        if (Rows[I])
+          Possible |= 1u << I;
+      if (Possible & (Possible - 1))
+        return false;
+      Row = Possible ? Rows[__builtin_ctz(Possible)] : 0;
+      Bit = Bias != 0;
+      return true;
+    }
+    // Equality is the inverse truth value of XOR. Reject it unless
+    // that test is itself affine, including for high-bit masks.
+    bool apply(uint8_t Op, const Word &B) {
+      if (Op == Opcode::I32_XOR || Op == Opcode::I32_EQ) {
+        Bias ^= B.Bias;
+        for (unsigned I = 0; I < 32; ++I)
+          Rows[I] ^= B.Rows[I];
+        if (Op == Opcode::I32_EQ) {
+          uint64_t Row;
+          uint32_t Bit;
+          if (!boolean(Row, Bit))
+            return false;
+          *this = Word{};
+          Rows[0] = Row;
+          Bias = Bit ^ 1;
+        }
+      } else if (Op == Opcode::I32_AND && B.constant()) {
+        Bias &= B.Bias;
+        for (unsigned I = 0; I < 32; ++I)
+          if (!(B.Bias & (1u << I)))
+            Rows[I] = 0;
+      } else if ((Op == Opcode::I32_SHL || Op == Opcode::I32_SHR_U) &&
+                 B.constant()) {
+        unsigned S = B.Bias & 31;
+        if (Op == Opcode::I32_SHL) {
+          Bias <<= S;
+          for (unsigned I = 32; I-- > 0;)
+            Rows[I] = I < S ? 0 : Rows[I - S];
+        } else {
+          Bias >>= S;
+          for (unsigned I = 0; I < 32; ++I)
+            Rows[I] = I + S >= 32 ? 0 : Rows[I + S];
+        }
+      } else
+        return false;
+      return true;
+    }
+
+    bool constant() const { return Rows == std::array<uint64_t, 32>{}; }
+  };
+
+public:
+  struct Term {
+    uint64_t Mask;
+    int Shift;
+  };
+  Term Terms[MaxTerms];
+  unsigned Count = 0;
+  uint32_t Bias = 0;
+  uint64_t Parity = 0;
+  uint32_t Broadcast = 0;
+
+private:
+  // Factor a repeated dense row, then group residual coefficients by
+  // diagonal. All members of a diagonal have the same shift distance.
+  bool factor(Word W) {
+    Bias = W.Bias;
+    unsigned Best = 1;
+    for (auto R : W.Rows) {
+      if (__builtin_popcountll(R) < 4)
+        continue;
+      unsigned N = 0;
+      for (auto S : W.Rows)
+        N += S == R;
+      if (N > Best) {
+        Best = N;
+        Parity = R;
+      }
+    }
+    for (int I = 0; I < 32; ++I) {
+      uint64_t R = W.Rows[I];
+      if (Parity &&
+          __builtin_popcountll(R ^ Parity) < __builtin_popcountll(R)) {
+        R ^= Parity;
+        Broadcast |= 1u << I;
+      }
+      while (R) {
+        unsigned Bit = __builtin_ctzll(R);
+        int Shift = I - int(Bit % 32);
+        unsigned J = 0;
+        while (J < Count && Terms[J].Shift != Shift)
+          ++J;
+        if (J == Count) {
+          if (Count == MaxTerms)
+            return false;
+          Terms[Count++] = {0, Shift};
+        }
+        Terms[J].Mask |= uint64_t(1) << Bit;
+        R &= R - 1;
+      }
+    }
+    return true;
+  }
+
+  // A skipped local write is harmless only if the suffix overwrites
+  // the local before reading it, or the function ends first.
+  static bool deadWrites(const uint8_t *P, const uint8_t *End, unsigned Dirty) {
+    while (Dirty && P < End) {
+      uint8_t Op = *P++;
+      uint32_t Index;
+      int32_t V;
+      switch (Op) {
+      case Opcode::GET_LOCAL:
+      case Opcode::TEE_LOCAL:
+      case Opcode::SET_LOCAL:
+        P = utils::readSafeLEBNumber(P, End, Index);
+        if (Index >= MaxLocals)
+          return false;
+        if (Op == Opcode::GET_LOCAL && (Dirty & (1u << Index)))
+          return false;
+        Dirty &= ~(1u << Index);
+        break;
+      case Opcode::I32_CONST:
+        P = utils::readSafeLEBNumber(P, End, V);
+        break;
+      case Opcode::I32_AND:
+      case Opcode::I32_XOR:
+      case Opcode::I32_SHL:
+      case Opcode::I32_SHR_U:
+      case Opcode::SELECT:
+        break;
+      case Opcode::END:
+        return P == End;
+      default:
+        return false;
+      }
+    }
+    return !Dirty;
+  }
+
+public:
+  // Parse a validated function without emitting or changing local homes.
+  // Save only cuts with one stack result after repeated conditional XORs.
+  const uint8_t *analyze(const runtime::CodeEntry &F,
+                         const runtime::TypeEntry &Type) {
+    unsigned Params = Type.NumParams;
+    if (!Params || Params > 2 || Params + F.NumLocals > MaxLocals)
+      return nullptr;
+    Word Locals[MaxLocals], Stack[MaxDepth], Result;
+    for (unsigned I = 0; I < Params; ++I) {
+      if (Type.getParamTypes()[I] != common::WASMType::I32)
+        return nullptr;
+      for (unsigned J = 0; J < 32; ++J)
+        Locals[I].Rows[J] = uint64_t(1) << (32 * I + J);
+    }
+    for (unsigned I = 0; I < F.NumLocals; ++I)
+      if (F.LocalTypes[I] != common::WASMType::I32)
+        return nullptr;
+    unsigned Ops = 0, PrefixOps = 0;
+    unsigned Depth = 0, Dirty = 0, SavedDirty = 0, Selects = 0;
+    const uint8_t *P = F.CodePtr, *End = P + F.CodeSize, *Resume = nullptr;
+    while (P < End) {
+      ++Ops;
+      uint8_t Op = *P++;
+      if (Op == Opcode::I32_CONST) {
+        if (Depth == MaxDepth)
+          break;
+        int32_t V;
+        P = utils::readSafeLEBNumber(P, End, V);
+        Stack[Depth++] = Word{{}, uint32_t(V)};
+      } else if (Op == Opcode::GET_LOCAL || Op == Opcode::TEE_LOCAL ||
+                 Op == Opcode::SET_LOCAL) {
+        uint32_t Index;
+        P = utils::readSafeLEBNumber(P, End, Index);
+        if (Index >= Params + F.NumLocals)
+          return nullptr;
+        if (Op == Opcode::GET_LOCAL) {
+          if (Depth == MaxDepth)
+            break;
+          Stack[Depth++] = Locals[Index];
+        } else {
+          if (!Depth)
+            return nullptr;
+          Dirty |= 1u << Index;
+          Locals[Index] = Stack[Depth - 1];
+          if (Op == Opcode::SET_LOCAL)
+            --Depth;
+        }
+      } else if (Op == Opcode::SELECT) {
+        if (Depth < 3)
+          return nullptr;
+        const Word &C = Stack[--Depth];
+        const Word &B = Stack[--Depth];
+        Word &A = Stack[Depth - 1];
+        uint64_t Row;
+        uint32_t Bit;
+        // select(A, B, C) = B XOR (C ? (A XOR B) : 0).
+        // Equal rows make the difference a constant mask.
+        if (A.Rows != B.Rows || !C.boolean(Row, Bit))
+          break;
+        uint32_t Delta = A.Bias ^ B.Bias;
+        if (!Bit)
+          A.Bias = B.Bias;
+        for (unsigned I = 0; I < 32; ++I)
+          if (Delta & (1u << I))
+            A.Rows[I] ^= Row;
+        if (++Selects >= 4 && Depth == 1) {
+          Result = A;
+          Resume = P;
+          PrefixOps = Ops;
+          SavedDirty = Dirty;
+        }
+      } else {
+        if (Depth < 2)
+          break;
+        const Word &B = Stack[--Depth];
+        Word &A = Stack[Depth - 1];
+        if (!A.apply(Op, B))
+          break;
+      }
+    }
+    if (!Resume || !deadWrites(Resume, End, SavedDirty) || !factor(Result))
+      return nullptr;
+    // Estimate the cost of masks, loads, shifts and parity. Require at
+    // least two source operations per cost unit. Count opcodes so padded
+    // immediates cannot inflate the saving.
+    unsigned Cost = 1 + 6 * Count + (Parity ? 9 : 0);
+    return PrefixOps >= 2 * Cost ? Resume : nullptr;
+  }
+};
+} // namespace zen::action

@@ -35,7 +35,7 @@ The utils module is DTVM's **utility and shared facilities layer**, providing cr
 | **PerfMapWriter / JitDumpWriter** | JIT code address mapping for Linux perf; symbol resolution |
 | **StackMemPool** | Pre-allocated virtual stack memory for `VirtualStackInfo`; recyclable |
 | **VirtualStackInfo** | Holds RSP/RBP, WASM/EVM call context; switch stack via `runInVirtualStack` |
-| **LEB encode/decode** | WebAssembly Little Endian Base 128 variable-length integer; signed/unsigned |
+| **LEB encode/decode** | WebAssembly Little Endian Base 128 variable-length integer; the bounded visitor decoder accumulates groups in the unsigned type before converting to the requested integer type |
 
 ## External Contracts
 

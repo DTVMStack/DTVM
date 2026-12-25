@@ -2211,6 +2211,26 @@ public:
         });
   }
 
+  Operand handleMaskedSelect(Operand Value, Operand Mask, Operand LHS,
+                             Operand RHS) {
+    ZEN_ASSERT(Value.isTempReg() && Value.getType() == WASMType::I32);
+    ZEN_ASSERT(Mask.isImm() && Mask.getType() == WASMType::I32);
+    ZEN_ASSERT(LHS.getType() == RHS.getType());
+    const uint32_t Bits = static_cast<uint32_t>(Mask.getImm());
+    // TEST r8, imm8 is sufficient when all bits outside the low byte
+    // are clear in the mask. In particular, 0x80 is not sign extended.
+    if (Bits <= UINT8_MAX)
+      _ test(Value.getRegRef<X64::I8>(), Bits);
+    else
+      _ test(Value.getRegRef<X64::I32>(), Bits);
+    if (LHS.getType() == WASMType::I32)
+      return selectWithCMovOnFlags<WASMType::I32, CompareOperator::CO_NE>(
+          LHS, RHS, false);
+    ZEN_ASSERT(LHS.getType() == WASMType::I64);
+    return selectWithCMovOnFlags<WASMType::I64, CompareOperator::CO_NE>(
+        LHS, RHS, false);
+  }
+
   // select
   Operand handleSelectImpl(Operand Cond, Operand LHS, Operand RHS) {
     ZEN_ASSERT(LHS.getType() == RHS.getType());

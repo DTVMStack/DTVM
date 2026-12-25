@@ -75,7 +75,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 
 ### 5. Bytecode Visitors
 
-- **WASMByteCodeVisitor&lt;IRBuilder&gt;**: Traverses WASM function body, invokes IRBuilder `handle*` for each opcode; supports macro fusion (Compare+If, Compare+BrIf, Compare+Select).
+- **WASMByteCodeVisitor&lt;IRBuilder&gt;**: Traverses WASM function body, invokes IRBuilder `handle*` for each opcode; supports macro fusion (Compare+If, Compare+BrIf, Compare+Select). On x64 outside dWasm, the Singlepass specialization can also fold masked selects and replace an eligible bit-affine prefix before continuing with ordinary decoding. See the [Singlepass specification](../singlepass/spec.md).
 - **Immediate decoding**. The interpreter and JIT bytecode visitors decode one-byte LEB128 immediates inline. Longer inputs use the same bounded decoder, including its signed extension and error handling.
 - **EVMByteCodeVisitor&lt;IRBuilder&gt;** (`COMPILER` namespace, defined in `action/`): Uses `EVMAnalyzer` for basic block analysis, handles JUMPDEST, dead code, stack-height checks; calls `handleUndefined` or fallback for undefined opcodes.
 
