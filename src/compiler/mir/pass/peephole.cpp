@@ -197,6 +197,9 @@ MInstruction *MIRPeephole::rewriteExpr(MInstruction *Inst) {
 }
 
 MInstruction *MIRPeephole::foldExpr(MInstruction *Inst) {
+  if (MInstruction *New = foldConversion(Inst)) {
+    return New;
+  }
   if (MInstruction *New = foldBitCountEqZero(Inst)) {
     return New;
   }
@@ -206,7 +209,13 @@ MInstruction *MIRPeephole::foldExpr(MInstruction *Inst) {
   if (MInstruction *New = foldSelectConstCond(Inst)) {
     return New;
   }
+  if (MInstruction *New = foldSelectCmpZero(Inst)) {
+    return New;
+  }
   if (MInstruction *New = foldConstCmp(Inst)) {
+    return New;
+  }
+  if (MInstruction *New = foldRotate(Inst)) {
     return New;
   }
   if (MInstruction *New = foldAlgebra(Inst)) {
@@ -343,9 +352,9 @@ MInstruction *MIRPeephole::foldSelectConstCond(MInstruction *Inst) {
   MInstruction *Cond = Sel->getOperand<0>();
   MInstruction *TrueV = Sel->getOperand<1>();
   MInstruction *FalseV = Sel->getOperand<2>();
-  if (TrueV == FalseV) {
-    // Dropping Cond is only safe if it has no effects.
-    return isPureExpr(Cond) ? TrueV : nullptr;
+  if (samePureValue(TrueV, FalseV)) {
+    // Dropping Cond is only safe if it has no effects or traps.
+    return isNontrappingPureExpr(Cond) ? TrueV : nullptr;
   }
   llvm::APInt CondVal;
   if (!matchIntConst(Cond, CondVal)) {
@@ -353,10 +362,174 @@ MInstruction *MIRPeephole::foldSelectConstCond(MInstruction *Inst) {
   }
   MInstruction *Keep = CondVal.isZero() ? FalseV : TrueV;
   MInstruction *Drop = CondVal.isZero() ? TrueV : FalseV;
-  if (!isPureExpr(Drop)) {
+  if (!isNontrappingPureExpr(Drop)) {
     return nullptr;
   }
   return Keep;
+}
+
+// LLVM InstCombine / Cranelift isle pattern:
+//   select(cmp_ne(x, 0), a, b) -> select(x, a, b)
+// Restricted to i8/i32 because X86CgLowering::lowerSelectExpr emits
+// TEST8rr/TEST32rr on non-cmp select conditions (i64 would ignore high 32
+// bits).
+MInstruction *MIRPeephole::foldSelectCmpZero(MInstruction *Inst) {
+  auto *Sel = llvm::dyn_cast<SelectInstruction>(Inst);
+  if (!Sel) {
+    return nullptr;
+  }
+  auto *Cmp = llvm::dyn_cast<CmpInstruction>(Sel->getOperand<0>());
+  if (!Cmp || Cmp->getPredicate() != CmpInstruction::ICMP_NE) {
+    return nullptr;
+  }
+  MInstruction *LHS = Cmp->getOperand<0>();
+  MInstruction *RHS = Cmp->getOperand<1>();
+  MInstruction *Dyn = nullptr;
+  if (isIntZero(RHS) && isPureExpr(RHS)) {
+    Dyn = LHS;
+  } else if (isIntZero(LHS) && isPureExpr(LHS)) {
+    Dyn = RHS;
+  } else {
+    return nullptr;
+  }
+  MType *DynTy = Dyn->getType();
+  if (!DynTy || (!DynTy->isI32() && !DynTy->isI8())) {
+    return nullptr;
+  }
+  return F->createInstruction<SelectInstruction>(false, *CurBB, Sel->getType(),
+                                                 Dyn, Sel->getOperand<1>(),
+                                                 Sel->getOperand<2>());
+}
+
+// LLVM InstCombine (foldOrOfBitShr/matchRotate) & Cranelift isle rotate rules:
+//   (x << c) | (x >>> (W - c)) -> rotl(x, c)  (and ^ / commuted forms)
+// Masks shift counts modulo W to preserve Wasm shift semantics and rejects
+// trapping/effectful x so evaluating x once stays semantically identical.
+MInstruction *MIRPeephole::foldRotate(MInstruction *Inst) {
+  if (Inst->getKind() != MInstruction::BINARY) {
+    return nullptr;
+  }
+  const Opcode Opc = Inst->getOpcode();
+  if (Opc != OP_or && Opc != OP_xor) {
+    return nullptr;
+  }
+  MType *Ty = Inst->getType();
+  if (!Ty || (!Ty->isI32() && !Ty->isI64())) {
+    return nullptr;
+  }
+  const unsigned Width = Ty->getBitWidth();
+  const unsigned ShiftMask = Width - 1u;
+
+  auto tryMatch = [&](MInstruction *A, MInstruction *B) -> MInstruction * {
+    if (!A || !B || A->getKind() != MInstruction::BINARY ||
+        B->getKind() != MInstruction::BINARY) {
+      return nullptr;
+    }
+    if (A->getOpcode() != OP_shl || B->getOpcode() != OP_ushr) {
+      return nullptr;
+    }
+    llvm::APInt ShLVal, ShRVal;
+    if (!matchIntConstLookThrough(A->getOperand<1>(), ShLVal) ||
+        !matchIntConstLookThrough(B->getOperand<1>(), ShRVal)) {
+      return nullptr;
+    }
+    if (ShLVal.getBitWidth() != Width || ShRVal.getBitWidth() != Width) {
+      return nullptr;
+    }
+    const unsigned ShL =
+        static_cast<unsigned>(ShLVal.getZExtValue()) & ShiftMask;
+    const unsigned ShR =
+        static_cast<unsigned>(ShRVal.getZExtValue()) & ShiftMask;
+    if (ShL == 0 || ShR == 0 || ShL + ShR != Width) {
+      return nullptr;
+    }
+    MInstruction *X1 = A->getOperand<0>();
+    MInstruction *X2 = B->getOperand<0>();
+    if (!samePureValue(X1, X2)) {
+      return nullptr;
+    }
+    return makeBin(OP_rotl, Ty, X1, makeIntConst(Ty, ShL));
+  };
+
+  if (MInstruction *New =
+          tryMatch(Inst->getOperand<0>(), Inst->getOperand<1>())) {
+    return New;
+  }
+  return tryMatch(Inst->getOperand<1>(), Inst->getOperand<0>());
+}
+
+// LLVM InstCombine / Cranelift isle conversion folds:
+//   trunc(uext/sext(x)) -> x | trunc(x) | uext/sext(x)
+//   trunc(trunc(x)) -> trunc(x), uext(uext(x)) -> uext(x), sext(sext(x)) ->
+//   sext(x) trunc(and(uext(x), C)) -> and(x, trunc(C))
+MInstruction *MIRPeephole::foldConversion(MInstruction *Inst) {
+  if (Inst->getKind() != MInstruction::CONVERSION) {
+    return nullptr;
+  }
+  const Opcode Opc = Inst->getOpcode();
+  if (Opc != OP_trunc && Opc != OP_uext && Opc != OP_sext) {
+    return nullptr;
+  }
+  MType *DstTy = Inst->getType();
+  MInstruction *Op = Inst->getOperand<0>();
+  if (!DstTy || !Op || !DstTy->isInteger() || !Op->getType()->isInteger()) {
+    return nullptr;
+  }
+  const unsigned DstW = DstTy->getBitWidth();
+
+  llvm::APInt CV;
+  if (matchIntConst(Op, CV)) {
+    if (Opc == OP_uext) {
+      return makeIntConst(DstTy, CV.zext(DstW).getZExtValue());
+    }
+    if (Opc == OP_sext) {
+      return makeIntConst(DstTy, CV.sext(DstW).getZExtValue());
+    }
+    return makeIntConst(DstTy, CV.trunc(DstW).getZExtValue());
+  }
+
+  const unsigned MidW = Op->getType()->getBitWidth();
+  if (Op->getKind() == MInstruction::CONVERSION) {
+    const Opcode InnerOpc = Op->getOpcode();
+    MInstruction *InnerOp = Op->getOperand<0>();
+    MType *SrcTy = InnerOp ? InnerOp->getType() : nullptr;
+    if (SrcTy && SrcTy->isInteger()) {
+      const unsigned SrcW = SrcTy->getBitWidth();
+      if (Opc == OP_trunc && (InnerOpc == OP_uext || InnerOpc == OP_sext)) {
+        if (SrcTy->getKind() == DstTy->getKind()) {
+          return InnerOp;
+        }
+        if (DstW < SrcW && SrcW < MidW) {
+          return makeConv(OP_trunc, DstTy, InnerOp);
+        }
+        if (SrcW < DstW && DstW < MidW) {
+          return makeConv(InnerOpc, DstTy, InnerOp);
+        }
+      }
+      if (Opc == OP_trunc && InnerOpc == OP_trunc && DstW < MidW &&
+          MidW < SrcW) {
+        return makeConv(OP_trunc, DstTy, InnerOp);
+      }
+      if ((Opc == OP_uext || Opc == OP_sext) && InnerOpc == Opc &&
+          SrcW < MidW && MidW < DstW) {
+        return makeConv(Opc, DstTy, InnerOp);
+      }
+    }
+  }
+
+  if (Opc == OP_trunc) {
+    MInstruction *Masked = nullptr;
+    llvm::APInt Mask;
+    if (matchBinImm(Op, OP_and, Masked, Mask) &&
+        Masked->getOpcode() == OP_uext &&
+        Masked->getOperand<0>()->getType()->getKind() == DstTy->getKind() &&
+        Mask.getBitWidth() == MidW) {
+      const uint64_t NarrowMask = Mask.trunc(DstW).getZExtValue();
+      return makeAnd(DstTy, Masked->getOperand<0>(),
+                     makeIntConst(DstTy, NarrowMask));
+    }
+  }
+  return nullptr;
 }
 
 MInstruction *MIRPeephole::foldConstCmp(MInstruction *Inst) {
@@ -454,6 +627,14 @@ MInstruction *MIRPeephole::foldAlgebra(MInstruction *Inst) {
     case OP_sshr:
       return makeIntConst(
           Ty, LV.ashr(RV.getZExtValue() & ShiftMask).getZExtValue());
+    case OP_rotl:
+      return makeIntConst(
+          Ty, LV.rotl(static_cast<unsigned>(RV.getZExtValue() & ShiftMask))
+                  .getZExtValue());
+    case OP_rotr:
+      return makeIntConst(
+          Ty, LV.rotr(static_cast<unsigned>(RV.getZExtValue() & ShiftMask))
+                  .getZExtValue());
     // Unsigned div/rem by a *nonzero* constant cannot trap. Zero-divisor
     // stays as udiv/urem so wasm IntegerDivisionByZero is preserved.
     case OP_udiv:
@@ -600,6 +781,12 @@ MInstruction *MIRPeephole::foldAlgebra(MInstruction *Inst) {
         isPureExpr(RHS)) {
       return LHS;
     }
+    if (MInstruction *New = foldConstAssoc(Inst)) {
+      return New;
+    }
+    if (MInstruction *New = foldAndKnownZeroMask(Inst)) {
+      return New;
+    }
     break;
   case OP_or:
     if (isIntZero(RHS) && isPureExpr(RHS)) {
@@ -635,6 +822,9 @@ MInstruction *MIRPeephole::foldAlgebra(MInstruction *Inst) {
         isPureExpr(RHS)) {
       return LHS;
     }
+    if (MInstruction *New = foldConstAssoc(Inst)) {
+      return New;
+    }
     break;
   case OP_xor:
     if (isIntZero(RHS) && isPureExpr(RHS)) {
@@ -645,6 +835,9 @@ MInstruction *MIRPeephole::foldAlgebra(MInstruction *Inst) {
     }
     if (same(LHS, RHS) && isPureExpr(LHS)) {
       return makeIntConst(Ty, 0);
+    }
+    if (MInstruction *New = foldConstAssoc(Inst)) {
+      return New;
     }
     break;
   case OP_shl:
@@ -859,9 +1052,9 @@ MInstruction *MIRPeephole::makeShl(MType *Ty, MInstruction *LHS,
                                                  RHS);
 }
 
-bool MIRPeephole::matchAddImm(MInstruction *Inst, MInstruction *&Dyn,
-                              llvm::APInt &Imm) const {
-  if (Inst == nullptr || Inst->getOpcode() != OP_add) {
+bool MIRPeephole::matchBinImm(MInstruction *Inst, Opcode Opc,
+                              MInstruction *&Dyn, llvm::APInt &Imm) const {
+  if (Inst == nullptr || Inst->getOpcode() != Opc) {
     return false;
   }
   if (matchIntConst(Inst->getOperand<1>(), Imm)) {
@@ -873,6 +1066,133 @@ bool MIRPeephole::matchAddImm(MInstruction *Inst, MInstruction *&Dyn,
     return true;
   }
   return false;
+}
+
+bool MIRPeephole::matchAddImm(MInstruction *Inst, MInstruction *&Dyn,
+                              llvm::APInt &Imm) const {
+  return matchBinImm(Inst, OP_add, Dyn, Imm);
+}
+
+// LLVM InstCombine associative constant folds:
+//   (x & C1) & C2 -> x & (C1 & C2)
+//   (x | C1) | C2 -> x | (C1 | C2)
+//   (x ^ C1) ^ C2 -> x ^ (C1 ^ C2)
+MInstruction *MIRPeephole::foldConstAssoc(MInstruction *Inst) {
+  const Opcode Opc = Inst->getOpcode();
+  if (Opc != OP_and && Opc != OP_or && Opc != OP_xor) {
+    return nullptr;
+  }
+  MType *Ty = Inst->getType();
+  if (!Ty || !Ty->isInteger()) {
+    return nullptr;
+  }
+  const unsigned Width = Ty->getBitWidth();
+
+  auto tryFold = [&](MInstruction *Inner,
+                     MInstruction *Other) -> MInstruction * {
+    llvm::APInt C1, C2;
+    MInstruction *X = nullptr;
+    if (!matchIntConst(Other, C2) || !matchBinImm(Inner, Opc, X, C1)) {
+      return nullptr;
+    }
+    if (C1.getBitWidth() != Width || C2.getBitWidth() != Width) {
+      return nullptr;
+    }
+    if (Opc == OP_and) {
+      llvm::APInt Comb = C1 & C2;
+      if (Comb.isZero()) {
+        return isNontrappingPureExpr(X) ? makeIntConst(Ty, 0)
+                                        : makeAnd(Ty, X, makeIntConst(Ty, 0));
+      }
+      if (Comb == C1) {
+        return Inner;
+      }
+      return makeBin(OP_and, Ty, X, makeIntConst(Ty, Comb.getZExtValue()));
+    }
+    if (Opc == OP_or) {
+      llvm::APInt Comb = C1 | C2;
+      if (Comb.isAllOnes()) {
+        MInstruction *AllOnes = makeIntConst(Ty, Comb.getZExtValue());
+        return isNontrappingPureExpr(X) ? AllOnes
+                                        : makeBin(OP_or, Ty, X, AllOnes);
+      }
+      if (Comb == C1) {
+        return Inner;
+      }
+      return makeBin(OP_or, Ty, X, makeIntConst(Ty, Comb.getZExtValue()));
+    }
+    llvm::APInt Comb = C1 ^ C2;
+    if (Comb.isZero()) {
+      return X;
+    }
+    return makeBin(OP_xor, Ty, X, makeIntConst(Ty, Comb.getZExtValue()));
+  };
+
+  if (MInstruction *New =
+          tryFold(Inst->getOperand<0>(), Inst->getOperand<1>())) {
+    return New;
+  }
+  return tryFold(Inst->getOperand<1>(), Inst->getOperand<0>());
+}
+
+// LLVM InstCombine / DemandedBits-style redundant mask elimination:
+//   and(uext(x:iN), mask) -> uext(x)      when mask covers [0, N)
+//   and(load_u(iN), mask) -> load_u(iN)   when mask covers [0, N)
+//   and(ushr(x, c), mask) -> ushr(x, c)   when mask covers [0, W - c)
+//   and(shl(x, c), mask)  -> shl(x, c)    when mask covers [c, W)
+MInstruction *MIRPeephole::foldAndKnownZeroMask(MInstruction *Inst) {
+  MType *Ty = Inst->getType();
+  if (!Ty || (!Ty->isI32() && !Ty->isI64())) {
+    return nullptr;
+  }
+  MInstruction *Dyn = nullptr;
+  llvm::APInt Mask;
+  if (!matchBinImm(Inst, OP_and, Dyn, Mask)) {
+    return nullptr;
+  }
+  const unsigned Width = Ty->getBitWidth();
+  if (Mask.getBitWidth() != Width || !Dyn) {
+    return nullptr;
+  }
+  if (Dyn->getOpcode() == OP_uext) {
+    MType *SrcTy = Dyn->getOperand<0>()->getType();
+    if (SrcTy && SrcTy->isInteger() && SrcTy->getBitWidth() < Width) {
+      llvm::APInt Need =
+          llvm::APInt::getLowBitsSet(Width, SrcTy->getBitWidth());
+      if ((Mask & Need) == Need) {
+        return Dyn;
+      }
+    }
+  }
+  if (const auto *Ld = llvm::dyn_cast<LoadInstruction>(Dyn)) {
+    MType *SrcTy = Ld->getSrcType();
+    if (!Ld->getSext() && SrcTy && SrcTy->isInteger() &&
+        SrcTy->getBitWidth() < Width) {
+      llvm::APInt Need =
+          llvm::APInt::getLowBitsSet(Width, SrcTy->getBitWidth());
+      if ((Mask & Need) == Need) {
+        return Dyn;
+      }
+    }
+  }
+  if (Dyn->getKind() == MInstruction::BINARY &&
+      (Dyn->getOpcode() == OP_ushr || Dyn->getOpcode() == OP_shl)) {
+    llvm::APInt ShVal;
+    if (matchIntConstLookThrough(Dyn->getOperand<1>(), ShVal) &&
+        ShVal.getBitWidth() == Width) {
+      const unsigned Sh =
+          static_cast<unsigned>(ShVal.getZExtValue()) & (Width - 1u);
+      if (Sh > 0) {
+        llvm::APInt Need = Dyn->getOpcode() == OP_ushr
+                               ? llvm::APInt::getLowBitsSet(Width, Width - Sh)
+                               : llvm::APInt::getHighBitsSet(Width, Width - Sh);
+        if ((Mask & Need) == Need) {
+          return Dyn;
+        }
+      }
+    }
+  }
+  return nullptr;
 }
 
 MInstruction *MIRPeephole::foldSignedPositivePow2Div(MInstruction *Inst) {
@@ -1024,6 +1344,26 @@ bool MIRPeephole::exprMayTrap(const MInstruction *Inst) {
 
 bool MIRPeephole::isNontrappingPureExpr(const MInstruction *Inst) {
   return isPureExpr(Inst) && !exprMayTrap(Inst);
+}
+
+bool MIRPeephole::samePureValue(const MInstruction *A,
+                                const MInstruction *B) const {
+  if (!A || !B || !isNontrappingPureExpr(A) || !isNontrappingPureExpr(B)) {
+    return false;
+  }
+  if (A == B) {
+    return true;
+  }
+  if (const auto *DA = llvm::dyn_cast<DreadInstruction>(A)) {
+    if (const auto *DB = llvm::dyn_cast<DreadInstruction>(B)) {
+      return DA->getVarIdx() == DB->getVarIdx();
+    }
+  }
+  llvm::APInt VA, VB;
+  if (matchIntConst(A, VA) && matchIntConst(B, VB)) {
+    return VA.getBitWidth() == VB.getBitWidth() && VA == VB;
+  }
+  return false;
 }
 
 bool MIRPeephole::evalICmp(CmpInstruction::Predicate Pred,

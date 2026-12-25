@@ -11,6 +11,7 @@
 #include "compiler/mir/pass/dead_basicblock_elim.h"
 #include "compiler/mir/pass/loop_opt.h"
 #include "compiler/mir/pass/peephole.h"
+#include "compiler/mir/pass/value_opt.h"
 #include "compiler/mir/pass/verifier.h"
 #include "compiler/mir/pointer.h"
 #include "compiler/mir/type.h"
@@ -3842,5 +3843,762 @@ TEST(MIRLoopOptStorePromoteWasm, RuntimeParityGuardedAndSoftMemCheck) {
       EXPECT_EQ(Got[I].TailMem, Ref[I].TailMem)
           << Engines[E].Name << " tail mem case=" << I;
     }
+  }
+}
+
+TEST(MIRPeepholeLitmus, RotateRecognitionAndSafety) {
+  auto check = [](MType *Ty, Opcode CombOpc, uint64_t ShL, uint64_t ShR,
+                  bool ExpectRotl, unsigned ExpectAmt = 0) {
+    CompileContext Ctx;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *Ty, {Ty}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto makeC = [&](uint64_t V) {
+      return F.createInstruction<ConstantInstruction>(
+          false, *Entry, Ty, *MConstantInt::get(Ctx, *Ty, V));
+    };
+    auto *X1 = F.createInstruction<DreadInstruction>(false, *Entry, Ty, 0);
+    auto *X2 = F.createInstruction<DreadInstruction>(false, *Entry, Ty, 0);
+    auto *L = F.createInstruction<BinaryInstruction>(false, *Entry, OP_shl, Ty,
+                                                     X1, makeC(ShL));
+    auto *R = F.createInstruction<BinaryInstruction>(false, *Entry, OP_ushr, Ty,
+                                                     X2, makeC(ShR));
+    auto *Comb = F.createInstruction<BinaryInstruction>(false, *Entry, CombOpc,
+                                                        Ty, L, R);
+    F.createInstruction<ReturnInstruction>(true, *Entry, Ty, Comb);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    if (ExpectRotl) {
+      EXPECT_NE(Dump.find("rotl"), std::string::npos) << Dump;
+      EXPECT_EQ(Dump.find("shl"), std::string::npos) << Dump;
+      EXPECT_EQ(Dump.find("ushr"), std::string::npos) << Dump;
+      EXPECT_NE(Dump.find(std::to_string(ExpectAmt)), std::string::npos)
+          << Dump;
+    } else {
+      EXPECT_EQ(Dump.find("rotl"), std::string::npos) << Dump;
+    }
+    finishLitmus(F);
+  };
+
+  MType *I32 = &CompileContext::I32Type;
+  MType *I64 = &CompileContext::I64Type;
+  check(I32, OP_or, 7, 25, true, 7);
+  check(I32, OP_xor, 7, 25, true, 7);
+  check(I32, OP_or, 39, 25, true, 7); // Wasm shift masking: 39 & 31 == 7
+  check(I64, OP_or, 13, 51, true, 13);
+  check(I64, OP_xor, 1, 63, true, 1);
+  check(I32, OP_or, 7, 24, false);
+  check(I32, OP_or, 0, 32, false);
+
+  // Commuted form: (x >>> 25) | (x << 7) -> rotl(x, 7)
+  {
+    CompileContext Ctx;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto makeC = [&](uint64_t V) {
+      return F.createInstruction<ConstantInstruction>(
+          false, *Entry, I32, *MConstantInt::get(Ctx, *I32, V));
+    };
+    auto *X1 = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *X2 = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *R = F.createInstruction<BinaryInstruction>(false, *Entry, OP_ushr,
+                                                     I32, X1, makeC(25));
+    auto *L = F.createInstruction<BinaryInstruction>(false, *Entry, OP_shl, I32,
+                                                     X2, makeC(7));
+    auto *Comb =
+        F.createInstruction<BinaryInstruction>(false, *Entry, OP_or, I32, R, L);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Comb);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    EXPECT_NE(Dump.find("rotl"), std::string::npos) << Dump;
+    finishLitmus(F);
+  }
+
+  // Must NOT fold trapping operand (udiv) into rotate.
+  {
+    CompileContext Ctx;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto makeC = [&](uint64_t V) {
+      return F.createInstruction<ConstantInstruction>(
+          false, *Entry, I32, *MConstantInt::get(Ctx, *I32, V));
+    };
+    auto *A = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *Bv = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Div = F.createInstruction<BinaryInstruction>(false, *Entry, OP_udiv,
+                                                       I32, A, Bv);
+    auto *L = F.createInstruction<BinaryInstruction>(false, *Entry, OP_shl, I32,
+                                                     Div, makeC(7));
+    auto *R = F.createInstruction<BinaryInstruction>(false, *Entry, OP_ushr,
+                                                     I32, Div, makeC(25));
+    auto *Comb =
+        F.createInstruction<BinaryInstruction>(false, *Entry, OP_or, I32, L, R);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Comb);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    EXPECT_EQ(Dump.find("rotl"), std::string::npos) << Dump;
+    EXPECT_NE(Dump.find("udiv"), std::string::npos) << Dump;
+    finishLitmus(F);
+  }
+
+  // Constant rotl / rotr fold.
+  {
+    MirBuilder B;
+    B.ret(B.bin(OP_rotl, B.iconst(0x12345678u), B.iconst(8)));
+    B.run();
+    EXPECT_NE(dumpFunc(B.F).find(std::to_string(0x34567812u)),
+              std::string::npos)
+        << dumpFunc(B.F);
+  }
+}
+
+TEST(MIRPeepholeLitmus, BitwiseAssocSelectAndConversionFolds) {
+  // (x & 0xFF) & 0x0F -> x & 15
+  {
+    MirBuilder B;
+    B.ret(B.bin(OP_and, B.bin(OP_and, B.param(), B.iconst(0xFF)),
+                B.iconst(0x0F)));
+    B.run();
+    const std::string Dump = dumpFunc(B.F);
+    EXPECT_NE(Dump.find("const.i32 15"), std::string::npos) << Dump;
+    EXPECT_EQ(Dump.find("255"), std::string::npos) << Dump;
+  }
+  // (x | 0x0F) | 0xF0 -> x | 255
+  {
+    MirBuilder B;
+    B.ret(
+        B.bin(OP_or, B.bin(OP_or, B.param(), B.iconst(0x0F)), B.iconst(0xF0)));
+    B.run();
+    const std::string Dump = dumpFunc(B.F);
+    EXPECT_NE(Dump.find("const.i32 255"), std::string::npos) << Dump;
+  }
+  // (x ^ 0x55) ^ 0x55 -> x
+  {
+    MirBuilder B;
+    B.ret(B.bin(OP_xor, B.bin(OP_xor, B.param(), B.iconst(0x55)),
+                B.iconst(0x55)));
+    B.run();
+    EXPECT_EQ(dumpFunc(B.F).find("xor"), std::string::npos) << dumpFunc(B.F);
+  }
+  // Disjoint mask on trapping div must NOT drop div.
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto *A = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *Bv = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Div = F.createInstruction<BinaryInstruction>(false, *Entry, OP_udiv,
+                                                       I32, A, Bv);
+    auto makeC = [&](uint64_t V) {
+      return F.createInstruction<ConstantInstruction>(
+          false, *Entry, I32, *MConstantInt::get(Ctx, *I32, V));
+    };
+    auto *Inner = F.createInstruction<BinaryInstruction>(false, *Entry, OP_and,
+                                                         I32, Div, makeC(0xF0));
+    auto *Outer = F.createInstruction<BinaryInstruction>(
+        false, *Entry, OP_and, I32, Inner, makeC(0x0F));
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Outer);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    EXPECT_NE(dumpFunc(F).find("udiv"), std::string::npos) << dumpFunc(F);
+    finishLitmus(F);
+  }
+  // select(c, x, x) with distinct Dreads -> x, but trapping cond stays.
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto *C = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *X1 = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *X2 = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Sel =
+        F.createInstruction<SelectInstruction>(false, *Entry, I32, C, X1, X2);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Sel);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    EXPECT_EQ(dumpFunc(F).find("select"), std::string::npos) << dumpFunc(F);
+    finishLitmus(F);
+  }
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto *A = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *Bv = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Div = F.createInstruction<BinaryInstruction>(false, *Entry, OP_udiv,
+                                                       I32, A, Bv);
+    auto *X1 = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *X2 = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Sel =
+        F.createInstruction<SelectInstruction>(false, *Entry, I32, Div, X1, X2);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Sel);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    EXPECT_NE(dumpFunc(F).find("udiv"), std::string::npos) << dumpFunc(F);
+    finishLitmus(F);
+  }
+  // select(cmp_ne(x:i32, 0), a, b) -> select(x, a, b)
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32, I32, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto *X = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *Z = F.createInstruction<ConstantInstruction>(
+        false, *Entry, I32, *MConstantInt::get(Ctx, *I32, 0));
+    auto *Cmp = F.createInstruction<CmpInstruction>(
+        false, *Entry, CmpInstruction::ICMP_NE, I32, X, Z);
+    auto *A = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Bv = F.createInstruction<DreadInstruction>(false, *Entry, I32, 2);
+    auto *Sel =
+        F.createInstruction<SelectInstruction>(false, *Entry, I32, Cmp, A, Bv);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Sel);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    EXPECT_EQ(dumpFunc(F).find("cmp"), std::string::npos) << dumpFunc(F);
+    EXPECT_NE(dumpFunc(F).find("select"), std::string::npos) << dumpFunc(F);
+    finishLitmus(F);
+  }
+  // select(cmp_ne(x:i64, 0), a, b) MUST keep cmp (lowerSelectExpr uses
+  // TEST32rr).
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I64, I32, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto *X = F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+    auto *Z = F.createInstruction<ConstantInstruction>(
+        false, *Entry, I64, *MConstantInt::get(Ctx, *I64, 0));
+    auto *Cmp = F.createInstruction<CmpInstruction>(
+        false, *Entry, CmpInstruction::ICMP_NE, I32, X, Z);
+    auto *A = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    auto *Bv = F.createInstruction<DreadInstruction>(false, *Entry, I32, 2);
+    auto *Sel =
+        F.createInstruction<SelectInstruction>(false, *Entry, I32, Cmp, A, Bv);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Sel);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    EXPECT_NE(dumpFunc(F).find("cmp"), std::string::npos) << dumpFunc(F);
+    finishLitmus(F);
+  }
+  // trunc(uext(x:i32, i64), i32) -> x ; trunc(and(uext(x), 0x1000000FF), i32)
+  // -> and(x, 0xFF) and(ushr(x, 24), 0xFF) -> ushr(x, 24)
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto *X = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *Ext = F.createInstruction<ConversionInstruction>(false, *Entry,
+                                                           OP_uext, I64, X);
+    auto *Tr = F.createInstruction<ConversionInstruction>(false, *Entry,
+                                                          OP_trunc, I32, Ext);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Tr);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    EXPECT_EQ(Dump.find("uext"), std::string::npos) << Dump;
+    EXPECT_EQ(Dump.find("trunc"), std::string::npos) << Dump;
+    finishLitmus(F);
+  }
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto *X = F.createInstruction<DreadInstruction>(false, *Entry, I32, 0);
+    auto *Ext = F.createInstruction<ConversionInstruction>(false, *Entry,
+                                                           OP_uext, I64, X);
+    auto *M = F.createInstruction<ConstantInstruction>(
+        false, *Entry, I64, *MConstantInt::get(Ctx, *I64, 0x1000000FFULL));
+    auto *And = F.createInstruction<BinaryInstruction>(false, *Entry, OP_and,
+                                                       I64, Ext, M);
+    auto *Tr = F.createInstruction<ConversionInstruction>(false, *Entry,
+                                                          OP_trunc, I32, And);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, Tr);
+    MIRPeephole Peep;
+    Peep.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    EXPECT_EQ(Dump.find("uext"), std::string::npos) << Dump;
+    EXPECT_EQ(Dump.find("trunc"), std::string::npos) << Dump;
+    EXPECT_NE(Dump.find("const.i32 255"), std::string::npos) << Dump;
+    finishLitmus(F);
+  }
+  {
+    MirBuilder B;
+    B.ret(
+        B.bin(OP_and, B.bin(OP_ushr, B.param(), B.iconst(24)), B.iconst(0xFF)));
+    B.run();
+    const std::string Dump = dumpFunc(B.F);
+    EXPECT_EQ(Dump.find("and"), std::string::npos) << Dump;
+    EXPECT_NE(Dump.find("ushr"), std::string::npos) << Dump;
+  }
+}
+
+TEST(MIRPeepholeLitmus, ValueOptStoreToLoadForwardingAndRLE) {
+  auto countSubstr = [](const std::string &S, const char *Sub) {
+    size_t N = 0, Pos = 0;
+    const size_t Len = std::strlen(Sub);
+    while ((Pos = S.find(Sub, Pos)) != std::string::npos) {
+      ++N;
+      Pos += Len;
+    }
+    return N;
+  };
+
+  // Disjoint store at offset 8 keeps store(0, $1) alive; const index folds into
+  // offset and both reloads forward within kMaxVarMemReuseDist (zero loads).
+  {
+    CompileContext Ctx;
+    MType *I64 = &CompileContext::I64Type;
+    MType *I32 = &CompileContext::I32Type;
+    MPointerType *I64Ptr = MPointerType::create(Ctx, *I64);
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I64, {I64, I64}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto makeBase = [&]() {
+      auto *P = F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+      return F.createInstruction<ConversionInstruction>(false, *Entry,
+                                                        OP_inttoptr, I64Ptr, P);
+    };
+    auto *V = F.createInstruction<DreadInstruction>(false, *Entry, I64, 1);
+    auto *Idx0 = F.createInstruction<ConstantInstruction>(
+        false, *Entry, I32, *MConstantInt::get(Ctx, *I32, 0));
+    F.createInstruction<StoreInstruction>(true, *Entry, &Ctx.VoidType, V,
+                                          makeBase(), 1, Idx0, 0);
+    auto *C8 = F.createInstruction<ConstantInstruction>(
+        false, *Entry, I64, *MConstantInt::get(Ctx, *I64, 99));
+    F.createInstruction<StoreInstruction>(true, *Entry, &Ctx.VoidType, C8,
+                                          makeBase(), 1, nullptr, 8);
+    auto *L0 = F.createInstruction<LoadInstruction>(
+        false, *Entry, I64, I64, makeBase(), 1, nullptr, 0, false);
+    auto *L8 = F.createInstruction<LoadInstruction>(
+        false, *Entry, I64, I64, makeBase(), 1, nullptr, 8, false);
+    auto *Sum = F.createInstruction<BinaryInstruction>(false, *Entry, OP_add,
+                                                       I64, L0, L8);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I64, Sum);
+
+    MIRValueOpt Opt;
+    Opt.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    EXPECT_EQ(countSubstr(Dump, "load ("), 0u) << Dump;
+    EXPECT_EQ(Dump.find("index = const"), std::string::npos) << Dump;
+    EXPECT_NE(Dump.find("const.i64 99"), std::string::npos) << Dump;
+    finishLitmus(F);
+  }
+
+  // Long-distance (> 4 stmts) non-constant store must NOT extend live range,
+  // while constant store at the same distance still forwards.
+  {
+    CompileContext Ctx;
+    MType *I64 = &CompileContext::I64Type;
+    MPointerType *I64Ptr = MPointerType::create(Ctx, *I64);
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I64, {I64, I64}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto makeBase = [&]() {
+      auto *P = F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+      return F.createInstruction<ConversionInstruction>(false, *Entry,
+                                                        OP_inttoptr, I64Ptr, P);
+    };
+    auto *V = F.createInstruction<DreadInstruction>(false, *Entry, I64, 1);
+    F.createInstruction<StoreInstruction>(true, *Entry, &Ctx.VoidType, V,
+                                          makeBase(), 1, nullptr, 0);
+    auto *C8 = F.createInstruction<ConstantInstruction>(
+        false, *Entry, I64, *MConstantInt::get(Ctx, *I64, 77));
+    F.createInstruction<StoreInstruction>(true, *Entry, &Ctx.VoidType, C8,
+                                          makeBase(), 1, nullptr, 8);
+    for (int I = 0; I < 5; ++I) {
+      auto *CI = F.createInstruction<ConstantInstruction>(
+          false, *Entry, I64, *MConstantInt::get(Ctx, *I64, 123 + I));
+      F.createInstruction<StoreInstruction>(true, *Entry, &Ctx.VoidType, CI,
+                                            makeBase(), 1, nullptr, 16 + I * 8);
+    }
+    auto *L0 = F.createInstruction<LoadInstruction>(
+        false, *Entry, I64, I64, makeBase(), 1, nullptr, 0, false);
+    auto *L8 = F.createInstruction<LoadInstruction>(
+        false, *Entry, I64, I64, makeBase(), 1, nullptr, 8, false);
+    auto *Sum = F.createInstruction<BinaryInstruction>(false, *Entry, OP_add,
+                                                       I64, L0, L8);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I64, Sum);
+    MIRValueOpt Opt;
+    Opt.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    EXPECT_EQ(countSubstr(Dump, "load ("), 1u) << Dump;
+    EXPECT_NE(Dump.find("const.i64 77"), std::string::npos) << Dump;
+    finishLitmus(F);
+  }
+
+  // Overlapping store at offset 2 MUST invalidate cached load at offset 0.
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MPointerType *I32Ptr = MPointerType::create(Ctx, *I32);
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I64, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto makeBase = [&]() {
+      auto *P = F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+      return F.createInstruction<ConversionInstruction>(false, *Entry,
+                                                        OP_inttoptr, I32Ptr, P);
+    };
+    auto *V = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    F.createInstruction<StoreInstruction>(true, *Entry, &Ctx.VoidType, V,
+                                          makeBase(), 1, nullptr, 0);
+    F.createInstruction<StoreInstruction>(true, *Entry, &Ctx.VoidType, V,
+                                          makeBase(), 1, nullptr, 2);
+    auto *L0 = F.createInstruction<LoadInstruction>(
+        false, *Entry, I32, I32, makeBase(), 1, nullptr, 0, false);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, L0);
+    MIRValueOpt Opt;
+    Opt.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    EXPECT_EQ(countSubstr(Dump, "load ("), 1u) << Dump;
+    finishLitmus(F);
+  }
+
+  // Strictly intra-block: store(@0) does NOT forward into @1, and
+  // WasmCheckMemoryAccess is strictly preserved.
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MPointerType *I32Ptr = MPointerType::create(Ctx, *I32);
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I64, I32, I64}));
+    MBasicBlock *BB0 = F.createBasicBlock();
+    MBasicBlock *BB1 = F.createBasicBlock();
+    F.appendBlock(BB0);
+    F.appendBlock(BB1);
+    BB0->addSuccessor(BB1);
+    auto makeBase = [&](MBasicBlock *BB) {
+      auto *P = F.createInstruction<DreadInstruction>(false, *BB, I64, 0);
+      return F.createInstruction<ConversionInstruction>(false, *BB, OP_inttoptr,
+                                                        I32Ptr, P);
+    };
+    auto *V = F.createInstruction<DreadInstruction>(false, *BB0, I32, 1);
+    F.createInstruction<StoreInstruction>(true, *BB0, &Ctx.VoidType, V,
+                                          makeBase(BB0), 1, nullptr, 128);
+    F.createInstruction<BrInstruction>(true, *BB0, Ctx, BB1);
+
+    auto *Bnd = F.createInstruction<DreadInstruction>(false, *BB1, I64, 2);
+    F.createInstruction<WasmCheckMemoryAccessInstruction>(true, *BB1, Ctx,
+                                                          nullptr, 128, 4, Bnd);
+    auto *L = F.createInstruction<LoadInstruction>(
+        false, *BB1, I32, I32, makeBase(BB1), 1, nullptr, 128, false);
+    F.createInstruction<ReturnInstruction>(true, *BB1, I32, L);
+    MIRValueOpt Opt;
+    Opt.runOnMFunction(F);
+    const std::string Dump = dumpFunc(F);
+    EXPECT_EQ(countSubstr(Dump, "load ("), 1u) << Dump;
+    EXPECT_NE(Dump.find("wasm_check_memory_access"), std::string::npos) << Dump;
+    finishLitmus(F);
+  }
+
+  // Call barrier MUST prevent forwarding across a call.
+  {
+    CompileContext Ctx;
+    MType *I32 = &CompileContext::I32Type;
+    MType *I64 = &CompileContext::I64Type;
+    MPointerType *I32Ptr = MPointerType::create(Ctx, *I32);
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, *I32, {I64, I32}));
+    MBasicBlock *Entry = F.createBasicBlock();
+    F.appendBlock(Entry);
+    auto makeBase = [&]() {
+      auto *P = F.createInstruction<DreadInstruction>(false, *Entry, I64, 0);
+      return F.createInstruction<ConversionInstruction>(false, *Entry,
+                                                        OP_inttoptr, I32Ptr, P);
+    };
+    auto *V = F.createInstruction<DreadInstruction>(false, *Entry, I32, 1);
+    F.createInstruction<StoreInstruction>(true, *Entry, &Ctx.VoidType, V,
+                                          makeBase(), 1, nullptr, 0);
+    CompileVector<MInstruction *> Args(Ctx.MemPool);
+    F.createInstruction<CallInstruction>(true, *Entry, &Ctx.VoidType, 1, Args);
+    auto *L = F.createInstruction<LoadInstruction>(
+        false, *Entry, I32, I32, makeBase(), 1, nullptr, 0, false);
+    F.createInstruction<ReturnInstruction>(true, *Entry, I32, L);
+    MIRValueOpt Opt;
+    Opt.runOnMFunction(F);
+    EXPECT_EQ(countSubstr(dumpFunc(F), "load ("), 1u) << dumpFunc(F);
+    finishLitmus(F);
+  }
+}
+
+TEST(MIRPeepholeWasm, RotatesSelectHighBitsAndForwardingDiff) {
+  auto appendSLEB64 = [](std::vector<uint8_t> &Out, int64_t V) {
+    bool More = true;
+    while (More) {
+      uint8_t B = static_cast<uint8_t>(V & 0x7F);
+      V >>= 7;
+      if ((V == 0 && (B & 0x40) == 0) || (V == -1 && (B & 0x40) != 0)) {
+        More = false;
+      } else {
+        B |= 0x80;
+      }
+      Out.push_back(B);
+    }
+  };
+  auto appendI64Const = [&](std::vector<uint8_t> &B, int64_t V) {
+    B.push_back(0x42);
+    appendSLEB64(B, V);
+  };
+  auto appendBody = [&](std::vector<uint8_t> &CodeSec,
+                        const std::vector<uint8_t> &Locals,
+                        const std::vector<uint8_t> &Body) {
+    std::vector<uint8_t> Fn = Locals;
+    Fn.insert(Fn.end(), Body.begin(), Body.end());
+    appendULEB(CodeSec, static_cast<uint32_t>(Fn.size()));
+    CodeSec.insert(CodeSec.end(), Fn.begin(), Fn.end());
+  };
+
+  constexpr uint8_t kI32 = 0x7F, kI64 = 0x7E, kEnd = 0x0B;
+  constexpr uint8_t kDrop = 0x1A, kSelect = 0x1B, kGet = 0x20, kSet = 0x21;
+  constexpr uint8_t kI32Load = 0x28, kI64Load = 0x29;
+  constexpr uint8_t kI32Store = 0x36, kI64Store = 0x37;
+  constexpr uint8_t kMemGrow = 0x40, kI64Ne = 0x52;
+  constexpr uint8_t kI32Or = 0x72, kI32Shl = 0x74, kI32ShrU = 0x76;
+  constexpr uint8_t kI64Add = 0x7C, kI64Xor = 0x85, kI64Shl = 0x86,
+                    kI64ShrU = 0x88;
+
+  std::vector<uint8_t> Wasm = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+
+  // Types: 0:(i32)->i32, 1:(i64)->i64, 2:(i64,i32,i32)->i32
+  std::vector<uint8_t> TypeSec;
+  appendULEB(TypeSec, 3);
+  TypeSec.insert(TypeSec.end(), {0x60, 1, kI32, 1, kI32});
+  TypeSec.insert(TypeSec.end(), {0x60, 1, kI64, 1, kI64});
+  TypeSec.insert(TypeSec.end(), {0x60, 3, kI64, kI32, kI32, 1, kI32});
+  appendSection(Wasm, 1, TypeSec);
+
+  // Functions: rot32(0), rot64(1), sel_i64_hi(2), fwd(1), grow_barrier(0)
+  std::vector<uint8_t> FuncSec;
+  appendULEB(FuncSec, 5);
+  FuncSec.insert(FuncSec.end(), {0, 1, 2, 1, 0});
+  appendSection(Wasm, 3, FuncSec);
+
+  // Memory: min=1, max=2
+  std::vector<uint8_t> MemSec;
+  appendULEB(MemSec, 1);
+  MemSec.insert(MemSec.end(), {0x01, 1, 2});
+  appendSection(Wasm, 5, MemSec);
+
+  // Exports
+  std::vector<uint8_t> ExpSec;
+  appendULEB(ExpSec, 5);
+  const char *Names[] = {"rot32", "rot64", "sel_i64_hi",
+                         "fwd_disjoint_and_overlap", "grow_barrier"};
+  for (uint32_t I = 0; I < 5; ++I) {
+    appendStr(ExpSec, Names[I]);
+    ExpSec.push_back(0x00);
+    appendULEB(ExpSec, I);
+  }
+  appendSection(Wasm, 7, ExpSec);
+
+  // Code section
+  std::vector<uint8_t> CodeSec;
+  appendULEB(CodeSec, 5);
+  {
+    // rot32: (x << 7) | (x >>> 25)
+    std::vector<uint8_t> B;
+    appendLocalOp(B, kGet, 0);
+    appendI32Const(B, 7);
+    B.push_back(kI32Shl);
+    appendLocalOp(B, kGet, 0);
+    appendI32Const(B, 25);
+    B.push_back(kI32ShrU);
+    B.push_back(kI32Or);
+    B.push_back(kEnd);
+    appendBody(CodeSec, {0}, B);
+  }
+  {
+    // rot64: (x << 13) ^ (x >>> 51)
+    std::vector<uint8_t> B;
+    appendLocalOp(B, kGet, 0);
+    appendI64Const(B, 13);
+    B.push_back(kI64Shl);
+    appendLocalOp(B, kGet, 0);
+    appendI64Const(B, 51);
+    B.push_back(kI64ShrU);
+    B.push_back(kI64Xor);
+    B.push_back(kEnd);
+    appendBody(CodeSec, {0}, B);
+  }
+  {
+    // sel_i64_hi: select(a, b, x != 0)
+    std::vector<uint8_t> B;
+    appendLocalOp(B, kGet, 1);
+    appendLocalOp(B, kGet, 2);
+    appendLocalOp(B, kGet, 0);
+    appendI64Const(B, 0);
+    B.push_back(kI64Ne);
+    B.push_back(kSelect);
+    B.push_back(kEnd);
+    appendBody(CodeSec, {0}, B);
+  }
+  {
+    // fwd_disjoint_and_overlap(v: i64) -> i64
+    std::vector<uint8_t> B;
+    appendI32Const(B, 0);
+    appendLocalOp(B, kGet, 0);
+    appendI64Const(B, 12345);
+    B.push_back(kI64Xor);
+    appendMemOp(B, kI64Store, 3, 0);
+
+    appendI32Const(B, 8);
+    appendI64Const(B, 99);
+    appendMemOp(B, kI64Store, 3, 0);
+
+    appendI32Const(B, 0);
+    appendMemOp(B, kI64Load, 3, 0);
+    appendI32Const(B, 8);
+    appendMemOp(B, kI64Load, 3, 0);
+    B.push_back(kI64Add);
+    appendLocalOp(B, kSet, 1);
+
+    appendI32Const(B, 4);
+    appendI32Const(B, 0x11223344);
+    appendMemOp(B, kI32Store, 2, 0);
+
+    appendLocalOp(B, kGet, 1);
+    appendI32Const(B, 0);
+    appendMemOp(B, kI64Load, 3, 0);
+    B.push_back(kI64Add);
+    B.push_back(kEnd);
+    appendBody(CodeSec, {1, 1, kI64}, B);
+  }
+  {
+    // grow_barrier(v: i32) -> i32
+    std::vector<uint8_t> B;
+    appendI32Const(B, 0);
+    appendLocalOp(B, kGet, 0);
+    appendMemOp(B, kI32Store, 2, 0);
+    appendI32Const(B, 1);
+    B.push_back(kMemGrow);
+    B.push_back(0x00);
+    B.push_back(kDrop);
+    appendI32Const(B, 0);
+    appendMemOp(B, kI32Load, 2, 0);
+    B.push_back(kEnd);
+    appendBody(CodeSec, {0}, B);
+  }
+  appendSection(Wasm, 10, CodeSec);
+  ASSERT_FALSE(Wasm.empty());
+
+  struct EngineCfg {
+    const char *Name;
+    RunMode Mode;
+    bool SoftMem;
+    bool FastRA;
+  };
+  const EngineCfg Engines[] = {
+      {"interp", RunMode::InterpMode, false, false},
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+      {"singlepass", RunMode::SinglepassMode, false, false},
+#endif
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+      {"mp-G", RunMode::MultipassMode, false, false},
+      {"mp-G-soft", RunMode::MultipassMode, true, false},
+      {"mp-F", RunMode::MultipassMode, false, true},
+#endif
+  };
+
+  auto RunAll = [&](const EngineCfg &EC) -> std::vector<uint64_t> {
+    RuntimeConfig Cfg;
+    Cfg.Mode = EC.Mode;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Cfg.DisableWASI = true;
+#endif
+    Cfg.DisableWasmMemoryMap = EC.SoftMem;
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+    Cfg.DisableMultipassMultithread = true;
+    Cfg.DisableMultipassGreedyRA = EC.FastRA;
+#endif
+    auto RT = Runtime::newRuntime(Cfg);
+    EXPECT_NE(RT, nullptr) << EC.Name;
+    if (!RT) {
+      return {};
+    }
+    auto Mod = RT->loadModule("mir_w12_diff", Wasm.data(), Wasm.size());
+    EXPECT_TRUE(Mod) << EC.Name;
+    if (!Mod) {
+      return {};
+    }
+    auto *Iso = RT->createManagedIsolation();
+    auto InstRet = Iso->createInstance(**Mod);
+    EXPECT_TRUE(InstRet) << EC.Name;
+    if (!InstRet) {
+      return {};
+    }
+    Instance *Inst = *InstRet;
+    auto Exec = [&](const char *Fn, std::vector<TypedValue> Params) {
+      uint32_t Idx = 0;
+      EXPECT_TRUE((*Mod)->getExportFunc(Fn, Idx)) << Fn;
+      std::vector<TypedValue> Res;
+      EXPECT_TRUE(RT->callWasmFunction(*Inst, Idx, Params, Res)) << EC.Name;
+      EXPECT_FALSE(Inst->hasError()) << EC.Name;
+      if (Res.empty()) {
+        return uint64_t(0);
+      }
+      return Res[0].Type == WASMType::I64
+                 ? static_cast<uint64_t>(Res[0].Value.I64)
+                 : static_cast<uint64_t>(
+                       static_cast<uint32_t>(Res[0].Value.I32));
+    };
+    return std::vector<uint64_t>{
+        Exec("rot32", {{UntypedValue(0x12345678), WASMType::I32}}),
+        Exec("rot64",
+             {{UntypedValue(int64_t(0x0123456789ABCDEFULL)), WASMType::I64}}),
+        Exec("sel_i64_hi",
+             {{UntypedValue(int64_t(0x100000000ULL)), WASMType::I64},
+              {UntypedValue(11), WASMType::I32},
+              {UntypedValue(22), WASMType::I32}}),
+        Exec("sel_i64_hi", {{UntypedValue(int64_t(0)), WASMType::I64},
+                            {UntypedValue(11), WASMType::I32},
+                            {UntypedValue(22), WASMType::I32}}),
+        Exec("fwd_disjoint_and_overlap",
+             {{UntypedValue(int64_t(0x0F0E0D0C0B0A0908ULL)), WASMType::I64}}),
+        Exec("grow_barrier", {{UntypedValue(0x5A5A1234), WASMType::I32}}),
+    };
+  };
+
+  const auto Ref = RunAll(Engines[0]);
+  ASSERT_EQ(Ref.size(), 6u);
+  EXPECT_EQ(Ref[2], 11u);
+  EXPECT_EQ(Ref[3], 22u);
+  for (size_t E = 1; E < std::size(Engines); ++E) {
+    EXPECT_EQ(RunAll(Engines[E]), Ref) << Engines[E].Name;
   }
 }
