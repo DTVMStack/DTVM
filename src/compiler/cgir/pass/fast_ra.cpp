@@ -275,6 +275,7 @@ public:
     }
 
     bool HasAnyRegMask = false;
+    bool HasCall = false;
     bool HasAnyLoop = false;
 
     for (const CgBasicBlock *BB : cg_func) {
@@ -301,6 +302,7 @@ public:
       }
 
       for (const CgInstruction &MI : *BB) {
+        HasCall |= MI.isCall();
         // Check reads BEFORE defs so `v = op v, ...` marks ReadBeforeDef.
         for (const CgOperand &MO : MI) {
           if (!MO.isReg())
@@ -418,11 +420,20 @@ public:
       }
     }
 
-    SmallVector<std::pair<uint32_t, unsigned>, 16> TopVRegs;
+    // A value produced by two arms and read by the next two arms scores
+    // only four when none of those blocks contains the loop backedge.
+    // Admit these cheaper candidates only in small, call-free live sets.
+    // Keep the candidate list inline and the original pins first.
+    constexpr unsigned InlineCandidates = 16;
+    constexpr uint32_t MinLeafScore = 4;
+    const bool CompactLeaf = !HasAnyRegMask && !HasCall &&
+                             MayLiveAcrossBlocks.count() <= InlineCandidates;
+    const uint32_t MinScore = CompactLeaf ? MinLeafScore : MinPinScore;
+    SmallVector<std::pair<uint32_t, unsigned>, InlineCandidates> TopVRegs;
     for (int Idx = MayLiveAcrossBlocks.find_first(); Idx >= 0;
          Idx = MayLiveAcrossBlocks.find_next(Idx)) {
       const unsigned UIdx = static_cast<unsigned>(Idx);
-      if (VRegPinDisqualified[UIdx] || VRegPinScore[UIdx] < MinPinScore) {
+      if (VRegPinDisqualified[UIdx] || VRegPinScore[UIdx] < MinScore) {
         continue;
       }
       const Register VReg = Register::index2VirtReg(UIdx);
@@ -454,7 +465,7 @@ public:
 
       // First try free callee-saved registers.
       bool Assigned = false;
-      if (PinnedCSRCount < MaxPinnedCSRs) {
+      if (Score >= MinPinScore && PinnedCSRCount < MaxPinnedCSRs) {
         for (size_t CI = 0; CI < FreeCSRs.size(); ++CI) {
           if (CSRTaken[CI]) {
             continue;
@@ -500,6 +511,10 @@ public:
             continue;
           }
           ++UnpinnedInClass;
+          // The allocation order includes CSR aliases at the end. Avoid
+          // adding a save/restore pair for a low-score pin.
+          if (Score < MinPinScore && RegClassInfo->getLastCalleeSavedAlias(Reg))
+            continue;
           if (!anyPhysUnitInBitSet(UsedOrClobberedPhysUnits, Reg)) {
             // Prefer high-numbered caller-saved regs (less likely to collide).
             Chosen = Reg;

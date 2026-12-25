@@ -3527,6 +3527,67 @@ buildWasm2FeatureProbeModules() {
 
 // Verifies all 8 Wasm 2.0 0xFC 0x00..0x07 trunc_sat opcodes across all engines
 // and against an exact pure-integer IEEE-754 oracle on every critical edge.
+TEST(WasmOptDiff, FastRALoopJoinChain) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  // The value from each diamond feeds both arms of the next one. Include
+  // a chain wider than the allocator's compact candidate set.
+  constexpr unsigned Widths[] = {2, 4, 8, 20};
+  for (unsigned Width : Widths) {
+    FuncDef F;
+    F.Name = "joins" + std::to_string(Width);
+    F.Params = {kI32};
+    F.Results = {kI64};
+    F.Locals = {{Width, kI64}};
+    auto &B = F.Body;
+    emitI64Const(B, 177);
+    emitLocalSet(B, 1);
+    B.push_back(kOpLoop);
+    B.push_back(kVoid);
+    for (unsigned I = 0; I < Width; ++I) {
+      emitLocalGet(B, 0);
+      emitI32Const(B, 1 << (I % 8));
+      B.push_back(kOpI32And);
+      B.push_back(kOpIf);
+      B.push_back(kI64);
+      emitLocalGet(B, I + 1);
+      emitI64Const(B, 17 + I);
+      B.push_back(kOpI64Add);
+      B.push_back(kOpElse);
+      emitLocalGet(B, I + 1);
+      emitI64Const(B, 29 + I);
+      B.push_back(kOpI64Xor);
+      B.push_back(kOpEnd);
+      emitLocalSet(B, (I + 1) % Width + 1);
+    }
+    emitLocalGet(B, 0);
+    emitI32Const(B, 1);
+    B.push_back(kOpI32Sub);
+    emitLocalTee(B, 0);
+    B.push_back(kOpBrIf);
+    writeU32(B, 0);
+    B.push_back(kOpEnd);
+    emitLocalGet(B, 1);
+    M.addFunc(std::move(F));
+  }
+  const auto Wasm = M.finish();
+  auto Engines = buildAllEngineSlots();
+  for (unsigned Width : Widths) {
+    const std::string Name = "joins" + std::to_string(Width);
+    const std::vector<TypedValue> Args = {
+        TypedValue(UntypedValue(int32_t(257)), WASMType::I32)};
+    const auto Expected = runModuleOnEngine(*Engines.front(), "joins_ref", Wasm,
+                                            Name.c_str(), Args, 1000000, false);
+    ASSERT_TRUE(Expected.Ok);
+    for (size_t E = 1; E < Engines.size(); ++E) {
+      const auto Got = runModuleOnEngine(*Engines[E], "joins_test", Wasm,
+                                         Name.c_str(), Args, 1000000, false, 2);
+      assertSnapshotsMatch(Expected, Got,
+                           Name + " engine=" + Engines[E]->Label);
+    }
+  }
+}
+
 TEST(WasmOptDiff, Wasm2TruncSatParity) {
   using namespace wasm_gen;
   ModuleBuilder M;

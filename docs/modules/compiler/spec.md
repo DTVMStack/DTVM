@@ -123,6 +123,12 @@ FastRA pins up to five hot cross-block 32/64-bit virtual registers into free,
 non-clobbered callee-saved registers (preferring encodings that do not force a
 `disp8=0` base byte), plus up to eight unused caller-saved GPR/XMM registers in
 call-free functions while keeping at least five unpinned registers per class.
+FastRA normally requires a weighted operand score of six. If there are
+at most 16 potentially cross-block virtual registers and no calls or register
+masks, scores of four and five are also eligible for unused caller-saved
+registers. These candidates sort after the original candidates and exclude
+all callee-saved aliases. This covers values defined on two paths and read by
+two more paths inside a loop, without building global live intervals.
 Before per-block reverse allocation, an O(N) pass folds single-block `COPY` and
 `SUBREG_TO_REG` chains reading pinned registers, 3-instruction 2-address
 self-updates, and non-tied single-def writes into root pinned registers.
