@@ -71,6 +71,17 @@ and its fusible comparison. Preserve the original latch, fallthrough,
 table entries and both IR graphs during this step. The ELF fallback keeps
 its original targets.
 
+The same emitter may specialize an incoming edge when an i32 constant
+assignment or a unique path from a taken equality test proves the next
+arm. Replay the header comparison and exit branch before the original
+position-independent loads and address calculations. Reject state alias
+writes, ambiguous values and arms that do not immediately redefine flags.
+Keep unknown entries on the original path. A conditional edge must preserve
+its other successor. Limit specialization to the first candidate header,
+eight copies per function and 32 bytes per prefix before branch relaxation.
+These bounds depend only on the generated instructions and block order.
+The transformation leaves dMIR and the shared machine CFG unchanged.
+
 ### Compilation Entry Points
 
 - **EagerJITCompiler**: WASM full compilation

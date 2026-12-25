@@ -62,3 +62,45 @@
 (assert_return (invoke "interior" (i32.const 2)) (i32.const 42))
 (assert_return (invoke "interior" (i32.const 3)) (i32.const 41))
 (assert_return (invoke "interior" (i32.const -1)) (i32.const 40))
+
+;; Each iteration reads one byte before dispatch. State 1 shares a latch
+;; with a state change. A second table handles unrecognized states.
+(module
+  (memory 1)
+  (data (i32.const 65530) "\01\01\02\03\04\05")
+  (func (export "walk") (param $s i32) (param $p i32) (param $end i32)
+      (result i32) (local $v i32)
+    (block $done
+      (loop $head
+        (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
+        (local.set $v (i32.load8_u (local.get $p)))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (block $default
+          (block $one
+            (block $two
+              (block $three
+                (br_table $default $one $two $three $default (local.get $s)))
+              (br_if $head (i32.eq (local.get $v) (i32.const 3)))
+              (local.set $s (i32.const 1))
+              (br $head))
+            (br_if $head (i32.eq (local.get $v) (i32.const 2)))
+            (local.set $s (i32.const 3))
+            (br $head))
+          (block $join
+            (br_if $join (i32.eq (local.get $v) (i32.const 1)))
+            (local.set $s (i32.const 2)))
+          (br $head))
+        (block $a
+          (block $b
+            (br_table $a $b $a $b $a $b $a (local.get $v)))
+          (local.set $s (i32.const 1))
+          (br $head))
+        (local.set $s (i32.const 3))
+        (br $head)))
+    (local.get $s)))
+(assert_return (invoke "walk" (i32.const 1) (i32.const 65530) (i32.const 65532)) (i32.const 1))
+(assert_return (invoke "walk" (i32.const 1) (i32.const 65530) (i32.const 65533)) (i32.const 2))
+(assert_return (invoke "walk" (i32.const 1) (i32.const 65530) (i32.const 65534)) (i32.const 3))
+(assert_return (invoke "walk" (i32.const -1) (i32.const 65530) (i32.const 65536)) (i32.const 2))
+(assert_return (invoke "walk" (i32.const 2) (i32.const 65536) (i32.const 65536)) (i32.const 2))
+(assert_trap (invoke "walk" (i32.const 1) (i32.const 65535) (i32.const 65537)) "out of bounds memory access")
