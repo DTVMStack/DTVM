@@ -147,6 +147,9 @@ struct FunctionState {
 
   int32_t FrameSizePatchOffset = -1;
   int32_t GasCheckPatchOffset = -1;
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+  bool BranchToExit = false;
+#endif
 };
 
 #define _ ASM.Assembler().
@@ -227,6 +230,11 @@ public:
 
     // Get block kind
     CtrlBlockKind getKind() const { return Kind; }
+
+    void forwardResult(Operand Value) {
+      ZEN_ASSERT(Results.size() == 1);
+      Results[0] = Value;
+    }
 
     Operand getResult() const {
       return Results.empty() ? Operand() : Results[0];
@@ -511,6 +519,17 @@ public:
   void assignBlockResults(const BlockInfo &Info,
                           const std::vector<Operand> &Vals,
                           bool ReleaseSources) {
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+    // A unique fallthrough into the function epilog needs no join slot.
+    // Transfer ownership of the result temporary to the function block.
+    if (Info.getKind() == CtrlBlockKind::FUNC_ENTRY && ReleaseSources &&
+        !CurFuncState.BranchToExit && Vals.size() == 1 && Vals[0].isTempReg()) {
+      ZEN_ASSERT(&Info == &Stack.back());
+      releaseOperand(Info.getResult());
+      Stack.back().forwardResult(Vals[0]);
+      return;
+    }
+#endif
     assignOperands(Info.getResults(), Vals, /*NeedsStaging=*/true);
     if (ReleaseSources) {
       for (int32_t I = static_cast<int32_t>(Vals.size()) - 1; I >= 0; --I) {
@@ -521,6 +540,10 @@ public:
 
   void assignBranchValues(const BlockInfo &Info, bool JumpBack,
                           const std::vector<Operand> &Vals) {
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+    if (Info.getKind() == CtrlBlockKind::FUNC_ENTRY)
+      CurFuncState.BranchToExit = true;
+#endif
     assignOperands(JumpBack ? Info.getParams() : Info.getResults(), Vals,
                    /*NeedsStaging=*/true);
   }
@@ -676,6 +699,10 @@ public:
   void handleBranchTable(Operand Index, const std::vector<Operand> &StackTops,
                          const std::vector<uint32_t> &Levels) {
     ZEN_ASSERT(!Levels.empty());
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+    // Tables use their own parallel copies. Conservatively retain the slot.
+    CurFuncState.BranchToExit = true;
+#endif
     if (Levels.size() == 1) {
       const auto &Info = getBlockInfo(Levels.front());
       const bool JumpBack = (Info.getKind() == CtrlBlockKind::LOOP);

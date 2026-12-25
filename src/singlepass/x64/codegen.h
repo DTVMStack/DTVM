@@ -443,6 +443,34 @@ private:
   // prolog and epilog
   //
 
+  // Each Tier-0 callee establishes its own instance state. Fixed registers
+  // whose values the caller never reads can stay untouched across any call,
+  // including a callee that grows memory. Validation records direct accesses.
+  bool usesMemoryRegs() const {
+#ifndef ZEN_ENABLE_DWASM
+    if (!(Ctx->Func->Stats & Module::SF_memory))
+      return false;
+#endif
+    return Ctx->Mod->getNumTotalMemories() > 0;
+  }
+
+  bool preserveReg([[maybe_unused]] X64::GP Reg) const {
+#ifndef ZEN_ENABLE_DWASM
+    if (Ctx->SelfContainedABI) {
+      // Tier-0 updates gas through the instance and has no R12 loop local.
+      if (Reg == ABI.getGasRegNum())
+        return false;
+      if (Reg == ABI.getMemoryBase())
+        return usesMemoryRegs();
+      if (Reg == ABI.getMemorySize())
+        return Ctx->UseSoftMemCheck && usesMemoryRegs();
+      if (Reg == ABI.getGlobalDataBase())
+        return Ctx->Func->Stats & Module::SF_global;
+    }
+#endif
+    return true;
+  }
+
   // prolog
   void emitProlog(JITCompilerContext *Ctx) {
     FunctionStartOffset = _ offset();
@@ -472,19 +500,22 @@ private:
       }
     }
     if (Ctx->SelfContainedABI && !SkipFixedRegs) {
-      // Save callee-saved GPRs before initializing fixed registers or running
+      // Save modified GPRs before initializing fixed registers or running
       // stack-overflow checks, so software-exception unwinding via emitEpilog
       // always restores the caller's registers.
       for (uint32_t I = 0; I < Layout.getIntPresSavedCount(); ++I) {
         const X64::GP Reg = ABI.getPresRegNum<X64::I64>(I);
+        if (!preserveReg(Reg))
+          continue;
         _ mov(
             asmjit::x86::Mem(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth),
             X64Reg::getRegRef<X64::I64>(Reg));
       }
       _ mov(ABI.getModuleInstReg(), asmjit::x86::rdi);
-      _ mov(ABI.getGlobalDataBaseReg(),
-            asmjit::x86::ptr(ABI.getModuleInstReg(), GlobalBaseOffset));
-      if (Ctx->Mod->getNumTotalMemories() > 0) {
+      if (preserveReg(ABI.getGlobalDataBase()))
+        _ mov(ABI.getGlobalDataBaseReg(),
+              asmjit::x86::ptr(ABI.getModuleInstReg(), GlobalBaseOffset));
+      if (usesMemoryRegs()) {
         _ mov(ABI.getMemoryBaseReg(),
               asmjit::x86::ptr(ABI.getModuleInstReg(), MemoriesOffset));
         if (Ctx->UseSoftMemCheck) {
@@ -607,6 +638,8 @@ private:
     for (uint32_t I = 0; !SkipFixedRegs && I < Layout.getIntPresSavedCount();
          ++I) {
       const X64::GP Reg = ABI.getPresRegNum<X64::I64>(I);
+      if (!preserveReg(Reg))
+        continue;
       _ mov(X64Reg::getRegRef<X64::I64>(Reg),
             asmjit::x86::Mem(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth));
     }
@@ -1952,7 +1985,7 @@ public:
         [this, IsImport]() {
           loadGasVal();
           checkCallException(IsImport);
-          if (Ctx->SelfContainedABI && Ctx->Mod->getNumTotalMemories() > 0) {
+          if (Ctx->SelfContainedABI && usesMemoryRegs()) {
             _ mov(ABI.getMemoryBaseReg(),
                   asmjit::x86::ptr(ABI.getModuleInstReg(), MemoriesOffset));
             if (Ctx->UseSoftMemCheck) {
@@ -2037,7 +2070,7 @@ public:
         [this]() {
           loadGasVal();
           checkCallIndirectException();
-          if (Ctx->SelfContainedABI && Ctx->Mod->getNumTotalMemories() > 0) {
+          if (Ctx->SelfContainedABI && usesMemoryRegs()) {
             _ mov(ABI.getMemoryBaseReg(),
                   asmjit::x86::ptr(ABI.getModuleInstReg(), MemoriesOffset));
             if (Ctx->UseSoftMemCheck) {

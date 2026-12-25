@@ -118,6 +118,37 @@ temporary until the last term and copy it before masking. Terms that select
 the same single bit can share a shift to bit zero. Multiplying that zero or
 one by the union of distinct destination bits gives their exact XOR.
 
+#### Fixed registers and return values
+
+On x64 outside dWasm, Tier-0 initializes and preserves the memory and
+global base registers only for functions with corresponding direct accesses
+recorded during validation. The memory size register is needed only with
+software bounds checks. Gas lives in the instance. The caller still reloads
+its memory registers after any direct or indirect call when it uses them,
+including a call to a wrapper whose callee may grow memory. The ABI,
+reserved slots and offsets stay unchanged.
+
+For both x64 Singlepass and Tier-0 outside dWasm, a single temporary
+register result can pass directly from the final fallthrough to the epilog.
+A branch targeting the function exit or any branch table retains the
+original result slot. This keeps every edge of a join consistent.
+
+#### Inline integer leaves
+
+On x64 outside dWasm, Lazy Tier-0 may replay a validated direct callee
+using the ordinary instruction handlers. Each candidate is at most 24
+bytes and the caller spends up to 128 bytes scanning candidate bodies.
+Accept up to four integer parameters, a single integer result, no declared
+locals and only parameter reads, integer constants, wrapping add, subtract,
+multiply, shifts, rotates and bitwise operations. Calls, gas charges, traps,
+globals and memory operations retain the original call path.
+
+A temporary register remains owned until the final read, with copies made
+for earlier reads. Unread arguments are released at entry. A spilled
+argument forces a call to preserve LIFO allocation. The callee has no frame
+or dispatch counter at that site. The caller retains stack checks and
+accounts for any extra temporaries in its own frame.
+
 #### Loop local registers
 
 With hardware bounds checks on x64, standalone Singlepass can keep up to
@@ -233,7 +264,7 @@ Update these assertions when changing `Instance` layout.
 - On Linux x64 (without SGX, Linux perf, JIT logging, or call-stack dumping), multithreaded Lazy Multipass may use `Tier0SinglepassCompiler` as an on-demand Tier-0 backend for cold demanded functions that do not qualify for initial Multipass GreedyRA or looping export compilation, decided in O(1) from validation-stage `CodeEntry::Summary`
 - Opt-in private tiering (`--enable-lazy-private-tiering`) cooperates with `Tier0SinglepassCompiler`: non-candidate cold helpers compile directly to Tier-0 without entry gates, while eligible private looping helpers start on Tier-0 behind an entry counter gate and promote to background Multipass profiling/GreedyRA when hot
 - Continuation-based Loop OSR (`RuntimeConfig::EnableLazyLoopOSR`) instruments eligible Tier-0 x64 loop headers (`Estack == 0`, `CodeSize <= 4096`, `LoopCount <= 8`, no indirect calls) with a countdown poll and a shared per-function stack-marshaling stub; on x64 `SelfContainedABI` with OSR enabled on an eligible function, `FloatLoopLocals` pinning is disabled so all Wasm parameters and locals reside in fixed `[rbp + Offset]` slots and can be handed off mid-invocation to a background-compiled Multipass GreedyRA continuation (`(Instance*, uint64_t *LiveLocals) -> RetType`) without mutating dWasm `StackCost`
-- `Tier0SinglepassCompiler` compiles with `SelfContainedABI = true`: it normally saves and restores SysV callee-saved GPRs (`rbx`, `r12`–`r15`), initializes pinned base registers from `rdi` (`Instance*`), updates `Instance::Gas` in memory, propagates traps via `Instance::Err.ErrCode`, reloads linear-memory base/size after calls, allocates bodies from `Module::getJITCodeMemPool()` in 64 KiB slabs, and patches direct internal calls to the Multipass lazy stubs so monotonic stub upgrades to background GreedyRA apply transparently
+- `Tier0SinglepassCompiler` compiles with `SelfContainedABI = true`: it preserves SysV callee-saved GPRs (`rbx`, `r12`–`r15`), initializes pinned base registers from `rdi` (`Instance*`), updates `Instance::Gas` in memory, propagates traps via `Instance::Err.ErrCode`, reloads linear-memory base/size after calls, allocates bodies from `Module::getJITCodeMemPool()` in 64 KiB slabs, and patches direct internal calls to the Multipass lazy stubs so monotonic stub upgrades to background GreedyRA apply transparently
 - With hardware stack probing and dWasm disabled, x64 Tier-0 may leave
   `rbx` and `r12` through `r15` untouched for validated leaves of at most
   768 bytes. The scan accepts only local access, integer constants, select
