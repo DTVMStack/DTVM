@@ -5,6 +5,9 @@
 #define ZEN_ACTION_BYTECODE_VISITOR_H
 
 #include "common/defines.h"
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+#include "action/bit_affine.h"
+#endif
 #include "common/enums.h"
 #include "common/operators.h"
 #include "common/type.h"
@@ -85,9 +88,84 @@ private:
 
   Operand getTop() { return Stack.getTop(); }
 
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+  const uint8_t *foldBitPrefix(const uint8_t *Ip) {
+    BitAffinePrefix Plan;
+    auto *Resume = Plan.analyze(*CurFunc, *Ctx->FuncType);
+    if (!Resume)
+      return Ip;
+    constexpr auto I = WASMType::I32;
+    auto Mask = [&](uint32_t Bits) {
+      if (Bits != UINT32_MAX) {
+        handleConst<I>(Bits);
+        handleBinary<I, BinaryOperator::BO_AND>();
+      }
+    };
+    // Equal masks allow one mask after XOR. Otherwise mask each
+    // parameter independently before combining the two contributions.
+    auto Masked = [&](uint64_t Bits) {
+      const uint32_t A = static_cast<uint32_t>(Bits);
+      const uint32_t B = static_cast<uint32_t>(Bits >> 32);
+      if (A) {
+        handleGetLocal(0);
+        if (A != B)
+          Mask(A);
+      }
+      if (B) {
+        handleGetLocal(1);
+        if (A != B)
+          Mask(B);
+      }
+      if (A && B)
+        handleBinary<I, BinaryOperator::BO_XOR>();
+      if (A == B)
+        Mask(A);
+    };
+    bool HaveValue = false;
+    auto Accumulate = [&] {
+      if (HaveValue)
+        handleBinary<I, BinaryOperator::BO_XOR>();
+      HaveValue = true;
+    };
+    for (unsigned J = 0; J < Plan.Count; ++J) {
+      auto T = Plan.Terms[J];
+      Masked(T.Mask);
+      if (T.Shift > 0) {
+        handleConst<I>(T.Shift);
+        handleShift<I, BinaryOperator::BO_SHL>();
+      } else if (T.Shift < 0) {
+        handleConst<I>(-T.Shift);
+        handleShift<I, BinaryOperator::BO_SHR_U>();
+      }
+      Accumulate();
+    }
+    if (Plan.Parity) {
+      // Multiply a 0/1 bit by the output mask to broadcast the parity.
+      Masked(Plan.Parity);
+      handleBitCount<I, UnaryOperator::UO_POPCNT>();
+      handleConst<I>(1);
+      handleBinary<I, BinaryOperator::BO_AND>();
+      handleConst<I>(Plan.Broadcast);
+      handleBinary<I, BinaryOperator::BO_MUL>();
+      Accumulate();
+    }
+    if (!HaveValue || Plan.Bias) {
+      handleConst<I>(Plan.Bias);
+      Accumulate();
+    }
+    return Resume;
+  }
+#endif
+
   bool decode() {
     const uint8_t *Ip = CurFunc->CodePtr;
     const uint8_t *IpEnd = Ip + CurFunc->CodeSize;
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+    if constexpr (FoldLoads) {
+      if (BitAffinePrefix::eligible(*CurFunc))
+        Ip = foldBitPrefix(Ip);
+    }
+#endif
     int32_t I32;
     int64_t I64;
     uint32_t U32;
@@ -506,6 +584,26 @@ private:
         handleIDiv<WASMType::I32, BinaryOperator::BO_REM_U>();
         break;
       case Opcode::I32_AND:
+#ifndef ZEN_ENABLE_DWASM
+        if constexpr (FoldLoads) {
+          // Consume both opcodes while the mask and its input are still
+          // available. No intermediate AND value escapes the select.
+          if (Ip < IpEnd &&
+              (*Ip == Opcode::SELECT || *Ip == Opcode::SELECT_64) &&
+              Stack.getSize() >= 4 && getTop().isImm() &&
+              Stack.peek(1).isReg() && Stack.peek(1).isTempReg() &&
+              (Stack.peek(2).getType() == WASMType::I32 ||
+               Stack.peek(2).getType() == WASMType::I64)) {
+            Operand Mask = pop();
+            Operand Value = pop();
+            Operand RHS = pop();
+            Operand LHS = pop();
+            push(Builder.handleMaskedSelect(Value, Mask, LHS, RHS));
+            ++Ip;
+            break;
+          }
+        }
+#endif
         handleBinary<WASMType::I32, BinaryOperator::BO_AND>();
         break;
       case Opcode::I32_OR:

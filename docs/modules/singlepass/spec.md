@@ -88,6 +88,32 @@ and negates only the quotient for negative divisors.
 The x64 backend can consume an integer comparison's flags directly in an
 integer `select`. It shares conditional move lowering with ordinary
 integer selects and preserves evaluation of both guest operands.
+Outside dWasm, an immediate i32 mask applied to a temporary register
+immediately before an untyped integer select can use TEST and CMOV.
+Masks of at most 255 use the low byte, including the high bit of that byte.
+
+#### Bit-affine integer prefixes
+
+Outside dWasm, standalone x64 Singlepass and Lazy Tier-0 may combine a
+straight-line sequence of conditional XORs in validated Wasm. Each bit
+is represented by a constant and a set of input bits to XOR. A select
+is eligible only when its operands differ by a constant and its
+condition has at most one potentially nonzero bit. Equality uses the
+same test on the XOR of its inputs. Shift counts wrap modulo 32.
+
+Analysis is bounded to 768 bytes, two i32 inputs, four locals including
+parameters and eight stack values. The visitor requires at least 24
+integer arithmetic instructions in the function, four selects before
+the cut and a single stack result. Skipped local writes must be dead
+before the first subsequent read. No guest memory operations, calls,
+loops, gas charges or checked arithmetic are folded. The plan may
+use one parity broadcast and up to six masked shifts. It must reduce
+the estimated cost by at least half. It uses ordinary instruction
+handlers, including the software fallback for POPCNT. Unsupported or
+unprofitable input continues through ordinary decoding without
+partially applying a plan.
+
+#### Loop local registers
 
 With hardware bounds checks on x64, standalone Singlepass can keep up to
 three integer locals read before an update in a loop in registers. The

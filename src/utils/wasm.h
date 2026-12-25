@@ -86,13 +86,16 @@ readSafeLEBNumberSlow(const uint8_t *Ip, const uint8_t *End, T &Value) {
   constexpr int MaxBytes = (sizeof(T) * 8 + 6) / 7;
   constexpr bool IsSigned = std::is_signed<T>::value;
 
-  T Result = 0;
+  // A negative full-width signed LEB has sign padding in its last
+  // group. Shift those bits in the unsigned type before truncating.
+  using Unsigned = std::make_unsigned_t<T>;
+  Unsigned Result = 0;
   uint32_t Shift = 0;
   uint32_t Count = 0;
   uint8_t Byte = 0;
   while (Ip < End && Count < MaxBytes) {
     Byte = *Ip++;
-    Result |= ((T)(Byte & 0x7f)) << Shift;
+    Result |= static_cast<Unsigned>(Byte & 0x7f) << Shift;
     Shift += 7;
     Count++;
     if ((Byte & 0x80) == 0) {
@@ -108,12 +111,12 @@ readSafeLEBNumberSlow(const uint8_t *Ip, const uint8_t *End, T &Value) {
   if constexpr (IsSigned) {
     if (Shift < (sizeof(T) * 8)) {
       if (Byte & 0x40) {
-        Result |= (std::make_unsigned_t<T>(-1) << Shift);
+        Result |= (Unsigned(-1) << Shift);
       }
     }
   }
 
-  Value = Result;
+  Value = static_cast<T>(Result);
   return Ip;
 }
 
