@@ -15,6 +15,7 @@
 #include "utils/wasm.h"
 #include "vm_eval_stack.h"
 #include <stack>
+#include <type_traits>
 #include <vector>
 
 #ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
@@ -89,6 +90,63 @@ private:
   Operand getTop() { return Stack.getTop(); }
 
 #if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+  struct InlineState {
+    static constexpr unsigned MaxArgs = 4;
+    static constexpr unsigned MaxBodyBytes = 24;
+    unsigned Budget = 128;
+    const uint8_t *Resume = nullptr;
+    Operand Args[MaxArgs];
+    uint8_t Uses[MaxArgs];
+  };
+
+  // Inspect the whole validated body before transferring any operand.
+  // Keep all spills on the caller stack in strict LIFO order.
+  bool beginInline(const runtime::CodeEntry &F, const TypeEntry &Type,
+                   InlineState &In, const uint8_t *Resume) {
+    auto IsInteger = [](WASMType T) {
+      return T == WASMType::I32 || T == WASMType::I64;
+    };
+    if (F.CodeSize > InlineState::MaxBodyBytes || F.CodeSize > In.Budget ||
+        F.NumLocals || !Type.NumParams || Type.NumParams > In.MaxArgs ||
+        Type.NumReturns != 1 || !IsInteger(Type.getReturnType()))
+      return false;
+    // Bound failed scans as well as successful expansions.
+    In.Budget -= F.CodeSize;
+    for (unsigned I = 0; I < Type.NumParams; ++I) {
+      if (!IsInteger(Type.getParamTypes()[I]) || Stack.peek(I).isTempMem())
+        return false;
+      In.Uses[I] = 0;
+    }
+    auto *P = F.CodePtr, *End = P + F.CodeSize;
+    while (P < End) {
+      auto Op = *P++;
+      if (Op == Opcode::GET_LOCAL) {
+        uint32_t Index;
+        P = readSafeLEBNumber(P, End, Index);
+        if (Index >= Type.NumParams)
+          return false;
+        ++In.Uses[Index];
+      } else if (Op == Opcode::I32_CONST || Op == Opcode::I64_CONST) {
+        while (P < End && (*P++ & 0x80)) {
+        }
+      } else if (Op == Opcode::END && P == End) {
+        for (unsigned I = Type.NumParams; I-- > 0;) {
+          In.Args[I] = Stack.pop();
+          if (!In.Uses[I])
+            Builder.releaseOperand(In.Args[I]);
+        }
+        In.Resume = Resume;
+        return true;
+      } else if (!((Op >= Opcode::I32_ADD && Op <= Opcode::I32_MUL) ||
+                   (Op >= Opcode::I32_AND && Op <= Opcode::I32_ROTR) ||
+                   (Op >= Opcode::I64_ADD && Op <= Opcode::I64_MUL) ||
+                   (Op >= Opcode::I64_AND && Op <= Opcode::I64_ROTR))) {
+        return false;
+      }
+    }
+    return false;
+  }
+
   const uint8_t *foldBitPrefix(const uint8_t *Ip) {
     BitAffinePrefix Plan;
     auto *Resume = Plan.analyze(*CurFunc, *Ctx->FuncType);
@@ -191,6 +249,8 @@ private:
     const uint8_t *Ip = CurFunc->CodePtr;
     const uint8_t *IpEnd = Ip + CurFunc->CodeSize;
 #if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+    struct NoInline {};
+    [[maybe_unused]] std::conditional_t<FoldLoads, InlineState, NoInline> In;
     if constexpr (FoldLoads) {
       if (BitAffinePrefix::eligible(*CurFunc))
         Ip = foldBitPrefix(Ip);
@@ -248,6 +308,16 @@ private:
         break;
 
       case Opcode::END:
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+        if constexpr (FoldLoads) {
+          if (In.Resume) {
+            Ip = In.Resume;
+            IpEnd = CurFunc->CodePtr + CurFunc->CodeSize;
+            In.Resume = nullptr;
+            break;
+          }
+        }
+#endif
         handleEnd();
         break;
 
@@ -303,6 +373,16 @@ private:
 #undef HANDLE_CHECKED_ARITHMETIC_CALL_POSTHOOK
 #endif // ZEN_ENABLE_CHECKED_ARITHMETIC
         runtime::CodeEntry *CalleeFunc = CurMod->getCodeEntry(U32);
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+        if constexpr (FoldLoads) {
+          if (Ctx->SelfContainedABI && CalleeFunc && !In.Resume &&
+              beginInline(*CalleeFunc, *CurMod->getFunctionType(U32), In, Ip)) {
+            Ip = CalleeFunc->CodePtr;
+            IpEnd = Ip + CalleeFunc->CodeSize;
+            break;
+          }
+        }
+#endif
         uint32_t CalleeOffset = CalleeFunc ? CalleeFunc->CodeOffset : 0;
         uint32_t CallSiteOffset = Ip - CurFunc->CodePtr + CurFunc->CodeOffset;
         uint32_t CallOffset = std::abs(int32_t(CallSiteOffset - CalleeOffset));
@@ -340,6 +420,16 @@ private:
 
       case Opcode::GET_LOCAL:
         Ip = readSafeLEBNumber(Ip, IpEnd, U32);
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+        if constexpr (FoldLoads) {
+          if (In.Resume) {
+            auto Arg = In.Args[U32];
+            // Preserve the caller's operand until the final destructive use.
+            push(--In.Uses[U32] ? Builder.copyToTemp(Arg) : Arg);
+            break;
+          }
+        }
+#endif
         handleGetLocal(U32);
         break;
 

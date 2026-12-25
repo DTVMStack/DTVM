@@ -1,0 +1,22 @@
+(module
+  (func (export "direct") (param i32) (result i32)
+    (i32.add (local.get 0) (i32.const 3)))
+  (func (export "cond") (param i32) (result i32)
+    (br_if 0 (i32.const 99) (local.get 0))
+    drop
+    (i32.add (local.get 0) (i32.const 3)))
+  (func (export "branch") (param i32) (result i32)
+    (if (local.get 0) (then (br 1 (i32.const 99))))
+    (i32.add (local.get 0) (i32.const 3)))
+  (func (export "table") (param i32) (result i32)
+    (block (result i32)
+      (br_table 0 1 (i32.const 99) (local.get 0)))
+    drop
+    (i32.add (local.get 0) (i32.const 3))))
+(assert_return (invoke "direct" (i32.const 1)) (i32.const 4))
+(assert_return (invoke "cond" (i32.const 0)) (i32.const 3))
+(assert_return (invoke "cond" (i32.const 1)) (i32.const 99))
+(assert_return (invoke "branch" (i32.const 0)) (i32.const 3))
+(assert_return (invoke "branch" (i32.const 1)) (i32.const 99))
+(assert_return (invoke "table" (i32.const 0)) (i32.const 3))
+(assert_return (invoke "table" (i32.const 1)) (i32.const 99))
