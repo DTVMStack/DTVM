@@ -14,6 +14,8 @@
 namespace zen::singlepass {
 
 struct OSRLoopSite {
+  // This site promotes future calls only. It never builds a continuation.
+  static constexpr uint32_t PromotionOnly = UINT32_MAX;
   uint32_t FuncIdx = 0;
   uint32_t LoopOrdinal = 0;
   alignas(8) std::atomic<int64_t> Countdown{0};

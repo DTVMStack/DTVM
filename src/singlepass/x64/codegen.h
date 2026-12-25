@@ -221,6 +221,52 @@ private:
   uint32_t CurFuncLoopOrdinal = 0;
   std::vector<OSRLoopStubInfo> OSRStubs;
 
+#if defined(ZEN_ENABLE_MULTIPASS_JIT) && !defined(ZEN_ENABLE_DWASM)
+  void emitLoopEntryCounter() {
+    // Sample only the first loop, before its backedge label. Reaching this
+    // point again requires a fresh invocation. A long single invocation
+    // cannot benefit from replacing its function stub.
+    if (CurFuncLoopOrdinal || !Ctx->EnableLoopOSR || !Ctx->SelfContainedABI ||
+        !Ctx->OSRSites || !Ctx->RequestOSR || Ctx->OSRThreshold <= 0 ||
+        Ctx->Func->Summary.hasIndirectCall() ||
+        Ctx->Func->Summary.LoopCount > 64)
+      return;
+    const auto &Config = Ctx->Mod->getRuntime()->getConfig();
+    const uint64_t Reentries = Config.osrPromotionReentries(
+        Ctx->Func->CodeSize, Ctx->Func->Summary.LoopCount);
+    if (!Reentries || Reentries > INT64_MAX ||
+        Ctx->OSRSites->size() >= Config.LazyLoopOSRMaxSites)
+      return;
+    Ctx->OSRSites->emplace_back();
+    auto &Site = Ctx->OSRSites->back();
+    Site.FuncIdx = Ctx->InternalFuncIdx;
+    Site.LoopOrdinal = OSRLoopSite::PromotionOnly;
+    Site.Countdown.store(static_cast<int64_t>(Reentries),
+                         std::memory_order_relaxed);
+
+    // One atomic update per entry, never per iteration. Only the thread
+    // crossing zero requests promotion. The callback also deduplicates
+    // competing promotions from regular OSR sites.
+    const auto Resume = createLabel();
+    _ mov(asmjit::x86::rax, reinterpret_cast<uint64_t>(&Site.Countdown));
+    _ lock().dec(asmjit::x86::qword_ptr(asmjit::x86::rax));
+    _ jnz(asmjit::Label(Resume));
+    // Preserve the caller's live temporaries. No live values enter an OSR
+    // continuation. Only future invocations use the promoted function.
+    TypeEntry Sig{};
+    X64ArgumentInfo ArgInfo(&Sig);
+    emitCall(ArgInfo, {}, []{},
+             [this, &Site] {
+               _ mov(asmjit::x86::rsi, reinterpret_cast<uint64_t>(&Site));
+               _ mov(asmjit::x86::rax,
+                     reinterpret_cast<uint64_t>(Ctx->RequestOSR));
+               _ call(asmjit::x86::rax);
+             },
+             []{});
+    bindLabel(Resume);
+  }
+#endif
+
   // Continuation-based loop OSR from Tier-0 Singlepass to Multipass Greedy.
   // Design reference:
   //   Daniele Cono D'Elia and Camil Demetrescu, "On-stack replacement,
@@ -457,13 +503,14 @@ private:
   bool preserveReg([[maybe_unused]] X64::GP Reg) const {
 #ifndef ZEN_ENABLE_DWASM
     if (Ctx->SelfContainedABI) {
-      // Tier-0 updates gas through the instance and has no R12 loop local.
+      // Tier-0 saves R12 in the fixed SysV area before stack checks.
       if (Reg == ABI.getGasRegNum())
         return false;
       if (Reg == ABI.getMemoryBase())
         return usesMemoryRegs();
       if (Reg == ABI.getMemorySize())
-        return Ctx->UseSoftMemCheck && usesMemoryRegs();
+        return Layout.hasIntLoopLocal() ||
+               (Ctx->UseSoftMemCheck && usesMemoryRegs());
       if (Reg == ABI.getGlobalDataBase())
         return Ctx->Func->Stats & Module::SF_global;
     }
@@ -569,7 +616,7 @@ private:
                  Layout.getIntPresSavedCount() * ABI.GpRegWidth);
     }
 
-    if (Layout.hasIntLoopLocal()) {
+    if (!Ctx->SelfContainedABI && Layout.hasIntLoopLocal()) {
       _ mov(asmjit::x86::ptr(ABI.getFrameBaseReg(),
                              Layout.getIntLoopLocalSaveOffset()),
             ABI.getMemorySizeReg());
@@ -643,7 +690,7 @@ private:
       _ mov(X64Reg::getRegRef<X64::I64>(Reg),
             asmjit::x86::Mem(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth));
     }
-    if (Layout.hasIntLoopLocal()) {
+    if (!Ctx->SelfContainedABI && Layout.hasIntLoopLocal()) {
       _ mov(ABI.getMemorySizeReg(),
             asmjit::x86::ptr(ABI.getFrameBaseReg(),
                              Layout.getIntLoopLocalSaveOffset()));
@@ -1676,6 +1723,12 @@ private:
   }
 
 public:
+#ifndef ZEN_ENABLE_DWASM
+  Operand getLocalLoadBase(uint32_t LocalIdx) {
+    return Layout.getLocal(LocalIdx);
+  }
+#endif
+
   template <WASMType Type>
   Operand handleLoadAdd(Operand LHS, Operand Base, uint32_t Offset) {
     constexpr auto Ty = getX64TypeFromWASMType<Type>();

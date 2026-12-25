@@ -571,6 +571,11 @@ public:
     uint32_t Label = createLabel();
     auto Res = (Type == WASMType::VOID) ? Operand() : getTempStackOperand(Type);
     Stack.push_back(BlockInfo(CtrlBlockKind::LOOP, Res, Label, Estack));
+#if defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_ENABLE_MULTIPASS_JIT) &&   \
+    !defined(ZEN_ENABLE_DWASM)
+    if (Estack)
+      self().emitLoopEntryCounter();
+#endif
     bindLabel(Label);
 #ifdef ZEN_BUILD_TARGET_X86_64
     self().onLoopHeader(Estack, false);
