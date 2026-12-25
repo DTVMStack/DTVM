@@ -1744,6 +1744,124 @@ TEST(X86CgLowering, DirectDispatchOnlyBypassesSharedEmptyBackedges) {
     }
   }
 }
+
+TEST(X86CgLowering, DirectDispatchRequiresKnownStateAcrossLoopPrefix) {
+  enum Scenario {
+    Unchanged,
+    Assigned,
+    BodyClobber,
+    PrefixClobber,
+    Merged,
+    Duplicate
+  };
+  for (auto Case :
+       {Unchanged, Assigned, BodyClobber, PrefixClobber, Merged, Duplicate}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    const auto &TII = MF.getTargetInstrInfo();
+    auto Block = [&]() {
+      auto *BB = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(BB);
+      return BB;
+    };
+    auto *Header = Block(), *First = Block(), *Second = Block(),
+         *Third = Block();
+    auto *Default = Block(), *Body = Block(), *Other = Block();
+    auto *Latch = Block(), *Exit = Block();
+    auto Cmp = [&](CgBasicBlock *BB, unsigned Reg, int Value) {
+      SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(Reg, false),
+                                    CgOperand::createImmOperand(Value)};
+      MF.createCgInstruction(*BB, TII.get(X86::CMP32ri8), Ops);
+    };
+    // An RDX write invalidates the EDX proof even though the registers differ.
+    auto Lea = [&](CgBasicBlock *BB, unsigned Dst) {
+      SmallVector<CgOperand, 6> Ops{
+          CgOperand::createRegOperand(Dst, true),
+          CgOperand::createRegOperand(X86::RDI, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false),
+          CgOperand::createImmOperand(1),
+          CgOperand::createRegOperand(0, false)};
+      MF.createCgInstruction(*BB, TII.get(X86::LEA64r), Ops);
+    };
+    Cmp(Header, X86::EDI, 8);
+    emitCondBr(MF, *Header, Exit, X86::COND_AE);
+    Header->addSuccessorWithoutProb(First);
+    Lea(First, Case == PrefixClobber ? X86::RDX : X86::RDI);
+    Cmp(First, X86::EDX, 1);
+    emitCondBr(MF, *First, Body, X86::COND_E);
+    First->addSuccessorWithoutProb(Second);
+    Cmp(Second, X86::EDX, 2);
+    emitCondBr(MF, *Second, Case == Merged ? Body : Other, X86::COND_E);
+    Second->addSuccessorWithoutProb(Third);
+    Cmp(Third, X86::EDX, Case == Duplicate ? 1 : 3);
+    emitCondBr(MF, *Third, Other, X86::COND_E);
+    Third->addSuccessorWithoutProb(Default);
+    emitRet(MF, *Default);
+    Cmp(Body, X86::ECX, 7);
+    if (Case == BodyClobber)
+      Lea(Body, X86::RDX);
+    if (Case == Assigned) {
+      SmallVector<CgOperand, 2> Ops{CgOperand::createRegOperand(X86::EDX, true),
+                                    CgOperand::createImmOperand(2)};
+      MF.createCgInstruction(*Body, TII.get(X86::MOV32ri), Ops);
+    }
+    emitCondBr(MF, *Body, Latch, X86::COND_NE);
+    Body->addSuccessorWithoutProb(Other);
+    Cmp(Other, X86::ECX, 6);
+    emitUncondBr(MF, *Other, Latch);
+    emitUncondBr(MF, *Latch, Header);
+    Latch->setAlignBackedge(true);
+    emitRet(MF, *Exit);
+    CompileVector<CgBasicBlock *> Entries(Ctx.MemPool);
+    Entries.push_back(Latch);
+    MF.createJumpTableIndex(Entries);
+
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    // Resolve the short branches in the original dispatch to check the
+    // specialized targets independently of the size of the copied prefix.
+    auto Dest = [&](int Offset) {
+      return Offset + 2 + int8_t(Bytes[Offset + 1]);
+    };
+    ASSERT_GE(Bytes.size(), 20u);
+    const int BodyStart = Dest(12);
+    ASSERT_EQ(BodyStart, 25);
+    const int Branch = BodyStart + 3 +
+                       (Case == BodyClobber ? 4
+                        : Case == Assigned  ? 5
+                                            : 0);
+    ASSERT_GE(Bytes.size(), size_t(Branch + 2));
+    if (Case == Unchanged || Case == Assigned) {
+      const int Copy = Branch + 2;
+      ASSERT_GE(Bytes.size(), size_t(Copy + 11));
+      EXPECT_EQ(uint8_t(Bytes[Branch]), 0x74); // inverted JNE
+      EXPECT_EQ(Dest(Branch), Dest(17));
+      // cmp + jae to the original exit, then lea, then jump to the proven arm.
+      for (int I = 0; I < 9; ++I)
+        if (I != 4) {
+          EXPECT_EQ(Bytes[Copy + I], Bytes[I]);
+        }
+      EXPECT_EQ(Dest(Copy + 3), Dest(3));
+      EXPECT_EQ(uint8_t(Bytes[Copy + 9]), 0xeb);
+      EXPECT_EQ(Dest(Copy + 9), Case == Assigned ? Dest(17) : BodyStart);
+    } else {
+      EXPECT_EQ(uint8_t(Bytes[Branch]), 0x75);
+      EXPECT_EQ(Dest(Branch), 0);
+    }
+    EXPECT_EQ(Body->back().getOperand(0).getMBB(), Latch);
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
 #endif
 
 // Design reference: CVE-2026-156171 (Wasmtime before 51.0.1 fuel metering

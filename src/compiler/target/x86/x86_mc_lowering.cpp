@@ -1166,6 +1166,169 @@ static bool tryFastEncodeInstruction(const CgInstruction &MI,
   }
 }
 
+// A small switch lowered to a sequence of equality tests can have a known
+// destination on a loop edge. Keep the exit check and every operation before
+// the switch, in order. Only specialize direct text, never the shared CFG.
+struct LoopDispatch {
+  const CgBasicBlock *Header = nullptr;
+  struct Arm {
+    const CgBasicBlock *Test;
+    const CgBasicBlock *Body;
+    uint32_t Value;
+  };
+  SmallVector<Arm, 4> Arms;
+  SmallVector<char, 32> Prefix;
+  uint32_t ExitOffset = 0;
+  unsigned State = 0;
+  unsigned Copies = 0;
+
+  static const CgBasicBlock *next(const CgBasicBlock &BB) {
+    auto *MF = BB.getParent();
+    unsigned N = BB.getNumber() + 1;
+    return N < MF->size() ? MF->getCgBasicBlock(N) : nullptr;
+  }
+
+  static bool isCmp(const CgInstruction &MI) {
+    return MI.getOpcode() == X86::CMP32ri || MI.getOpcode() == X86::CMP32ri8;
+  }
+
+  static bool isPair(const CgBasicBlock &BB) {
+    return !BB.empty() && std::next(BB.begin()) != BB.end() &&
+           std::next(BB.begin(), 2) == BB.end();
+  }
+
+  bool match(const CgBasicBlock &H) {
+    if (!isPair(H) || !isCmp(H.front()) || H.back().getOpcode() != X86::JCC_1 ||
+        !tryFastEncodeInstruction(H.front(), Prefix))
+      return false;
+    ExitOffset = Prefix.size();
+    Prefix.push_back(char(0x70 | H.back().getOperand(1).getImm()));
+    Prefix.push_back(0);
+
+    const auto *First = next(H);
+    if (!First || First->empty() || First->back().getOpcode() != X86::JCC_1)
+      return false;
+    auto It = First->begin();
+    for (; It != First->end() && !isCmp(*It); ++It) {
+      // Only position-independent, non-branching memory/address operations
+      // accepted by the direct encoder. No calls, relocations or trap stubs.
+      switch (It->getOpcode()) {
+      case X86::LEA64_32r:
+      case X86::LEA64r:
+      case X86::MOVZX32rm8:
+      case X86::MOVZX32rm16:
+      case X86::MOV32rm:
+      case X86::MOV64rm:
+        if (!tryFastEncodeInstruction(*It, Prefix) || Prefix.size() > 32)
+          return false;
+        break;
+      default:
+        return false;
+      }
+    }
+    if (It == First->end() || std::next(It) != std::prev(First->end()))
+      return false;
+    State = It->getOperand(0).getReg();
+    for (auto I = First->begin(); I != It; ++I)
+      if (I->modifiesRegister(State, &H.getParent()->getRegisterInfo()))
+        return false;
+
+    for (auto *BB = First; BB && Arms.size() < 4; BB = next(*BB)) {
+      if (BB != First && !isPair(*BB))
+        break;
+      const auto &Cmp = BB == First ? *It : BB->front();
+      const auto &Br = BB->back();
+      if (!isCmp(Cmp) || Cmp.getOperand(0).getReg() != State ||
+          !Cmp.getOperand(1).isImm() || Br.getOpcode() != X86::JCC_1 ||
+          Br.getNumOperands() < 2 || !Br.getOperand(0).isMBB() ||
+          !Br.getOperand(1).isImm() || Br.getOperand(1).getImm() != X86::COND_E)
+        break;
+      const auto Imm = Cmp.getOperand(1).getImm();
+      if ((Cmp.getOpcode() == X86::CMP32ri8 && !llvm::isInt<8>(Imm)) ||
+          llvm::any_of(Arms,
+                       [&](const Arm &A) { return A.Value == uint32_t(Imm); }))
+        return false;
+      Arms.push_back({BB, Br.getOperand(0).getMBB(), uint32_t(Imm)});
+    }
+    return Arms.size() >= 3;
+  }
+
+  // Walk a bounded unique-predecessor path. A full-width assignment or
+  // taking an equality edge proves the value. Stop at merges and alias defs.
+  const CgBasicBlock *knownBody(const CgBasicBlock *BB) const {
+    const auto *TRI = &BB->getParent()->getRegisterInfo();
+    unsigned Budget = 16;
+    for (unsigned Depth = 0; Depth < 3; ++Depth) {
+      for (const auto &MI : llvm::reverse(*BB)) {
+        if (!Budget-- || MI.isCall())
+          return nullptr;
+        if (!MI.modifiesRegister(State, TRI))
+          continue;
+        // In predecessors an earlier branch could skip the assignment.
+        if (Depth == 0 && MI.getOpcode() == X86::MOV32ri &&
+            MI.getOperand(0).getReg() == State && MI.getOperand(1).isImm())
+          for (const auto &A : Arms)
+            if (A.Value == uint32_t(MI.getOperand(1).getImm()))
+              return A.Body;
+        return nullptr;
+      }
+      if (BB->getNumber() == 0 || BB->pred_size() != 1)
+        return nullptr;
+      const auto *Pred = *BB->pred_begin();
+      for (const auto &A : Arms)
+        if (A.Body == BB && A.Test == Pred && next(*Pred) != BB)
+          return BB;
+      if (Pred->getNumber() >= BB->getNumber() || Pred->succ_size() > 2)
+        return nullptr;
+      BB = Pred;
+    }
+    return nullptr;
+  }
+
+  template <typename Validate>
+  const CgBasicBlock *specialize(const CgBasicBlock &From,
+                                 const CgBasicBlock *Target,
+                                 const Validate &ValidBlock) {
+    if (Copies >= 8 || (Header && Arms.empty()) ||
+        Target->getNumber() <= From.getNumber())
+      return nullptr;
+    // Look through empty fallthroughs and unconditional jumps only.
+    for (unsigned I = 0; Target && I < 4; ++I) {
+      // Further hops can point at blocks the emitter has not visited yet.
+      if (!ValidBlock(Target))
+        return nullptr;
+      if (auto *H = dispatchHeader(From, *Target)) {
+        // Only reuse a guard already validated by the main emission loop.
+        if (!ValidBlock(H) || H->getNumber() >= From.getNumber())
+          return nullptr;
+        if (!Header) {
+          Header = H;
+          if (!match(*H))
+            Arms.clear();
+        }
+        if (Header != H || Arms.empty())
+          return nullptr;
+        const auto *Body = knownBody(&From);
+        // The skipped comparisons only define flags. Require a fresh
+        // flags definition before any instruction can consume them.
+        if (!ValidBlock(Body) || Body->empty() || !isCmp(Body->front()))
+          return nullptr;
+        ++Copies;
+        return Body;
+      }
+      if (Target->empty())
+        Target = next(*Target);
+      else if (llvm::hasSingleElement(*Target) &&
+               Target->front().getOpcode() == X86::JMP_1 &&
+               Target->front().getNumOperands() == 1 &&
+               Target->front().getOperand(0).isMBB())
+        Target = Target->front().getOperand(0).getMBB();
+      else
+        break;
+    }
+    return nullptr;
+  }
+};
 } // namespace
 
 bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
@@ -1195,6 +1358,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   SmallVector<uint8_t, 64> BlockMaxPads;
   BlockMaxPads.reserve(MF->size());
   SmallVector<BackedgeBoundaryAlign, 8> Backedges;
+  LoopDispatch Dispatch;
   bool HasLayoutPadding = false;
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
@@ -1244,6 +1408,30 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
         const auto *Target = Boundary.Redirect && &MI == Boundary.Branch
                                  ? Boundary.Redirect
                                  : MI.getOperand(0).getMBB();
+        if (!JumpTables.empty() && &MI == &BB->back()) {
+          if (auto *Body = Dispatch.specialize(*BB, MI.getOperand(0).getMBB(),
+                                               ValidBlock)) {
+            // Invert a taken edge over its private copy. Other incoming
+            // edges to the old latch still run the unspecialized dispatch.
+            if (Kind == FixupKind::CondJump) {
+              auto *Fallthrough = LoopDispatch::next(*BB);
+              if (!Fallthrough)
+                return false;
+              Fixups.push_back(
+                  {uint32_t(Bytes.size()), Fallthrough->getNumber(), Kind});
+              Bytes.push_back(char(Opcode ^ 1));
+              Bytes.push_back(0);
+            }
+            auto *Exit = Dispatch.Header->back().getOperand(0).getMBB();
+            Fixups.push_back({uint32_t(Bytes.size() + Dispatch.ExitOffset),
+                              Exit->getNumber(), FixupKind::CondJump});
+            Bytes.append(Dispatch.Prefix.begin(), Dispatch.Prefix.end());
+            Target = Body;
+            Kind = FixupKind::Jump;
+            Opcode = 0xeb;
+            BoundaryStartOffset = Bytes.size();
+          }
+        }
         Fixups.push_back({uint32_t(Bytes.size()), Target->getNumber(), Kind});
         if (TrackingBoundary && &MI == Boundary.Branch) {
           Backedges.push_back(

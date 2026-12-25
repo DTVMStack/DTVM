@@ -1,6 +1,7 @@
 // Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "common/thread_pool.h"
 #include "compiler/compiler.h"
 #include "compiler/stub/stub_jmp_target.h"
 #include "runtime/isolation.h"
@@ -245,6 +246,35 @@ CompiledFib compileAndRunOneFn(bool Lazy, bool DisableGreedyRA,
 }
 
 } // namespace
+
+TEST(JitWorkerPool, DrainsBeforeReturningAndRunsEachTailOnce) {
+  for (unsigned N : {0u, 1u, 64u}) {
+    unsigned Counts[3] = {};
+    unsigned Tails[3] = {};
+    zen::common::ThreadPool<unsigned> Pool(3);
+    for (unsigned I = 0; I < 3; ++I)
+      Pool.setThreadContext(I, &Counts[I], [&, I](unsigned *) { ++Tails[I]; });
+    for (unsigned I = 0; I < N; ++I)
+      Pool.pushTask([](unsigned *Count) { ++*Count; });
+    Pool.setNoNewTask();
+    Pool.waitForTasks();
+    EXPECT_EQ(Pool.getTasksTotal(), 0u);
+    EXPECT_EQ(Counts[0] + Counts[1] + Counts[2], N);
+    for (auto Count : Tails)
+      EXPECT_EQ(Count, 1u);
+  }
+}
+
+TEST(JitWorkerPool, InterruptDuringIdleTransition) {
+  for (unsigned I = 0; I < 64; ++I) {
+    zen::common::ThreadPool<void> Pool(2);
+    if (I % 2) {
+      Pool.pushTask([](void *) {});
+      Pool.waitForTasks();
+    }
+    Pool.interrupt();
+  }
+}
 
 TEST(LazyJitGreedyOndemand, SmallWasiEntryCompilesOnDemand) {
   for (const char *Path : {
@@ -2145,9 +2175,9 @@ TEST(LazyJitGreedyOndemand,
     ASSERT_TRUE(InstRet);
     auto *Inst = *InstRet;
 
-    // First call queues both loop OSR sites while huge cooldown prevents
-    // entering the gate before compilation finishes.
-    EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", 40), ExpectedTwoLoop(40));
+    // Queue on each loop's last visit. Publication resets the cooldown,
+    // so an extra iteration could enter OSR and skip the second probe.
+    EXPECT_EQ(callI32(*RT, *Inst, "run_twoloop", 32), ExpectedTwoLoop(32));
     for (unsigned I = 0; I < 5000 && Lazy->getOSRCompiledCount() < 2u; ++I) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -2256,8 +2286,8 @@ TEST(LazyJitGreedyOndemand,
       Instances.push_back(*InstRet);
     }
     // Wait until both OSR gates are live before releasing the 4-thread race.
-    EXPECT_EQ(callI32(*RT, *Instances[0], "run_twoloop", 40),
-              ExpectedTwoLoop(40));
+    EXPECT_EQ(callI32(*RT, *Instances[0], "run_twoloop", 32),
+              ExpectedTwoLoop(32));
     for (unsigned I = 0; I < 5000 && Lazy->getOSRCompiledCount() < 2u; ++I) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -2350,8 +2380,8 @@ TEST(LazyJitGreedyOndemand,
     // Compile OSR site without hitting the promotion gate yet.
     std::vector<TypedValue> Res;
     Inst->setGas(1000000000ULL);
-    ASSERT_TRUE(RT->callWasmFunction(*Inst, "run_mem", {"0", "64"}, Res));
-    EXPECT_EQ(Res[0].Value.I32, 320);
+    ASSERT_TRUE(RT->callWasmFunction(*Inst, "run_mem", {"0", "32"}, Res));
+    EXPECT_EQ(Res[0].Value.I32, 160);
     for (unsigned I = 0; I < 5000 && Lazy->getOSRCompiledCount() < 1u; ++I) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

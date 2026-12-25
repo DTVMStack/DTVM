@@ -5,6 +5,7 @@
 #define ZEN_COMMON_THREAD_POOL_H
 
 #include "common/defines.h"
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -62,13 +63,19 @@ public:
   void pushTask(std::function<void(ThreadContext *)> Task) {
     {
       const std::scoped_lock TasksLock(TasksMutex);
-      Tasks.push(Task);
+      Tasks.push(std::move(Task));
+      ++TasksTotal;
     }
-    ++TasksTotal;
     TaskAvailableCV.notify_one();
   }
 
-  void setNoNewTask() { NoNewTask = true; }
+  void setNoNewTask() {
+    {
+      const std::scoped_lock TasksLock(TasksMutex);
+      NoNewTask = true;
+    }
+    TaskAvailableCV.notify_all();
+  }
 
   void reset(const ConcurrencyT TC = 0) {
     waitForTasks();
@@ -83,12 +90,9 @@ public:
     if (!Running) {
       return;
     }
-    Waiting = true;
     std::unique_lock<std::mutex> TasksLock(TasksMutex);
     TaskDoneCV.wait(TasksLock, [this] { return TasksTotal == 0; });
-    TaskAvailableCV.notify_all();
     TailTaskDoneCV.wait(TasksLock, [this] { return NumTailTasks == 0; });
-    Waiting = false;
   }
 
   void interrupt() { destroyThreads(); }
@@ -98,39 +102,35 @@ private:
     Running = true;
     for (ConcurrencyT I = 0; I < ThreadCount; ++I) {
       Threads[I] = std::thread([I, this] {
-        while (Running) {
+        while (true) {
           std::function<void(ThreadContext *)> Task;
           std::unique_lock<std::mutex> TasksLock(TasksMutex);
-          if (NoNewTask && Tasks.empty()) {
+          TaskAvailableCV.wait(TasksLock, [this] {
+            return !Running || NoNewTask || !Tasks.empty();
+          });
+          // An interrupt cancels pending work. Closing the eager queue
+          // instead drains it before each worker runs its tail callback.
+          if (!Running || Tasks.empty()) {
             break;
           }
-          TaskAvailableCV.wait(TasksLock, [this] {
-            return !Tasks.empty() || (Waiting && TasksTotal == 0) || !Running;
-          });
-          if (Running && TasksTotal > 0) {
-            ThreadContext *Ctx = Contexts[I];
-            if constexpr (!std::is_void_v<ThreadContext>) {
-              ZEN_ASSERT(Ctx);
-            }
-            Task = std::move(Tasks.front());
-            Tasks.pop();
-            TasksLock.unlock();
-            Task(Ctx);
-            TasksLock.lock();
-            --TasksTotal;
-            if (Waiting) {
-              TaskDoneCV.notify_one();
-            }
+          ThreadContext *Ctx = Contexts[I];
+          if constexpr (!std::is_void_v<ThreadContext>) {
+            ZEN_ASSERT(Ctx);
+          }
+          Task = std::move(Tasks.front());
+          Tasks.pop();
+          TasksLock.unlock();
+          Task(Ctx);
+          TasksLock.lock();
+          if (--TasksTotal == 0) {
+            TaskDoneCV.notify_all();
           }
         }
         if (TailTasks[I]) {
-          std::unique_lock<std::mutex> TasksLock(TasksMutex);
-          TasksLock.unlock();
           TailTasks[I](Contexts[I]);
-          TasksLock.lock();
-          --NumTailTasks;
-          if (Waiting) {
-            TailTaskDoneCV.notify_one();
+          const std::scoped_lock TasksLock(TasksMutex);
+          if (--NumTailTasks == 0) {
+            TailTaskDoneCV.notify_all();
           }
         }
       });
@@ -138,10 +138,15 @@ private:
   }
 
   void destroyThreads() {
-    if (!Running) {
-      return;
+    {
+      // Serialize with the predicate check and the atomic unlock-and-wait.
+      // An atomic flag alone cannot prevent a missed notification here.
+      const std::scoped_lock TasksLock(TasksMutex);
+      if (!Running) {
+        return;
+      }
+      Running = false;
     }
-    Running = false;
     TaskAvailableCV.notify_all();
     for (ConcurrencyT I = 0; I < ThreadCount; ++I) {
       Threads[I].join();
@@ -161,8 +166,6 @@ private:
   }
 
   std::atomic<bool> Running = false;
-
-  std::atomic<bool> Waiting = false;
 
   std::atomic<bool> NoNewTask = false;
 
