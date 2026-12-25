@@ -48,6 +48,30 @@ class Lowering {
     if (auto *V = Values.lookup(I))
       return V;
     auto *V = emit(*I);
+    // Arithmetic quiets signaling NaNs even for identities like x - 0.
+    // Keep the payload intact for bitwise operations, including neg and abs.
+    if (V && V->getType()->isFloatingPointTy()) {
+      switch (I->getOpcode()) {
+      case OP_add:
+      case OP_sub:
+      case OP_mul:
+      case OP_fpdiv:
+      case OP_fpmin:
+      case OP_fpmax:
+      case OP_fpsqrt:
+      case OP_fpround_ceil:
+      case OP_fpround_floor:
+      case OP_fpround_trunc:
+      case OP_fpround_nearest:
+      case OP_fptrunc:
+      case OP_fpext:
+        V = B.CreateSelect(B.CreateFCmpUNO(V, V),
+                           llvm::ConstantFP::getNaN(V->getType()), V);
+        break;
+      default:
+        break;
+      }
+    }
     Values[I] = V;
     return V;
   }
@@ -181,7 +205,9 @@ Value *Lowering::emit(const MInstruction &I) {
     auto *Switch = B.CreateSwitch(arg(0), Blocks.lookup(S.getDefaultBlock()),
                                   S.getNumCases());
     for (unsigned N = 0; N < S.getNumCases(); ++N)
-      Switch->addCase(llvm::cast<llvm::ConstantInt>(value(S.getCaseValue(N))),
+      Switch->addCase(S.hasDenseCaseValues() ? B.getInt32(N)
+                                             : llvm::cast<llvm::ConstantInt>(
+                                                   value(S.getCaseValue(N))),
                       Blocks.lookup(S.getCaseBlock(N)));
     return Switch;
   }
@@ -400,6 +426,7 @@ void Lowering::run() {
   for (auto *BB : M)
     Blocks[BB] = block();
   B.CreateBr(Blocks.lookup(M.getEntryBasicBlock()));
+  llvm::DenseMap<const MBasicBlock *, BasicBlock *> Exits;
   for (auto *BB : M) {
     B.SetInsertPoint(Blocks.lookup(BB));
     Carry = nullptr;
@@ -409,6 +436,7 @@ void Lowering::run() {
       else
         value(I);
     }
+    Exits[BB] = B.GetInsertBlock();
     if (!B.GetInsertBlock()->getTerminator())
       B.CreateUnreachable();
   }
@@ -417,7 +445,7 @@ void Lowering::run() {
       auto *P = llvm::cast<PhiInstruction>(I);
       auto *Node = llvm::cast<llvm::PHINode>(Values.lookup(I));
       for (unsigned N = 0; N < P->getNumIncoming(); ++N) {
-        auto *From = Blocks.lookup(P->getIncomingBlock(N));
+        auto *From = Exits.lookup(P->getIncomingBlock(N));
         B.SetInsertPoint(From->getTerminator());
         Node->addIncoming(value(P->getIncomingValue(N)), From);
       }

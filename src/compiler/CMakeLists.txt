@@ -55,7 +55,9 @@ set(COMPILER_SRCS
 if(ZEN_USE_LLVM_IR)
   list(APPEND COMPILER_SRCS target/llvm/backend.cpp target/llvm/lowering.cpp)
 else()
-  list(APPEND COMPILER_SRCS
+  list(
+    APPEND
+    COMPILER_SRCS
     common/llvm_workaround.cpp
     cgir/cg_basic_block.cpp
     cgir/cg_instruction.cpp
@@ -135,7 +137,7 @@ if(ZEN_ENABLE_EVM)
 endif()
 
 if(NOT ZEN_USE_LLVM_IR)
-add_executable(ircompiler ircompiler.cpp)
-target_link_libraries(ircompiler PRIVATE compiler dtvmcore CLI11::CLI11)
+  add_executable(ircompiler ircompiler.cpp)
+  target_link_libraries(ircompiler PRIVATE compiler dtvmcore CLI11::CLI11)
 
 endif()

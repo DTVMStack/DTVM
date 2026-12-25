@@ -161,6 +161,25 @@ void checkCallsAndMemory(const std::string &Dir, RunMode Mode, bool Lazy) {
     std::cout << "background publication and concurrent reuse passed\n";
   }
 
+  auto AbiBytes = readFixture(Dir, "native_abi");
+  auto Abi = RT->loadModule("abi", AbiBytes.data(), AbiBytes.size());
+  require(bool(Abi), "cannot load ABI fixture");
+  auto Caller = Iso->createInstance(**Abi);
+  require(bool(Caller), "cannot instantiate ABI fixture");
+  std::vector<TypedValue> Spills;
+  require(RT->callWasmFunction(
+              **Caller, "spills",
+              {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, Spills) &&
+              Spills.size() == 1 && Spills[0].Value.I32 == 34,
+          "wrong stack arguments");
+  require(callI32(*RT, **Caller, "dense", 0) == 13 &&
+              callI32(*RT, **Caller, "dense", 1) == 23 &&
+              callI32(*RT, **Caller, "dense", 2) == 37,
+          "wrong br_table case");
+  require((callI32(*RT, **Caller, "quiet", 0x7fa00000) & 0x7fc00000) ==
+              0x7fc00000,
+          "signaling NaN not quieted");
+
   auto Bytes = readFixture(Dir, "bucket_memory_grow");
   auto Mod = RT->loadModule("memory", Bytes.data(), Bytes.size());
   require(bool(Mod), "cannot load memory");

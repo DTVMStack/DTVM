@@ -119,12 +119,11 @@ if(ZEN_ENABLE_MULTIPASS_JIT)
   find_package(LLVM 15 REQUIRED CONFIG)
   message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION}")
   message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
-  include_directories(
-    ${LLVM_INCLUDE_DIRS}
-    ${CMAKE_CURRENT_SOURCE_DIR}/compiler
-  )
+  include_directories(${LLVM_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/compiler)
   if(NOT ZEN_USE_LLVM_IR)
-    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/compiler/llvm-prebuild/Target/X86)
+    include_directories(
+      ${CMAKE_CURRENT_SOURCE_DIR}/compiler/llvm-prebuild/Target/X86
+    )
   endif()
   add_definitions(${LLVM_DEFINITIONS})
 
@@ -144,7 +143,10 @@ if(ZEN_ENABLE_MULTIPASS_JIT)
     add_definitions(-DZEN_ENABLE_DUMP_CALL_STACK)
   endif()
 
-  if(ZEN_ENABLE_EVM_GAS_REGISTER AND ZEN_BUILD_TARGET_X86_64 AND NOT ZEN_USE_LLVM_IR)
+  if(ZEN_ENABLE_EVM_GAS_REGISTER
+     AND ZEN_BUILD_TARGET_X86_64
+     AND NOT ZEN_USE_LLVM_IR
+  )
     add_definitions(-DZEN_ENABLE_EVM_GAS_REGISTER)
   endif()
 endif()

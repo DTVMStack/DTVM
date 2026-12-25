@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: |
           file build/nativeJitChecks | grep -E 'ARM aarch64|arm64'
-          for fixture in fib_iter_onefn lazy_entry_seeds bucket_memory_grow; do
+          for fixture in fib_iter_onefn lazy_entry_seeds bucket_memory_grow native_abi; do
             wat2wasm "tests/wast/multipass/$fixture.wat" -o "build/$fixture.wasm"
           done
           for run in 1 2; do
