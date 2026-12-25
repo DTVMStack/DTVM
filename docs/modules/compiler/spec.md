@@ -68,10 +68,14 @@ text MIR use explicit case operands. MC lowering can reuse offset expressions
 within a jump table while emitting every entry in order.
 
 On x86, a dense switch of four or five cases can use a compare chain
-when at least one entry aliases the default. Omit the default aliases
-and compare the original i32 selector with the original case indices.
-The remaining chain has at most four comparisons. Use short immediates
-for dense compare chains. Explicit case lists keep their previous rules.
+when at least one entry aliases the default. Extend this choice to six
+through eight cases only for a local selector when two non-default case
+blocks begin by assigning different integer constants to that local.
+This bounded check estimates the cost of dispatch. It does not prove a
+state invariant. Omit the default aliases and compare the original i32
+selector with the original case indices using short immediates. This
+requires at most seven comparisons. Explicit case lists keep their
+previous rules.
 
 In Linux x86-64 Lazy Wasm direct text with a jump table, a trailing direct
 branch can bypass a shared loop latch marked for backedge alignment.

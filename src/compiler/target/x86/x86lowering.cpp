@@ -2359,6 +2359,35 @@ static unsigned getADDriOpcode(bool IsLP64, int64_t Imm) {
   }
 }
 
+// Recognize small state machines without scanning the CFG. At least two
+// case blocks must start by assigning different constants to the selector.
+// This is only a dispatch cost heuristic. No value is assumed at runtime.
+static bool hasLocalSwitchTransitions(const SwitchInstruction &Inst) {
+  const auto *Selector = dyn_cast<DreadInstruction>(Inst.getOperand<0>());
+  if (!Selector)
+    return false;
+
+  const MConstantInt *First = nullptr;
+  for (uint32_t I = 0; I < Inst.getNumCases(); ++I) {
+    const MBasicBlock *Target = Inst.getCaseBlock(I);
+    if (Target == Inst.getDefaultBlock() || Target->empty())
+      continue;
+    const auto *Write = dyn_cast<DassignInstruction>(*Target->begin());
+    if (!Write || Write->getVarIdx() != Selector->getVarIdx())
+      continue;
+    const auto *Value = dyn_cast<ConstantInstruction>(Write->getOperand<0>());
+    if (!Value)
+      continue;
+    const auto *Int = dyn_cast<MConstantInt>(&Value->getConstant());
+    if (!Int)
+      continue;
+    if (First && First->getValue() != Int->getValue())
+      return true;
+    First = Int;
+  }
+  return false;
+}
+
 void X86CgLowering::lowerSwitchStmt(const SwitchInstruction &Inst) {
   uint32_t NumCases = Inst.getNumCases();
   const MBasicBlock *DefaultBB = Inst.getDefaultBlock();
@@ -2397,10 +2426,12 @@ void X86CgLowering::lowerSwitchStmt(const SwitchInstruction &Inst) {
   MVT VT = getMVT(*Operand->getType());
   CgRegister OperandReg = lowerExpr(*Operand);
 
-  // A short dispatch with a default alias needs at most four comparisons.
-  // Keep the table for larger or fully populated switches.
-  const bool ShortDispatch = Dense && NumCases <= 5 && NumCases > 3 &&
-                             llvm::is_contained(CaseMBBList, DefaultMBB);
+  // Prefer a short chain for aliased small tables. For up to eight
+  // entries, require visible state transitions to avoid lengthening
+  // dispatch for invariant and computed selectors.
+  const bool ShortDispatch = Dense && NumCases > 3 && NumCases <= 8 &&
+                             llvm::is_contained(CaseMBBList, DefaultMBB) &&
+                             (NumCases <= 5 || hasLocalSwitchTransitions(Inst));
   if (Dense ? NumCases > 3 && !ShortDispatch
             : isJumpTableSuitable(CaseImmList)) {
     const TargetRegisterClass *RC = TLI.getRegClassFor(VT);

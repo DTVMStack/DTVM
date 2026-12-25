@@ -104,3 +104,39 @@
 (assert_return (invoke "walk" (i32.const -1) (i32.const 65530) (i32.const 65536)) (i32.const 2))
 (assert_return (invoke "walk" (i32.const 2) (i32.const 65536) (i32.const 65536)) (i32.const 2))
 (assert_trap (invoke "walk" (i32.const 1) (i32.const 65535) (i32.const 65537)) "out of bounds memory access")
+
+;; An eight-way state switch with an interior default alias.
+;; Observe the next state after a second dispatch and preserve repeated targets.
+(module
+  (func (export "advance") (param $state i32) (param $steps i32) (result i32)
+    (loop $next
+      (block $done
+        (block $default
+          (block $zero
+            (block $two
+              (block $three
+                (block $six
+                  (br_table $zero $default $two $three $zero $two $six
+                    $three $default (local.get $state)))
+                (local.set $state (i32.const 0))
+                (br $done))
+              (local.set $state (i32.const 6))
+              (br $done))
+            (local.set $state (i32.const 3))
+            (br $done))
+          (local.set $state (i32.const 2))
+          (br $done))
+        (local.set $state (i32.const 99)))
+      (br_if $next (local.tee $steps (i32.sub (local.get $steps) (i32.const 1)))))
+    (local.get $state)))
+(assert_return (invoke "advance" (i32.const 0) (i32.const 2)) (i32.const 3))
+(assert_return (invoke "advance" (i32.const 1) (i32.const 2)) (i32.const 99))
+(assert_return (invoke "advance" (i32.const 2) (i32.const 2)) (i32.const 6))
+(assert_return (invoke "advance" (i32.const 3) (i32.const 2)) (i32.const 0))
+(assert_return (invoke "advance" (i32.const 4) (i32.const 2)) (i32.const 3))
+(assert_return (invoke "advance" (i32.const 5) (i32.const 2)) (i32.const 6))
+(assert_return (invoke "advance" (i32.const 6) (i32.const 2)) (i32.const 2))
+(assert_return (invoke "advance" (i32.const 7) (i32.const 2)) (i32.const 0))
+(assert_return (invoke "advance" (i32.const 8) (i32.const 2)) (i32.const 99))
+(assert_return (invoke "advance" (i32.const -1) (i32.const 2)) (i32.const 99))
+(assert_return (invoke "advance" (i32.const 6) (i32.const 10000)) (i32.const 6))
