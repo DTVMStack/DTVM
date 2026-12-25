@@ -142,6 +142,17 @@ runtime propagates errors via `common::Error` / `common::ErrorCode`; common runt
 | vm-interface | EVMModule, EVMInstance, managed isolation, callEVMMain |
 | tests | Execution environment and instances |
 
+### Loop OSR promotion limits
+
+Outside dWasm the default whole-function promotion cap is 2048 Wasm
+bytes. Functions larger than 768 bytes must also have multiple loops.
+The size setting is an upper bound. Raising it does not bypass the
+loop-count check. In dWasm the cap defaults to 768 bytes with no
+additional loop-count check. The base threshold is 4096 ready OSR
+re-entries by default. Outside dWasm, bodies over 768 bytes require
+twice the configured count, saturating at UINT64_MAX. Setting the threshold or size cap to zero disables
+whole-function promotion. Rejected continuations stay disabled.
+
 ### Private helper tiering configuration
 
 Multipass `RuntimeConfig` offers opt-in `EnableLazyPrivateTiering` (default false)
