@@ -220,6 +220,11 @@ public:
     return VmState.getAvailRegMask<Ty>();
   }
 
+  void rehomeParam(uint32_t I, X64::GP Reg) {
+    auto &Local = Locals[I];
+    VmState.clearAvailReg<X64::I64>(Reg);
+    Local = LocalInfo(Local.getType(), Reg, Local.getOffset());
+  }
   void clearParamInReg() { VmState.clearParamInReg(); }
 
 public:

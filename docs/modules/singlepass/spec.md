@@ -113,6 +113,11 @@ handlers, including the software fallback for POPCNT. Unsupported or
 unprofitable input continues through ordinary decoding without
 partially applying a plan.
 
+If several masked terms use the same XOR of two inputs, retain one
+temporary until the last term and copy it before masking. Terms that select
+the same single bit can share a shift to bit zero. Multiplying that zero or
+one by the union of distinct destination bits gives their exact XOR.
+
 #### Loop local registers
 
 With hardware bounds checks on x64, standalone Singlepass can keep up to
@@ -237,6 +242,13 @@ Update these assertions when changing `Instance` layout.
   access and any unrecognized opcode use the normal frame setup. The frame
   size, stack probe, argument locations and result ABI stay unchanged.
   Both memory bounds modes use this rule.
+- In those leaves, record reads before the first write for the first
+  32 combined parameter and local indices. Omit parameter stores and
+  zero initialization only for tracked entry values proven dead. Keep
+  other slots and their offsets unchanged. Live integer parameters in
+  RSI stay there. Move live RDX to R10 before using RDX as scratch.
+  Both homes stay reserved for the function. Each local read still
+  snapshots the value so a later assignment cannot alter a stack operand.
 
 ## Cross-References
 
