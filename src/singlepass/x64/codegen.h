@@ -519,18 +519,6 @@ private:
     return Ctx->Mod->getNumTotalMemories() > 0;
   }
 
-  bool needsMemoryReload([[maybe_unused]] uint32_t FuncIdx) const {
-    if (!Ctx->SelfContainedABI || !usesMemoryRegs())
-      return false;
-#ifndef ZEN_ENABLE_DWASM
-    // Tier-0 uses callee-saved R13/R12. A validated proof applies to all
-    // implementations of the stub. Imports have no code entry.
-    if (const auto *Entry = Ctx->Mod->getCodeEntry(FuncIdx))
-      return !Entry->Summary.preservesMemoryLayout();
-#endif
-    return true;
-  }
-
   bool preserveReg([[maybe_unused]] X64::GP Reg) const {
 #ifndef ZEN_ENABLE_DWASM
     if (Ctx->SelfContainedABI) {
@@ -2079,7 +2067,18 @@ public:
         [this, IsImport, FuncIdx]() {
           loadGasVal();
           checkCallException(IsImport);
-          if (needsMemoryReload(FuncIdx)) {
+#ifdef ZEN_ENABLE_DWASM
+          (void)FuncIdx;
+          const bool Reload = Ctx->SelfContainedABI && usesMemoryRegs();
+#else
+          // R13/R12 are callee-saved. Only a positive validation proof
+          // can rule out changes to the underlying base and size.
+          const bool Reload =
+              Ctx->SelfContainedABI && usesMemoryRegs() &&
+              (IsImport || !Ctx->Mod->getCodeEntry(FuncIdx)
+                                ->Summary.preservesMemoryLayout());
+#endif
+          if (Reload) {
             _ mov(ABI.getMemoryBaseReg(),
                   asmjit::x86::ptr(ABI.getModuleInstReg(), MemoriesOffset));
             if (Ctx->UseSoftMemCheck) {
