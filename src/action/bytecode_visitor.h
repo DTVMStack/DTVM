@@ -48,7 +48,7 @@ using utils::skipCurrentBlock;
 //
 // ============================================================================
 
-template <typename IRBuilder, bool FoldLoads = false>
+template <typename IRBuilder, bool FoldLoads = false, bool SinglePass = false>
 class WASMByteCodeVisitor {
   typedef typename IRBuilder::CtrlBlockKind CtrlBlockKind;
   typedef typename IRBuilder::ArgumentInfo ArgumentInfo;
@@ -839,13 +839,13 @@ private:
         break;
 
       case Opcode::F32_ADD:
-        handleBinary<WASMType::F32, BinaryOperator::BO_ADD>();
+        handleFloatBinary<WASMType::F32, BinaryOperator::BO_ADD>(Ip, IpEnd);
         break;
       case Opcode::F32_SUB:
-        handleBinary<WASMType::F32, BinaryOperator::BO_SUB>();
+        handleFloatBinary<WASMType::F32, BinaryOperator::BO_SUB>(Ip, IpEnd);
         break;
       case Opcode::F32_MUL:
-        handleBinary<WASMType::F32, BinaryOperator::BO_MUL>();
+        handleFloatBinary<WASMType::F32, BinaryOperator::BO_MUL>(Ip, IpEnd);
         break;
       case Opcode::F32_DIV:
         handleFDiv<WASMType::F32, BinaryOperator::BO_DIV>();
@@ -883,13 +883,13 @@ private:
         break;
 
       case Opcode::F64_ADD:
-        handleBinary<WASMType::F64, BinaryOperator::BO_ADD>();
+        handleFloatBinary<WASMType::F64, BinaryOperator::BO_ADD>(Ip, IpEnd);
         break;
       case Opcode::F64_SUB:
-        handleBinary<WASMType::F64, BinaryOperator::BO_SUB>();
+        handleFloatBinary<WASMType::F64, BinaryOperator::BO_SUB>(Ip, IpEnd);
         break;
       case Opcode::F64_MUL:
-        handleBinary<WASMType::F64, BinaryOperator::BO_MUL>();
+        handleFloatBinary<WASMType::F64, BinaryOperator::BO_MUL>(Ip, IpEnd);
         break;
       case Opcode::F64_DIV:
         handleFDiv<WASMType::F64, BinaryOperator::BO_DIV>();
@@ -1638,6 +1638,29 @@ private:
     Operand Opnd = pop();
     Operand Result = Builder.template handleBitCountOp<Type, Opr>(Opnd);
     push(Result);
+  }
+
+  template <WASMType Type, BinaryOperator Opr>
+  void handleFloatBinary(const uint8_t *Ip, const uint8_t *End) {
+    if constexpr (SinglePass) {
+      // A straight-line arithmetic consumer propagates any NaN and checks
+      // its own result. Only a fixed-width constant may intervene: no
+      // control flow, local writes, bit observers or tier boundaries.
+      constexpr bool F32 = Type == WASMType::F32;
+      constexpr auto Const = F32 ? Opcode::F32_CONST : Opcode::F64_CONST;
+      constexpr int Size = F32 ? 5 : 9;
+      if (End - Ip > Size && *Ip == Const)
+        Ip += Size;
+      if (Ip < End && (*Ip == (F32 ? Opcode::F32_ADD : Opcode::F64_ADD) ||
+                       *Ip == (F32 ? Opcode::F32_SUB : Opcode::F64_SUB) ||
+                       *Ip == (F32 ? Opcode::F32_MUL : Opcode::F64_MUL))) {
+        Operand RHS = pop();
+        Operand LHS = pop();
+        push(Builder.template handleBinaryOp<Type, Opr, false>(LHS, RHS));
+        return;
+      }
+    }
+    handleBinary<Type, Opr>();
   }
 
   template <WASMType Type, BinaryOperator Opr> void handleBinary() {
