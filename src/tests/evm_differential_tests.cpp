@@ -138,7 +138,8 @@ EVMExecutionResult runEvmBytecode(
   evmc::Result RawResult;
   EVMExecutionResult Exec;
 #ifdef ZEN_ENABLE_JIT
-  Exec.JITCompiled = Mod->getJITCode() != nullptr && Mod->getJITCodeSize() > 0;
+  Exec.JITCompiled = !Mod->ShouldFallbackToInterp &&
+                     Mod->getJITCode() != nullptr && Mod->getJITCodeSize() > 0;
 #endif
   EXPECT_NO_THROW({ RT->callEVMMain(*Inst, Msg, RawResult); });
   Exec.Status = RawResult.status_code;
@@ -147,6 +148,14 @@ EVMExecutionResult runEvmBytecode(
       zen::utils::toHex(RawResult.output_data, RawResult.output_size);
   Exec.LogCount = MockedHost->recorded_logs.size();
   Exec.LogsSignature = logsSignature(MockedHost->recorded_logs);
+  const auto *Test = testing::UnitTest::GetInstance()->current_test_info();
+  const auto Index = Test->result()->test_property_count();
+  const bool Multi = Mode == common::RunMode::MultipassMode;
+  EXPECT_EQ(Exec.JITCompiled, Multi) << Label;
+  testing::Test::RecordProperty(
+      std::string(Multi ? "jit_" : "interp_") + std::to_string(Index),
+      std::to_string(Exec.Status) + ":" + std::to_string(Exec.GasLeft) + ":" +
+          Exec.OutputHex + ":" + Exec.LogsSignature);
   return Exec;
 }
 

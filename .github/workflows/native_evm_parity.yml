@@ -1,0 +1,108 @@
+name: Native EVM parity
+
+on:
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'resources/**'
+      - '*.md'
+      - '.gitignore'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-evm:
+    name: EVM differential and state (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: X64
+          - runner: ubuntu-24.04-arm
+            arch: ARM64
+          - runner: macos-26
+            arch: ARM64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Check native runner architecture
+        run: test "${{ runner.arch }}" = "${{ matrix.arch }}"
+
+      - name: Install LLVM 15 on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-15-dev libffi-dev libncurses-dev libxml2-dev libzstd-dev zlib1g-dev ninja-build
+          echo "LLVM_DIR=$(llvm-config-15 --cmakedir)" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 15 on Apple Silicon
+        if: runner.os == 'macOS'
+        working-directory: ${{ runner.temp }}
+        run: |
+          brew install ninja
+          archive=clang+llvm-15.0.7-arm64-apple-darwin22.0
+          curl --fail --location --retry 3 -o llvm.tar.xz \
+            https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang%2Bllvm-15.0.7-arm64-apple-darwin22.0.tar.xz
+          echo '867c6afd41158c132ef05a8f1ddaecf476a26b91c85def8e124414f9a9ba188d  llvm.tar.xz' | shasum -a 256 -c -
+          tar -xf llvm.tar.xz
+          echo "LLVM_DIR=$PWD/$archive/lib/cmake/llvm" >> "$GITHUB_ENV"
+
+      - name: Build MultiPass without SinglePass
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="$LLVM_DIR" \
+            -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
+            -DZEN_ENABLE_MULTIPASS_JIT=ON \
+            -DZEN_ENABLE_CPU_EXCEPTION=OFF \
+            -DZEN_ENABLE_SPEC_TEST=ON \
+            -DZEN_ENABLE_EVM=ON
+          cmake --build build --target evmDifferentialTests evmStateTests --parallel 3
+
+      - name: Run differential and multi-revision state suites
+        env:
+          DTVM_TEST_REVISION: ALL
+        run: |
+          mkdir reports
+          ./tools/easm2bytecode.sh ./tests/evm_asm ./tests/evm_asm
+          build/evmDifferentialTests --gtest_output=xml:reports/differential.xml
+          # The mock host does not implement all Prague transaction rules.
+          filter='ExecuteAllStateTests/*_frontier_opcodes_*_Prague_*_Case_*'
+          for fork in Frontier Homestead Byzantium ConstantinopleFix Istanbul Berlin London Paris Shanghai Cancun; do
+            filter="$filter:ExecuteAllStateTests/*_${fork}_*_Case_*"
+          done
+          for mode in interpreter multipass; do
+            DTVM_STATE_TEST_MODE="$mode" build/evmStateTests \
+              --gtest_filter="$filter" --gtest_brief=1 \
+              --gtest_output="xml:reports/$mode.xml"
+          done
+          python3 tools/native_evm_parity.py reports
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-evm-${{ matrix.runner }}
+          path: reports/results.json
+          if-no-files-found: error
+
+  compare:
+    needs: native-evm
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-evm-*
+      - name: Compare per-case results with Linux x86-64
+        run: |
+          for runner in ubuntu-24.04-arm macos-26; do
+            diff -u native-evm-ubuntu-24.04/results.json "native-evm-$runner/results.json"
+          done
