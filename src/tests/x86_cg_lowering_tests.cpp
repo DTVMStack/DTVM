@@ -1863,6 +1863,78 @@ TEST(X86CgLowering, SinkOnlyExitCopiesWithAnIntactSource) {
   }
 }
 
+TEST(X86CgLowering, ScaleOnlyInvariantCountdownReduction) {
+  enum Scenario {
+    Wide,
+    Narrow,
+    BaseWrite,
+    IndexWrite,
+    WrongStep,
+    WrongTest,
+    WrongBranch,
+    ExtraStore
+  };
+  for (auto Case : {Wide, Narrow, BaseWrite, IndexWrite, WrongStep, WrongTest,
+                    WrongBranch, ExtraStore}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Loop);
+    MF.appendCgBasicBlock(Exit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](unsigned Op, SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
+    };
+    unsigned Acc = Case == Narrow ? X86::EAX : X86::RAX;
+    Emit(Case == Narrow ? X86::ADD32rm : X86::ADD64rm,
+         {Def(Acc), Reg(Acc), Reg(Case == BaseWrite ? X86::RAX : X86::RBX),
+          Imm(1), Reg(Case == IndexWrite ? X86::RCX : X86::RSI), Imm(0),
+          Reg(0)});
+    if (Case == ExtraStore)
+      Emit(X86::MOV64mr,
+           {Reg(X86::RBX), Imm(1), Reg(0), Imm(0), Reg(0), Reg(Acc)});
+    Emit(X86::LEA64_32r, {Def(X86::ECX), Reg(X86::RCX), Imm(1), Reg(0),
+                          Imm(Case == WrongStep ? -2 : -1), Reg(0)});
+    Emit(X86::TEST32rr,
+         {Reg(X86::ECX), Reg(Case == WrongTest ? X86::EAX : X86::ECX)});
+    emitCondBr(MF, *Loop, Loop,
+               Case == WrongBranch ? X86::COND_E : X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    if (Case == Wide || Case == Narrow) {
+      SmallVector<uint8_t, 24> Expected;
+      if (Case == Wide)
+        Expected.append({0x83, 0xe9, 1, 0x48, 0x83, 0xc1, 1, 0x48});
+      Expected.append({0x0f, 0xaf, 0x0c, 0x33});
+      if (Case == Wide)
+        Expected.push_back(0x48);
+      Expected.append({0x01, 0xc8, 0x31, 0xc9, 0xc3});
+      ASSERT_EQ(Expected.size(), Bytes.size());
+      for (size_t I = 0; I < Expected.size(); ++I)
+        EXPECT_EQ(Expected[I], uint8_t(Bytes[I]));
+    } else {
+      ASSERT_GE(Bytes.size(), 3u);
+      EXPECT_EQ(uint8_t(Bytes[Bytes.size() - 3]),
+                Case == WrongBranch ? 0x74 : 0x75);
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, ForwardOnlyStableLoopAccumulator) {
   enum Scenario {
     Valid,

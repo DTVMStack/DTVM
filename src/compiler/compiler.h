@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -247,9 +248,13 @@ private:
                                    uint8_t *FastCodePtr, uint32_t SpillSlots,
                                    uint64_t FastCompileNs, bool FromTier0);
   uint8_t *handlePrivateEntry(uint32_t FuncIdx);
+  bool replacePrivateTarget(uint32_t FuncIdx, uint8_t *Expected,
+                            uint8_t *Target);
+  void stopPrivateLoopCounter(PrivateFunction &P);
   void stopPrivateProfiling(uint32_t FuncIdx);
   void compilePrivateProfile(WasmFrontendContext &Ctx, uint32_t FuncIdx);
   void compilePrivateGreedy(WasmFrontendContext &Ctx, uint32_t FuncIdx);
+  bool canInstallPrivateGate() const;
   bool isPrivateCandidate(uint32_t FuncIdx) const;
   void retireExhaustedProfilers();
   mutable std::mutex PrivateMutex;
@@ -262,6 +267,15 @@ private:
   std::atomic<uint32_t> PrivateGreedyPublishes{0};
 
 #ifdef ZEN_USE_LLVM_IR
+  friend struct LazyJITTestPeer;
+  // Installed only while foreground callers are quiescent. Warm stubs
+  // bypass the resolver and never consult these synchronization points.
+  struct ResolverHooks {
+    std::function<void()> BeforeLock;
+    std::function<void(uint32_t)> BeforeCompile;
+    std::function<void(uint32_t)> BeforePublish;
+  };
+  ResolverHooks *TestHooks = nullptr;
   native::Entries Stubs;
   std::unique_ptr<native::Slot[]> Slots;
 #else
