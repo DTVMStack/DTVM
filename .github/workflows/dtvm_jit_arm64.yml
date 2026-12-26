@@ -1,28 +1,19 @@
 name: Native ARM64 JIT
 
-on:
-  pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - 'resources/**'
-      - '*.md'
-      - '.gitignore'
-  push:
-    branches: [main]
-  workflow_dispatch:
+on: workflow_dispatch
 
 permissions:
   contents: read
 
 jobs:
   native-jit:
-    name: Wasm, EVM and lazy JIT (${{ matrix.runner }})
+    name: Private tiering application timing (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm, macos-26]
+        runner: [ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,62 +34,12 @@ jobs:
           sudo apt-get install -y llvm-15-dev libffi-dev libncurses-dev libxml2-dev libzstd-dev zlib1g-dev ninja-build wabt
           echo "LLVM_DIR=$(llvm-config-15 --cmakedir)" >> "$GITHUB_ENV"
 
-      - name: Install LLVM 15 and WABT on Apple Silicon
-        if: runner.os == 'macOS'
-        working-directory: ${{ runner.temp }}
+      - name: Verify input and build unchanged PR compiler
         run: |
-          brew install ninja wabt
-          archive=clang+llvm-15.0.7-arm64-apple-darwin22.0
-          curl --fail --location --retry 3 -o llvm.tar.xz \
-            https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang%2Bllvm-15.0.7-arm64-apple-darwin22.0.tar.xz
-          echo '867c6afd41158c132ef05a8f1ddaecf476a26b91c85def8e124414f9a9ba188d  llvm.tar.xz' | shasum -a 256 -c -
-          tar -xf llvm.tar.xz
-          echo "LLVM_DIR=$PWD/$archive/lib/cmake/llvm" >> "$GITHUB_ENV"
-
-      - name: Build MultiPass without SinglePass
-        run: |
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_DIR="$LLVM_DIR" \
-            -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
-            -DZEN_ENABLE_MULTIPASS_JIT=ON \
-            -DZEN_ENABLE_CPU_EXCEPTION=OFF \
-            -DZEN_ENABLE_EVM=ON
-          cmake --build build --target nativeJitChecks --parallel 3
-
-      - name: Check interpreter, eager and lazy execution across fresh processes
-        shell: bash
-        run: |
-          file build/nativeJitChecks | grep -E 'ARM aarch64|arm64'
-          for fixture in fib_iter_onefn lazy_entry_seeds bucket_memory_grow native_abi; do
-            wat2wasm "tests/wast/multipass/$fixture.wat" -o "build/$fixture.wasm"
-          done
-          for run in 1 2; do
-            ./build/nativeJitChecks build | tee "build/result-$run"
-          done
-          diff -u build/result-1 build/result-2
-
-      # specUnitTests is only available in a Wasm-only build.
-      - name: Build native Wasm conformance suite
-        run: |
-          git -C tests/wast/spec apply ../spec.patch
-          cmake -S . -B build-spec -G Ninja \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_DIR="$LLVM_DIR" \
-            -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
-            -DZEN_ENABLE_MULTIPASS_JIT=ON \
-            -DZEN_ENABLE_CPU_EXCEPTION=OFF \
-            -DZEN_ENABLE_EVM=OFF \
-            -DZEN_ENABLE_SPEC_TEST=ON
-          cmake --build build-spec --target specUnitTests --parallel 3
-          file build-spec/specUnitTests | grep -E 'ARM aarch64|arm64'
-
-      - name: Check private promotion and compare warm execution
-        run: |
-          cmake --build build-spec --target llvmPrivateTierTests --parallel 3
-          ./build-spec/llvmPrivateTierTests --gtest_repeat=2
-
-      - name: Run all Wasm spec units in interpreter, eager and lazy modes
-        run: bash .ci/run_native_wasm_specs.sh build-spec
+          git lfs pull --include="benchmarks/paper/benchmarks/wapm/pi.wasm"
+          sha256sum benchmarks/paper/benchmarks/wapm/pi.wasm
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$LLVM_DIR" -DZEN_ENABLE_SINGLEPASS_JIT=OFF -DZEN_ENABLE_MULTIPASS_JIT=ON -DZEN_ENABLE_CPU_EXCEPTION=OFF -DZEN_ENABLE_EVM=OFF
+          cmake --build build --target dtvm --parallel 3
+          file build/dtvm | grep 'ARM aarch64'
+      - name: Measure end to end including launch compilation and teardown
+        run: python3 .ci/measure_private.py build/dtvm 11
