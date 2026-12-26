@@ -41,3 +41,22 @@ reported median times exclude promotion; background_ms covers profiling
 and optimized compilation. This is a hot helper microbenchmark, not
 end-to-end application throughput. Cold modules may never recover the extra
 gate and compilation costs. The policy remains off by default.
+
+For application-level timing, use the same Release CLI with WASI enabled,
+from the repository root:
+
+```sh
+git lfs pull --include="benchmarks/paper/benchmarks/wapm/pi.wasm"
+cmake --build build-spec --target dtvm --parallel 3
+python3 docs/changes/2026-12-26-arm64-private-tiering/benchmark.py build-spec/dtvm 11
+```
+
+Each round shuffles off, budgeted, loops and calls. Exclude the first round
+and compare fresh processes from launch through exit (including compilation,
+counters, statistics and teardown). Check identical guest output. Report
+median wall time and median paired percentage change vs off (negative is
+faster); background compilation overlaps execution and is not added again.
+Admission, profiling and optimized publication counts are sums over measured
+runs; publication does not prove the optimized body ran. WAPM pi varies
+the work per process. The mixed integer workload is synthetic, not an
+official CoreMark score. JSON scanning and LZ4 exercise memory-heavy paths.

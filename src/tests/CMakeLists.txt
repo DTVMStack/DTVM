@@ -623,12 +623,14 @@ if(ZEN_ENABLE_SPEC_TEST)
     add_dependencies(${target} private_tier_wasm)
     target_sources(${target} PRIVATE lazy_private_tiering_tests.cpp)
     target_compile_definitions(
-      ${target}
-      PRIVATE PRIVATE_TIER_WASM_PATH="${PRIVATE_TIER_WASM}"
+      ${target} PRIVATE PRIVATE_TIER_WASM_PATH="${PRIVATE_TIER_WASM}"
     )
   endfunction()
 
-  if(ZEN_ENABLE_MULTIPASS_JIT AND ZEN_USE_LLVM_IR AND NOT ZEN_ENABLE_SGX)
+  if(ZEN_ENABLE_MULTIPASS_JIT
+     AND ZEN_USE_LLVM_IR
+     AND NOT ZEN_ENABLE_SGX
+  )
     add_executable(llvmPrivateTierTests)
     add_private_tier_tests(llvmPrivateTierTests)
     target_link_libraries(
