@@ -55,6 +55,16 @@ jobs:
           tar -xf llvm.tar.xz
           echo "LLVM_DIR=$PWD/$archive/lib/cmake/llvm" >> "$GITHUB_ENV"
 
+      - name: Verify real SinglePass to LLVM loop transfers and measure first calls
+        run: |
+          cmake -S . -B build-osr -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="$LLVM_DIR" -DZEN_ENABLE_EVM=OFF \
+            -DZEN_ENABLE_SINGLEPASS_JIT=ON -DZEN_ENABLE_MULTIPASS_JIT=ON
+          cmake --build build-osr --target nativeLoopOSR --parallel 3
+          wat2wasm tests/wast/multipass/arm_loop_osr.wat -o build-osr/osr.wasm
+          ./build-osr/nativeLoopOSR build-osr/osr.wasm | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Build MultiPass without SinglePass
         run: |
           cmake -S . -B build -G Ninja \
