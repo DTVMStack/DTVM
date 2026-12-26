@@ -53,6 +53,8 @@ checks zero, overflow, and rejected growth along with the final valid byte.
 ### 3. Ethereum State Test Execution
 
 - **evmStateTests**: Load JSON from `tests/evm_spec_test/state_tests/`; execute per `pre`/`env`/`transaction`/`post`
+- **Execution**: `DTVM_STATE_TEST_MODE` defaults to `interpreter`; `multipass` requires a MultiPass build and synchronous compilation.
+- **Native parity**: `.github/workflows/native_evm_parity.yml` runs all differential tests and the complete checked-in `frontier/opcodes` state suite across its 11 post revisions (not the external evmone EEST suite). Replay the workflow's test step from the repository root after building both test targets. `tools/native_evm_parity.py reports` requires all state VM calls, including nested calls, to use the selected engine and compares per-case results without runner metadata.
 - **StateTestFixture**: `TestName`, `PreState`, `Environment`, `Transaction`, `Post`
 - **Fork support**: `post` indexed by fork (Frontier~Osaka); filtered by `DTVM_TEST_REVISION` env var; unknown fork labels fail closed
 - **Verification**: `verifyPostState` compares state root, log hash; `verifyStateRoot`, `verifyLogsHash`
