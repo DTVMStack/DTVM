@@ -390,11 +390,11 @@ void checkEVM(RunMode Mode, int64_t Gas, Contract Test = Contract::Carry) {
   if (Writes) {
     auto &Log = Host.recorded_logs.front();
     const std::vector<evmc::bytes32> Topics{evmc::bytes32{42}};
-    require(Log.creator == evmc::address{Msg.recipient} &&
-                Log.topics == Topics &&
-                std::equal(Log.data.begin(), Log.data.end(), Expected.begin(),
-                           Expected.end()),
-            "wrong LOG1");
+    require(Log.creator == evmc::address{Msg.recipient}, "wrong LOG1 creator");
+    require(Log.topics == Topics, "wrong LOG1 topics");
+    require(std::equal(Log.data.begin(), Log.data.end(), Expected.begin(),
+                       Expected.end()),
+            "wrong LOG1 data");
     require(Host.get_storage(Msg.recipient, evmc::bytes32{8}) ==
                 evmc::bytes32{},
             "slot not cleared");
