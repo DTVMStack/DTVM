@@ -40,7 +40,8 @@ CgRegister X86CgLowering::canonicalizeNaN(MVT VT, CgRegister Value) {
   CurBB = Cold;
   auto NaN = X86MaterializeInt(F64 ? 0x7ff8000000000000ULL : 0x7fc00000, IntVT);
   auto Canonical = fastEmit_r(IntVT, VT, ISD::BITCAST, NaN);
-  MF->createCgInstruction(*CurBB, TII.get(TargetOpcode::COPY), Canonical, Result);
+  MF->createCgInstruction(*CurBB, TII.get(TargetOpcode::COPY), Canonical,
+                          Result);
   fastEmitBranch(Done);
   CurBB = Done;
   return Result;

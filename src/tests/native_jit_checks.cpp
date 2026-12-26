@@ -389,8 +389,9 @@ void checkEVM(RunMode Mode, int64_t Gas, Contract Test = Contract::Carry) {
           "wrong EVM return data");
   if (Writes) {
     auto &Log = Host.recorded_logs.front();
+    const std::vector<evmc::bytes32> Topics{evmc::bytes32{42}};
     require(Log.creator == evmc::address{Msg.recipient} &&
-                Log.topics == std::vector<evmc::bytes32>{evmc::bytes32{42}} &&
+                Log.topics == Topics &&
                 std::equal(Log.data.begin(), Log.data.end(), Expected.begin(),
                            Expected.end()),
             "wrong LOG1");
