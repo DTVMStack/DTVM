@@ -78,3 +78,27 @@
 (assert_return (invoke "spread" (i32.const 1) (i32.const 0)) (i32.const 0x80000002))
 (assert_return (invoke "spread" (i32.const -1) (i32.const 1)) (i32.const 0x40000001))
 (assert_return (invoke "spread" (i32.const 0) (i32.const -1)) (i32.const 0xc0000003))
+
+;; Caller-saved parameter registers must not alias live operands at a call.
+(module
+  (type $cb (func (param i32 i32) (result i32)))
+  (table 2 funcref)
+  (elem (i32.const 0) $forward $fallback)
+  (memory 1)
+  (func $sub (type $cb)
+    local.get 0 local.get 1 i32.sub)
+  ;; A memory access prevents this call from being inlined.
+  (func $sub_load (type $cb)
+    local.get 0 local.get 1 i32.sub i32.const 0 i32.load i32.add)
+  ;; The first operand survives both a write to the source and a guest call.
+  (func $forward (type $cb)
+    local.get 0
+    local.get 1 local.tee 0 local.get 0 i32.add
+    local.get 1 call $sub_load call $sub)
+  ;; A local read after the first call requires the original argument.
+  (func $fallback (type $cb)
+    local.get 1 local.get 0 call $sub_load local.get 1 i32.add)
+  (func (export "wrap") (param i32) (result i32)
+    i32.const 19 i32.const 7 local.get 0 call_indirect (type $cb)))
+(assert_return (invoke "wrap" (i32.const 0)) (i32.const 12))
+(assert_return (invoke "wrap" (i32.const 1)) (i32.const -5))

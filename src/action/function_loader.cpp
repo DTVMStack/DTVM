@@ -1404,6 +1404,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
   bool ShouldCommitPrepared = false;
   InterpWindowLen = 0;
 
+  // Prove preservation of base and size, never the contents. This is an
+  // all-instructions proof independent of the reachability heuristics.
+  bool PreservesMemoryLayout = true;
   uint32_t SummaryFlags = FunctionSummary::FS_none;
   uint32_t SummaryLoopCount = 0;
   uint32_t SummaryLoopDepth = 0;
@@ -1738,6 +1741,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       break;
     }
     case MEMORY_GROW: {
+      PreservesMemoryLayout = false;
       if (!hasMemory()) {
         throw getError(ErrorCode::UnknownMemory);
       }
@@ -2159,6 +2163,12 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
         pushValueType(CalleeFuncType->ReturnTypes[I]);
       }
+      // Only earlier internal functions have finalized summaries. Imports,
+      // recursion and forward references remain unknown.
+      if (PreservesMemoryLayout &&
+          (CalleeIdx < Mod.getNumImportFunctions() || CalleeIdx >= FuncIdx ||
+           !Mod.getCodeEntry(CalleeIdx)->Summary.preservesMemoryLayout()))
+        PreservesMemoryLayout = false;
       if (SummaryReachable) {
         if (ZEN_UNLIKELY(CalleeIdx == Mod.getGasFuncIdx())) {
           SummaryFlags |= FunctionSummary::FS_has_gas_charge;
@@ -2177,6 +2187,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       break;
     }
     case CALL_INDIRECT: {
+      PreservesMemoryLayout = false;
       uint32_t TypeIdx = readU32();
       if (!Mod.isValidType(TypeIdx)) {
         throw getError(ErrorCode::UnknownTypeIdx);
@@ -2473,6 +2484,8 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
   }
 
   FunctionSummary &Summary = FuncCodeEntry.Summary;
+  if (PreservesMemoryLayout)
+    SummaryFlags |= FunctionSummary::FS_preserves_memory_layout;
   Summary.FlagBits = SummaryFlags;
   Summary.LoopCount = saturateU16(SummaryLoopCount);
   Summary.MaxLoopDepth = saturateU16(SummaryMaxLoopDepth);

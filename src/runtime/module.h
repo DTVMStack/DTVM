@@ -290,6 +290,7 @@ struct FunctionSummary {
     FS_initial_greedy_fp = 1u << 7,
     FS_initial_greedy_word = 1u << 8,
     FS_initial_greedy_loop_carried = 1u << 9,
+    FS_preserves_memory_layout = 1u << 10,
   };
 
   uint32_t FlagBits = FS_none;
@@ -305,6 +306,9 @@ struct FunctionSummary {
   bool hasLoop() const { return (FlagBits & FS_has_loop) != 0; }
   bool hasMemoryAccess() const {
     return (FlagBits & FS_has_memory_access) != 0;
+  }
+  bool preservesMemoryLayout() const {
+    return (FlagBits & FS_preserves_memory_layout) != 0;
   }
   bool hasMemoryGrow() const { return (FlagBits & FS_has_memory_grow) != 0; }
   bool hasCall() const { return (FlagBits & FS_has_call) != 0; }

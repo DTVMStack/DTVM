@@ -131,32 +131,43 @@ private:
   // neither fixed instance registers nor their callee-save traffic. Preserve
   // the frame size and hardware stack probe. Software stack checks need r15.
   bool SkipFixedRegs = false;
+  // Straight-line wrappers can keep caller-saved arguments only until their
+  // first call. Keep the usual context setup and callee-save traffic.
+  bool KeepUntilCall = false;
+  uint32_t WrapperRegs = 0;
 
   bool keepLeafParam(uint32_t I, WASMType Type, uint32_t Reg) {
-    if (!SkipFixedRegs || (Type != WASMType::I32 && Type != WASMType::I64))
+    if ((!SkipFixedRegs && !KeepUntilCall) ||
+        (Type != WASMType::I32 && Type != WASMType::I64))
       return false;
     // layoutParam reserved RSI. Keep it unavailable to temporary allocation.
     // RDX is scoped scratch. Move it to caller-saved R10, which is never an
     // incoming argument. The frame slots and stack probe stay unchanged.
-    if (Reg == X64::RSI)
+    if (Reg == X64::RSI) {
+      if (KeepUntilCall)
+        WrapperRegs |= 1u << Reg;
       return true;
+    }
     if (Reg == X64::RDX) {
       _ mov(asmjit::x86::r10, asmjit::x86::rdx);
       Layout.rehomeParam(I, X64::R10);
+      if (KeepUntilCall)
+        WrapperRegs |= 1u << X64::R10;
       return true;
     }
     return false;
   }
 
-  static bool canSkipFixedRegs([[maybe_unused]] const JITCompilerContext *Ctx,
-                               [[maybe_unused]] uint32_t &ReadOnEntry) {
+  static bool canRetainParams([[maybe_unused]] const JITCompilerContext *Ctx,
+                              [[maybe_unused]] uint32_t &ReadOnEntry,
+                              [[maybe_unused]] bool &AfterCall) {
 #if defined(ZEN_ENABLE_STACK_CHECK_CPU) && !defined(ZEN_ENABLE_DWASM)
-    constexpr uint32_t MaxLeafBytes = 768;
+    constexpr uint32_t MaxLeafBytes = 768, MaxWrapperBytes = 96;
     const auto &F = *Ctx->Func;
     if (!Ctx->SelfContainedABI || F.CodeSize > MaxLeafBytes ||
-        F.Summary.hasGuestCall() || F.Summary.hasLoop() ||
-        F.Summary.hasMemoryAccess() || F.Summary.hasGasCharge() ||
-        F.Summary.hasCheckedArithmetic())
+        (F.Summary.hasGuestCall() && F.CodeSize > MaxWrapperBytes) ||
+        F.Summary.hasLoop() || F.Summary.hasMemoryAccess() ||
+        F.Summary.hasGasCharge() || F.Summary.hasCheckedArithmetic())
       return false;
     uint32_t Written = 0;
     using Op = common::Opcode;
@@ -164,9 +175,17 @@ private:
     while (P < End) {
       const auto Code = *P++;
       switch (Code) {
+      case Op::CALL: {
+        uint32_t Index;
+        P = utils::readSafeLEBNumber(P, End, Index);
+        AfterCall = true;
+        break;
+      }
       case Op::GET_LOCAL:
       case Op::SET_LOCAL:
       case Op::TEE_LOCAL: {
+        if (AfterCall)
+          return false;
         uint32_t Index;
         P = utils::readSafeLEBNumber(P, End, Index);
         // Linear control flow makes every prior write unconditional.
@@ -528,7 +547,11 @@ private:
     _ long_().sub(ABI.getStackPointerReg(), 0); // to be patched later
 
     uint32_t ReadOnEntry = 0;
-    SkipFixedRegs = canSkipFixedRegs(Ctx, ReadOnEntry);
+    bool HasCall = false;
+    const bool Retain = canRetainParams(Ctx, ReadOnEntry, HasCall);
+    KeepUntilCall = Retain && HasCall;
+    WrapperRegs = 0;
+    SkipFixedRegs = Retain && !HasCall;
     if (SkipFixedRegs) {
       // Keep slots and stack probing unchanged. Release dead argument registers
       // before saveParamReg so it skips those stores without changing the ABI.
@@ -2010,6 +2033,12 @@ public:
   Operand handleCallImpl(uint32_t FuncIdx, uintptr_t Target, bool IsImport,
                          bool FarCall, const ArgumentInfo &ArgInfo,
                          const std::vector<Operand> &Args) {
+    // Straight-line wrappers have no local accesses after the first call.
+    // Any arguments and live stack entries are already independent temporaries.
+    if (WrapperRegs) {
+      Layout.markAvailRegMask<X64::I64>(WrapperRegs);
+      WrapperRegs = 0;
+    }
     return emitCall(
         ArgInfo, Args, [this] { saveGasVal(); },
         [&]() {
@@ -2035,10 +2064,21 @@ public:
                                  _ offset() - Offset, FuncIdx);
           }
         },
-        [this, IsImport]() {
+        [this, IsImport, FuncIdx]() {
           loadGasVal();
           checkCallException(IsImport);
-          if (Ctx->SelfContainedABI && usesMemoryRegs()) {
+#ifdef ZEN_ENABLE_DWASM
+          (void)FuncIdx;
+          const bool Reload = Ctx->SelfContainedABI && usesMemoryRegs();
+#else
+          // R13/R12 are callee-saved. Only a positive validation proof
+          // can rule out changes to the underlying base and size.
+          const bool Reload =
+              Ctx->SelfContainedABI && usesMemoryRegs() &&
+              (IsImport || !Ctx->Mod->getCodeEntry(FuncIdx)
+                                ->Summary.preservesMemoryLayout());
+#endif
+          if (Reload) {
             _ mov(ABI.getMemoryBaseReg(),
                   asmjit::x86::ptr(ABI.getModuleInstReg(), MemoriesOffset));
             if (Ctx->UseSoftMemCheck) {
