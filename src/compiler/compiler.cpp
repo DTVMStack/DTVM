@@ -55,7 +55,7 @@
 #endif
 
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_AARCH64) && \
-    defined(ZEN_USE_LLVM_IR) && !defined(ZEN_ENABLE_DWASM) && \
+    defined(ZEN_USE_LLVM_IR) && !defined(ZEN_ENABLE_DWASM) &&                  \
     !defined(ZEN_ENABLE_SGX) && !defined(ZEN_ENABLE_SINGLEPASS_JIT_LOGGING) && \
     !defined(ZEN_ENABLE_DUMP_CALL_STACK) && !defined(ZEN_ENABLE_LINUX_PERF)
 #define ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
@@ -1130,7 +1130,8 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint32_t FuncIdx) {
   ++ForegroundCompileCount;
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
   uint8_t *Code = nullptr;
-#if defined(ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS) && defined(ZEN_BUILD_TARGET_AARCH64)
+#if defined(ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS) &&                            \
+    defined(ZEN_BUILD_TARGET_AARCH64)
   if (Config.EnableLazyLoopOSR && Config.LazyLoopOSRMaxSites &&
       !Config.DisableMultipassGreedyRA && canUseTier0Singlepass()) {
     const auto Real = FuncIdx + WasmMod->getNumImportFunctions();
@@ -1211,7 +1212,9 @@ LazyJITCompiler::requestLoopOSR(runtime::Instance *Inst,
             Site->FuncIdx + Compiler->WasmMod->getNumImportFunctions());
         const auto Limit = Compiler->Config.osrPromotionReentries(
             Body->CodeSize, Body->Summary.LoopCount);
-        if (Limit && Site->Entries.fetch_add(1, std::memory_order_relaxed) + 1 == Limit &&
+        if (Limit &&
+            Site->Entries.fetch_add(1, std::memory_order_relaxed) + 1 ==
+                Limit &&
             Compiler->tryDispatchCompileTask(Site->FuncIdx))
           Compiler->OSRPromotedCount.fetch_add(1, std::memory_order_release);
       }

@@ -43,13 +43,15 @@ double run(std::vector<uint8_t> &Bytes, bool Enable, const char *Name,
   require(bool(Inst), "instantiate failed");
   std::vector<TypedValue> Results;
   auto Start = std::chrono::steady_clock::now();
-  require(RT->callWasmFunction(**Inst, Name, {std::to_string(N)}, Results), Name);
+  require(RT->callWasmFunction(**Inst, Name, {std::to_string(N)}, Results),
+          Name);
   double Ms = std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - Start).count();
+                  std::chrono::steady_clock::now() - Start)
+                  .count();
   auto S = Compiler->getOSRStats();
-  std::cout << Name << " enabled=" << Enable << " tier0="
-            << Compiler->getForegroundTier0CompileCount() << " queued="
-            << S.QueuedSites << " compiled=" << S.CompiledSites
+  std::cout << Name << " enabled=" << Enable
+            << " tier0=" << Compiler->getForegroundTier0CompileCount()
+            << " queued=" << S.QueuedSites << " compiled=" << S.CompiledSites
             << " failed=" << S.FailedSites << " entered=" << S.LLVMEntries
             << " ms=" << Ms << std::endl;
   require(Results.size() == 1 && uint32_t(Results[0].Value.I32) == Expected,
@@ -85,6 +87,6 @@ int main(int Argc, char **Argv) {
   for (auto &T : Times)
     std::sort(T.begin(), T.end());
   std::cout << "first call median ms: lazy=" << Times[0][3]
-            << " osr=" << Times[1][3] << " ratio="
-            << Times[0][3] / Times[1][3] << '\n';
+            << " osr=" << Times[1][3] << " ratio=" << Times[0][3] / Times[1][3]
+            << '\n';
 }

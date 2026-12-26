@@ -171,7 +171,8 @@ uint8_t *compileOSR(MFunction &Func, const Entries &Stubs,
   lower(*U.IR, Func, Stubs);
   // Count actual continuation entries, not just publications or requests.
   llvm::IRBuilder<> B(&F->getEntryBlock(), F->getEntryBlock().begin());
-  auto *Addr = B.CreateIntToPtr(B.getInt64(uintptr_t(&EntriesTaken)), B.getPtrTy());
+  auto *Addr =
+      B.CreateIntToPtr(B.getInt64(uintptr_t(&EntriesTaken)), B.getPtrTy());
   B.CreateAtomicRMW(llvm::AtomicRMWInst::Add, Addr, B.getInt64(1),
                     llvm::Align(8), llvm::AtomicOrdering::Monotonic);
   return U.link(*Func.getContext().CodeMPool, false).front();
