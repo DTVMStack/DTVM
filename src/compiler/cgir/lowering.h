@@ -254,6 +254,9 @@ protected:
     default:
       ZEN_ASSERT_TODO();
     }
+    if (OpcodeDesc::requiresCanonicalNaN(Opcode) && Inst.getType()->isFloat()) {
+      ResultReg = SELF.canonicalizeNaN(getMVT(*Inst.getType()), ResultReg);
+    }
     Inst.setLoweredReg(ResultReg.id());
     return ResultReg;
   }

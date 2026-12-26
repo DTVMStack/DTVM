@@ -25,6 +25,19 @@ static void assertZeroFlagChainOperand(const MInstruction *Operand) {
 
 } // namespace
 
+CgRegister X86CgLowering::canonicalizeNaN(MVT VT, CgRegister Value) {
+  const bool F64 = VT == MVT::f64;
+  MVT IntVT = F64 ? MVT::i64 : MVT::i32;
+  auto Bits = fastEmit_r(VT, IntVT, ISD::BITCAST, Value);
+  auto NaN = X86MaterializeInt(F64 ? 0x7ff8000000000000ULL : 0x7fc00000, IntVT);
+  // UCOMIS sets PF iff unordered. Keep all ordered bits, including -0.
+  fastEmitNoDefInst_rr(X86ChooseCmpOpcode(VT), Value, Value);
+  auto Result = fastEmitInst_rri(F64 ? X86::CMOV64rr : X86::CMOV32rr,
+                                 TLI.getRegClassFor(IntVT), Bits, NaN,
+                                 X86::COND_P);
+  return fastEmit_r(IntVT, VT, ISD::BITCAST, Result);
+}
+
 CgRegister X86CgLowering::tryLowerScalarAVX(const MInstruction &Inst) {
   const auto *Ty = Inst.getType();
   if (!Ty || (!Ty->isF32() && !Ty->isF64()))

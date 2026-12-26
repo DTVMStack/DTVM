@@ -272,6 +272,16 @@ before emitting CMP/SBB/SETcc, preserving their order and the borrow flag chain.
 No memory access, call or potentially trapping expression is moved. This
 requires baseline x86-64 instructions and applies to either register allocator.
 
+### Observable Wasm NaN bits
+
+Both MultiPass backends use `OpcodeDesc::requiresCanonicalNaN` for
+floating-point results. Arithmetic, rounding, square root, min/max and
+promotion/demotion produce positive canonical NaNs (`0x7fc00000` or
+`0x7ff8000000000000`) before any subsequent operation, including stores
+and integer reinterpretation. Constants, loads, reinterpretation and
+sign-bit operations preserve payloads. This distinction is tested against
+the interpreter by `nativeJitChecks` in eager and lazy modes.
+
 ### Saturating Wasm float-to-integer conversions
 
 The Wasm frontend represents each enabled `trunc_sat` as one signed or

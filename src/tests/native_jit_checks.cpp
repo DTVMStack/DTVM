@@ -4,6 +4,7 @@
 #include "compiler/compiler.h"
 #include "runtime/evm_instance.h"
 #include "zetaengine.h"
+#include <evmc/hex.hpp>
 #include <evmc/mocked_host.hpp>
 
 #include <algorithm>
@@ -201,10 +202,99 @@ void checkCallsAndMemory(const std::string &Dir, RunMode Mode, bool Lazy) {
   std::cout << "direct and indirect calls, memory trap and growth passed\n";
 }
 
+const char *path(RunMode Mode, bool Lazy = false) {
+  return Mode == RunMode::InterpMode ? "interp" : Lazy ? "lazy" : "eager";
+}
+
+void checkDeterminism(const std::string &Dir, RunMode Mode, bool Lazy) {
+  using zen::common::ErrorCode;
+  RuntimeConfig Config;
+  Config.Mode = Mode;
+  Config.EnableMultipassLazy = Lazy;
+  Config.DisableMultipassMultithread = true;
+  Config.DisableWasmMemoryMap = true;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Config.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Config);
+  require(RT && RT->getConfig().Mode == Mode, "unexpected execution mode");
+  auto Bytes = readFixture(Dir, "determinism");
+  auto Mod = RT->loadModule("determinism", Bytes.data(), Bytes.size());
+  require(bool(Mod), "cannot load determinism fixture");
+  auto *Iso = RT->createManagedIsolation();
+  require(Iso, "cannot create isolation");
+  auto Inst = Iso->createInstance(**Mod);
+  require(bool(Inst), "cannot instantiate determinism fixture");
+  auto *Compiler = Lazy ? (*Mod)->getLazyJITCompiler() : nullptr;
+  require(!Lazy || Compiler, "missing lazy compiler");
+  if (Mode == RunMode::MultipassMode && !Lazy)
+    require((*Mod)->getJITCode() && (*Mod)->getJITCodeSize(),
+            "missing eager code");
+  constexpr uint32_t NaN32 = 0x7fc00000;
+  constexpr uint64_t NaN64 = 0x7ff8000000000000;
+  struct Case {
+    const char *Name;
+    uint64_t Input;
+    uint64_t Expected;
+    ErrorCode Trap = ErrorCode::NoError;
+  };
+  // Each export is called cold once. Observe the exact bits, not isnan().
+  constexpr Case Cases[] = {
+      {"add32", 0xffc12345, NaN32},
+      {"sub32", 0x7fa12345, NaN32},
+      {"min32", 0x7fc12345, NaN32},
+      {"neg32", 0x7fa12345, 0xffa12345},
+      {"promote", 0xffc12345, NaN64},
+      {"demote", 0xfff8123456789abc, NaN32},
+      {"add64", 0x7ff0000000000001, NaN64},
+      {"sqrt64", 0xbff0000000000000, NaN64},
+      {"round64", 0xfff8123456789abc, NaN64},
+      {"mul64", 0x8000000000000000, 0x8000000000000000},
+      {"div32", 0x40400000, 0x3fc00000},
+      {"store", 65535, 0, ErrorCode::OutOfBoundsMemory},
+      {"read", 0, 65535},
+      {"div", 0, 0, ErrorCode::IntegerDivByZero},
+  };
+  uint32_t Calls = 0;
+  for (const auto &C : Cases) {
+    uint32_t Index;
+    require((*Mod)->getExportFunc(std::string(C.Name), Index), C.Name);
+    if (Mode == RunMode::MultipassMode) {
+      auto *Func = (*Inst)->getFunctionInst(Index);
+      require(Func && Func->JITCodePtr, "missing JIT entry");
+    }
+    std::vector<TypedValue> Results;
+    bool Success = RT->callWasmFunction(**Inst, C.Name,
+                                        {std::to_string(C.Input)}, Results);
+    ++Calls;
+    require(!Lazy || Compiler->getForegroundCompileCount() == Calls,
+            "missing on-demand compilation");
+    std::cout << path(Mode, Lazy) << "\twasm\t" << C.Name
+              << "\tinput=" << C.Input;
+    if (!Success) {
+      auto Trap = (*Inst)->getError().getCode();
+      std::cout << "\ttrap=" << static_cast<uint32_t>(Trap) << std::endl;
+      require(C.Trap != ErrorCode::NoError && C.Trap == Trap, C.Name);
+      (*Inst)->clearError();
+      continue;
+    }
+    require(C.Trap == ErrorCode::NoError && Results.size() == 1, C.Name);
+    const auto &Result = Results.front();
+    bool Wide = Result.Type == zen::common::WASMType::I64;
+    uint64_t Bits =
+        Wide ? uint64_t(Result.Value.I64) : uint32_t(Result.Value.I32);
+    std::cout << (Wide ? "\ti64=" : "\ti32=") << std::hex << Bits << std::dec
+              << std::endl;
+    require(Bits == C.Expected, C.Name);
+  }
+}
+
 // 64 JUMPDEST, eight very-low operations and one word of memory.
 constexpr int64_t CarryGas = 64 + 8 * 3 + 3;
 
-void checkEVM(RunMode Mode, int64_t Gas) {
+enum class Contract { Carry, StorageLog, Revert };
+
+void checkEVM(RunMode Mode, int64_t Gas, Contract Test = Contract::Carry) {
   RuntimeConfig Config;
   Config.Mode = Mode;
   Config.DisableMultipassMultithread = true;
@@ -216,10 +306,23 @@ void checkEVM(RunMode Mode, int64_t Gas) {
   // Exceed the small-contract interpreter threshold. Return calldata[0] + 1
   // with a carry across a 64-bit limb.
   std::vector<uint8_t> Code(64, 0x5b);
-  Code.insert(Code.end(), {0x60, 0, 0x35, 0x60, 1, 0x01, 0x60, 0, 0x52, 0x60,
-                           32, 0x60, 0, 0xf3});
+  const char *Name = "carry";
+  Code.insert(Code.end(), {0x60, 0, 0x35, 0x60, 1, 0x01, 0x60, 0, 0x52});
+  if (Test == Contract::StorageLog) {
+    Name = "storage-log";
+    // Clear slot 8 for a refund, store the result at 7 and emit LOG1.
+    Host.accounts[evmc::address{0x42}].storage[evmc::bytes32{8}] =
+        evmc::bytes32{1};
+    Code.insert(Code.end(), {0x60, 0, 0x60, 8, 0x55});
+    Code.insert(Code.end(), {0x60, 0, 0x51, 0x60, 7, 0x55, 0x60, 42, 0x60, 32,
+                             0x60, 0, 0xa1});
+  } else if (Test == Contract::Revert) {
+    Name = "revert";
+  }
+  Code.insert(Code.end(), {0x60, 32, 0x60, 0});
+  Code.push_back(Test == Contract::Revert ? 0xfd : 0xf3);
   constexpr auto Revision = EVMC_CANCUN;
-  auto Mod = RT->loadEVMModule("carry", Code.data(), Code.size(), Revision);
+  auto Mod = RT->loadEVMModule(Name, Code.data(), Code.size(), Revision);
   require(bool(Mod), "cannot load EVM bytecode");
   auto *Iso = RT->createManagedIsolation();
   require(Iso, "cannot create EVM isolation");
@@ -230,6 +333,7 @@ void checkEVM(RunMode Mode, int64_t Gas) {
   std::fill(Input.end() - 8, Input.end(), 0xff);
   evmc_message Msg{};
   Msg.kind = EVMC_CALL;
+  Msg.recipient.bytes[19] = 0x42;
   Msg.gas = Gas;
   Msg.input_data = Input.data();
   Msg.input_size = Input.size();
@@ -240,20 +344,66 @@ void checkEVM(RunMode Mode, int64_t Gas) {
             "EVM would dispatch to interpreter");
   }
   RT->callEVMMain(**Inst, Msg, Result);
+  std::cout << path(Mode) << "\tevm\t" << Name << "\tgas=" << Gas
+            << "\tstatus=" << int(Result.status_code)
+            << "\tleft=" << Result.gas_left << "\trefund=" << Result.gas_refund
+            << "\toutput=";
+  if (Result.output_size)
+    std::cout << evmc::hex({Result.output_data, Result.output_size});
+  for (const auto &Log : Host.recorded_logs) {
+    std::cout << "\tlog=" << evmc::hex(Log.creator) << ":"
+              << evmc::hex(Log.data);
+    for (const auto &Topic : Log.topics)
+      std::cout << ":" << evmc::hex(Topic);
+  }
+  std::vector<std::string> Storage;
+  for (const auto &[Address, Account] : Host.accounts) {
+    for (const auto &[Key, Slot] : Account.storage)
+      Storage.push_back(evmc::hex(Address) + ":" + evmc::hex(Key) + ":" +
+                        evmc::hex(Slot.current));
+  }
+  std::sort(Storage.begin(), Storage.end());
+  for (const auto &Slot : Storage)
+    std::cout << "\tstorage=" << Slot;
+  std::cout << std::endl;
+  const bool Writes = Test == Contract::StorageLog;
+  require(Host.recorded_logs.size() == size_t(Writes) &&
+              Storage.size() == (Writes ? 2 : 0),
+          "unexpected host side effects");
+  require(Result.gas_refund == (Writes ? 4800 : 0), "wrong gas refund");
   if (Gas < CarryGas) {
-    require(Result.status_code == EVMC_OUT_OF_GAS && !Result.output_size,
+    require(Result.status_code == EVMC_OUT_OF_GAS && Result.gas_left == 0 &&
+                !Result.output_size,
             "expected EVM out-of-gas with no output");
     std::cout << "EVM out of gas at " << Gas << '\n';
     return;
   }
-  require(Result.status_code == EVMC_SUCCESS, "EVM call failed");
+  require(Result.status_code ==
+              (Test == Contract::Revert ? EVMC_REVERT : EVMC_SUCCESS),
+          "EVM call failed");
   std::vector<uint8_t> Expected(32);
   Expected[23] = 1;
   require(Result.output_size == Expected.size() &&
               std::equal(Expected.begin(), Expected.end(), Result.output_data),
           "wrong EVM return data");
-  require(Gas - Result.gas_left == CarryGas, "wrong EVM gas");
-  std::cout << "EVM carry, gas=" << Gas - Result.gas_left << '\n';
+  if (Writes) {
+    auto &Log = Host.recorded_logs.front();
+    require(Log.creator == evmc::address{Msg.recipient} &&
+                Log.topics == std::vector<evmc::bytes32>{evmc::bytes32{42}} &&
+                std::equal(Log.data.begin(), Log.data.end(), Expected.begin(),
+                           Expected.end()),
+            "wrong LOG1");
+    require(Host.get_storage(Msg.recipient, evmc::bytes32{8}) ==
+                evmc::bytes32{},
+            "slot not cleared");
+    auto Value = Host.get_storage(Msg.recipient, evmc::bytes32{7});
+    require(std::equal(Expected.begin(), Expected.end(), Value.bytes),
+            "wrong storage");
+  }
+  // Two cold SSTOREs, LOG1 with 32 bytes, seven PUSH1 and one MLOAD.
+  require(Gas - Result.gas_left ==
+              CarryGas + (Writes ? 5000 + 22100 + 1006 + 24 : 0),
+          "wrong EVM gas");
 }
 
 } // namespace
@@ -268,8 +418,12 @@ int main(int Argc, char **Argv) {
     checkEVM(Mode, 1000000);
     checkEVM(Mode, CarryGas);
     checkEVM(Mode, CarryGas - 1);
+    checkEVM(Mode, 1000000, Contract::StorageLog);
+    checkEVM(Mode, 1000000, Contract::Revert);
+    checkDeterminism(Argv[1], Mode, false);
   }
   std::cout << "lazy" << std::endl;
+  checkDeterminism(Argv[1], RunMode::MultipassMode, true);
   checkWasm(Argv[1], RunMode::MultipassMode, true);
   checkCallsAndMemory(Argv[1], RunMode::MultipassMode, true);
 }

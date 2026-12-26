@@ -22,17 +22,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm, macos-26]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Require a native ARM64 runner
+      - name: Require the expected native architecture
         run: |
-          test "${{ runner.arch }}" = ARM64
-          case "$(uname -m)" in
-            aarch64|arm64) ;;
+          case "${{ matrix.runner }}:${{ runner.arch }}:$(uname -m)" in
+            ubuntu-24.04:X64:x86_64|ubuntu-24.04-arm:ARM64:aarch64|macos-26:ARM64:arm64) ;;
             *) exit 1 ;;
           esac
 
@@ -70,11 +69,49 @@ jobs:
       - name: Check interpreter, eager and lazy execution across fresh processes
         shell: bash
         run: |
-          file build/nativeJitChecks | grep -E 'ARM aarch64|arm64'
-          for fixture in fib_iter_onefn lazy_entry_seeds bucket_memory_grow native_abi; do
+          if [[ "${{ runner.arch }}" == ARM64 ]]; then
+            file build/nativeJitChecks | grep -E 'ARM aarch64|arm64'
+          else
+            file build/nativeJitChecks | grep 'x86-64'
+          fi
+          for fixture in fib_iter_onefn lazy_entry_seeds bucket_memory_grow native_abi determinism; do
             wat2wasm "tests/wast/multipass/$fixture.wat" -o "build/$fixture.wasm"
           done
           for run in 1 2; do
             ./build/nativeJitChecks build | tee "build/result-$run"
           done
           diff -u build/result-1 build/result-2
+
+      - name: Compare per-case results with the interpreter
+        shell: bash
+        run: |
+          grep -E '^(interp|eager|lazy)[[:space:]]' build/result-1 > build/native.tsv
+          for vm in wasm evm; do
+            for mode in interp eager lazy; do
+              if [[ "$vm:$mode" == evm:lazy ]]; then continue; fi
+              awk -v mode="$mode" -v vm="$vm" '$1 == mode && $2 == vm' build/native.tsv |
+                cut -f2- > "build/$vm-$mode"
+              test -s "build/$vm-$mode"
+              if [[ "$mode" != interp ]]; then
+                diff -u "build/$vm-interp" "build/$vm-$mode"
+              fi
+            done
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.runner }}
+          path: build/native.tsv
+          if-no-files-found: error
+
+  compare-native:
+    name: Cross-architecture Wasm and EVM results
+    needs: native-jit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+      - run: |
+          diff -u native-ubuntu-24.04/native.tsv native-ubuntu-24.04-arm/native.tsv
+          diff -u native-ubuntu-24.04/native.tsv native-macos-26/native.tsv
