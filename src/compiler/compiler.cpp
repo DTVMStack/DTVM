@@ -896,7 +896,7 @@ LazyJITCompiler::LazyJITCompiler(Module *WasmMod)
     }
   }
 
-#if !defined(ZEN_ENABLE_SGX) && !defined(ZEN_USE_LLVM_IR)
+#if !defined(ZEN_ENABLE_SGX)
   if (ThreadPool && Config.EnableLazyPrivateTiering &&
       !Config.DisableMultipassGreedyRA && Config.LazyTierMaxFunctions &&
       Config.LazyTierMaxBytes && Config.LazyTierBudgetMs) {
@@ -1053,6 +1053,7 @@ LazyJITCompiler::compileFunction(WasmFrontendContext &Ctx, uint32_t FuncIdx,
                                  bool AllowLoopGreedy, bool *SelectedLoopGreedy,
                                  bool CollectPrivateMetadata) {
 #ifdef ZEN_USE_LLVM_IR
+  Ctx.LoopTick = LoopTick;
   return native::compileWasm(Ctx, *Mod, DisableGreedyRA, Stubs, FuncIdx)
       .front();
 #else
@@ -1122,6 +1123,39 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint32_t FuncIdx) {
     return Ready;
   ++ForegroundCompileCount;
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
+  if (PrivateFunctions && isPrivateCandidate(FuncIdx) &&
+      canInstallPrivateGate()) {
+    auto &P = PrivateFunctions[FuncIdx];
+    const native::Counter Entry{
+        &P.EntryRemaining, &P, [](void *Cookie) noexcept {
+          auto &Helper = *static_cast<PrivateFunction *>(Cookie);
+          try {
+            Helper.Owner->handlePrivateEntry(Helper.Index);
+          } catch (...) {
+            Helper.Owner->stopPrivateProfiling(Helper.Index);
+          }
+        }};
+    const auto Start = std::chrono::steady_clock::now();
+    auto Code =
+        native::compileWasm(*MainContext, *Mod, true, Stubs, FuncIdx, &Entry);
+    Stats.stopRecord(Timer);
+    std::lock_guard<std::mutex> Lock(PrivateMutex);
+    P.Owner = this;
+    P.Index = FuncIdx;
+    P.FastCompileNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - Start)
+                          .count();
+    // LLVM does not expose FastRA spills. Estimate loop pressure from locals.
+    P.SpillSlots = MainContext->getWasmFuncCode().NumLocals;
+    P.EntryQuantum = Config.LazyTierCallThreshold;
+    P.EntryRemaining.store(P.EntryQuantum, std::memory_order_relaxed);
+    P.OriginalFast = Code.front();
+    P.EntryGate = Code.back();
+    PrivateEntryGates.fetch_add(1, std::memory_order_relaxed);
+    uint8_t *Expected = nullptr;
+    return Slot.compare_exchange_strong(Expected, P.EntryGate) ? P.OriginalFast
+                                                               : Expected;
+  }
   auto *Code = compileFunction(*MainContext, FuncIdx,
                                ThreadPool || Config.DisableMultipassGreedyRA);
   Stats.stopRecord(Timer);
@@ -1541,12 +1575,7 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr) {
                     .count()
               : 0;
       Stats.stopRecord(Timer);
-      if (PrivateCandidate &&
-          PrivateEntryGates.load(std::memory_order_relaxed) <
-              std::min<uint64_t>(64,
-                                 uint64_t(Config.LazyTierMaxFunctions) * 4) &&
-          PrivateBudget->getTimeNs() <
-              uint64_t(Config.LazyTierBudgetMs) * 1000000) {
+      if (PrivateCandidate && canInstallPrivateGate()) {
         return installPrivateEntryGate(FuncIdx, FuncStubCodePtr, JITFuncCodePtr,
                                        0, static_cast<uint64_t>(PrivateNs),
                                        /*FromTier0=*/true);
@@ -1581,10 +1610,7 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr) {
   Stats.stopRecord(Timer);
   if (!SelectedLoopGreedy && PrivateCandidate && MainContext->NumWasmLoops &&
       !MainContext->NumGuestCalls && MainContext->LastSpillSlots >= 2 &&
-      PrivateEntryGates.load(std::memory_order_relaxed) <
-          std::min<uint64_t>(64, uint64_t(Config.LazyTierMaxFunctions) * 4) &&
-      PrivateBudget->getTimeNs() <
-          uint64_t(Config.LazyTierBudgetMs) * 1000000) {
+      canInstallPrivateGate()) {
     return installPrivateEntryGate(FuncIdx, FuncStubCodePtr, JITFuncCodePtr,
                                    MainContext->LastSpillSlots,
                                    static_cast<uint64_t>(PrivateNs),
@@ -1607,6 +1633,18 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr) {
   return JITFuncCodePtr;
 }
 
+#endif
+
+bool LazyJITCompiler::replacePrivateTarget(uint32_t FuncIdx, uint8_t *Expected,
+                                           uint8_t *Target) {
+#ifdef ZEN_USE_LLVM_IR
+  return Slots[FuncIdx].compare_exchange_strong(Expected, Target);
+#else
+  return stub_jmp::tryUpdateTarget(StubBuilder.getFuncStubCodePtr(FuncIdx),
+                                   Expected, Target);
+#endif
+}
+
 namespace {
 uint64_t saturatedProduct(uint64_t A, uint64_t B) {
   const auto Max = std::numeric_limits<uint64_t>::max();
@@ -1617,6 +1655,14 @@ uint64_t saturatedSum(uint64_t A, uint64_t B) {
   return A > Max - B ? Max : A + B;
 }
 } // namespace
+
+bool LazyJITCompiler::canInstallPrivateGate() const {
+  return PrivateEntryGates.load(std::memory_order_relaxed) <
+             std::min<uint64_t>(64,
+                                uint64_t(Config.LazyTierMaxFunctions) * 4) &&
+         PrivateBudget->getTimeNs() <
+             uint64_t(Config.LazyTierBudgetMs) * 1000000;
+}
 
 bool LazyJITCompiler::isPrivateCandidate(uint32_t FuncIdx) const {
   const uint32_t Imports = WasmMod->getNumImportFunctions();
@@ -1635,7 +1681,6 @@ bool LazyJITCompiler::isPrivateCandidate(uint32_t FuncIdx) const {
 
 uint8_t *LazyJITCompiler::handlePrivateEntry(uint32_t FuncIdx) {
   auto &P = PrivateFunctions[FuncIdx];
-  auto *Stub = StubBuilder.getFuncStubCodePtr(FuncIdx);
   if (CompileStatuses[FuncIdx] == CompileStatus::Done)
     return GreedyRACodePtrs[FuncIdx];
   bool Queue = false;
@@ -1646,7 +1691,7 @@ uint8_t *LazyJITCompiler::handlePrivateEntry(uint32_t FuncIdx) {
     if ((P.Status == PrivateStatus::Cold ||
          P.Status == PrivateStatus::WaitingHeat) &&
         (Remaining == 0 || Remaining > P.EntryQuantum)) {
-      stub_jmp::tryUpdateTarget(Stub, P.EntryGate, P.OriginalFast);
+      replacePrivateTarget(FuncIdx, P.EntryGate, P.OriginalFast);
       const uint32_t Bytes =
           WasmMod->getCodeEntry(FuncIdx + WasmMod->getNumImportFunctions())
               ->CodeSize;
@@ -1687,6 +1732,15 @@ uint8_t *LazyJITCompiler::handlePrivateEntry(uint32_t FuncIdx) {
   return P.OriginalFast;
 }
 
+void LazyJITCompiler::stopPrivateLoopCounter(PrivateFunction &P) {
+#ifdef ZEN_USE_LLVM_IR
+  P.LoopRemaining.store(0, std::memory_order_relaxed);
+#else
+  if (P.LoopGate)
+    StubBuilder.stopLoopCounterGate(P.LoopGate);
+#endif
+}
+
 void LazyJITCompiler::stopPrivateProfiling(uint32_t FuncIdx) {
   std::lock_guard<std::mutex> Lock(PrivateMutex);
   auto &P = PrivateFunctions[FuncIdx];
@@ -1694,13 +1748,11 @@ void LazyJITCompiler::stopPrivateProfiling(uint32_t FuncIdx) {
       CompileStatuses[FuncIdx] == CompileStatus::Done)
     return;
   P.Status = PrivateStatus::Stopped;
-  if (P.LoopGate)
-    StubBuilder.stopLoopCounterGate(P.LoopGate);
-  auto *Stub = StubBuilder.getFuncStubCodePtr(FuncIdx);
+  stopPrivateLoopCounter(P);
   if (P.ProfileEntryGate)
-    stub_jmp::tryUpdateTarget(Stub, P.ProfileEntryGate, P.OriginalFast);
+    replacePrivateTarget(FuncIdx, P.ProfileEntryGate, P.OriginalFast);
   if (P.EntryGate)
-    stub_jmp::tryUpdateTarget(Stub, P.EntryGate, P.OriginalFast);
+    replacePrivateTarget(FuncIdx, P.EntryGate, P.OriginalFast);
 }
 
 void LazyJITCompiler::retireExhaustedProfilers() {
@@ -1717,26 +1769,37 @@ void LazyJITCompiler::compilePrivateProfile(WasmFrontendContext &Ctx,
   try {
     const bool Ran = PrivateBudget->runIfTimeAvailable([&] {
       auto &P = PrivateFunctions[FuncIdx];
-      const bool FromTier0 = P.FromTier0;
       const auto Start = std::chrono::steady_clock::now();
       P.LoopRemaining.store(
           std::min<uint64_t>(Config.LazyTierLoopThreshold, 4096),
           std::memory_order_relaxed);
+      P.SampleEntries.store(std::numeric_limits<uint64_t>::max(),
+                            std::memory_order_relaxed);
+#ifdef ZEN_USE_LLVM_IR
+      auto *Gate = native::compileLoopCounter(
+          *Mod, {&P.LoopRemaining, &P, privateLoopCallback});
+      Ctx.LoopTick = Gate;
+      const native::Counter Sample{&P.SampleEntries, nullptr, nullptr};
+      auto Code = native::compileWasm(Ctx, *Mod, true, Stubs, FuncIdx, &Sample);
+      auto *Body = Code.front();
+      auto *SampleGate = Code.back();
+#else
+      const bool FromTier0 = P.FromTier0;
       auto *Gate = StubBuilder.compileLoopCounterGate(
           reinterpret_cast<uint64_t *>(&P.LoopRemaining), &P,
           privateLoopCallback);
       auto *Body =
           compileFunction(Ctx, FuncIdx, true, Gate, false, nullptr, FromTier0);
       const uint32_t FastSpills = Ctx.LastSpillSlots;
-      P.SampleEntries.store(std::numeric_limits<uint64_t>::max(),
-                            std::memory_order_relaxed);
       auto *SampleGate = StubBuilder.compileEntryCounterGate(
           reinterpret_cast<uint64_t *>(&P.SampleEntries), Body,
           StubBuilder.getFuncStubCodePtr(FuncIdx));
+#endif
       const auto Ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - Start)
                           .count();
       std::lock_guard<std::mutex> Lock(PrivateMutex);
+#ifndef ZEN_USE_LLVM_IR
       if (FromTier0) {
         const uint32_t LocalSlots =
             WasmMod->getCodeEntry(FuncIdx + WasmMod->getNumImportFunctions())
@@ -1744,16 +1807,16 @@ void LazyJITCompiler::compilePrivateProfile(WasmFrontendContext &Ctx,
         P.SpillSlots = std::max(FastSpills, LocalSlots);
       }
       P.LoopGate = Gate;
+#endif
       P.ProfileEntryGate = SampleGate;
       P.ProfileFast = Body;
       P.ProfileCompileNs = static_cast<uint64_t>(Ns);
       P.Status = PrivateStatus::Profiling;
-      if (stub_jmp::tryUpdateTarget(StubBuilder.getFuncStubCodePtr(FuncIdx),
-                                    P.OriginalFast, SampleGate))
+      if (replacePrivateTarget(FuncIdx, P.OriginalFast, SampleGate))
         PrivateProfilePublishes.fetch_add(1, std::memory_order_release);
       else {
         P.Status = PrivateStatus::Stopped;
-        StubBuilder.stopLoopCounterGate(Gate);
+        stopPrivateLoopCounter(P);
       }
     });
     if (!Ran)
@@ -1778,9 +1841,8 @@ void LazyJITCompiler::recordPrivateLoops(uint32_t FuncIdx) noexcept {
       auto &P = PrivateFunctions[FuncIdx];
       if (P.Status != PrivateStatus::Profiling)
         return;
-      StubBuilder.stopLoopCounterGate(P.LoopGate);
-      auto *Stub = StubBuilder.getFuncStubCodePtr(FuncIdx);
-      stub_jmp::tryUpdateTarget(Stub, P.ProfileEntryGate, P.OriginalFast);
+      stopPrivateLoopCounter(P);
+      replacePrivateTarget(FuncIdx, P.ProfileEntryGate, P.OriginalFast);
       P.SampledLoops = std::min<uint64_t>(Config.LazyTierLoopThreshold, 4096);
       P.SampledCalls = std::max<uint64_t>(
           1, std::numeric_limits<uint64_t>::max() -
@@ -1833,7 +1895,7 @@ void LazyJITCompiler::recordPrivateLoops(uint32_t FuncIdx) noexcept {
           P.EntryQuantum = Calls;
           P.EntryRemaining.store(Calls, std::memory_order_relaxed);
           P.Status = PrivateStatus::WaitingHeat;
-          stub_jmp::tryUpdateTarget(Stub, P.OriginalFast, P.EntryGate);
+          replacePrivateTarget(FuncIdx, P.OriginalFast, P.EntryGate);
         }
       }
     }
@@ -1871,7 +1933,6 @@ void LazyJITCompiler::compilePrivateGreedy(WasmFrontendContext &Ctx,
   }
 }
 
-#endif
 LazyJITCompiler::PrivateTieringStats
 LazyJITCompiler::getPrivateTieringStats() const {
   PrivateTieringStats S;

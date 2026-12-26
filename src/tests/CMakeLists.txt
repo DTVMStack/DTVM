@@ -608,6 +608,35 @@ if(ZEN_ENABLE_SPEC_TEST)
     add_test(NAME lazyJitStubTests COMMAND lazyJitStubTests)
   endif()
 
+  function(add_private_tier_tests target)
+    set(PRIVATE_TIER_WAT
+        "${CMAKE_SOURCE_DIR}/tests/wast/multipass/private_tiering.wat"
+    )
+    set(PRIVATE_TIER_WASM "${CMAKE_CURRENT_BINARY_DIR}/private_tiering.wasm")
+    add_custom_command(
+      OUTPUT ${PRIVATE_TIER_WASM}
+      COMMAND wat2wasm ${PRIVATE_TIER_WAT} -o ${PRIVATE_TIER_WASM}
+      DEPENDS ${PRIVATE_TIER_WAT}
+      VERBATIM
+    )
+    add_custom_target(private_tier_wasm DEPENDS ${PRIVATE_TIER_WASM})
+    add_dependencies(${target} private_tier_wasm)
+    target_sources(${target} PRIVATE lazy_private_tiering_tests.cpp)
+    target_compile_definitions(
+      ${target}
+      PRIVATE PRIVATE_TIER_WASM_PATH="${PRIVATE_TIER_WASM}"
+    )
+  endfunction()
+
+  if(ZEN_ENABLE_MULTIPASS_JIT AND ZEN_USE_LLVM_IR AND NOT ZEN_ENABLE_SGX)
+    add_executable(llvmPrivateTierTests)
+    add_private_tier_tests(llvmPrivateTierTests)
+    target_link_libraries(
+      llvmPrivateTierTests PRIVATE dtvmcore gtest_main Threads::Threads
+    )
+    add_test(NAME llvmPrivateTierTests COMMAND llvmPrivateTierTests)
+  endif()
+
   if(ZEN_ENABLE_MULTIPASS_JIT
      AND ZEN_BUILD_TARGET_X86_64
      AND NOT ZEN_USE_LLVM_IR
@@ -881,25 +910,7 @@ if(ZEN_ENABLE_SPEC_TEST)
         PUBLIC ${GTEST_BOTH_LIBRARIES}
       )
     endif()
-    set(PRIVATE_TIER_WAT
-        "${CMAKE_SOURCE_DIR}/tests/wast/multipass/private_tiering.wat"
-    )
-    set(PRIVATE_TIER_WASM "${CMAKE_CURRENT_BINARY_DIR}/private_tiering.wasm")
-    add_custom_command(
-      OUTPUT ${PRIVATE_TIER_WASM}
-      COMMAND wat2wasm ${PRIVATE_TIER_WAT} -o ${PRIVATE_TIER_WASM}
-      DEPENDS ${PRIVATE_TIER_WAT}
-      VERBATIM
-    )
-    add_custom_target(private_tier_wasm DEPENDS ${PRIVATE_TIER_WASM})
-    add_dependencies(lazyJitGreedyOndemandTests private_tier_wasm)
-    target_sources(
-      lazyJitGreedyOndemandTests PRIVATE lazy_private_tiering_tests.cpp
-    )
-    target_compile_definitions(
-      lazyJitGreedyOndemandTests
-      PRIVATE PRIVATE_TIER_WASM_PATH="${PRIVATE_TIER_WASM}"
-    )
+    add_private_tier_tests(lazyJitGreedyOndemandTests)
     set(NUMERIC_LOOP_WAT
         "${CMAKE_SOURCE_DIR}/tests/wast/multipass/lazy_numeric_loops.wat"
     )

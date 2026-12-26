@@ -75,10 +75,11 @@ cmake --build build
 
 Consult: [docs/user-guide.md](docs/user-guide.md) for other CMake options.
 
-MultiPass and Wasm Lazy JIT support x86-64 and ARM64. On Linux ARM64 and Apple Silicon, use LLVM 15 with the native AArch64 target and build with `-DZEN_ENABLE_SINGLEPASS_JIT=OFF`. The ARM64 backend uses explicit trap checks and atomic lazy dispatch slots. Private tiering and SinglePass OSR remain x86-only.
+MultiPass and Wasm Lazy JIT support x86-64 and ARM64. On Linux ARM64 and Apple Silicon, use LLVM 15 with the native AArch64 target and build with `-DZEN_ENABLE_SINGLEPASS_JIT=OFF`. The ARM64 backend uses explicit trap checks and atomic lazy dispatch slots. SinglePass OSR remains x86-only.
 
-On x86-64, private Wasm loop helpers can optionally upgrade from FastRA to Greedy using
-call heat, bounded loop sampling and a per-module compilation budget:
+With multithreaded Lazy JIT, private Wasm loop helpers can optionally upgrade
+from FastRA to Greedy on x86-64 or from fast to optimized LLVM code generation
+on ARM64. Both use call heat, bounded loop sampling and a per-module compilation budget:
 
 ```sh
 dtvm -m multipass --enable-multipass-lazy --enable-lazy-private-tiering program.wasm
@@ -87,7 +88,9 @@ dtvm -m multipass --enable-multipass-lazy --enable-lazy-private-tiering program.
 This experimental policy is disabled by default. Use `--lazy-tier-policy`
 (`calls`, `loops`, `budgeted`) for comparisons; see the
 [design and measurements](docs/changes/2026-11-06-private-loop-tiering/README.md)
-for eligibility, budget controls and limitations.
+for x86 eligibility, budget controls and limitations. The
+[LLVM policy](docs/changes/2026-12-26-arm64-private-tiering/README.md)
+uses local count instead of measured spills and changes only future calls.
 
 ### Other Modes
 
