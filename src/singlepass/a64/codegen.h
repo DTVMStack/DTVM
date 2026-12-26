@@ -22,6 +22,7 @@
 #include "singlepass/common/codegen.h"
 #include "singlepass/common/definitions.h"
 #include "singlepass/common/valtype.h"
+#include "singlepass/singlepass.h"
 
 namespace zen::singlepass {
 
@@ -126,6 +127,76 @@ private:
   // prolog and epilog
   //
 
+  uint32_t LoopOrdinal = 0;
+  uint32_t EnterOSR = InvalidLabelId;
+  uint32_t SnapshotBytes = 0;
+
+  void reloadMemory() {
+    if (!Ctx->Mod->getNumTotalMemories())
+      return;
+    auto Base = ABI.getMemoryBaseReg();
+    _ ldr(Base, asmjit::a64::ptr(ABI.getModuleInstReg(), MemoriesOffset));
+    _ ldr(ABI.getMemorySizeReg(), asmjit::a64::ptr(Base, MemorySizeOffset));
+    _ ldr(Base, asmjit::a64::ptr(Base, MemoryBaseOffset));
+  }
+
+  void onLoopHeader(uint32_t Estack, bool MultiValue) {
+    const auto Ordinal = LoopOrdinal++;
+    if (!Ctx->EnableLoopOSR || Estack || MultiValue ||
+        Ordinal >= Ctx->Func->Summary.LoopCount)
+      return;
+    auto &Site = Ctx->OSRSites->emplace_back();
+    Site.FuncIdx = Ctx->InternalFuncIdx;
+    Site.LoopOrdinal = Ordinal;
+    Site.Countdown.store(Ctx->OSRThreshold, std::memory_order_relaxed);
+    if (EnterOSR == InvalidLabelId) {
+      EnterOSR = createLabel();
+      SnapshotBytes = ZEN_ALIGN((Ctx->FuncType->NumParams + Ctx->Func->NumLocals) * 8u, 16u);
+    }
+
+    // Per-activation counters avoid a shared atomic RMW on every backedge.
+    using namespace asmjit::a64;
+    auto Resume = createLabel();
+    auto Count = ptr(x20, Ordinal * 8);
+    _ ldr(x9, Count);
+    _ subs(x9, x9, 1);
+    _ str(x9, Count);
+    _ b_gt(asmjit::Label(Resume));
+    _ mov(x0, ABI.getModuleInstReg());
+    _ mov(x1, uintptr_t(&Site));
+    callAbsolute(uintptr_t(Ctx->RequestOSR));
+    _ cbnz(x0, asmjit::Label(EnterOSR));
+    _ mov(x9, uintptr_t(&Site.Countdown));
+    _ ldar(x9, ptr(x9));
+    _ str(x9, Count);
+    bindLabel(Resume);
+  }
+
+  void emitOSREntry() {
+    if (EnterOSR == InvalidLabelId)
+      return;
+    using namespace asmjit::a64;
+    bindLabel(EnterOSR);
+    _ mov(x16, x0);
+    saveGasVal();
+    // All parameters were spilled by saveParamReg. Copy raw bits, not
+    // floating-point values, into the frontend's eight-byte slots.
+    for (uint32_t I = 0; I < Ctx->FuncType->NumParams + Ctx->Func->NumLocals; ++I) {
+      auto Info = Layout.getLocalInfo(I);
+      auto Src = ptr(ABI.getFrameBaseReg(), Info.getOffset());
+      if (getWASMTypeSize(Info.getType()) == 4)
+        loadRegFromMem<A64::I32>(GP::X9, Src);
+      else
+        loadRegFromMem<A64::I64>(GP::X9, Src);
+      _ str(x9, ptr(sp, I * 8));
+    }
+    _ mov(x0, ABI.getModuleInstReg());
+    _ mov(x1, sp);
+    _ blr(x16);
+    // The continuation owns the result, gas and exception state.
+    restoreFrame();
+  }
+
   // prolog
   void emitProlog(JITCompilerContext *Ctx) {
     // setup stack
@@ -137,10 +208,20 @@ private:
 
     // allocate stack frame
     CurFuncState.FrameSizePatchOffset = _ offset();
-    auto FrameSize = ABI.getCallTargetReg();
+    auto FrameSize = Ctx->SelfContainedABI ? asmjit::a64::x9 : ABI.getCallTargetReg();
     _ mov(FrameSize, 0); // to be patched later
     _ nop();             // in case frame size exceeds 64KB
     _ sub(ABI.getStackPointerReg(), ABI.getStackPointerReg(), FrameSize);
+    if (Ctx->SelfContainedABI) {
+      using namespace asmjit::a64;
+      for (uint32_t I = 0; I < Layout.getIntPresSavedCount(); ++I)
+        _ str(A64Reg::getRegRef<A64::I64>(ABI.getPresRegNum<A64::I64>(I)),
+              ptr(ABI.getFrameBaseReg(), -int32_t((I + 1) * ABI.GpRegWidth)));
+      _ mov(ABI.getModuleInstReg(), x0);
+      _ ldr(ABI.getGlobalDataBaseReg(), ptr(x0, GlobalBaseOffset));
+      reloadMemory();
+      loadGasVal();
+    }
 
 #ifdef ZEN_ENABLE_DWASM
     auto NotOverflow = createLabel();
@@ -185,19 +266,14 @@ private:
     bindLabel(NotOverflow);
 #endif
 
-    // save preserved registers
-    uint32_t PresSaveSize = 0;
-    uint32_t IntPresMask = 0;
-    for (uint32_t I = 0; I < Layout.getIntPresSavedCount(); ++I) {
-      const A64::GP Reg = ABI.getPresRegNum<A64::I64>(I);
-      _ str(A64Reg::getRegRef<A64::I64>(Reg),
-            asmjit::a64::ptr(ABI.getFrameBaseReg(), -(I + 1) * ABI.GpRegWidth));
-      PresSaveSize += ABI.GpRegWidth;
-      IntPresMask |= (1 << Reg);
+    if (Ctx->EnableLoopOSR) {
+      using namespace asmjit::a64;
+      _ mov(x20, Layout.getCounterBase());
+      _ sub(x20, ABI.getFrameBaseReg(), x20);
+      _ mov(x9, Ctx->OSRThreshold);
+      for (unsigned I = 0; I < Ctx->Func->Summary.LoopCount; ++I)
+        _ str(x9, ptr(x20, I * 8));
     }
-    Layout.markAvailRegMask<A64::I64>(IntPresMask);
-    ZEN_ASSERT(PresSaveSize == Layout.getIntPresSavedCount() * ABI.GpRegWidth);
-
     // initialize all locals to zero
     for (uint32_t I = 0; I < Ctx->Func->NumLocals; ++I) {
       auto Local = Layout.getLocal(I + Ctx->FuncType->NumParams);
@@ -257,6 +333,10 @@ private:
       }
     }
 
+    restoreFrame();
+  }
+
+  void restoreFrame() {
     // restore preserved registers
     for (uint32_t I = 0; I < Layout.getIntPresSavedCount(); ++I) {
       const A64::GP Reg = ABI.getPresRegNum<A64::I64>(I);
@@ -332,11 +412,13 @@ public:
 
   // finalization after compiling a function
   void finalizeFunction() {
+    emitOSREntry();
     // patch up frame size in prolog
     ZEN_ASSERT(CurFuncState.FrameSizePatchOffset >= 0);
     auto CurrOffset = _ offset();
     _ setOffset(CurFuncState.FrameSizePatchOffset);
-    _ mov(ABI.getCallTargetReg(), Layout.getStackBudget());
+    _ mov(Ctx->SelfContainedABI ? asmjit::a64::x9 : ABI.getCallTargetReg(),
+          Layout.getStackBudget() + SnapshotBytes);
     _ setOffset(CurrOffset);
     for (const auto &Fixup : NaNFixups) {
       if (Fixup.Type == WASMType::F32)
@@ -1127,7 +1209,9 @@ public:
         },
         [&]() {
           // generate call, emit call or record relocation for patching
-          if (Target) {
+          if (Ctx->SelfContainedABI && !IsImport) {
+            callAbsolute(uintptr_t(Ctx->Mod->getCodeEntry(FuncIdx)->JITCodePtr));
+          } else if (Target) {
             callAbsolute(Target);
           } else {
             size_t Offset = _ offset();
@@ -1153,7 +1237,9 @@ public:
           }
 #endif
           loadGasVal();
-          checkCallException(IsImport);
+          if (Ctx->SelfContainedABI)
+            reloadMemory();
+          checkCallException(IsImport || Ctx->SelfContainedABI);
         });
   }
 

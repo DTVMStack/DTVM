@@ -164,6 +164,19 @@ Entries compileWasm(WasmFrontendContext &Ctx, MModule &Mod, bool Fast,
   return U.link(*Ctx.CodeMPool, Fast);
 }
 
+uint8_t *compileOSR(MFunction &Func, const Entries &Stubs,
+                    std::atomic<uint64_t> &EntriesTaken) {
+  Unit U;
+  auto *F = declare(*U.IR, Func.getFunctionType(), Func.getFuncIdx());
+  lower(*U.IR, Func, Stubs);
+  // Count actual continuation entries, not just publications or requests.
+  llvm::IRBuilder<> B(&F->getEntryBlock(), F->getEntryBlock().begin());
+  auto *Addr = B.CreateIntToPtr(B.getInt64(uintptr_t(&EntriesTaken)), B.getPtrTy());
+  B.CreateAtomicRMW(llvm::AtomicRMWInst::Add, Addr, B.getInt64(1),
+                    llvm::Align(8), llvm::AtomicOrdering::Monotonic);
+  return U.link(*Func.getContext().CodeMPool, false).front();
+}
+
 uint8_t *compileEVM(MFunction &Func, bool Fast) {
   Unit U;
   declare(*U.IR, Func.getFunctionType(), 0);

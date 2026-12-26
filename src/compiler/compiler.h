@@ -169,6 +169,7 @@ public:
     uint32_t CompiledSites = 0;
     uint32_t PromotedFunctions = 0;
     uint32_t FailedSites = 0;
+    uint64_t LLVMEntries = 0;
   };
   OSRStats getOSRStats() const;
   uint32_t getOSRCompiledCount() const {
@@ -302,6 +303,7 @@ private:
   std::atomic<uint32_t> OSRCompiledCount{0};
   std::atomic<uint32_t> OSRPromotedCount{0};
   std::atomic<uint32_t> OSRFailedCount{0};
+  std::atomic<uint64_t> LLVMOSREntries{0};
 };
 
 class MIRTextJITCompiler final : public JITCompilerBase {
