@@ -79,8 +79,8 @@ template <typename OpndType> static inline void unaop_abort(OpndType Opnd) {
   DECL_BINOP_SPEC(min, F32, Asm.minss, Asm.minss, NA, NA, NA)                  \
   DECL_BINOP_SPEC(min, F64, Asm.minsd, Asm.minsd, NA, NA, NA)                  \
   DECL_BINOP_TMPL(mov, __, Asm.mov, Asm.mov, Asm.mov, Asm.mov, Asm.mov)        \
-  DECL_BINOP_SPEC(mov, F32, Asm.movss, Asm.movss, NA, Asm.movss, NA)           \
-  DECL_BINOP_SPEC(mov, F64, Asm.movsd, Asm.movsd, NA, Asm.movsd, NA)           \
+  DECL_BINOP_SPEC(mov, F32, Asm.movaps, Asm.movss, NA, Asm.movss, NA)          \
+  DECL_BINOP_SPEC(mov, F64, Asm.movaps, Asm.movsd, NA, Asm.movsd, NA)          \
   DECL_BINOP_SPEC(mov, V128, Asm.movdqa, Asm.movdqa, NA, Asm.movdqa, NA)       \
   DECL_BINOP_TMPL(mul, __, Asm.mul, Asm.mul, NA, NA, NA)                       \
   DECL_BINOP_SPEC(mul, F32, NA, NA, NA, NA, NA)                                \

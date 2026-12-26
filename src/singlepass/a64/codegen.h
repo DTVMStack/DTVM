@@ -201,6 +201,10 @@ private:
     // initialize all locals to zero
     for (uint32_t I = 0; I < Ctx->Func->NumLocals; ++I) {
       auto Local = Layout.getLocal(I + Ctx->FuncType->NumParams);
+      if (Local.isReg()) {
+        _ fmov(A64Reg::getRegRef<A64::F64>(Local.getReg()), asmjit::a64::xzr);
+        continue;
+      }
       ZEN_ASSERT(Local.isMem());
       if (Local.getType() == WASMType::I32 ||
           Local.getType() == WASMType::F32) {

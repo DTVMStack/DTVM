@@ -111,8 +111,21 @@ public:
       }
     } // for (...)
 
+    const auto &Summary = Func->Summary;
+    bool UseFpHome =
+        Summary.hasLoop() && !Summary.hasGuestCall() &&
+        !Summary.hasMemoryAccess() && !Summary.hasMemoryGrow() &&
+        !Summary.hasGasCharge() && !Summary.hasCheckedArithmetic() &&
+        !Ctx->SelfContainedABI && !Ctx->EnableLoopOSR && FpParamCnt < 8;
     // layout rest locals
     for (uint32_t I = 0; I < Func->NumLocals; ++I) {
+      auto Type = Func->LocalTypes[I];
+      if (UseFpHome && (Type == WASMType::F32 || Type == WASMType::F64)) {
+        VmState.clearAvailReg<A64::F64>(A64::V7);
+        Locals.emplace_back(Type, A64::V7, 0);
+        UseFpHome = false;
+        continue;
+      }
       switch (Func->LocalTypes[I]) {
       case WASMType::I32:
         layoutLocal<WASMType::I32>(StackTop);
