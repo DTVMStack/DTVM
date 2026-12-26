@@ -338,6 +338,55 @@ public:
     _ setOffset(CurFuncState.FrameSizePatchOffset);
     _ mov(ABI.getCallTargetReg(), Layout.getStackBudget());
     _ setOffset(CurrOffset);
+    for (const auto &Fixup : NaNFixups) {
+      if (Fixup.Type == WASMType::F32)
+        emitNaNFixup<WASMType::F32>(Fixup);
+      else
+        emitNaNFixup<WASMType::F64>(Fixup);
+    }
+  }
+
+private:
+  struct NaNFixup {
+    size_t BranchOffset;
+    asmjit::Label Resume;
+    A64::RegNum Reg;
+    WASMType Type;
+  };
+  std::vector<NaNFixup> NaNFixups;
+
+  template <WASMType Type> void canonicalizeNaN(A64::RegNum Reg) {
+    auto Result = A64Reg::getRegRef<getA64TypeFromWASMType<Type>()>(Reg);
+    _ fcmp(Result, Result);
+    auto Resume = _ newLabel();
+    NaNFixups.push_back({_ offset(), Resume, Reg, Type});
+    _ nop(); // Patch once the distance to the cold path is known.
+    _ bind(Resume);
+  }
+
+  template <WASMType Type> void emitNaNFixup(const NaNFixup &Fixup) {
+    auto Entry = _ newLabel();
+    _ bind(Entry);
+    const auto Offset = _ offset();
+    // B.cond has a 1 MiB forward range. For distant stubs branch with
+    // NZCV intact and perform the ordered check there instead.
+    const bool Far = Offset - Fixup.BranchOffset >= (1u << 20);
+    _ setOffset(Fixup.BranchOffset);
+    if (Far)
+      _ b(Entry);
+    else
+      _ b_vs(Entry);
+    _ setOffset(Offset);
+
+    auto Done = _ newLabel();
+    if (Far)
+      _ b_vc(Done);
+    constexpr auto Int = getA64TypeFromWASMType<FloatAttr<Type>::IntType>();
+    auto Bits = Layout.getScopedTempReg<Int, ScopedTempReg0>();
+    _ mov(Bits, FloatAttr<Type>::CanonicalNan);
+    _ fmov(A64Reg::getRegRef<getA64TypeFromWASMType<Type>()>(Fixup.Reg), Bits);
+    _ bind(Done);
+    _ b(Fixup.Resume);
   }
 
 public:
@@ -347,7 +396,7 @@ public:
 
   // in alphabetical order
   // binary operator
-  template <WASMType Type, BinaryOperator Opr>
+  template <WASMType Type, BinaryOperator Opr, bool CheckNaN = true>
   Operand handleBinaryOpImpl(Operand LHS, Operand RHS) {
     constexpr A64::Type A64Type = getA64TypeFromWASMType<Type>();
     typedef typename A64TypeAttr<A64Type>::RegNum RegNum;
@@ -380,6 +429,8 @@ public:
         ASM, A64Reg::getRegRef<A64Type>(ResRegNum),
         A64Reg::getRegRef<A64Type>(LHSRegNum),
         A64Reg::getRegRef<A64Type>(RHSRegNum));
+    if constexpr (CheckNaN && isWASMTypeFloat<Type>())
+      canonicalizeNaN<Type>(ResRegNum);
 
     if (ResRegNum != Layout.getScopedTemp<A64Type, ScopedTempReg1>()) {
       Layout.clearAvailReg<A64Type>(ResRegNum);
@@ -511,6 +562,8 @@ public:
     ConvertOpImpl<A64DestType, A64SrcType, Sext>::emit(
         ASM, A64Reg::getRegRef<A64DestType>(DstReg),
         A64Reg::getRegRef<A64SrcType>(SrcReg));
+    if constexpr (isWASMTypeFloat<SrcType>())
+      canonicalizeNaN<DestType>(DstReg);
 
     auto Ret = getTempOperand(DestType);
     mov<A64DestType>(Ret, DstReg);
@@ -943,6 +996,9 @@ public:
     UnaryOperatorImpl<A64Type, Opr>::emit(ASM,
                                           A64Reg::getRegRef<A64Type>(DstReg),
                                           A64Reg::getRegRef<A64Type>(SrcReg));
+    if constexpr (isWASMTypeFloat<Type>() && Opr != UnaryOperator::UO_ABS &&
+                  Opr != UnaryOperator::UO_NEG)
+      canonicalizeNaN<Type>(DstReg);
 
     if (!Ret.isReg()) {
       mov<A64Type>(Ret, DstReg);

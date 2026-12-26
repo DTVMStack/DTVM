@@ -71,6 +71,14 @@ one full-width store to a temporary stack slot. Both paths preserve exact
 bits, including signed zeros and NaN payloads. Finalization binds all
 literal labels before flattening and relocation.
 
+On both backends, f32 and f64 add, sub, mul, div, min, max, sqrt, ceil,
+floor, trunc, nearest, promote and demote produce positive canonical NaNs
+(`0x7fc00000` or `0x7ff8000000000000`) before the next instruction can
+observe the bits. Adjacent same-width add/sub/mul operations, optionally
+separated by one constant of that width, can share the final NaN check:
+the intermediate has one consumer and a NaN necessarily propagates.
+No rounding steps are fused. Reinterpretation, abs, neg and copysign preserve payloads.
+
 The x64 backend reduces unsigned `i32` and `i64` division and remainder by
 eligible immediate constants to shifts, masks, or compact reciprocal
 multiplication. For `i64` the optimized literal is positive and fits its
