@@ -21,10 +21,6 @@
 #include <set>
 #include <stdexcept>
 
-#ifdef ZEN_ENABLE_EVM_GAS_REGISTER
-#include "compiler/llvm-prebuild/Target/X86/X86Subtarget.h"
-#endif
-
 namespace COMPILER {
 
 // Hash table constants
@@ -885,7 +881,7 @@ void EVMMirBuilder::initGasRegister() {
       createInstruction<LoadInstruction>(false, I64Type, MsgGasPtr);
 
   // Create GasRegVar - will be allocated to virtual register
-  // Explicit COPY instructions will be added during lowering
+  // LLVM promotes the local to SSA; the native x86 backend adds R14 copies.
   GasRegVar = storeInstructionInTemp(GasValue, I64Type);
 
   // Store the VarIdx so lowering can identify this variable

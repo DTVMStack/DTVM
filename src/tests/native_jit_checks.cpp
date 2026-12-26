@@ -204,7 +204,11 @@ void checkCallsAndMemory(const std::string &Dir, RunMode Mode, bool Lazy) {
 // 64 JUMPDEST, eight very-low operations and one word of memory.
 constexpr int64_t CarryGas = 64 + 8 * 3 + 3;
 
-void checkEVM(RunMode Mode, int64_t Gas) {
+// 64 JUMPDEST, PUSH1, cold SLOAD, POP, GAS, four very-low operations
+// and one word of memory. At exactly this budget GAS must return 15.
+constexpr int64_t StorageGas = 64 + 3 + 2100 + 2 + 2 + 4 * 3 + 3;
+
+void checkEVM(RunMode Mode, int64_t Gas, bool ReadStorage = false) {
   RuntimeConfig Config;
   Config.Mode = Mode;
   Config.DisableMultipassMultithread = true;
@@ -213,13 +217,21 @@ void checkEVM(RunMode Mode, int64_t Gas) {
   auto RT = Runtime::newEVMRuntime(Config, &Host);
   require(RT && RT->getConfig().Mode == Mode, "unexpected EVM runtime mode");
 
-  // Exceed the small-contract interpreter threshold. Return calldata[0] + 1
-  // with a carry across a 64-bit limb.
+  // Exceed the small-contract interpreter threshold.
   std::vector<uint8_t> Code(64, 0x5b);
-  Code.insert(Code.end(), {0x60, 0, 0x35, 0x60, 1, 0x01, 0x60, 0, 0x52, 0x60,
-                           32, 0x60, 0, 0xf3});
+  std::vector<uint8_t> Expected(32);
+  if (ReadStorage) {
+    // Observe the gas reloaded after the runtime charges a cold slot.
+    Code.insert(Code.end(), {0x60, 0, 0x54, 0x50, 0x5a});
+    Expected.back() = 15;
+  } else {
+    // Add one to calldata[0] with a carry across a 64-bit limb.
+    Code.insert(Code.end(), {0x60, 0, 0x35, 0x60, 1, 0x01});
+    Expected[23] = 1;
+  }
+  Code.insert(Code.end(), {0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3});
   constexpr auto Revision = EVMC_CANCUN;
-  auto Mod = RT->loadEVMModule("carry", Code.data(), Code.size(), Revision);
+  auto Mod = RT->loadEVMModule("metering", Code.data(), Code.size(), Revision);
   require(bool(Mod), "cannot load EVM bytecode");
   auto *Iso = RT->createManagedIsolation();
   require(Iso, "cannot create EVM isolation");
@@ -240,20 +252,20 @@ void checkEVM(RunMode Mode, int64_t Gas) {
             "EVM would dispatch to interpreter");
   }
   RT->callEVMMain(**Inst, Msg, Result);
-  if (Gas < CarryGas) {
-    require(Result.status_code == EVMC_OUT_OF_GAS && !Result.output_size,
+  const auto Cost = ReadStorage ? StorageGas : CarryGas;
+  if (Gas < Cost) {
+    require(Result.status_code == EVMC_OUT_OF_GAS && !Result.output_size &&
+                Result.gas_left == 0,
             "expected EVM out-of-gas with no output");
     std::cout << "EVM out of gas at " << Gas << '\n';
     return;
   }
   require(Result.status_code == EVMC_SUCCESS, "EVM call failed");
-  std::vector<uint8_t> Expected(32);
-  Expected[23] = 1;
   require(Result.output_size == Expected.size() &&
               std::equal(Expected.begin(), Expected.end(), Result.output_data),
           "wrong EVM return data");
-  require(Gas - Result.gas_left == CarryGas, "wrong EVM gas");
-  std::cout << "EVM carry, gas=" << Gas - Result.gas_left << '\n';
+  require(Gas - Result.gas_left == Cost, "wrong EVM gas");
+  std::cout << "EVM metering, gas=" << Gas - Result.gas_left << '\n';
 }
 
 } // namespace
@@ -268,6 +280,8 @@ int main(int Argc, char **Argv) {
     checkEVM(Mode, 1000000);
     checkEVM(Mode, CarryGas);
     checkEVM(Mode, CarryGas - 1);
+    checkEVM(Mode, StorageGas, true);
+    checkEVM(Mode, StorageGas - 1, true);
   }
   std::cout << "lazy" << std::endl;
   checkWasm(Argv[1], RunMode::MultipassMode, true);

@@ -1,0 +1,114 @@
+name: Gas register validation
+
+on:
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'resources/**'
+      - '*.md'
+      - '.gitignore'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-evm:
+    name: Gas ON vs OFF (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 85
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            arch: ARM64
+          - runner: macos-26
+            arch: ARM64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Check native runner architecture
+        run: test "${{ runner.arch }}" = "${{ matrix.arch }}"
+
+      - name: Install LLVM 15 on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-15-dev libffi-dev libncurses-dev libxml2-dev libzstd-dev zlib1g-dev ninja-build
+          echo "LLVM_DIR=$(llvm-config-15 --cmakedir)" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 15 on Apple Silicon
+        if: runner.os == 'macOS'
+        working-directory: ${{ runner.temp }}
+        run: |
+          brew install ninja
+          archive=clang+llvm-15.0.7-arm64-apple-darwin22.0
+          curl --fail --location --retry 3 -o llvm.tar.xz \
+            https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang%2Bllvm-15.0.7-arm64-apple-darwin22.0.tar.xz
+          echo '867c6afd41158c132ef05a8f1ddaecf476a26b91c85def8e124414f9a9ba188d  llvm.tar.xz' | shasum -a 256 -c -
+          tar -xf llvm.tar.xz
+          echo "LLVM_DIR=$PWD/$archive/lib/cmake/llvm" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: 97cdbbab3d3b5534e4edde312871b12d3e73f461
+          path: state-tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: e14209c8be5455d03ee722f9d7cd395bc71e387a
+          path: perf-tools
+          persist-credentials: false
+      - name: Build identical test harnesses with gas OFF and ON
+        run: |
+          cp state-tools/src/tests/{evm_differential_tests.cpp,evm_state_tests.cpp,evm_test_host.hpp} src/tests/
+          cp -r perf-tools/benchmarks/native benchmarks/
+          printf '\ninclude(../benchmarks/native/target.cmake)\n' >> src/CMakeLists.txt
+          sed -i.bak 's/inputs = {"swap": swap, "merkle": merkle}/inputs = {"merkle": merkle}/' benchmarks/native/compare.py
+          for gas in OFF ON; do
+            cmake -S . -B build-$gas -G Ninja -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$LLVM_DIR" -DZEN_ENABLE_SINGLEPASS_JIT=OFF -DZEN_ENABLE_MULTIPASS_JIT=ON -DZEN_ENABLE_CPU_EXCEPTION=OFF -DZEN_ENABLE_SPEC_TEST=ON -DZEN_ENABLE_EVM=ON -DZEN_ENABLE_EVM_GAS_REGISTER=$gas
+            cmake --build build-$gas --target nativePerf evmDifferentialTests evmStateTests --parallel 3
+          done
+          grep -q -- '-DZEN_ENABLE_EVM_GAS_REGISTER' build-ON/build.ninja
+      - name: Compare native Merkle
+        shell: bash
+        run: |
+          python3 benchmarks/native/compare.py build-OFF/nativePerf build-ON/nativePerf --samples 15 --base-sha "$GITHUB_SHA-OFF" --candidate-sha "$GITHUB_SHA-ON" | tee summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Run differential and multi-revision state suites
+        env:
+          DTVM_TEST_REVISION: ALL
+        run: |
+          for gas in OFF ON; do
+          mkdir reports
+          ./tools/easm2bytecode.sh ./tests/evm_asm ./tests/evm_asm
+          build-$gas/evmDifferentialTests --gtest_output=xml:reports/differential.xml
+          # The mock host does not implement all Prague transaction rules.
+          filter='ExecuteAllStateTests/*_frontier_opcodes_*_Prague_*_Case_*'
+          for fork in Frontier Homestead Byzantium ConstantinopleFix Istanbul Berlin London Paris Shanghai Cancun; do
+            filter="$filter:ExecuteAllStateTests/*_${fork}_*_Case_*"
+          done
+          for mode in interpreter multipass; do
+            DTVM_STATE_TEST_MODE="$mode" build-$gas/evmStateTests \
+              --gtest_filter="$filter" --gtest_brief=1 \
+              --gtest_output="xml:reports/$mode.xml"
+          done
+          python3 state-tools/tools/native_evm_parity.py reports
+          mv reports reports-$gas
+          done
+          diff -q reports-OFF/results.json reports-ON/results.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-evm-${{ matrix.runner }}
+          path: |
+            reports-*/results.json
+            summary.md
+            native.json
+          if-no-files-found: error
