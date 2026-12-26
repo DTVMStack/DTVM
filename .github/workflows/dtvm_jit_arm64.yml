@@ -95,5 +95,10 @@ jobs:
           cmake --build build-spec --target specUnitTests --parallel 3
           file build-spec/specUnitTests | grep -E 'ARM aarch64|arm64'
 
+      - name: Check private promotion and compare warm execution
+        run: |
+          cmake --build build-spec --target llvmPrivateTierTests --parallel 3
+          ./build-spec/llvmPrivateTierTests --gtest_repeat=2
+
       - name: Run all Wasm spec units in interpreter, eager and lazy modes
         run: bash .ci/run_native_wasm_specs.sh build-spec

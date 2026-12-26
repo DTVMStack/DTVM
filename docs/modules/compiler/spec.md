@@ -531,7 +531,12 @@ both verification passes active.
 `EnableLazyPrivateTiering` permits demand-compiled private WASM helpers to
 upgrade under lazy MT (non-SGX, Greedy enabled). Eligibility requires no exported
 or start/entry role, no guest calls or memory/global/table effects, at least one
-loop and two FastRA spill slots, at most 32 locals and the configured source size.
+loop, at most 32 locals and the configured source size. The x86 FastRA path
+also requires two spill slots. On LLVM, the initial and profiling tiers use
+CodeGenOpt::None; the optimized tier uses CodeGenOpt::Default. LLVM uses local
+count as a pressure estimate for the budgeted policy, not a spill threshold.
+Its entry gates forward the exact signature with musttail. Relaxed atomic
+counters detect heat; slot CAS and acquire loads publish code, not counters.
 A native entry gate first measures calls. `calls` queues Greedy directly;
 `loops` and `budgeted` first compile a profiling FastRA body and measure at most
 4096 loop-header visits (including first entries, not only backedges).
@@ -545,7 +550,7 @@ limits. Private profiling and Greedy tasks share one serialized soft elapsed
 compile budget; one active task may overrun. A bounded number of entry gates
 is allocated. Exhaustion retires profiling gates; failures retain FastRA.
 Profile transitions use expected-target CAS and may never overwrite canonical
-Greedy. Workers join before counters/cookies are freed. Native loop callbacks
+Greedy. Workers join before counters/cookies are freed. x86 loop callbacks
 preserve GPR/x87/SSE state, with arithmetic flags modeled as clobbered. There is
 no OSR: a live profiling frame can keep inactive CALL/RET ticks until return.
 

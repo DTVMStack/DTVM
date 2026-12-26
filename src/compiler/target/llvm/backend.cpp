@@ -100,6 +100,43 @@ public:
 uint8_t *resolve(LazyJITCompiler *Compiler, uint32_t Index) {
   return Compiler->compileFunctionOnRequest(Index);
 }
+
+void forwardCall(llvm::IRBuilder<> &B, llvm::Function *F, llvm::Value *Body) {
+  llvm::SmallVector<llvm::Value *> Args;
+  for (auto &A : F->args())
+    Args.push_back(&A);
+  auto *Call = B.CreateCall(F->getFunctionType(), Body, Args);
+  Call->setTailCallKind(llvm::CallInst::TCK_MustTail);
+  if (F->getReturnType()->isVoidTy())
+    B.CreateRetVoid();
+  else
+    B.CreateRet(Call);
+}
+
+// Only the thread consuming the last tick queues work. Other callers can
+// finish on the old body even after its slot has been replaced.
+void emitCounter(llvm::IRBuilder<> &B, Counter Tick) {
+  static_assert(std::atomic<uint64_t>::is_always_lock_free &&
+                sizeof(std::atomic<uint64_t>) == sizeof(uint64_t));
+  auto pointer = [&](uintptr_t P) {
+    return B.CreateIntToPtr(B.getInt64(P), B.getPtrTy());
+  };
+  auto *Old = B.CreateAtomicRMW(
+      llvm::AtomicRMWInst::Sub, pointer(uintptr_t(Tick.Remaining)),
+      B.getInt64(1), llvm::Align(8), llvm::AtomicOrdering::Monotonic);
+  if (!Tick.Callback)
+    return;
+  auto *F = B.GetInsertBlock()->getParent();
+  auto *Hot = llvm::BasicBlock::Create(B.getContext(), "", F);
+  auto *Resume = llvm::BasicBlock::Create(B.getContext(), "", F);
+  B.CreateCondBr(B.CreateICmpEQ(Old, B.getInt64(1)), Hot, Resume);
+  B.SetInsertPoint(Hot);
+  auto *Ty = llvm::FunctionType::get(B.getVoidTy(), {B.getPtrTy()}, false);
+  B.CreateCall(Ty, pointer(uintptr_t(Tick.Callback)),
+               {pointer(uintptr_t(Tick.Cookie))});
+  B.CreateBr(Resume);
+  B.SetInsertPoint(Resume);
+}
 } // namespace
 
 Entries compileStubs(MModule &Mod, LazyJITCompiler &Compiler, Slot *Slots) {
@@ -130,21 +167,41 @@ Entries compileStubs(MModule &Mod, LazyJITCompiler &Compiler, Slot *Slots) {
     auto *Body = B.CreatePHI(B.getPtrTy(), 2);
     Body->addIncoming(Target, Entry);
     Body->addIncoming(Resolved, Cold);
-    llvm::SmallVector<llvm::Value *> Args;
-    for (auto &A : F->args())
-      Args.push_back(&A);
-    auto *Call = B.CreateCall(F->getFunctionType(), Body, Args);
-    Call->setTailCallKind(llvm::CallInst::TCK_MustTail);
-    if (F->getReturnType()->isVoidTy())
-      B.CreateRetVoid();
-    else
-      B.CreateRet(Call);
+    forwardCall(B, F, Body);
   }
   return U.link(*Mod.getContext().CodeMPool, true);
 }
 
+uint8_t *compileLoopCounter(MModule &Mod, Counter Tick) {
+  Unit U;
+  llvm::IRBuilder<> B(U.IR->getContext());
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(B.getVoidTy(), false),
+      llvm::Function::ExternalLinkage, "loop_tick", *U.IR);
+  B.SetInsertPoint(llvm::BasicBlock::Create(B.getContext(), "", F));
+  // A live profiling frame may outlast the sample. Skip the atomic RMW
+  // once the small countdown reaches zero (or races past it).
+  auto *Active = llvm::BasicBlock::Create(B.getContext(), "", F);
+  auto *Done = llvm::BasicBlock::Create(B.getContext(), "", F);
+  auto *Remaining = B.CreateLoad(
+      B.getInt64Ty(),
+      B.CreateIntToPtr(B.getInt64(uintptr_t(Tick.Remaining)), B.getPtrTy()));
+  // Before MCJIT sets the target layout, i64 loads can default to 4-byte
+  // alignment and lower to an unresolved out-of-line atomic helper.
+  Remaining->setAlignment(llvm::Align(8));
+  Remaining->setAtomic(llvm::AtomicOrdering::Monotonic);
+  B.CreateCondBr(B.CreateICmpSGT(Remaining, B.getInt64(0)), Active, Done);
+  B.SetInsertPoint(Active);
+  emitCounter(B, Tick);
+  B.CreateBr(Done);
+  B.SetInsertPoint(Done);
+  B.CreateRetVoid();
+  return U.link(*Mod.getContext().CodeMPool, true).front();
+}
+
 Entries compileWasm(WasmFrontendContext &Ctx, MModule &Mod, bool Fast,
-                    const Entries &Stubs, unsigned Index) {
+                    const Entries &Stubs, unsigned Index,
+                    const Counter *Entry) {
   Unit U;
   auto &Wasm = Ctx.getWasmMod();
   unsigned End = Stubs.empty() ? Mod.getNumFunctions() : Index + 1;
@@ -160,6 +217,18 @@ Entries compileWasm(WasmFrontendContext &Ctx, MModule &Mod, bool Fast,
     Builder.compile(&Ctx);
     JITCompilerBase::optimizeMIR(Mod, Func);
     lower(*U.IR, Func, Stubs);
+  }
+  if (Entry) {
+    // Co-link the entry gate with its lazy body, avoiding a second MCJIT
+    // invocation and page allocation on the foreground path.
+    auto *Body = &*U.IR->begin();
+    auto *Gate = llvm::Function::Create(Body->getFunctionType(),
+                                        llvm::Function::ExternalLinkage,
+                                        "entry_tick", *U.IR);
+    llvm::IRBuilder<> B(U.IR->getContext());
+    B.SetInsertPoint(llvm::BasicBlock::Create(B.getContext(), "", Gate));
+    emitCounter(B, *Entry);
+    forwardCall(B, Gate, Body);
   }
   return U.link(*Ctx.CodeMPool, Fast);
 }
