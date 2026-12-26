@@ -87,20 +87,38 @@ def benchmark(base, head, wasm):
             (br_if $loop (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
           (i{width}.reinterpret_f{width} (local.get $x))))""")
         subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
-        samples = {base: [], head: []}
-        outputs = set()
-        for i in range(13):
-            for binary in ((head, base) if i % 2 else (base, head)):
-                start = time.perf_counter_ns()
-                outputs.add(run(binary, wasm, "singlepass", "run", iterations))
-                elapsed = time.perf_counter_ns() - start
-                if i:  # discard warm-up
-                    samples[binary].append(elapsed / iterations)
-        if len(outputs) != 1:
-            raise SystemExit(f"f{width} loop results differ: {outputs}")
-        before, after = (statistics.median(samples[b]) for b in (base, head))
-        print(f"f{width} {outputs.pop()}: {before:.4f} -> {after:.4f} ns/iteration "
-              f"({after / before - 1:+.1%})")
+        measure(base, head, wasm, ["-f", "run", f"--args={iterations}"],
+                f"f{width}", iterations, "ns/iteration")
+
+    root = Path(__file__).resolve().parents[1] / "benchmarks"
+    for name in ("atax", "bicg"):
+        module = root / "paper/benchmarks/polybenchc" / f"{name}.wasm"
+        measure(base, head, module, [], name)
+    measure(base, head, root / "workloads/lz4_roundtrip.wasm",
+            ["-f", "run", "--args=10000"], "lz4_roundtrip")
+
+
+def measure(base, head, module, options, name, divisor=1_000_000, unit="ms"):
+    samples = {base: [], head: []}
+    outputs = set()
+    for i in range(21):
+        for binary in ((head, base) if i % 2 else (base, head)):
+            start = time.perf_counter_ns()
+            output = subprocess.check_output(
+                [binary, module, "-m", "singlepass", *options],
+                stderr=subprocess.STDOUT)
+            elapsed = time.perf_counter_ns() - start
+            outputs.add(output)
+            if i:  # discard warm-up
+                samples[binary].append(elapsed / divisor)
+    if len(outputs) != 1:
+        raise SystemExit(f"{name} results differ")
+    before, after = (statistics.median(samples[b]) for b in (base, head))
+    changes = sorted(y / x - 1 for x, y in zip(samples[base], samples[head]))
+    # Sign-test interval for the median: ranks 6 and 15 of 20 pairs.
+    print(f"{name}: {before:.4f} -> {after:.4f} {unit}; "
+          f"paired median {statistics.median(changes):+.2%}, "
+          f"95.9% CI [{changes[5]:+.2%}, {changes[14]:+.2%}]")
 
 
 if __name__ == "__main__":
