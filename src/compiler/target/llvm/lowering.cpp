@@ -48,29 +48,10 @@ class Lowering {
     if (auto *V = Values.lookup(I))
       return V;
     auto *V = emit(*I);
-    // Arithmetic quiets signaling NaNs even for identities like x - 0.
-    // Keep the payload intact for bitwise operations, including neg and abs.
-    if (V && V->getType()->isFloatingPointTy()) {
-      switch (I->getOpcode()) {
-      case OP_add:
-      case OP_sub:
-      case OP_mul:
-      case OP_fpdiv:
-      case OP_fpmin:
-      case OP_fpmax:
-      case OP_fpsqrt:
-      case OP_fpround_ceil:
-      case OP_fpround_floor:
-      case OP_fpround_trunc:
-      case OP_fpround_nearest:
-      case OP_fptrunc:
-      case OP_fpext:
-        V = B.CreateSelect(B.CreateFCmpUNO(V, V),
-                           llvm::ConstantFP::getNaN(V->getType()), V);
-        break;
-      default:
-        break;
-      }
+    if (V && V->getType()->isFloatingPointTy() &&
+        OpcodeDesc::requiresCanonicalNaN(I->getOpcode())) {
+      V = B.CreateSelect(B.CreateFCmpUNO(V, V),
+                         llvm::ConstantFP::getNaN(V->getType()), V);
     }
     Values[I] = V;
     return V;

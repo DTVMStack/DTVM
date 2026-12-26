@@ -25,6 +25,28 @@ static void assertZeroFlagChainOperand(const MInstruction *Operand) {
 
 } // namespace
 
+CgRegister X86CgLowering::canonicalizeNaN(MVT VT, CgRegister Value) {
+  const bool F64 = VT == MVT::f64;
+  MVT IntVT = F64 ? MVT::i64 : MVT::i32;
+  auto Result = createReg(TLI.getRegClassFor(VT));
+  auto *Cold = MF->createCgBasicBlock();
+  MF->createCgInstruction(*CurBB, TII.get(TargetOpcode::COPY), Value, Result);
+  // UCOMIS sets PF iff unordered. Keep ordered values in FP registers.
+  fastEmitNoDefInst_rr(X86ChooseCmpOpcode(VT), Value, Value);
+  fastEmitCondBranch(Cold, X86::COND_P);
+  startNewBlockAfterBranch();
+  auto *Done = CurBB;
+  ColdBlocks.push_back(Cold);
+  CurBB = Cold;
+  auto NaN = X86MaterializeInt(F64 ? 0x7ff8000000000000ULL : 0x7fc00000, IntVT);
+  auto Canonical = fastEmit_r(IntVT, VT, ISD::BITCAST, NaN);
+  MF->createCgInstruction(*CurBB, TII.get(TargetOpcode::COPY), Canonical,
+                          Result);
+  fastEmitBranch(Done);
+  CurBB = Done;
+  return Result;
+}
+
 CgRegister X86CgLowering::tryLowerScalarAVX(const MInstruction &Inst) {
   const auto *Ty = Inst.getType();
   if (!Ty || (!Ty->isF32() && !Ty->isF64()))

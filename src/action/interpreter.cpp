@@ -1244,9 +1244,11 @@ private:
   template <typename TargetType, typename SrcType>
   [[gnu::always_inline]] static inline void convert(InterpFrame *Frame,
                                                     uint32_t *&ValStackPtr) {
-    Frame->valuePush<TargetType>(
-        ValStackPtr,
-        static_cast<TargetType>(Frame->valuePop<SrcType>(ValStackPtr)));
+    auto Value = static_cast<TargetType>(Frame->valuePop<SrcType>(ValStackPtr));
+    if constexpr (std::is_floating_point_v<SrcType>) {
+      Value = CanonNaN(Value);
+    }
+    Frame->valuePush<TargetType>(ValStackPtr, Value);
   }
 
   [[gnu::always_inline]] static inline void
