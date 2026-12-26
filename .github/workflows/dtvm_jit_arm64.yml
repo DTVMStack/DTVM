@@ -16,13 +16,17 @@ permissions:
 
 jobs:
   native-jit:
-    name: Wasm, EVM and lazy JIT (${{ matrix.runner }})
+    name: ${{ matrix.profile }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, macos-26]
+        profile: [default, wasm-debug, evm-release, evm-debug]
+        include:
+          - runner: macos-26
+            profile: hardened
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,6 +52,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           brew install ninja wabt
+          if [[ "${{ matrix.profile }}" == default ]]; then exit 0; fi
           archive=clang+llvm-15.0.7-arm64-apple-darwin22.0
           curl --fail --location --retry 3 -o llvm.tar.xz \
             https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang%2Bllvm-15.0.7-arm64-apple-darwin22.0.tar.xz
@@ -55,19 +60,61 @@ jobs:
           tar -xf llvm.tar.xz
           echo "LLVM_DIR=$PWD/$archive/lib/cmake/llvm" >> "$GITHUB_ENV"
 
-      - name: Build MultiPass without SinglePass
+      - name: Build all default targets and run SinglePass
+        if: matrix.profile == 'default'
+        shell: bash
         run: |
+          cmake -S . -B build -G Ninja -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build build --parallel 3
+          wat2wasm tests/wast/multipass/fib_iter_onefn.wat -o build/fib.wasm
+          ./build/dtvm --mode singlepass -f fib build/fib.wasm --args 10 | grep -Fx '0x37:i32'
+
+      - name: Build all MultiPass targets and checks
+        if: matrix.profile != 'default'
+        shell: bash
+        run: |
+          args=()
+          targets=(all)
+          case "${{ matrix.profile }}" in
+            *-debug) args+=(-DCMAKE_BUILD_TYPE=Debug) ;;
+            *) args+=(-DCMAKE_BUILD_TYPE=Release) ;;
+          esac
+          if [[ "${{ matrix.profile }}" != wasm-debug ]]; then
+            args+=(-DZEN_ENABLE_EVM=ON)
+            targets+=(nativeJitChecks)
+          fi
+          if [[ "${{ matrix.profile }}" != evm-release ]]; then
+            args+=(-DZEN_ENABLE_DUMP_CALL_STACK=ON)
+            targets+=(jitStressChecks)
+          fi
+          if [[ "${{ matrix.profile }}" == hardened ]]; then
+            args+=(-DZEN_ENABLE_MAP_JIT=ON)
+          fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_BUILD_TYPE=Release \
             -DLLVM_DIR="$LLVM_DIR" \
             -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
-            -DZEN_ENABLE_MULTIPASS_JIT=ON \
-            -DZEN_ENABLE_CPU_EXCEPTION=OFF \
-            -DZEN_ENABLE_EVM=ON
-          cmake --build build --target nativeJitChecks --parallel 3
+            -DZEN_ENABLE_MULTIPASS_JIT=ON "${args[@]}"
+          cmake --build build --target "${targets[@]}" --parallel 3
+
+      - name: Sign hardened executables with only the JIT entitlement
+        if: matrix.profile == 'hardened'
+        shell: bash
+        run: |
+          python3 -c 'import plistlib; plistlib.dump({"com.apple.security.cs.allow-jit": True}, open("build/jit.plist", "wb"))'
+          for exe in build/nativeJitChecks build/jitStressChecks; do
+            codesign --force --sign - --options runtime --entitlements build/jit.plist "$exe"
+            codesign --verify --strict "$exe"
+            codesign -dv --verbose=4 "$exe" 2>&1 | grep 'flags=.*runtime'
+            codesign -d --entitlements - "$exe" | python3 -c 'import plistlib,sys; assert plistlib.load(sys.stdin.buffer) == {"com.apple.security.cs.allow-jit": True}'
+          done
+
+      - name: Check large modules, worker stack exhaustion and guest traces
+        if: matrix.profile != 'default' && matrix.profile != 'evm-release'
+        run: python3 tests/wast/multipass/jit_stress.py build
 
       - name: Check interpreter, eager and lazy execution across fresh processes
+        if: matrix.profile != 'default' && matrix.profile != 'wasm-debug'
         shell: bash
         run: |
           file build/nativeJitChecks | grep -E 'ARM aarch64|arm64'

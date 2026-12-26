@@ -91,6 +91,19 @@ if(ZEN_ENABLE_MULTIPASS_JIT AND (ZEN_BUILD_TARGET_AARCH64 OR ZEN_USE_LLVM_IR))
   set(ZEN_ENABLE_CPU_EXCEPTION OFF)
 endif()
 
+if(ZEN_ENABLE_MAP_JIT)
+  if(NOT ZEN_BUILD_PLATFORM_DARWIN
+     OR NOT ZEN_BUILD_TARGET_AARCH64
+     OR NOT ZEN_ENABLE_MULTIPASS_JIT
+     OR ZEN_ENABLE_SINGLEPASS_JIT
+  )
+    message(
+      FATAL_ERROR "MAP_JIT requires Apple Silicon MultiPass without SinglePass"
+    )
+  endif()
+  add_definitions(-DZEN_ENABLE_MAP_JIT)
+endif()
+
 if(ZEN_ENABLE_CPU_EXCEPTION)
   if(ZEN_ENABLE_SINGLEPASS_JIT OR ZEN_ENABLE_MULTIPASS_JIT)
     add_definitions(-DZEN_ENABLE_CPU_EXCEPTION)
@@ -226,4 +239,12 @@ endif()
 if(ZEN_ENABLE_MULTIPASS_JIT AND ZEN_ENABLE_EVM)
   add_executable(nativeJitChecks EXCLUDE_FROM_ALL tests/native_jit_checks.cpp)
   target_link_libraries(nativeJitChecks PRIVATE dtvmcore)
+endif()
+
+if(ZEN_USE_LLVM_IR
+   AND ZEN_ENABLE_MULTIPASS_JIT
+   AND ZEN_ENABLE_DUMP_CALL_STACK
+)
+  add_executable(jitStressChecks EXCLUDE_FROM_ALL tests/jit_stress_checks.cpp)
+  target_link_libraries(jitStressChecks PRIVATE dtvmcore)
 endif()

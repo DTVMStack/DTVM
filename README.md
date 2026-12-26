@@ -76,6 +76,14 @@ Consult: [docs/user-guide.md](docs/user-guide.md) for other CMake options.
 
 MultiPass and Wasm Lazy JIT support x86-64 and ARM64. On Linux ARM64 and Apple Silicon, use LLVM 15 with the native AArch64 target and build with `-DZEN_ENABLE_SINGLEPASS_JIT=OFF`. The ARM64 backend uses explicit trap checks and atomic lazy dispatch slots. Private tiering and SinglePass OSR remain x86-only.
 
+For hardened Apple Silicon applications, add `-DZEN_ENABLE_MAP_JIT=ON` to
+the MultiPass-only build and sign the executable with the
+`com.apple.security.cs.allow-jit` entitlement. DTVM needs the process's
+single JIT mapping (1 GiB virtual arena); this option is not for processes
+that already allocate one. It does not require unsigned executable memory
+or disabling library validation. Enable `ZEN_ENABLE_DUMP_CALL_STACK` for
+Wasm guest traces (disables guest inlining on this backend).
+
 Private WASM loop helpers can optionally upgrade from FastRA to Greedy using
 call heat, bounded loop sampling and a per-module compilation budget:
 

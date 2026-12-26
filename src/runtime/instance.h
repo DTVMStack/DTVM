@@ -207,7 +207,12 @@ public:
 
   bool hasError() const { return !Err.isEmpty(); }
 
-  void clearError() { Err = ErrorCode::NoError; }
+  void clearError() {
+    Err = ErrorCode::NoError;
+#ifdef ZEN_ENABLE_DUMP_CALL_STACK
+    NumTraces = 0;
+#endif
+  }
 
   // can only called by hostapi directly
   // setExceptionByHostapi must be inline to capture the hostapi's frame
@@ -274,6 +279,14 @@ public:
   int32_t getFuncIndexByAddrOnJIT(void *Addr);
 
   void dumpCallStackOnJIT();
+#ifdef ZEN_USE_LLVM_IR
+  static void appendWasmFrame(Instance *Inst, uint32_t Index) {
+    if (Inst->NumTraces < MAX_TRACE_LENGTH &&
+        Inst->Err.getCode() != ErrorCode::InstanceExit) {
+      Inst->Traces[Inst->NumTraces++] = Index;
+    }
+  }
+#endif
 #endif // ZEN_ENABLE_DUMP_CALL_STACK
 
 #endif // ZEN_ENABLE_JIT
