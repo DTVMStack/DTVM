@@ -151,8 +151,10 @@ private:
   llvm::LLVMTargetMachine *TM = nullptr;
   llvm::TargetSubtargetInfo *STI = nullptr;
   bool OwnsTarget = true;
+#ifndef ZEN_USE_LLVM_IR
   std::unique_ptr<CgRegisterClassInfo> FastRAClassInfo;
   std::unique_ptr<FastRA> CachedFastRA;
+#endif
   llvm::BitVector CachedReservedNoFP;
   llvm::BitVector CachedReservedWithFP;
   bool HasCachedReservedNoFP = false;

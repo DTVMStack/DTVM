@@ -3,9 +3,13 @@
 
 #include "compiler/evm_compiler.h"
 #include "common/thread_pool.h"
+#ifndef ZEN_USE_LLVM_IR
 #include "compiler/cgir/cg_function.h"
+#endif
 #include "compiler/mir/module.h"
+#ifndef ZEN_USE_LLVM_IR
 #include "compiler/target/x86/x86_mc_lowering.h"
+#endif
 #include "platform/map.h"
 #include "utils/statistics.h"
 
@@ -40,7 +44,9 @@ void EVMJITCompiler::compileEVMToMC(EVMFrontendContext &Ctx, MModule &Mod,
 
   // Create MFunction for EVM bytecode compilation
   MFunction MFunc(Ctx, FuncIdx);
+#ifndef ZEN_USE_LLVM_IR
   CgFunction CgFunc(Ctx, MFunc);
+#endif
   MFunc.setFunctionType(Mod.getFuncType(FuncIdx));
   EVMMirBuilder MIRBuilder(Ctx, MFunc);
   MIRBuilder.compile(&Ctx);
@@ -49,11 +55,16 @@ void EVMJITCompiler::compileEVMToMC(EVMFrontendContext &Ctx, MModule &Mod,
 #endif // ZEN_ENABLE_MULTIPASS_JIT_LOGGING
 
   // Apply MIR optimizations and generate machine code
+#ifdef ZEN_USE_LLVM_IR
+  optimizeMIR(Mod, MFunc);
+  Ctx.CodePtr = native::compileEVM(MFunc, DisableGreedyRA);
+#else
   compileMIRToCgIR(Mod, MFunc, CgFunc, DisableGreedyRA,
                    /*KeepFirstParamInRegister=*/true);
 
   // Generate machine code
   Ctx.getMCLowering().runOnCgFunction(CgFunc);
+#endif
 }
 
 void EagerEVMJITCompiler::compile() {
@@ -117,6 +128,9 @@ void EagerEVMJITCompiler::compile() {
 
     // EVM has only 1 function, use direct single-threaded compilation
     compileEVMToMC(Ctx, Mod, 0, Config.DisableMultipassGreedyRA);
+#ifdef ZEN_USE_LLVM_IR
+    uint8_t *JITFuncPtr = Ctx.CodePtr;
+#else
     emitObjectBuffer(&Ctx);
     ZEN_ASSERT(Ctx.ExternRelocs.empty());
 
@@ -142,6 +156,7 @@ void EagerEVMJITCompiler::compile() {
     size_t MProtectSize = CodeMPool.getMemEnd() - JITCode;
     platform::mprotect(JITCode, TO_MPROTECT_CODE_SIZE(MProtectSize),
                        PROT_READ | PROT_EXEC);
+#endif
     size_t PublishedCodeSize = CodeMPool.getMemEnd() - JITFuncPtr;
     // Publish JITFuncPtr only after mprotect — atomic release ensures the
     // interpreter thread sees fully executable code.

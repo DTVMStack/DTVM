@@ -608,7 +608,10 @@ if(ZEN_ENABLE_SPEC_TEST)
     add_test(NAME lazyJitStubTests COMMAND lazyJitStubTests)
   endif()
 
-  if(ZEN_ENABLE_MULTIPASS_JIT AND ZEN_BUILD_TARGET_X86_64)
+  if(ZEN_ENABLE_MULTIPASS_JIT
+     AND ZEN_BUILD_TARGET_X86_64
+     AND NOT ZEN_USE_LLVM_IR
+  )
     add_executable(
       mirPeepholeTests mir_peephole_tests.cpp x86_cg_lowering_tests.cpp
     )
