@@ -333,3 +333,23 @@ Update these assertions when changing `Instance` layout.
 
 - Data model: `data-model.md`
 - Build: `docs/start.md` (`ZEN_ENABLE_SINGLEPASS_JIT`)
+
+### ARM64 loop OSR
+
+Wasm-only builds with both JITs support opt-in loop OSR for private,
+directly called helpers in multithreaded Lazy mode. Set
+`RuntimeConfig::EnableLazyLoopOSR = true` (ARM64 default: false).
+The optimized tier, worker pool and a nonzero site budget must be available.
+As on x64, indirect calls, live evaluation operands, multi-value loop
+parameters, oversized bodies and large local sets exclude transfers.
+The threshold counts loop headers per activation, not across instances.
+SinglePass spills parameters and locals in the frame. A cold poll requests
+background compilation and resumes on a miss. On a hit the shared stub
+passes the instance and raw eight-byte slots to LLVM, then returns directly
+through the preserved frame. Direct calls use stable lazy stubs.
+
+Build target `nativeLoopOSR` and pass it the output of
+`wat2wasm tests/wast/multipass/arm_loop_osr.wat -o osr.wasm`.
+It checks the LLVM entry counter as well as values and prints same-host
+first-call medians. This is a synthetic loop comparison, not an
+application-level performance claim.
