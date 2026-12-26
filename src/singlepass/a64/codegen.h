@@ -338,20 +338,55 @@ public:
     _ setOffset(CurFuncState.FrameSizePatchOffset);
     _ mov(ABI.getCallTargetReg(), Layout.getStackBudget());
     _ setOffset(CurrOffset);
+    for (const auto &Fixup : NaNFixups) {
+      if (Fixup.Type == WASMType::F32)
+        emitNaNFixup<WASMType::F32>(Fixup);
+      else
+        emitNaNFixup<WASMType::F64>(Fixup);
+    }
   }
 
 private:
+  struct NaNFixup {
+    size_t BranchOffset;
+    asmjit::Label Resume;
+    A64::RegNum Reg;
+    WASMType Type;
+  };
+  std::vector<NaNFixup> NaNFixups;
+
   template <WASMType Type> void canonicalizeNaN(A64::RegNum Reg) {
-    constexpr auto FP = getA64TypeFromWASMType<Type>();
-    constexpr auto Int = getA64TypeFromWASMType<FloatAttr<Type>::IntType>();
-    auto Result = A64Reg::getRegRef<FP>(Reg);
-    auto Bits = Layout.getScopedTempReg<Int, ScopedTempReg0>();
-    auto Ordered = createLabel();
+    auto Result = A64Reg::getRegRef<getA64TypeFromWASMType<Type>()>(Reg);
     _ fcmp(Result, Result);
-    _ b_vc(asmjit::Label(Ordered));
+    auto Resume = _ newLabel();
+    NaNFixups.push_back({_ offset(), Resume, Reg, Type});
+    _ nop(); // Patch once the distance to the cold path is known.
+    _ bind(Resume);
+  }
+
+  template <WASMType Type> void emitNaNFixup(const NaNFixup &Fixup) {
+    auto Entry = _ newLabel();
+    _ bind(Entry);
+    const auto Offset = _ offset();
+    // B.cond has a 1 MiB forward range. For distant stubs branch with
+    // NZCV intact and perform the ordered check there instead.
+    const bool Far = Offset - Fixup.BranchOffset >= (1u << 20);
+    _ setOffset(Fixup.BranchOffset);
+    if (Far)
+      _ b(Entry);
+    else
+      _ b_vs(Entry);
+    _ setOffset(Offset);
+
+    auto Done = _ newLabel();
+    if (Far)
+      _ b_vc(Done);
+    constexpr auto Int = getA64TypeFromWASMType<FloatAttr<Type>::IntType>();
+    auto Bits = Layout.getScopedTempReg<Int, ScopedTempReg0>();
     _ mov(Bits, FloatAttr<Type>::CanonicalNan);
-    _ fmov(Result, Bits);
-    bindLabel(Ordered);
+    _ fmov(A64Reg::getRegRef<getA64TypeFromWASMType<Type>()>(Fixup.Reg), Bits);
+    _ bind(Done);
+    _ b(Fixup.Resume);
   }
 
 public:
