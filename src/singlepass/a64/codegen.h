@@ -623,6 +623,20 @@ public:
       return Ret;
     }
 
+    if constexpr (isWASMTypeFloat<Ty>()) {
+      // Only widen encodable constants. NaNs must retain their raw bits.
+      bool Encodable;
+      if constexpr (Ty == WASMType::F32)
+        Encodable = asmjit::a64::Utils::isFP32Imm8(Val);
+      else
+        Encodable = asmjit::a64::Utils::isFP64Imm8(Val);
+      if (Ret.isReg() && Encodable) {
+        _ fmov(A64Reg::getRegRef<A64Type>(Ret.getReg()),
+               asmjit::imm(static_cast<double>(Val)));
+        return Ret;
+      }
+    }
+
     constexpr A64::Type IntType = (Ty == WASMType::F32) ? A64::I32 : A64::I64;
 
     A64::RegNum Reg = Layout.getScopedTemp<IntType, ScopedTempReg0>();
