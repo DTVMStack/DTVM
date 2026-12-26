@@ -9,6 +9,9 @@ Recommended compilation environment is as follows:
 - WABT >= 1.0.10
 - llvm 15 (only for multipass JIT)
 
+For Linux ARM64 or Apple Silicon, go to [Native ARM64 MultiPass](#native-arm64-multipass)
+instead of using the x64 image or LLVM archive below.
+
 ## Docker image
 
 The fastest way to set up the compilation environment is to use a Docker image or build it based on docker/Dockerfile.
@@ -57,7 +60,8 @@ added to CI.
 
 ## Interpreter
 
-Interpreter mode is the current default execution mode. No specific CMake parameters are needed during compilation. Reference compilation commands are as follows:
+The default Wasm build includes both the interpreter and SinglePass.
+Select the interpreter explicitly with `dtvm --mode interpreter`.
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Debug
@@ -87,7 +91,7 @@ Supported additional CMake parameters:
 
 ## Multipass JIT
 
-Multipass JIT mode depends on LLVM 15. Prepare LLVM-15 before compiling multipass JIT:
+MultiPass requires LLVM 15. The following example is for Linux x86-64:
 
 ```sh
 wget <path-of-clang+llvm-15.0.0-x86_64-linux-gnu-rhel-8.4.tar.xz-in-github>
@@ -112,6 +116,84 @@ Supported additional CMake parameters:
 > `ZEN_ENABLE_ASAN`: Enable memory leak detection, disabled by default
 > `ZEN_ENABLE_JIT_LOGGING`: When enabled, multipass JIT outputs IR and assembly during compilation, enabled by default in Debug mode, disabled in other modes
 > `ZEN_ENABLE_SPEC_TEST`: Enable support for spec test suite, disabled by default
+
+### Native ARM64 MultiPass
+
+The [native workflow](../.github/workflows/dtvm_jit_arm64.yml) checks a
+Release build with both Wasm and EVM on Ubuntu 24.04 ARM64 and macOS 26
+Apple Silicon. Use a native Bash shell, not Rosetta. Start in the repository
+root with Git, CMake, a C++17 compiler and a fresh `build` directory.
+Run the common setup, **one** platform block and the self-check in the same shell.
+
+```bash
+set -euo pipefail
+case "$(uname -m)" in
+  aarch64|arm64) ;;
+  *) echo "Expected a native ARM64 shell" >&2; exit 1 ;;
+esac
+git submodule update --init
+```
+
+**Ubuntu 24.04 ARM64**
+
+```bash
+sudo apt-get update
+sudo apt-get install -y llvm-15-dev libffi-dev libncurses-dev libxml2-dev libzstd-dev zlib1g-dev ninja-build wabt
+export LLVM_DIR="$(llvm-config-15 --cmakedir)"
+```
+
+**macOS 26 on Apple Silicon** (Xcode command line tools and Homebrew).
+Keep the extracted LLVM installation while using this build.
+
+```bash
+brew install ninja wabt
+archive=clang+llvm-15.0.7-arm64-apple-darwin22.0
+llvm_root="$(mktemp -d)"
+(
+  cd "$llvm_root"
+  curl --fail --location --retry 3 -o llvm.tar.xz \
+    https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang%2Bllvm-15.0.7-arm64-apple-darwin22.0.tar.xz
+  echo '867c6afd41158c132ef05a8f1ddaecf476a26b91c85def8e124414f9a9ba188d  llvm.tar.xz' | shasum -a 256 -c -
+  tar -xf llvm.tar.xz
+)
+export LLVM_DIR="$llvm_root/$archive/lib/cmake/llvm"
+```
+
+**Build and self-check (both platforms).** EVM requires disabling SinglePass,
+which defaults to ON. ARM64 MultiPass uses explicit trap checks even if
+CPU exceptions are requested. Build `nativeJitChecks` explicitly: it requires
+both MultiPass and EVM and is not part of the default build target.
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DLLVM_DIR="$LLVM_DIR" \
+  -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
+  -DZEN_ENABLE_MULTIPASS_JIT=ON \
+  -DZEN_ENABLE_CPU_EXCEPTION=OFF \
+  -DZEN_ENABLE_EVM=ON
+cmake --build build --target nativeJitChecks --parallel 3
+file build/nativeJitChecks | grep -E 'ARM aarch64|arm64'
+for fixture in fib_iter_onefn lazy_entry_seeds bucket_memory_grow native_abi; do
+  wat2wasm "tests/wast/multipass/$fixture.wat" -o "build/$fixture.wasm"
+done
+for run in 1 2; do
+  ./build/nativeJitChecks build | tee "build/result-$run"
+done
+diff -u build/result-1 build/result-2
+```
+
+Both processes must exit successfully and `diff` must print nothing. Expect
+`interpreter`, `multipass` and `lazy` sections. Wasm checks include calls,
+memory growth and recovery from an out-of-bounds trap. The Cancun EVM
+case reports `EVM carry, gas=91` and `EVM out of gas at 90` in the first
+two sections. The MultiPass case rejects interpreter fallback; the lazy
+section is Wasm only.
+
+This checks repeatability on one host, not cross-architecture equivalence
+or performance. It does not validate every build target or JIT permissions
+inside a signed macOS app with Hardened Runtime.
 
 ## Testing Spec Cases
 
