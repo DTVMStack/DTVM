@@ -33,28 +33,49 @@ def differential(report):
     return cases
 
 
-def state(report, multipass):
-    cases = read_cases(report)
+def state(directory):
+    interp = read_cases(directory / "interpreter.xml")
+    multi = read_cases(directory / "multipass.xml")
     coverage = collections.Counter()
-    for name, props in cases.items():
-        calls = int(props["calls"])
-        jit = int(props.pop("jit"))
-        if calls <= 0 or jit != (calls if multipass else 0):
-            raise ValueError(f"{name}: unexpected dispatch: {jit}/{calls} JIT")
-        for key in ("evmc", "gas", "charged", "output", "root", "logs"):
-            if key not in props:
-                raise ValueError(f"{name}: missing {key}")
+    dispatch = collections.Counter()
+    for name in sorted(interp.keys() | multi.keys()):
+        reference = interp[name]
+        props = multi[name]
+        calls = int(props.get("calls", 0))
+        jit = int(props.pop("jit", 0))
+        if int(reference.pop("jit", 0)) or reference != props:
+            raise ValueError(f"state mismatch: {name}: {reference} != {props}")
         coverage[props["fork"]] += 1
-    expected = dict.fromkeys(
-        ("Frontier", "Homestead", "Byzantium", "ConstantinopleFix", "Istanbul"), 168
-    )
-    expected.update(dict.fromkeys(
-        ("Berlin", "London", "Paris", "Shanghai", "Cancun", "Prague"), 214
-    ))
+        if "calls" not in props:
+            path = "transaction-validation"
+        else:
+            for key in ("evmc", "gas", "charged", "output", "root", "logs"):
+                if key not in props:
+                    raise ValueError(f"{name}: missing {key}")
+            if not calls:
+                path = "host-only"
+            elif jit == calls:
+                path = "jit"
+            elif "_shanghai_eip3860_initcode_" in name:
+                path = "initcode-fallback"
+            else:
+                raise ValueError(f"{name}: unexpected dispatch: {jit}/{calls} JIT")
+        props.update(path=path, jit=jit)
+        dispatch[path] += 1
+
+    expected = {
+        "Frontier": 170, "Homestead": 171, "Byzantium": 210,
+        "ConstantinopleFix": 214, "Istanbul": 355, "Berlin": 842,
+        "London": 1094, "Paris": 1154, "Shanghai": 1329,
+        "Cancun": 1798, "Prague": 214,
+    }
+    print("Revisions:", dict(coverage), "MultiPass dispatch:", dict(dispatch))
     if coverage != expected:
-        raise ValueError(f"{report}: unexpected opcode coverage: {coverage}")
-    print(report, dict(coverage))
-    return cases
+        raise ValueError("unexpected state coverage")
+    if dispatch != {"jit": 6023, "initcode-fallback": 52,
+                    "host-only": 101, "transaction-validation": 1375}:
+        raise ValueError("unexpected MultiPass dispatch counts")
+    return multi
 
 
 def main():
@@ -62,11 +83,7 @@ def main():
     parser.add_argument("directory", type=Path)
     directory = parser.parse_args().directory
     diff = differential(directory / "differential.xml")
-    interp = state(directory / "interpreter.xml", False)
-    multi = state(directory / "multipass.xml", True)
-    for name in sorted(interp.keys() | multi.keys()):
-        if interp.get(name) != multi.get(name):
-            raise ValueError(f"state mismatch: {name}: {interp.get(name)} != {multi.get(name)}")
+    multi = state(directory)
     with (directory / "results.json").open("w") as out:
         json.dump({"differential": diff, "state": multi}, out, sort_keys=True, indent=2)
 

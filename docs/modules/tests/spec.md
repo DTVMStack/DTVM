@@ -54,7 +54,7 @@ checks zero, overflow, and rejected growth along with the final valid byte.
 
 - **evmStateTests**: Load JSON from `tests/evm_spec_test/state_tests/`; execute per `pre`/`env`/`transaction`/`post`
 - **Execution**: `DTVM_STATE_TEST_MODE` defaults to `interpreter`; `multipass` requires a MultiPass build and synchronous compilation.
-- **Native parity**: `.github/workflows/native_evm_parity.yml` runs all differential tests and the complete checked-in `frontier/opcodes` state suite across its 11 post revisions (not the external evmone EEST suite). Replay the workflow's test step from the repository root after building both test targets. `tools/native_evm_parity.py reports` requires all state VM calls, including nested calls, to use the selected engine and compares per-case results without runner metadata.
+- **Native parity**: `.github/workflows/native_evm_parity.yml` runs all differential tests and all checked-in state posts through Cancun plus Prague `frontier/opcodes` (not the external evmone EEST suite; the mock host lacks full Prague support). Replay the workflow's test step from the repository root after building both test targets. `tools/native_evm_parity.py reports` compares per-case results without runner metadata. Only transactions with all VM calls (including nested calls) compiled count as JIT coverage. The gate reports EIP-3860 large-initcode fallbacks, host-only transactions and pre-execution validation separately.
 - **StateTestFixture**: `TestName`, `PreState`, `Environment`, `Transaction`, `Post`
 - **Fork support**: `post` indexed by fork (Frontier~Osaka); filtered by `DTVM_TEST_REVISION` env var; unknown fork labels fail closed
 - **Verification**: `verifyPostState` compares state root, log hash; `verifyStateRoot`, `verifyLogsHash`

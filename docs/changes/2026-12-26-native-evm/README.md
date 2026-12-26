@@ -6,7 +6,7 @@
 
 ## Overview
 
-Run the differential suite and repository opcode state fixtures on native Linux x86-64,
+Run the differential suite and repository state fixtures through Cancun plus Prague opcode fixtures on native Linux x86-64,
 Linux ARM64 and Apple Silicon. Compare stable per-case results, not test timings.
 
 ## Motivation

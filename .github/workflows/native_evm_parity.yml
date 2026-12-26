@@ -69,16 +69,21 @@ jobs:
             -DZEN_ENABLE_EVM=ON
           cmake --build build --target evmDifferentialTests evmStateTests --parallel 3
 
-      - name: Run differential and multi-revision opcode suites
+      - name: Run differential and multi-revision state suites
         env:
           DTVM_TEST_REVISION: ALL
-          DTVM_TEST_DIR: tests/evm_spec_test/state_tests/frontier/opcodes
         run: |
           mkdir reports
+          ./tools/easm2bytecode.sh ./tests/evm_asm ./tests/evm_asm
           build/evmDifferentialTests --gtest_output=xml:reports/differential.xml
+          # The mock host does not implement all Prague transaction rules.
+          filter='ExecuteAllStateTests/*_frontier_opcodes_*_Prague_*_Case_*'
+          for fork in Frontier Homestead Byzantium ConstantinopleFix Istanbul Berlin London Paris Shanghai Cancun; do
+            filter="$filter:ExecuteAllStateTests/*_${fork}_*_Case_*"
+          done
           for mode in interpreter multipass; do
             DTVM_STATE_TEST_MODE="$mode" build/evmStateTests \
-              --gtest_filter='ExecuteAllStateTests/*' --gtest_brief=1 \
+              --gtest_filter="$filter" --gtest_brief=1 \
               --gtest_output="xml:reports/$mode.xml"
           done
           python3 tools/native_evm_parity.py reports
