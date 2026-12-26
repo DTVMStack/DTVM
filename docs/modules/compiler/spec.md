@@ -115,15 +115,29 @@ predecessors.
 These bounds depend only on the generated instructions and block order.
 The transformation leaves dMIR and the shared machine CFG unchanged.
 
-The Linux x64 direct emitter also recognizes two bounded single-block
-loops after register allocation.
+The Linux x64 direct emitter also recognizes bounded loops after register
+allocation. The following three rules are disabled for dWasm.
 
-- Outside dWasm, a leading i32 load and one matching store can carry a
-  value across the backedge. Require equal base, index, scale and offset,
-  invariant address registers, a 32-bit definition and an unchanged stored
-  register through the branch. Only the backedge bypasses the load.
-  Preserve the initial load, every store and all other loads in order.
-  This relies on ordinary unshared memory and a call-free loop.
+- A leading i32 or i64 load and one matching store can carry a value
+  across a self-edge. Require equal base, index, scale and offset, invariant
+  address registers, a full-width definition and an unchanged stored register
+  through the branch. Additional 8-, 32- or 64-bit
+  stores require the same address expression and disjoint byte ranges.
+  Reject partial overlap and unknown aliases. Keep the initial load, every
+  store and all other reads in order, even when a source read can overlap
+  the accumulator. This assumes ordinary unshared memory and a call-free loop.
+- When a loop starts with two i32 copies of one input, defer the second
+  until fallthrough if the first copy survives and the second destination
+  is neither read nor written in the body or needed on reentry. Use the
+  saved copy on exit. The move leaves the branch flags unchanged.
+- For a dependent key lookup followed by a non-null link test, emit a
+  private copy of both blocks before the original header. Both copies test
+  the key before loading the link and keep both exits. Other entries to
+  the latch remain valid. Allow at most two prefixes per function of at
+  most 32 bytes each before branch relaxation.
+
+The direct emitter also supports the following reduction rule.
+
 - A load-only multiply reduction with an independent i32 countdown can
   run two bodies per branch. Odd counts enter at the second body after
   rounding the count up modulo 2^32. Preserve each original address
