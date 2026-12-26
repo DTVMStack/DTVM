@@ -103,13 +103,32 @@ calculations, comparisons and at most one conditional exit. Reject calls
 and selector alias writes. Require a proven taken inequality backedge
 whose target immediately compares and branches. Replay that guard, then
 match up to eight equality tests in order. Skip at least two mismatches
-and retain the selected comparison for its flags. Limit the linear
+and retain the selected comparison unless the destination redefines
+flags before any read. In the latter case invert the header guard so its
+taken edge enters the selected arm. When the next block specializes back
+to the current arm, an equality transition can use a private label after
+the final barrier to keep the recurring path contiguous. Limit the linear
 instruction bytes to 40 before the final guards and specialize at most
 ten edges per function. All copies use the normal branch fixups. This
 changes only native text and leaves the shared path available to other
 predecessors.
 These bounds depend only on the generated instructions and block order.
 The transformation leaves dMIR and the shared machine CFG unchanged.
+
+The Linux x64 direct emitter also recognizes two bounded single-block
+loops after register allocation.
+
+- Outside dWasm, a leading i32 load and one matching store can carry a
+  value across the backedge. Require equal base, index, scale and offset,
+  invariant address registers, a 32-bit definition and an unchanged stored
+  register through the branch. Only the backedge bypasses the load.
+  Preserve the initial load, every store and all other loads in order.
+  This relies on ordinary unshared memory and a call-free loop.
+- A load-only multiply reduction with an independent i32 countdown can
+  run two bodies per branch. Odd counts enter at the second body after
+  rounding the count up modulo 2^32. Preserve each original address
+  update, load and arithmetic operation. Restore TEST flags on exit.
+  Share the existing one-expansion budget with counted-loop expansion.
 
 ### Compilation Entry Points
 
