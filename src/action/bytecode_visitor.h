@@ -428,8 +428,11 @@ private:
             push(--In.Uses[U32] ? Builder.copyToTemp(Arg) : Arg);
             break;
           }
-          if (Ctx->SelfContainedABI && Ip < IpEnd && *Ip >= Opcode::I32_LOAD &&
-              *Ip <= Opcode::I64_LOAD32_U && U32 >= Ctx->FuncType->NumParams) {
+          if (Ip < IpEnd &&
+              (Ctx->SelfContainedABI || *Ip == Opcode::F32_LOAD ||
+               *Ip == Opcode::F64_LOAD) &&
+              *Ip >= Opcode::I32_LOAD && *Ip <= Opcode::I64_LOAD32_U &&
+              U32 >= Ctx->FuncType->NumParams) {
             // Only the immediately following load may borrow a local home.
             // It reads the address without modifying it, and releaseOperand
             // ignores non-temporaries. Exclude ABI arguments whose upper
@@ -1456,6 +1459,17 @@ private:
       TeeFeedsLoad = false;
     } else {
       Base = pop();
+    }
+    if constexpr (FoldLoads && SinglePass && DestType == SrcType &&
+                  isWASMTypeFloat<DestType>()) {
+      constexpr bool F32 = DestType == WASMType::F32;
+      if (End - Ip >= 2 && *Ip == (F32 ? Opcode::F32_MUL : Opcode::F64_MUL) &&
+          Ip[1] == (F32 ? Opcode::F32_ADD : Opcode::F64_ADD) &&
+          getTop().isReg() && getTop().isTempReg()) {
+        push(Builder.template handleLoadMulBeforeAdd<DestType>(pop(), Base,
+                                                               Offset));
+        return Ip + 1;
+      }
     }
     if constexpr (FoldLoads && DestType == SrcType &&
                   common::isWASMTypeInteger<DestType>()) {

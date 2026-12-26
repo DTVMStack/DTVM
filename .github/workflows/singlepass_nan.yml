@@ -1,12 +1,8 @@
 name: Native SinglePass float bits
 
 on:
-  pull_request:
-    paths:
-      - 'src/singlepass/**'
-      - 'src/action/bytecode_visitor.h'
-      - '.ci/check_singlepass_nan.py'
-      - '.github/workflows/singlepass_nan.yml'
+  push:
+    branches: ['devin/1798291879-nan-native-isolated']
 
 permissions:
   contents: read
@@ -27,13 +23,12 @@ jobs:
         run: git lfs pull --include="benchmarks/paper/benchmarks/polybenchc/atax.wasm,benchmarks/paper/benchmarks/polybenchc/bicg.wasm"
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: d90acbcfd607a22c511b08b189015d4a26130cb8
           path: base
           submodules: true
       - uses: actions/checkout@v4
-        if: github.event.action == 'synchronize' && github.event.before && contains(github.event.pull_request.body, '[compare-previous]')
         with:
-          ref: ${{ github.event.before }}
+          ref: bd0f43d5f3fd6104a7efc2f1822c684e7bf3047e
           path: previous
           submodules: true
       - name: Build revisions on the same native runner
@@ -51,8 +46,18 @@ jobs:
               -DZEN_ENABLE_SINGLEPASS_JIT=ON -DZEN_ENABLE_MULTIPASS_JIT=OFF
             cmake --build "$src/build" --target dtvm --parallel 3
           done
-      - name: Check exact bits and report same-host medians
+      - name: Check current vs unpatched
+        run: python3 .ci/check_singlepass_nan.py previous/build/dtvm --base base/build/dtvm
+      - name: Check candidate vs unpatched
         run: python3 .ci/check_singlepass_nan.py build/dtvm --base base/build/dtvm
-      - name: Compare against the preceding PR revision on this runner
-        if: github.event.action == 'synchronize' && github.event.before && contains(github.event.pull_request.body, '[compare-previous]')
+      - name: Compare candidate vs current
         run: python3 .ci/check_singlepass_nan.py build/dtvm --base previous/build/dtvm
+      - name: Compare loop and unaligned load bits
+        run: python3 .ci/check_float_loops.py previous/build/dtvm build/dtvm
+      - name: Isolate x86 register copies without load folding
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          cp src/singlepass/x64/asm/assembler.h previous/src/singlepass/x64/asm/
+          cmake --build previous/build --target dtvm --parallel 3
+          python3 .ci/check_singlepass_nan.py previous/build/dtvm --base base/build/dtvm
+          python3 .ci/check_float_loops.py previous/build/dtvm build/dtvm

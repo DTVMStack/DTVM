@@ -1788,6 +1788,16 @@ public:
 #endif
 
   template <WASMType Type>
+  Operand handleLoadMulBeforeAdd(Operand LHS, Operand Base, uint32_t Offset) {
+    constexpr auto Ty = getX64TypeFromWASMType<Type>();
+    auto Addr = getLoadAddress<Type>(Base, Offset);
+    ASM.imul<Ty>(LHS.getRegRef<Ty>(), Addr);
+    Layout.clearAvailReg<Ty>(
+        static_cast<typename X64TypeAttr<Ty>::RegNum>(LHS.getReg()));
+    return LHS;
+  }
+
+  template <WASMType Type>
   Operand handleLoadAdd(Operand LHS, Operand Base, uint32_t Offset) {
     constexpr auto Ty = getX64TypeFromWASMType<Type>();
     auto Addr = getLoadAddress<Type>(Base, Offset);
