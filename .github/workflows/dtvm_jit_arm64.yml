@@ -63,6 +63,7 @@ jobs:
             -DLLVM_DIR="$LLVM_DIR" \
             -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
             -DZEN_ENABLE_MULTIPASS_JIT=ON \
+            -DZEN_ENABLE_EVM_GAS_REGISTER=ON \
             -DZEN_ENABLE_CPU_EXCEPTION=OFF \
             -DZEN_ENABLE_EVM=ON
           cmake --build build --target nativeJitChecks --parallel 3

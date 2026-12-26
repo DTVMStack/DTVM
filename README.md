@@ -77,6 +77,8 @@ Consult: [docs/user-guide.md](docs/user-guide.md) for other CMake options.
 
 MultiPass and Wasm Lazy JIT support x86-64 and ARM64. On Linux ARM64 and Apple Silicon, use LLVM 15 with the native AArch64 target and build with `-DZEN_ENABLE_SINGLEPASS_JIT=OFF`. The ARM64 backend uses explicit trap checks and atomic lazy dispatch slots. SinglePass OSR remains x86-only.
 
+For EVM MultiPass on either architecture, opt in to register-based gas accounting with `-DZEN_ENABLE_EVM_GAS_REGISTER=ON` (default OFF). ARM64 uses LLVM register allocation, not a fixed register.
+
 With multithreaded Lazy JIT, private Wasm loop helpers can optionally upgrade
 from FastRA to Greedy on x86-64 or from fast to optimized LLVM code generation
 on ARM64. Both use call heat, bounded loop sampling and a per-module compilation budget:

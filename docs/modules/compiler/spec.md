@@ -16,6 +16,7 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 - **Register allocation**: FastRA (`fast_ra`) and Greedy RA (`reg_alloc_greedy`)
 - **x86 backend**: Machine code generation (`target/x86/x86_mc_lowering.cpp`, `x86_mc_inst_lower.*`), ELF output
 - **AArch64 backend**: `target/llvm/` lowers dMIR to LLVM IR and links native code into module-owned pages. Wasm lazy stubs acquire-load atomic entry slots; only finalized code is published. EVM uses the eager path.
+- **EVM gas register**: With `ZEN_ENABLE_EVM_GAS_REGISTER`, ARM64 promotes the gas local to LLVM SSA. The frontend flushes gas before gas-sensitive helpers, reloads after updates and synchronizes the message at call and exit boundaries. No fixed AArch64 register is required.
 - **EVM JIT suitability analysis**: Detect RA-expensive patterns before compilation, decide whether to fall back to interpreter
 
 ### Out of Scope
