@@ -151,7 +151,8 @@ private:
     Site.Countdown.store(Ctx->OSRThreshold, std::memory_order_relaxed);
     if (EnterOSR == InvalidLabelId) {
       EnterOSR = createLabel();
-      SnapshotBytes = ZEN_ALIGN((Ctx->FuncType->NumParams + Ctx->Func->NumLocals) * 8u, 16u);
+      SnapshotBytes = ZEN_ALIGN(
+          (Ctx->FuncType->NumParams + Ctx->Func->NumLocals) * 8u, 16u);
     }
 
     // Per-activation counters avoid a shared atomic RMW on every backedge.
@@ -181,7 +182,8 @@ private:
     saveGasVal();
     // All parameters were spilled by saveParamReg. Copy raw bits, not
     // floating-point values, into the frontend's eight-byte slots.
-    for (uint32_t I = 0; I < Ctx->FuncType->NumParams + Ctx->Func->NumLocals; ++I) {
+    for (uint32_t I = 0; I < Ctx->FuncType->NumParams + Ctx->Func->NumLocals;
+         ++I) {
       auto Info = Layout.getLocalInfo(I);
       auto Src = ptr(ABI.getFrameBaseReg(), Info.getOffset());
       if (getWASMTypeSize(Info.getType()) == 4)
@@ -208,7 +210,8 @@ private:
 
     // allocate stack frame
     CurFuncState.FrameSizePatchOffset = _ offset();
-    auto FrameSize = Ctx->SelfContainedABI ? asmjit::a64::x9 : ABI.getCallTargetReg();
+    auto FrameSize =
+        Ctx->SelfContainedABI ? asmjit::a64::x9 : ABI.getCallTargetReg();
     _ mov(FrameSize, 0); // to be patched later
     _ nop();             // in case frame size exceeds 64KB
     _ sub(ABI.getStackPointerReg(), ABI.getStackPointerReg(), FrameSize);
@@ -1210,7 +1213,8 @@ public:
         [&]() {
           // generate call, emit call or record relocation for patching
           if (Ctx->SelfContainedABI && !IsImport) {
-            callAbsolute(uintptr_t(Ctx->Mod->getCodeEntry(FuncIdx)->JITCodePtr));
+            callAbsolute(
+                uintptr_t(Ctx->Mod->getCodeEntry(FuncIdx)->JITCodePtr));
           } else if (Target) {
             callAbsolute(Target);
           } else {
