@@ -946,12 +946,12 @@ public:
 
   // in alphabetical order
   // binary operator
-  template <WASMType Type, BinaryOperator Opr>
+  template <WASMType Type, BinaryOperator Opr, bool CheckNaN = true>
   Operand handleBinaryOpImpl(Operand LHS, Operand RHS) {
     constexpr X64::Type X64Type = getX64TypeFromWASMType<Type>();
     auto Emit = [&](const auto &Dst, Operand Src) {
       BinaryOperatorImpl<X64Type, Opr>::emit(ASM, Dst, Src);
-      if constexpr (isWASMTypeFloat<Type>())
+      if constexpr (CheckNaN && isWASMTypeFloat<Type>())
         canonicalizeNaN<Type>(Dst);
     };
     constexpr bool IsCommutative =

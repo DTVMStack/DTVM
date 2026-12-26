@@ -905,9 +905,9 @@ public:
     return self().template handleBitCountOpImpl<Type, Opr>(Op);
   }
 
-  template <WASMType Type, BinaryOperator Opr>
+  template <WASMType Type, BinaryOperator Opr, bool CheckNaN = true>
   Operand handleBinaryOp(Operand LHS, Operand RHS) {
-    return self().template handleBinaryOpImpl<Type, Opr>(LHS, RHS);
+    return self().template handleBinaryOpImpl<Type, Opr, CheckNaN>(LHS, RHS);
   }
 
   template <WASMType Type, BinaryOperator Opr>

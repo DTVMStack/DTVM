@@ -481,7 +481,7 @@ public:
 
   // in alphabetical order
   // binary operator
-  template <WASMType Type, BinaryOperator Opr>
+  template <WASMType Type, BinaryOperator Opr, bool CheckNaN = true>
   Operand handleBinaryOpImpl(Operand LHS, Operand RHS) {
     constexpr A64::Type A64Type = getA64TypeFromWASMType<Type>();
     typedef typename A64TypeAttr<A64Type>::RegNum RegNum;
@@ -514,7 +514,7 @@ public:
         ASM, A64Reg::getRegRef<A64Type>(ResRegNum),
         A64Reg::getRegRef<A64Type>(LHSRegNum),
         A64Reg::getRegRef<A64Type>(RHSRegNum));
-    if constexpr (isWASMTypeFloat<Type>())
+    if constexpr (CheckNaN && isWASMTypeFloat<Type>())
       canonicalizeNaN<Type>(ResRegNum);
 
     if (ResRegNum != Layout.getScopedTemp<A64Type, ScopedTempReg1>()) {
@@ -621,20 +621,6 @@ public:
     if (Ty == WASMType::I64) {
       movImm<A64Type, ScopedTempReg0>(Ret, (int64_t)Val);
       return Ret;
-    }
-
-    if constexpr (isWASMTypeFloat<Ty>()) {
-      // Only widen encodable constants. NaNs must retain their raw bits.
-      bool Encodable;
-      if constexpr (Ty == WASMType::F32)
-        Encodable = asmjit::a64::Utils::isFP32Imm8(Val);
-      else
-        Encodable = asmjit::a64::Utils::isFP64Imm8(Val);
-      if (Ret.isReg() && Encodable) {
-        _ fmov(A64Reg::getRegRef<A64Type>(Ret.getReg()),
-               asmjit::imm(static_cast<double>(Val)));
-        return Ret;
-      }
     }
 
     constexpr A64::Type IntType = (Ty == WASMType::F32) ? A64::I32 : A64::I64;

@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'src/singlepass/**'
+      - 'src/action/bytecode_visitor.h'
       - '.ci/check_singlepass_nan.py'
       - '.github/workflows/singlepass_nan.yml'
 
@@ -29,7 +30,13 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           path: base
           submodules: true
-      - name: Build both revisions on the same native runner
+      - uses: actions/checkout@v4
+        if: github.event.action == 'synchronize' && github.event.before && contains(github.event.pull_request.body, '[compare-previous]')
+        with:
+          ref: ${{ github.event.before }}
+          path: previous
+          submodules: true
+      - name: Build revisions on the same native runner
         run: |
           case "${{ matrix.runner }}:$(uname -m)" in
             ubuntu-24.04:x86_64|ubuntu-24.04-arm:aarch64) ;;
@@ -37,7 +44,8 @@ jobs:
           esac
           sudo apt-get update
           sudo apt-get install -y ninja-build wabt
-          for src in base .; do
+          for src in base . previous; do
+            test -d "$src" || continue
             cmake -S "$src" -B "$src/build" -G Ninja \
               -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
               -DZEN_ENABLE_SINGLEPASS_JIT=ON -DZEN_ENABLE_MULTIPASS_JIT=OFF
@@ -45,3 +53,6 @@ jobs:
           done
       - name: Check exact bits and report same-host medians
         run: python3 .ci/check_singlepass_nan.py build/dtvm --base base/build/dtvm
+      - name: Compare against the preceding PR revision on this runner
+        if: github.event.action == 'synchronize' && github.event.before && contains(github.event.pull_request.body, '[compare-previous]')
+        run: python3 .ci/check_singlepass_nan.py build/dtvm --base previous/build/dtvm
