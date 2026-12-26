@@ -125,3 +125,24 @@ jobs:
             ./build/nativeJitChecks build | tee "build/result-$run"
           done
           diff -u build/result-1 build/result-2
+
+      # Run the separate Wasm-only Release suite once per runner.
+      - name: Build native Wasm conformance suite
+        if: matrix.profile == 'evm-release'
+        run: |
+          git -C tests/wast/spec apply ../spec.patch
+          cmake -S . -B build-spec -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="$LLVM_DIR" \
+            -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
+            -DZEN_ENABLE_MULTIPASS_JIT=ON \
+            -DZEN_ENABLE_CPU_EXCEPTION=OFF \
+            -DZEN_ENABLE_EVM=OFF \
+            -DZEN_ENABLE_SPEC_TEST=ON
+          cmake --build build-spec --target specUnitTests --parallel 3
+          file build-spec/specUnitTests | grep -E 'ARM aarch64|arm64'
+
+      - name: Run all Wasm spec units in interpreter, eager and lazy modes
+        if: matrix.profile == 'evm-release'
+        run: bash .ci/run_native_wasm_specs.sh build-spec
