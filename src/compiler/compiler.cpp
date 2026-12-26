@@ -1130,7 +1130,7 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint32_t FuncIdx) {
   ++ForegroundCompileCount;
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
   uint8_t *Code = nullptr;
-#ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+#if defined(ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS) && defined(ZEN_BUILD_TARGET_AARCH64)
   if (Config.EnableLazyLoopOSR && Config.LazyLoopOSRMaxSites &&
       !Config.DisableMultipassGreedyRA && canUseTier0Singlepass()) {
     const auto Real = FuncIdx + WasmMod->getNumImportFunctions();
