@@ -54,6 +54,21 @@ private:
 
   Runtime *RT = nullptr;
   std::vector<uint8_t> ReturnData;
+  size_t VMCalls = 0;
+  size_t JITCalls = 0;
+
+  void executeVM(EVMInstance &Inst, evmc_message &Msg, evmc::Result &Result) {
+    ++VMCalls;
+#ifdef ZEN_ENABLE_JIT
+    const auto *Module = Inst.getModule();
+    if (RT->getConfig().Mode == common::RunMode::MultipassMode &&
+        !Module->ShouldFallbackToInterp && Module->getJITCode() &&
+        Module->getJITCodeSize()) {
+      ++JITCalls;
+    }
+#endif
+    RT->callEVMMain(Inst, Msg, Result);
+  }
   static inline std::atomic<uint64_t> ModuleCounter = 0;
   evmc_revision Revision = zen::evm::DEFAULT_REVISION;
   struct InternalCallModuleCacheKey {
@@ -154,6 +169,9 @@ public:
     }
     RT = NewRT;
   }
+  size_t getVMCalls() const { return VMCalls; }
+  size_t getJITCalls() const { return JITCalls; }
+  const std::vector<uint8_t> &getReturnData() const { return ReturnData; }
   Runtime *getRuntime() const { return RT; }
   size_t getInternalCallModuleCacheSize() const {
     return InternalCallModuleCache.size();
@@ -420,7 +438,7 @@ public:
 
     evmc::Result ExecResult{};
     try {
-      RT->callEVMMain(*Inst, Msg, ExecResult);
+      executeVM(*Inst, Msg, ExecResult);
     } catch (const std::exception &E) {
       Result.ErrorMessage = E.what();
       Result.Success = false;
@@ -667,7 +685,7 @@ public:
           restoreHostState(StateSnapshot);
           return makeInternalExecutionFailure(Msg);
         }
-        RT->callEVMMain(*Inst, CallMsg, ExecResult);
+        executeVM(*Inst, CallMsg, ExecResult);
       } catch (const std::exception &E) {
         ZEN_LOG_ERROR("Error in recursive call: %s", E.what());
         restoreHostState(StateSnapshot);
@@ -879,7 +897,7 @@ public:
       evmc_message CallMsg = Msg;
       evmc::Result ExecResult{};
       try {
-        RT->callEVMMain(*Inst, CallMsg, ExecResult);
+        executeVM(*Inst, CallMsg, ExecResult);
       } catch (const std::exception &E) {
         restoreHostStateKeepingCreateAddressWarm(StateSnapshot, NewAddr);
         ZEN_LOG_ERROR("Error in handleCreate execution: %s", E.what());

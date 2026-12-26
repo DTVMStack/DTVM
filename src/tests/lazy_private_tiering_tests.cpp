@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "compiler/compiler.h"
 #include "compiler/lazy_promotion_budget.h"
+#ifndef ZEN_USE_LLVM_IR
 #include "compiler/stub/stub_builder.h"
+#endif
 #include "runtime/isolation.h"
 #include "runtime/module.h"
 #include "runtime/runtime.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iostream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -55,11 +59,12 @@ struct Fixture {
       Inst = *I;
   }
   LazyJITCompiler *compiler() { return Mod->getLazyJITCompiler(); }
-  double repeat(uint32_t Count, uint32_t Trips) {
+  double repeat(uint32_t Count, uint32_t Trips, Instance *Peer = nullptr) {
     std::vector<TypedValue> R;
     EXPECT_TRUE(RT->callWasmFunction(
-        *Inst, "repeat", {std::to_string(Count), std::to_string(Trips)}, R));
-    EXPECT_FALSE(Inst->hasError());
+        Peer ? *Peer : *Inst, "repeat",
+        {std::to_string(Count), std::to_string(Trips)}, R));
+    EXPECT_FALSE((Peer ? Peer : Inst)->hasError());
     return R.empty() ? -1 : R[0].Value.F64;
   }
 };
@@ -83,7 +88,9 @@ TEST(LazyPrivateTiering, PreservesRegisterAndStackArgumentsAcrossBothTiers) {
         Policy == LazyPrivateTierPolicy::Budgeted ? 4096 : 128;
     Fixture F(C);
     ASSERT_NE(F.Inst, nullptr);
-    for (unsigned I = 0; I < 1000; ++I) {
+    const auto Deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < Deadline) {
       EXPECT_DOUBLE_EQ(F.repeat(Count, 64), expected(Count, 64));
       if (F.compiler()->getPrivateTieringStats().GreedyPublishes)
         break;
@@ -138,7 +145,10 @@ TEST(LazyPrivateTiering, ProfitabilityGateCanRejectObservedLoopHeat) {
   C.LazyTierBenefitRatio = 0xffffffffu;
   Fixture F(C);
   ASSERT_NE(F.Inst, nullptr);
-  for (unsigned I = 0; I < 20; ++I) {
+  const auto Deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!F.compiler()->getObservedLoopHeat(0) &&
+         std::chrono::steady_clock::now() < Deadline) {
     EXPECT_DOUBLE_EQ(F.repeat(64, 16), expected(64, 16));
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
@@ -176,6 +186,82 @@ TEST(LazyPrivateBudget,
   EXPECT_FALSE(B.runIfTimeAvailable([&] { Ran = true; }));
   EXPECT_FALSE(Ran);
 }
+#ifdef ZEN_USE_LLVM_IR
+TEST(LazyPrivateTiering, ConcurrentPromotionAndWarmComparison) {
+  using Clock = std::chrono::steady_clock;
+  auto C = tierConfig();
+  C.LazyTierLoopThreshold = 8192;
+  Fixture Hot(C);
+  C.EnableLazyPrivateTiering = false;
+  Fixture Cold(C);
+  ASSERT_NE(Hot.Inst, nullptr);
+  ASSERT_NE(Cold.Inst, nullptr);
+  auto *Iso = Hot.RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto Peer = Iso->createInstance(*Hot.Mod);
+  ASSERT_TRUE(Peer);
+
+  // Wait for both exports before comparing the private callees.
+  const auto Deadline = Clock::now() + std::chrono::seconds(30);
+  for (Fixture *F : {&Cold, &Hot}) {
+    while (F->compiler()->getBackgroundPublishCount() < 2) {
+      ASSERT_LT(Clock::now(), Deadline);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_DOUBLE_EQ(F->repeat(1, 256), expected(1, 256));
+    EXPECT_EQ(F->compiler()->getPrivateTieringStats().AdmittedFunctions, 0u);
+  }
+  std::atomic<unsigned> Ready{0};
+  auto Run = [&](Instance *Inst, unsigned Trips) {
+    ++Ready;
+    while (Ready.load() < 2)
+      std::this_thread::yield();
+    do {
+      EXPECT_DOUBLE_EQ(Hot.repeat(256, Trips, Inst), expected(256, Trips));
+    } while (!Hot.compiler()->getPrivateTieringStats().GreedyPublishes &&
+             Clock::now() < Deadline);
+  };
+  std::thread Worker(Run, *Peer, 257);
+  Run(Hot.Inst, 256);
+  Worker.join();
+  auto Stats = Hot.compiler()->getPrivateTieringStats();
+  ASSERT_EQ(Stats.AdmittedFunctions, 1u);
+  ASSERT_EQ(Stats.ProfilingPublishes, 1u);
+  ASSERT_EQ(Stats.GreedyPublishes, 1u);
+  ASSERT_EQ(Hot.compiler()->getObservedLoopHeat(0), 4096u);
+  ASSERT_NE(Hot.compiler()->getGreedyRACodePtr(0), nullptr);
+  ASSERT_EQ(Hot.compiler()->compileFunctionOnRequest(0),
+            Hot.compiler()->getGreedyRACodePtr(0));
+  ASSERT_EQ(Hot.compiler()->getForegroundCompileCount(), 1u);
+
+  // Alternate order; don't turn shared runner noise into a pass/fail check.
+  constexpr unsigned Count = 16384, Trips = 256;
+  auto Measure = [&](Fixture &F) {
+    const auto Start = Clock::now();
+    const double Result = F.repeat(Count, Trips);
+    const auto Elapsed =
+        std::chrono::duration<double, std::milli>(Clock::now() - Start);
+    EXPECT_DOUBLE_EQ(Result, expected(Count, Trips));
+    return Elapsed.count();
+  };
+  std::vector<double> Fast, Optimized;
+  for (unsigned I = 0; I < 9; ++I) {
+    if (I % 2)
+      Fast.push_back(Measure(Cold));
+    Optimized.push_back(Measure(Hot));
+    if (!(I % 2))
+      Fast.push_back(Measure(Cold));
+  }
+  ASSERT_EQ(Cold.compiler()->getPrivateTieringStats().AdmittedFunctions, 0u);
+  ASSERT_EQ(Cold.compiler()->getForegroundCompileCount(), 1u);
+  std::sort(Fast.begin(), Fast.end());
+  std::sort(Optimized.begin(), Optimized.end());
+  std::cout << "Private loop median ms: disabled=" << Fast[4]
+            << " promoted=" << Optimized[4]
+            << " speedup=" << Fast[4] / Optimized[4]
+            << " background_ms=" << Stats.CompileTimeNs / 1e6 << '\n';
+}
+#else
 TEST(LazyPrivateGate, ConcurrentColdCrossingRunsCallbackOnce) {
   struct Cookie {
     uint8_t *Gate = nullptr;
@@ -202,6 +288,8 @@ TEST(LazyPrivateGate, ConcurrentColdCrossingRunsCallbackOnce) {
     T.join();
   EXPECT_EQ(C.Hits.load(), 1u);
 }
+
+#endif
 
 TEST(LazyInitialRAPolicy, LimitsAndDecisionPriority) {
   using P = LazyInitialRAPolicy;

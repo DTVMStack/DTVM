@@ -125,8 +125,9 @@ EVM Bytecode → BytecodeCache → EVM MIR → Optimizer → CgIR or LLVM IR →
 | EVM MultiPass (eager) | ✓ | ✓ |
 | Intel SGX TEE    | ✓      | ✗     |
 
-ARM64 MultiPass uses explicit trap checks. Private Wasm tiering, SinglePass
-loop OSR and the dedicated EVM gas register are x86-64 optimizations, not
+ARM64 MultiPass uses explicit trap checks. Both architectures support opt-in
+private Wasm tiering. SinglePass loop OSR and the dedicated EVM gas register
+are x86-64 optimizations, not
 prerequisites for Lazy JIT or gas metering. See the
 [native ARM64 build and self-check](../start.md#native-arm64-multipass)
 for the configurations tested on Linux and Apple Silicon.

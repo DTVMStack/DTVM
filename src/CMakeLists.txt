@@ -239,6 +239,9 @@ endif()
 if(ZEN_ENABLE_MULTIPASS_JIT AND ZEN_ENABLE_EVM)
   add_executable(nativeJitChecks EXCLUDE_FROM_ALL tests/native_jit_checks.cpp)
   target_link_libraries(nativeJitChecks PRIVATE dtvmcore)
+  if(ZEN_ENABLE_BUILTIN_WASI AND NOT ZEN_ENABLE_SGX)
+    include(../benchmarks/native/target.cmake)
+  endif()
 endif()
 
 if(ZEN_USE_LLVM_IR
