@@ -1836,14 +1836,14 @@ struct LoopDispatch {
   }
 };
 #ifndef ZEN_ENABLE_DWASM
-// Unroll short searches with a dependent key and a pointer-chasing latch.
+// Pair short searches with a dependent key and a pointer-chasing latch.
 // Duplicate the original header and latch before the regular header. Both
 // exits are kept, so no load moves ahead of a check or a possible trap.
 template <typename Validate>
-static bool tryUnrollPointerWalk(const CgBasicBlock &BB,
-                                 const Validate &ValidBlock,
-                                 SmallVectorImpl<char> &Bytes,
-                                 SmallVectorImpl<TextFixup> &Fixups) {
+static bool tryPairPointerWalk(const CgBasicBlock &BB,
+                               const Validate &ValidBlock,
+                               SmallVectorImpl<char> &Bytes,
+                               SmallVectorImpl<TextFixup> &Fixups) {
   if (BB.empty() || BB.front().getOpcode() != X86::MOV32rm ||
       BB.back().getOpcode() != X86::JCC_1)
     return false;
@@ -1911,19 +1911,13 @@ static bool tryUnrollPointerWalk(const CgBasicBlock &BB,
       Test.getOperand(0).getReg() != Link.getOperand(0).getReg() ||
       Test.getOperand(1).getReg() != Link.getOperand(0).getReg())
     return false;
-  const auto MissOff = Out.size();
-  Out.push_back(0x74);
-  Out.push_back(0);
-  // Reduce taken backedges on longer walks. Include the original iteration
-  // in a 96-byte budget before branch relaxation, keeping larger walks paired.
-  const unsigned Copies = Out.size() * 4 <= 96 ? 3 : 1;
-  for (unsigned I = 0; I < Copies; ++I) {
-    Fixups.push_back({uint32_t(Bytes.size() + Off), Match->getNumber(),
-                      FixupKind::CondJump});
-    Fixups.push_back({uint32_t(Bytes.size() + MissOff), Miss->getNumber(),
-                      FixupKind::CondJump});
-    Bytes.append(Out.begin(), Out.end());
-  }
+  Fixups.push_back(
+      {uint32_t(Bytes.size() + Off), Match->getNumber(), FixupKind::CondJump});
+  Bytes.append(Out.begin(), Out.end());
+  Fixups.push_back(
+      {uint32_t(Bytes.size()), Miss->getNumber(), FixupKind::CondJump});
+  Bytes.push_back(0x74);
+  Bytes.push_back(0);
   return true;
 }
 #endif
@@ -2122,7 +2116,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
 #ifndef ZEN_ENABLE_DWASM
-  unsigned WalkGroups = 0;
+  unsigned WalkPairs = 0;
 #endif
   bool Expanded = false;
   constexpr unsigned TableDisplacement = 1 + X86::AddrDisp;
@@ -2141,9 +2135,9 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     HasLayoutPadding |= AlignBytes != 0;
 
 #ifndef ZEN_ENABLE_DWASM
-    // Limit extra search code to two groups of at most 72 added bytes each.
-    if (WalkGroups < 2 && tryUnrollPointerWalk(*BB, ValidBlock, Bytes, Fixups))
-      ++WalkGroups;
+    // Limit extra search code to two 32-byte prefixes before relaxation.
+    if (WalkPairs < 2 && tryPairPointerWalk(*BB, ValidBlock, Bytes, Fixups))
+      ++WalkPairs;
     if (tryForwardLoopStore(*BB, Bytes) || trySinkLoopCopy(*BB, Bytes) ||
         tryScaleInvariantReduction(*BB, Bytes)) {
       if (Bytes.size() > MaxTextBytes)

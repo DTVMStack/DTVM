@@ -138,12 +138,11 @@ allocation. The following four rules are disabled for dWasm.
   2^32 iterations. Restore the zero counter and exit flags. This requires
   ordinary unshared memory. Existing runtime alias guards and fallback
   paths remain in force.
-- For a dependent key lookup followed by a non-null link test, duplicate
-  the header and latch before the regular header. Every copy tests the
-  key before loading the link and keeps both exits. Other entries to the
-  latch remain valid. Use four iterations for a copy of at most 24 bytes,
-  two for larger copies up to 32 bytes. Limit growth to two groups per
-  function with at most 72 added bytes each before branch relaxation.
+- For a dependent key lookup followed by a non-null link test, emit a
+  private copy of both blocks before the original header. Both copies test
+  the key before loading the link and keep both exits. Other entries to
+  the latch remain valid. Allow at most two prefixes per function of at
+  most 32 bytes each before branch relaxation.
 
 The direct emitter also supports the following reduction rule.
 

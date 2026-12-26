@@ -1740,17 +1740,10 @@ void runCgLoopOpt(CgFunction &MF) {
     !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
 #ifndef ZEN_ENABLE_DWASM
-TEST(X86CgLowering, UnrollPointerWalkKeepsBothEarlyExits) {
-  enum Variant {
-    Fallthrough,
-    ExplicitMiss,
-    LongBody,
-    OtherCursor,
-    OtherTest,
-    Inverted
-  };
-  for (Variant V : {Fallthrough, ExplicitMiss, LongBody, OtherCursor, OtherTest,
-                    Inverted}) {
+TEST(X86CgLowering, PairPointerWalkKeepsBothEarlyExits) {
+  enum Variant { Fallthrough, ExplicitMiss, OtherCursor, OtherTest, Inverted };
+  for (Variant V :
+       {Fallthrough, ExplicitMiss, OtherCursor, OtherTest, Inverted}) {
     SCOPED_TRACE(V);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -1775,11 +1768,9 @@ TEST(X86CgLowering, UnrollPointerWalkKeepsBothEarlyExits) {
       MF.createCgInstruction(*BB, MF.getTargetInstrInfo().get(Op), Ops);
     };
     Emit(Header, X86::MOV32rm,
-         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RBX),
-          Imm(V == LongBody ? 4096 : 4), Reg(0)});
+         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RBX), Imm(4), Reg(0)});
     Emit(Header, X86::MOVZX32rm16,
-         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RSI),
-          Imm(V == LongBody ? 4096 : 0), Reg(0)});
+         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
     Emit(Header, X86::CMP32rr, {Reg(X86::ESI), Reg(X86::EDX)});
     emitCondBr(MF, *Header, Hit, X86::COND_E);
     Header->addSuccessorWithoutProb(Latch);
@@ -1800,18 +1791,16 @@ TEST(X86CgLowering, UnrollPointerWalkKeepsBothEarlyExits) {
     ASSERT_TRUE(MC.hasDirectText());
     const auto &Bytes = Ctx.getObjBuffer();
     auto Dest = [&](int Pos) { return Pos + 2 + int8_t(Bytes[Pos + 1]); };
-    if (V == Fallthrough || V == ExplicitMiss || V == LongBody) {
-      // Two disp32 operands add seven bytes, exceeding the four-way budget.
-      const int Step = V == LongBody ? 26 : 19;
-      const int End = Step * (V == LongBody ? 2 : 4);
-      ASSERT_EQ(Bytes.size(), End + (V == ExplicitMiss ? 4u : 2u));
-      for (int I = Step; I <= End; I += Step) {
-        EXPECT_EQ(uint8_t(Bytes[I - 9]), 0x74);
-        EXPECT_EQ(Dest(I - 9), End + (V == ExplicitMiss ? 2 : 1));
-        EXPECT_EQ(uint8_t(Bytes[I - 2]), I == End ? 0x75 : 0x74);
-        EXPECT_EQ(Dest(I - 2),
-                  I == End ? 0 : End + (V == ExplicitMiss ? 3 : 0));
-      }
+    // Each iteration has a 10-byte key check, JE, 5-byte latch and Jcc.
+    if (V == Fallthrough || V == ExplicitMiss) {
+      ASSERT_EQ(Bytes.size(), V == ExplicitMiss ? 42u : 40u);
+      EXPECT_EQ(uint8_t(Bytes[10]), 0x74);
+      EXPECT_EQ(uint8_t(Bytes[17]), 0x74);
+      EXPECT_EQ(Dest(10), V == ExplicitMiss ? 40 : 39);
+      EXPECT_EQ(Dest(17), V == ExplicitMiss ? 41 : 38);
+      EXPECT_EQ(Dest(29), Dest(10));
+      EXPECT_EQ(uint8_t(Bytes[36]), 0x75);
+      EXPECT_EQ(Dest(36), 0);
     } else {
       ASSERT_EQ(Bytes.size(), 21u);
       EXPECT_EQ(Dest(17), 0);
