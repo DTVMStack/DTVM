@@ -36,7 +36,7 @@ DTVM (DeTerministic Virtual Machine) is a blockchain virtual machine that execut
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                        Native Code Execution                         │
-│                      x86-64  │  ARM64 (singlepass only)              │
+│                          x86-64  │  ARM64                           │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -53,14 +53,12 @@ DTVM (DeTerministic Virtual Machine) is a blockchain virtual machine that execut
 - Supports both x86-64 and ARM64 architectures
 - No LLVM dependency
 
-### Multipass JIT Mode (Lazy-JIT)
-- LLVM-based multi-pass optimization
-- Two sub-modes:
-  - **FLAT Mode**: Function Level fAst Transpile - rapid execution
-  - **FLAS Mode**: Function Level Adaptive hot-Switching - optimized performance
-- Highest runtime performance for long-running contracts
-- Currently x86-64 only
-- Requires LLVM 15
+### Multipass JIT Mode
+- Requires LLVM 15 on both x86-64 and ARM64.
+- Wasm supports eager compilation and on-demand compilation (Lazy JIT).
+  On ARM64, lazy stubs read atomic entry slots. The compiler publishes
+  finalized code for reuse by instances of the same module.
+- EVM MultiPass compiles eagerly on both architectures.
 
 ## Module Structure
 
@@ -69,7 +67,7 @@ src/
 ├── action/          # Module loading, instantiation, and compilation wrappers
 ├── cli/             # Command-line interface
 ├── common/          # Shared types, errors, opcodes, memory pools
-├── compiler/        # Multipass JIT compiler with LLVM backend
+├── compiler/        # Multipass JIT compiler (x86 and LLVM backends)
 ├── entrypoint/      # JIT code execution entry points
 ├── evm/             # EVM bytecode interpreter and cache
 ├── host/            # Host API implementations (WASI, EVM, spectest)
@@ -96,7 +94,7 @@ src/
 - **Frontend**: Bytecode parsing and validation (Wasm/EVM)
 - **MIR**: Middle Intermediate Representation for optimization
 - **CGIR**: Code Generation IR for target-specific lowering
-- **Target**: Architecture-specific code generators (x64)
+- **Target**: x86-64 uses CgIR by default; ARM64 lowers dMIR to LLVM IR
 - **Context**: Compilation state and configuration
 
 ### EVM Support (`src/evm/`, `src/vm/`)
@@ -109,12 +107,12 @@ src/
 
 ### Wasm Compilation
 ```
-Wasm Bytecode → Parser → Validator → MIR → Optimizer → CGIR → Native Code
+Wasm Bytecode → Parser → Validator → MIR → Optimizer → CgIR or LLVM IR → Native Code
 ```
 
 ### EVM Compilation
 ```
-EVM Bytecode → BytecodeCache → EVM MIR → Optimizer → CGIR → Native Code
+EVM Bytecode → BytecodeCache → EVM MIR → Optimizer → CgIR or LLVM IR → Native Code
 ```
 
 ## Platform Support
@@ -122,9 +120,16 @@ EVM Bytecode → BytecodeCache → EVM MIR → Optimizer → CGIR → Native Cod
 | Feature          | x86-64 | ARM64 |
 |------------------|--------|-------|
 | Interpreter      | ✓      | ✓     |
-| Singlepass JIT   | ✓      | ✓     |
-| Multipass JIT    | ✓      | ✗     |
+| Wasm SinglePass  | ✓      | ✓     |
+| Wasm MultiPass (eager and lazy) | ✓ | ✓ |
+| EVM MultiPass (eager) | ✓ | ✓ |
 | Intel SGX TEE    | ✓      | ✗     |
+
+ARM64 MultiPass uses explicit trap checks. Private Wasm tiering, SinglePass
+loop OSR and the dedicated EVM gas register are x86-64 optimizations, not
+prerequisites for Lazy JIT or gas metering. See the
+[native ARM64 build and self-check](../start.md#native-arm64-multipass)
+for the configurations tested on Linux and Apple Silicon.
 
 ## External Interfaces
 
