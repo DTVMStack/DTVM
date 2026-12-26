@@ -186,6 +186,9 @@ uint8_t *compileLoopCounter(MModule &Mod, Counter Tick) {
   auto *Remaining = B.CreateLoad(
       B.getInt64Ty(),
       B.CreateIntToPtr(B.getInt64(uintptr_t(Tick.Remaining)), B.getPtrTy()));
+  // Before MCJIT sets the target layout, i64 loads can default to 4-byte
+  // alignment and lower to an unresolved out-of-line atomic helper.
+  Remaining->setAlignment(llvm::Align(8));
   Remaining->setAtomic(llvm::AtomicOrdering::Monotonic);
   B.CreateCondBr(B.CreateICmpSGT(Remaining, B.getInt64(0)), Active, Done);
   B.SetInsertPoint(Active);
