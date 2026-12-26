@@ -1116,15 +1116,21 @@ void LazyJITCompiler::compileFunctionInBackgroud(WasmFrontendContext &Ctx,
 
 #ifdef ZEN_USE_LLVM_IR
 uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint32_t FuncIdx) {
+  if (TestHooks && TestHooks->BeforeLock)
+    TestHooks->BeforeLock();
   std::lock_guard<std::mutex> Guard(ForegroundMutex);
   auto &Slot = Slots[FuncIdx];
   if (auto *Ready = Slot.load(std::memory_order_acquire))
     return Ready;
   ++ForegroundCompileCount;
+  if (TestHooks && TestHooks->BeforeCompile)
+    TestHooks->BeforeCompile(FuncIdx);
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
   auto *Code = compileFunction(*MainContext, FuncIdx,
                                ThreadPool || Config.DisableMultipassGreedyRA);
   Stats.stopRecord(Timer);
+  if (TestHooks && TestHooks->BeforePublish)
+    TestHooks->BeforePublish(FuncIdx);
   uint8_t *Expected = nullptr;
   return Slot.compare_exchange_strong(Expected, Code) ? Code : Expected;
 }

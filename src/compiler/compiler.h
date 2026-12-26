@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -262,6 +263,15 @@ private:
   std::atomic<uint32_t> PrivateGreedyPublishes{0};
 
 #ifdef ZEN_USE_LLVM_IR
+  friend struct LazyJITTestPeer;
+  // Installed only while foreground callers are quiescent. Warm stubs
+  // bypass the resolver and never consult these synchronization points.
+  struct ResolverHooks {
+    std::function<void()> BeforeLock;
+    std::function<void(uint32_t)> BeforeCompile;
+    std::function<void(uint32_t)> BeforePublish;
+  };
+  ResolverHooks *TestHooks = nullptr;
   native::Entries Stubs;
   std::unique_ptr<native::Slot[]> Slots;
 #else
