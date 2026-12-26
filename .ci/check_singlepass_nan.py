@@ -25,6 +25,8 @@ def cases(width, payload, canonical):
     yield "infinity", f"({f}.div {one} {x})", 0, canonical ^ quiet
     # Signaling NaNs must not even be quieted by bitwise operations.
     snan = payload ^ quiet
+    yield "imm", f"({f}.const -0.25)", 0, (0xBE800000 if width == 32 else 0xBFD0000000000000)
+    yield "raw", f"({f}.const -nan:0x12345)", 0, sign | (canonical ^ quiet) | 0x12345
     yield "signal", f"({f}.add {x} {one})", snan, canonical
     yield "after", f"({f}.neg ({f}.add {x} {one}))", payload, sign | canonical
     yield "bits", x, snan, snan
