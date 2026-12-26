@@ -323,6 +323,25 @@ existing order and temporaries. Only pure literals move across call-frame setup.
 Argument types, placement, outgoing stack area, and register masks follow the
 existing ABI path. The allocator selection is independent of this lowering.
 
+### x64 Lazy Tier-0 direct calls
+
+Validation records a positive proof that a function preserves the linear
+memory base and size. Any grow, indirect call, import, recursive call or
+forward call prevents the proof, even in unreachable code. An earlier
+callee must already have the proof. This single pass requires no call graph
+or runtime state. Missing summaries are conservative.
+
+Outside dWasm, a self-contained caller may reuse callee-saved R13 and R12
+after a proven direct call. This never implies that guest bytes are unchanged.
+Keep bounds checks, guest loads, stores, trap handling and gas accounting.
+
+With CPU stack probes, straight-line integer wrappers up to 96 bytes can
+use the existing leaf parameter locations until their first direct call.
+The bytecode scan rejects local accesses after that call. Values on the
+operand stack are independent copies. Release the parameter reservations
+before emitting the call and preserve the ordinary context, frame, argument
+and result conventions. All tiers use the same stub contract.
+
 ### LazyJIT stub publish monotonicity
 
 In multithread LazyJIT, each function stub's `jmp` target is published monotonically:

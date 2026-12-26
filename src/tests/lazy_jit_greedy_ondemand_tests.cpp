@@ -2601,9 +2601,24 @@ TEST(ValidationFunctionSummary,
   const uint32_t NestedFPIdx = NumImports + 3;
   const uint32_t MemCallsIdx = NumImports + 4;
 
-  // Function section: 5 internal functions
+  // Additional type-2 wrappers exercise the one-pass proof. Each body
+  // forwards its i32 parameter to one direct callee and returns the result.
+  const uint32_t WrapperIdx = MemCallsIdx + 1;
+  const std::vector<uint32_t> Targets = {
+      Imm03Idx,       // proven leaf
+      WrapperIdx,     // transitive proof
+      MemCallsIdx,    // may grow
+      WrapperIdx + 3, // recursive
+      WrapperIdx + 5, // forward reference
+      Imm03Idx,
+  };
+  const uint32_t FunctionCount = 5 + static_cast<uint32_t>(Targets.size());
+  // Function section
   {
-    std::vector<uint8_t> Sec = {5, 0, 2, 2, 3, 2};
+    std::vector<uint8_t> Sec;
+    AppendU32(Sec, FunctionCount);
+    Sec.insert(Sec.end(), {0, 2, 2, 3, 2});
+    Sec.insert(Sec.end(), Targets.size(), 2);
     AppendSection(Wasm, 3, Sec);
   }
   // Table section: 1 funcref table of size 1
@@ -2648,7 +2663,7 @@ TEST(ValidationFunctionSummary,
       return Out;
     };
     std::vector<uint8_t> Sec;
-    AppendU32(Sec, 5);
+    AppendU32(Sec, FunctionCount);
 
     // +0: gas(i64) -> () { end }
     {
@@ -2749,6 +2764,13 @@ TEST(ValidationFunctionSummary,
       auto B = WrapBody(Body);
       Sec.insert(Sec.end(), B.begin(), B.end());
     }
+    for (auto Target : Targets) {
+      std::vector<uint8_t> Body = {0, 0x20, 0, 0x10};
+      AppendU32(Body, Target);
+      Body.push_back(0x0b);
+      auto B = WrapBody(Body);
+      Sec.insert(Sec.end(), B.begin(), B.end());
+    }
     AppendSection(Wasm, 10, Sec);
   }
 
@@ -2826,6 +2848,19 @@ TEST(ValidationFunctionSummary,
     EXPECT_EQ(CE->Summary.WordLoadCount, 0u);
     EXPECT_EQ(CE->Summary.WordStoreCount, 0u);
     EXPECT_EQ(CE->Summary.OtherMemoryCount, 1u);
+  }
+  EXPECT_FALSE(zen::runtime::FunctionSummary{}.preservesMemoryLayout());
+  EXPECT_TRUE(LM.Mod->getCodeEntry(Imm03Idx)->Summary.preservesMemoryLayout());
+  EXPECT_FALSE(
+      LM.Mod->getCodeEntry(MemCallsIdx)->Summary.preservesMemoryLayout());
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
+  EXPECT_FALSE(
+      LM.Mod->getCodeEntry(NestedFPIdx)->Summary.preservesMemoryLayout());
+#endif
+  const bool Preserved[] = {true, true, false, false, false, true};
+  for (uint32_t I = 0; I < Targets.size(); ++I) {
+    const auto &S = LM.Mod->getCodeEntry(WrapperIdx + I)->Summary;
+    EXPECT_EQ(S.preservesMemoryLayout(), Preserved[I]) << I;
   }
   // Verify exact InitialGreedy classification on fixture modules as well.
   {
