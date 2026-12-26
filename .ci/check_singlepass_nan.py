@@ -27,6 +27,9 @@ def cases(width, payload, canonical):
     snan = payload ^ quiet
     yield "imm", f"({f}.const -0.25)", 0, (0xBE800000 if width == 32 else 0xBFD0000000000000)
     yield "raw", f"({f}.const -nan:0x12345)", 0, sign | (canonical ^ quiet) | 0x12345
+    product = f"({f}.mul {x} {one})"
+    yield "chain", f"({f}.sub {one} ({f}.add {product} {one}))", snan, canonical
+    yield "boundary", f"({f}.copysign {product} {x})", snan, sign | canonical
     yield "signal", f"({f}.add {x} {one})", snan, canonical
     yield "after", f"({f}.neg ({f}.add {x} {one}))", payload, sign | canonical
     yield "bits", x, snan, snan
