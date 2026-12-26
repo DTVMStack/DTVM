@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1] / "paper/benchmarks"
-METRICS = ("compile_ms", "foreground_ms", "first_us", "calls_s", "rss_kib", "code_bytes")
+METRICS = ("compile_ms", "foreground_ms", "ms_per_body", "first_us", "calls_s", "rss_kib", "code_bytes")
 
 
 def parse(output, case, mode):
@@ -36,13 +36,17 @@ def parse(output, case, mode):
     result = {key: float(fields[key]) for key in required + list(phases)}
     if not all(math.isfinite(v) and v > 0 for v in result.values()):
         raise ValueError(output)
+    if "bodies" in result:
+        result["ms_per_body"] = result["foreground_ms"] / result["bodies"]
     return result
 
 
 def sample(binary, case, mode, path):
-    output = subprocess.check_output(
-        [binary, case, mode, path], text=True, timeout=90)
-    return parse(output, case, mode)
+    process = subprocess.run(
+        [binary.resolve(), case, mode, path], text=True, timeout=90, stdout=subprocess.PIPE)
+    if process.returncode:
+        raise RuntimeError(f"{binary} {case}/{mode}: exit {process.returncode}\n{process.stdout}")
+    return parse(process.stdout, case, mode)
 
 
 def summarize(rows):
@@ -67,6 +71,8 @@ def summarize(rows):
             loss = -delta if metric == "calls_s" else delta
             if loss > 0.25:
                 alerts.append(f"{case}/{mode} {metric}: {delta:+.1%}")
+        if mode == "interp":
+            continue
         speed = current["calls_s"] / values[case, "interp", revision]["calls_s"]
         print(f"| {case} | {mode} | vs interp | "
               f"{base['calls_s'] / values[case, 'interp', 'base']['calls_s']:.2f}x | {speed:.2f}x | |")
@@ -74,7 +80,7 @@ def summarize(rows):
 
 
 def run(args, temp):
-    swap = ROOT / "overflow/perf_test_swap_pool_non_dtvm_O0.wasm"
+    swap = ROOT / "overflow/perf_test_swap_pool_non_dtvm_O2.wasm"
     creation = bytes.fromhex((ROOT / "contracts/bench_bytecode/merkle_evm.hex").read_text())
     # Constructor copies 0x36c bytes from offset 0x1c.
     if creation[16:28].hex() != "61036c8061001c5f395ff3fe" or len(creation) != 28 + 0x36c:

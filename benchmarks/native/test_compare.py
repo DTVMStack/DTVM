@@ -18,6 +18,7 @@ JIT Lazy Compilation(Fg): 2 times, avg 0.100ms, total 0.200ms
         row = parse(raw, "swap", "lazy")
         self.assertEqual(row["compile_ms"], 0.03)
         self.assertEqual(row["foreground_ms"], 0.2)
+        self.assertEqual(row["ms_per_body"], 0.1)
         for bad in ("bodies=1", "code_bytes=0", "first_us=nan"):
             with self.assertRaises(ValueError):
                 parse(raw + bad + "\n", "swap", "lazy")

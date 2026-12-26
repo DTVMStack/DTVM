@@ -83,6 +83,7 @@ void swapPool(RuntimeConfig Config, const std::vector<uint8_t> &Bytes,
               bool Contended) {
   auto RT = Runtime::newRuntime(Config);
   require(RT && RT->getConfig().Mode == Config.Mode, "wrong Wasm mode");
+  RT->setWASIDeterministic(true);
   require(LOAD_HOST_MODULE(RT, zen::host, wasi_snapshot_preview1),
           "missing WASI");
   auto Mod = RT->loadModule("swap", Bytes.data(), Bytes.size());
@@ -108,6 +109,7 @@ void swapPool(RuntimeConfig Config, const std::vector<uint8_t> &Bytes,
             "missing swap JIT entry");
     require(!Lazy || !Lazy->getForegroundCompileCount(), "not cold");
   }
+  uint32_t ColdBodies = 0;
   measure(
       [&](bool Peer) {
         std::vector<zen::common::TypedValue> Results;
@@ -116,10 +118,13 @@ void swapPool(RuntimeConfig Config, const std::vector<uint8_t> &Bytes,
                     Results.size() == 1 &&
                     Results[0].Value.I64 == 500 * (3987 + 249),
                 "incorrect swap total");
+        if (!Peer && Lazy && !ColdBodies)
+          ColdBodies = Lazy->getForegroundCompileCount();
       },
       Contended);
   if (Lazy) {
-    require(Lazy->getForegroundCompileCount() > 0, "no lazy compilation");
+    require(ColdBodies > 0 && Lazy->getForegroundCompileCount() == ColdBodies,
+            "missing or repeated lazy compilation");
     std::cout << "bodies=" << Lazy->getForegroundCompileCount() << '\n';
   }
   if (Config.Mode == RunMode::MultipassMode) {
@@ -152,7 +157,7 @@ void merkle(RuntimeConfig Config, const std::vector<uint8_t> &Bytes) {
   Msg.gas = 21000000;
   auto Inst = Iso->createEVMInstance(**Mod, Msg.gas);
   require(bool(Inst), "cannot instantiate merkle");
-  int64_t Gas = 0;
+  constexpr int64_t ExpectedGas = 831273;
   measure(
       [&](bool) {
         (*Inst)->resetForNewCall(EVMC_CANCUN);
@@ -165,12 +170,11 @@ void merkle(RuntimeConfig Config, const std::vector<uint8_t> &Bytes) {
                     std::all_of(Result.output_data, Result.output_data + 32,
                                 [](uint8_t B) { return B == 0; }),
                 "incorrect Merkle result");
-        auto Used = Msg.gas - Result.gas_left;
-        require(Used > 0 && (!Gas || Gas == Used), "unstable gas");
-        Gas = Used;
+        require(Result.gas_left == Msg.gas - ExpectedGas,
+                "incorrect Merkle gas");
       },
       false);
-  std::cout << "gas=" << Gas << '\n';
+  std::cout << "gas=" << ExpectedGas << '\n';
   RT->getStatistics().report();
 }
 } // namespace

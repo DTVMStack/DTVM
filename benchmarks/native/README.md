@@ -38,16 +38,16 @@ gas mismatches and missing JIT code always fail.
 
 ## What is measured
 
-* **swap**: the paper benchmark's unoptimized traditional Wasm AMM,
+* **swap**: the paper benchmark's O2 traditional Wasm AMM,
   1,000 alternating swaps of 1,000 units per call (2,118,000 total).
   Eager and serial lazy MultiPass, no background pool or code cache.
 * **merkle**: deployed Solidity runtime from the paper benchmark, Cancun
   selector 8903c5a2. The alternating proof does not match the constructed
-  root, so expect ABI false and identical gas. Each call resets the instance.
+  root, so expect ABI false and 831,273 gas. Each call resets the instance.
   EVM MultiPass is eager only.
 * **compile_ms**: runtime JIT timer (lazy: stub setup only).
   **foreground_ms**: lazy body compilation including linking, summed across
-  the recorded body count. This time is also inside **first_us**, the first
+  the recorded body count (ms_per_body is its mean). This time is also inside **first_us**, the first
   invocation after instantiation. ARM64 additionally measures two synchronized
   cold calls sharing one module on distinct instances (paired first_us is
   wall time to finish both including join, not isolated mutex wait). The x86

@@ -25,9 +25,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubuntu-24.04, arch: x86_64}
-          - {runner: ubuntu-24.04-arm, arch: aarch64}
-          - {runner: macos-26, arch: arm64}
+          - {runner: ubuntu-24.04, arch: x86_64, binary: x86-64}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, binary: 'ARM aarch64'}
+          - {runner: macos-26, arch: arm64, binary: arm64}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,7 +72,6 @@ jobs:
           if ! grep -q 'benchmarks/native/target.cmake' base/src/CMakeLists.txt; then
             printf '\ninclude(../benchmarks/native/target.cmake)\n' >> base/src/CMakeLists.txt
           fi
-          export FETCHCONTENT_BASE_DIR="$RUNNER_TEMP/deps"
           for tree in base candidate; do
             cmake -S "$tree" -B "$tree/build" -G Ninja \
               -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
@@ -80,7 +79,7 @@ jobs:
               -DZEN_ENABLE_MULTIPASS_JIT=ON -DZEN_ENABLE_CPU_EXCEPTION=OFF \
               -DZEN_ENABLE_EVM=ON
             cmake --build "$tree/build" --target nativePerf --parallel 3
-            file "$tree/build/nativePerf" | grep -E 'x86-64|ARM aarch64|arm64'
+            file "$tree/build/nativePerf" | grep -F '${{ matrix.binary }}'
           done
 
       - name: Compare native processes
