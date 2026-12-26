@@ -106,7 +106,7 @@ jobs:
             codesign --force --sign - --options runtime --entitlements build/jit.plist "$exe"
             codesign --verify --strict "$exe"
             codesign -dv --verbose=4 "$exe" 2>&1 | grep 'flags=.*runtime'
-            codesign -d --entitlements - "$exe" | python3 -c 'import plistlib,sys; assert plistlib.load(sys.stdin.buffer) == {"com.apple.security.cs.allow-jit": True}'
+            codesign -d --entitlements - "$exe" | python3 -c 'import plistlib,sys; assert plistlib.loads(sys.stdin.buffer.read()) == {"com.apple.security.cs.allow-jit": True}'
           done
 
       - name: Check large modules, worker stack exhaustion and guest traces
