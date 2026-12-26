@@ -44,6 +44,9 @@ jobs:
       - name: Check native host and comparison logic
         run: |
           test "$(uname -m)" = "${{ matrix.arch }}"
+          fixture=benchmarks/paper/benchmarks/overflow/perf_test_swap_pool_non_dtvm_O2.wasm
+          git -C candidate lfs pull --include="$fixture"
+          test "$(head -c 4 "candidate/$fixture" | od -An -tx1 | tr -d ' ')" = 0061736d
           python3 -m unittest discover -s candidate/benchmarks/native
       - name: Install LLVM 15 on Linux
         if: runner.os == 'Linux'

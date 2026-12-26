@@ -23,6 +23,7 @@ older revisions). On macOS set LLVM_DIR to the extracted LLVM 15 CMake directory
 From the candidate tree:
 
 ```sh
+git lfs pull --include=benchmarks/paper/benchmarks/overflow/perf_test_swap_pool_non_dtvm_O2.wasm
 python3 -m unittest discover -s benchmarks/native
 python3 benchmarks/native/compare.py ../base/build/nativePerf build/nativePerf \
   --base-sha "$(git -C ../base rev-parse HEAD)" --candidate-sha "$(git rev-parse HEAD)"
