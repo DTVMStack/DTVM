@@ -14,6 +14,8 @@
 #include "singlepass/x64/compiler.h"
 #elif defined(ZEN_BUILD_TARGET_AARCH64)
 #include "singlepass/a64/compiler.h"
+#include <mutex>
+#include <unistd.h>
 #else
 #error "unsupported cpu architecture"
 #endif
@@ -360,14 +362,30 @@ LazySinglepassCompiler::compileFunctionOnRequest(uint8_t *NextStubPtr) {
   return State->compileFunctionOnRequest(NextStubPtr);
 }
 
+#else
+struct LazySinglepassCompiler::Impl {};
+LazySinglepassCompiler::LazySinglepassCompiler(Module *) {}
+LazySinglepassCompiler::~LazySinglepassCompiler() = default;
+void LazySinglepassCompiler::precompileStubs() {}
+uint8_t *LazySinglepassCompiler::compileFunctionOnRequest(uint8_t *) {
+  ZEN_UNREACHABLE();
+}
+
+#endif
+
+#if defined(ZEN_SINGLEPASS_LAZY_COMPILE) || defined(ZEN_BUILD_TARGET_AARCH64)
 struct Tier0SinglepassCompiler::Impl {
   Module *Mod = nullptr;
+#ifdef ZEN_SINGLEPASS_LAZY_COMPILE
   uint8_t *CodeSlabCursor = nullptr;
   uint8_t *CodeSlabEnd = nullptr;
+#endif
   std::vector<uint8_t *> CompiledBodies;
   std::deque<OSRLoopSite> OSRSites;
   std::mutex CompileMtx;
+#ifdef ZEN_SINGLEPASS_LAZY_COMPILE
   OnePassCompiler<X86OnePassCompiler> Compiler;
+#endif
   JITCompilerContext Ctx = {};
   asmjit::Environment Env = asmjit::Environment::host();
   asmjit::CodeHolder Holder;
@@ -383,9 +401,12 @@ struct Tier0SinglepassCompiler::Impl {
     Ctx.OSRThreshold = OSRThreshold;
     Ctx.RequestOSR = RequestFn;
     Ctx.OSRSites = &OSRSites;
+#ifdef ZEN_SINGLEPASS_LAZY_COMPILE
     Compiler.initModule(&Ctx);
+#endif
   }
 
+#ifdef ZEN_SINGLEPASS_LAZY_COMPILE
   uint8_t *allocateCodeBytes(size_t CodeSize) {
     constexpr size_t FuncAlign = 16;
     constexpr size_t SlabGranularity = 64 * 1024;
@@ -410,6 +431,8 @@ struct Tier0SinglepassCompiler::Impl {
     return Ptr;
   }
 
+#endif
+
   uint8_t *compileFunction(uint32_t FuncIdx) {
     ZEN_ASSERT(FuncIdx < Mod->getNumInternalFunctions());
     std::lock_guard<std::mutex> Lock(CompileMtx);
@@ -428,23 +451,48 @@ struct Tier0SinglepassCompiler::Impl {
       Holder.reset(asmjit::ResetPolicy::kSoft);
       checkAsmJit(Holder.init(Env));
       Holder.setErrorHandler(&ErrHandler);
+#ifdef ZEN_BUILD_TARGET_AARCH64
+      OnePassCompiler<A64OnePassCompiler> Compiler;
+      Compiler.initModule(&Ctx);
+      if (!Compiler.compile(&Holder) || OSRSites.size() == OSRSitesBefore) {
+        OSRSites.resize(OSRSitesBefore);
+        return nullptr;
+      }
+#else
       Compiler.compile(&Holder);
+#endif
       checkAsmJit(Holder.flatten());
       checkAsmJit(Holder.resolveUnresolvedLinks());
 
       const size_t CodeSize = Holder.codeSize();
+#ifdef ZEN_BUILD_TARGET_AARCH64
+      const size_t Page = getpagesize();
+      const size_t Bytes = ZEN_ALIGN(CodeSize, Page);
+      auto *BodyPtr = static_cast<uint8_t *>(
+          Mod->getJITCodeMemPool().allocate(Bytes, Page));
+      platform::mprotect(BodyPtr, Bytes, PROT_READ | PROT_WRITE);
+#else
       uint8_t *BodyPtr = allocateCodeBytes(CodeSize);
+#endif
 
       checkAsmJit(Holder.relocateToBase(reinterpret_cast<uint64_t>(BodyPtr)));
       checkAsmJit(Holder.copyFlattenedData(
           BodyPtr, CodeSize, asmjit::CopySectionFlags::kPadSectionBuffer));
+#ifdef ZEN_BUILD_TARGET_AARCH64
+      platform::mprotect(BodyPtr, Bytes, PROT_READ | PROT_EXEC);
+      auto *Start = reinterpret_cast<char *>(BodyPtr);
+      __builtin___clear_cache(Start, Start + CodeSize);
+#else
       Compiler.finalizeFunctionToStubs(BodyPtr);
+#endif
 
       CompiledBodies[FuncIdx] = BodyPtr;
       return BodyPtr;
     } catch (...) {
       OSRSites.resize(OSRSitesBefore);
+#ifdef ZEN_SINGLEPASS_LAZY_COMPILE
       Compiler.clearPatchInfos();
+#endif
       throw;
     }
   }
@@ -466,14 +514,6 @@ size_t Tier0SinglepassCompiler::getNumOSRSites() const {
   return State->OSRSites.size();
 }
 #else
-struct LazySinglepassCompiler::Impl {};
-LazySinglepassCompiler::LazySinglepassCompiler(Module *) {}
-LazySinglepassCompiler::~LazySinglepassCompiler() = default;
-void LazySinglepassCompiler::precompileStubs() {}
-uint8_t *LazySinglepassCompiler::compileFunctionOnRequest(uint8_t *) {
-  ZEN_UNREACHABLE();
-}
-
 struct Tier0SinglepassCompiler::Impl {};
 Tier0SinglepassCompiler::Tier0SinglepassCompiler(Module *, bool, int64_t,
                                                  OSRRequestFn) {}

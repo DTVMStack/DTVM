@@ -31,6 +31,7 @@ class A64OnePassDataLayout : public OnePassDataLayout<A64OnePassABI> {
 protected:
   // VM state to track register/stack status
   A64MachineState VmState;
+  uint32_t CounterBase = 0;
 
   // each time stack increase 32-byte
   constexpr static uint32_t StackIncrement = 32;
@@ -131,14 +132,19 @@ public:
       }
     } // for (...)
 
+    if (Ctx->EnableLoopOSR)
+      StackTop += Func->Summary.LoopCount * 8;
     // set StackUsed and _stack_budget
     StackUsed = ((StackTop + 15) / 16) * 16;
+    CounterBase = StackUsed;
     StackBudget = StackUsed + StackIncrement;
     // set param in register
     if (FuncType->NumParams) {
       ParamInRegister = true;
     }
   }
+
+  uint32_t getCounterBase() const { return CounterBase; }
 
   void finalizeFunction() {
     // check _vm_state

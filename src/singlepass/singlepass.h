@@ -18,6 +18,9 @@ struct OSRLoopSite {
   static constexpr uint32_t PromotionOnly = UINT32_MAX;
   uint32_t FuncIdx = 0;
   uint32_t LoopOrdinal = 0;
+#ifdef ZEN_BUILD_TARGET_AARCH64
+  std::atomic<uint64_t> Entries{0};
+#endif
   alignas(8) std::atomic<int64_t> Countdown{0};
   alignas(8) std::atomic<uint8_t *> OSRCodePtr{nullptr};
   std::atomic<uint8_t> State{0}; // 0: Cold, 1: Queued, 2: Ready, 3: Disabled
