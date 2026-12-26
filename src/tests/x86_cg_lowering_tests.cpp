@@ -1740,10 +1740,17 @@ void runCgLoopOpt(CgFunction &MF) {
     !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
 #ifndef ZEN_ENABLE_DWASM
-TEST(X86CgLowering, PairPointerWalkKeepsBothEarlyExits) {
-  enum Variant { Fallthrough, ExplicitMiss, OtherCursor, OtherTest, Inverted };
-  for (Variant V :
-       {Fallthrough, ExplicitMiss, OtherCursor, OtherTest, Inverted}) {
+TEST(X86CgLowering, UnrollPointerWalkKeepsBothEarlyExits) {
+  enum Variant {
+    Fallthrough,
+    ExplicitMiss,
+    LongBody,
+    OtherCursor,
+    OtherTest,
+    Inverted
+  };
+  for (Variant V : {Fallthrough, ExplicitMiss, LongBody, OtherCursor, OtherTest,
+                    Inverted}) {
     SCOPED_TRACE(V);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -1768,9 +1775,11 @@ TEST(X86CgLowering, PairPointerWalkKeepsBothEarlyExits) {
       MF.createCgInstruction(*BB, MF.getTargetInstrInfo().get(Op), Ops);
     };
     Emit(Header, X86::MOV32rm,
-         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RBX), Imm(4), Reg(0)});
+         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RBX),
+          Imm(V == LongBody ? 4096 : 4), Reg(0)});
     Emit(Header, X86::MOVZX32rm16,
-         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RSI),
+          Imm(V == LongBody ? 4096 : 0), Reg(0)});
     Emit(Header, X86::CMP32rr, {Reg(X86::ESI), Reg(X86::EDX)});
     emitCondBr(MF, *Header, Hit, X86::COND_E);
     Header->addSuccessorWithoutProb(Latch);
@@ -1791,16 +1800,18 @@ TEST(X86CgLowering, PairPointerWalkKeepsBothEarlyExits) {
     ASSERT_TRUE(MC.hasDirectText());
     const auto &Bytes = Ctx.getObjBuffer();
     auto Dest = [&](int Pos) { return Pos + 2 + int8_t(Bytes[Pos + 1]); };
-    // Each iteration has a 10-byte key check, JE, 5-byte latch and Jcc.
-    if (V == Fallthrough || V == ExplicitMiss) {
-      ASSERT_EQ(Bytes.size(), V == ExplicitMiss ? 42u : 40u);
-      EXPECT_EQ(uint8_t(Bytes[10]), 0x74);
-      EXPECT_EQ(uint8_t(Bytes[17]), 0x74);
-      EXPECT_EQ(Dest(10), V == ExplicitMiss ? 40 : 39);
-      EXPECT_EQ(Dest(17), V == ExplicitMiss ? 41 : 38);
-      EXPECT_EQ(Dest(29), Dest(10));
-      EXPECT_EQ(uint8_t(Bytes[36]), 0x75);
-      EXPECT_EQ(Dest(36), 0);
+    if (V == Fallthrough || V == ExplicitMiss || V == LongBody) {
+      // Two disp32 operands add seven bytes, exceeding the four-way budget.
+      const int Step = V == LongBody ? 26 : 19;
+      const int End = Step * (V == LongBody ? 2 : 4);
+      ASSERT_EQ(Bytes.size(), End + (V == ExplicitMiss ? 4u : 2u));
+      for (int I = Step; I <= End; I += Step) {
+        EXPECT_EQ(uint8_t(Bytes[I - 9]), 0x74);
+        EXPECT_EQ(Dest(I - 9), End + (V == ExplicitMiss ? 2 : 1));
+        EXPECT_EQ(uint8_t(Bytes[I - 2]), I == End ? 0x75 : 0x74);
+        EXPECT_EQ(Dest(I - 2),
+                  I == End ? 0 : End + (V == ExplicitMiss ? 3 : 0));
+      }
     } else {
       ASSERT_EQ(Bytes.size(), 21u);
       EXPECT_EQ(Dest(17), 0);
@@ -1857,6 +1868,78 @@ TEST(X86CgLowering, SinkOnlyExitCopiesWithAnIntactSource) {
     if (Case == Valid) {
       EXPECT_EQ(uint8_t(Bytes[Branch + 2]), 0x89);
       EXPECT_EQ(uint8_t(Bytes[Branch + 3]), 0xc2); // mov edx, eax
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, ScaleOnlyInvariantCountdownReduction) {
+  enum Scenario {
+    Wide,
+    Narrow,
+    BaseWrite,
+    IndexWrite,
+    WrongStep,
+    WrongTest,
+    WrongBranch,
+    ExtraStore
+  };
+  for (auto Case : {Wide, Narrow, BaseWrite, IndexWrite, WrongStep, WrongTest,
+                    WrongBranch, ExtraStore}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Loop);
+    MF.appendCgBasicBlock(Exit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](unsigned Op, SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
+    };
+    unsigned Acc = Case == Narrow ? X86::EAX : X86::RAX;
+    Emit(Case == Narrow ? X86::ADD32rm : X86::ADD64rm,
+         {Def(Acc), Reg(Acc), Reg(Case == BaseWrite ? X86::RAX : X86::RBX),
+          Imm(1), Reg(Case == IndexWrite ? X86::RCX : X86::RSI), Imm(0),
+          Reg(0)});
+    if (Case == ExtraStore)
+      Emit(X86::MOV64mr,
+           {Reg(X86::RBX), Imm(1), Reg(0), Imm(0), Reg(0), Reg(Acc)});
+    Emit(X86::LEA64_32r, {Def(X86::ECX), Reg(X86::RCX), Imm(1), Reg(0),
+                          Imm(Case == WrongStep ? -2 : -1), Reg(0)});
+    Emit(X86::TEST32rr,
+         {Reg(X86::ECX), Reg(Case == WrongTest ? X86::EAX : X86::ECX)});
+    emitCondBr(MF, *Loop, Loop,
+               Case == WrongBranch ? X86::COND_E : X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    if (Case == Wide || Case == Narrow) {
+      SmallVector<uint8_t, 24> Expected;
+      if (Case == Wide)
+        Expected.append({0x83, 0xe9, 1, 0x48, 0x83, 0xc1, 1, 0x48});
+      Expected.append({0x0f, 0xaf, 0x0c, 0x33});
+      if (Case == Wide)
+        Expected.push_back(0x48);
+      Expected.append({0x01, 0xc8, 0x31, 0xc9, 0xc3});
+      ASSERT_EQ(Expected.size(), Bytes.size());
+      for (size_t I = 0; I < Expected.size(); ++I)
+        EXPECT_EQ(Expected[I], uint8_t(Bytes[I]));
+    } else {
+      ASSERT_GE(Bytes.size(), 3u);
+      EXPECT_EQ(uint8_t(Bytes[Bytes.size() - 3]),
+                Case == WrongBranch ? 0x74 : 0x75);
     }
     Ctx.finalize();
     finishLitmus(F);

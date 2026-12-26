@@ -735,6 +735,65 @@ static bool trySinkLoopCopy(const CgBasicBlock &BB,
   return true;
 }
 
+// A versioned loop can reduce to a register accumulator plus a single
+// invariant load. For ordinary unshared memory the first read still traps
+// at the same address, and no instruction in the loop can change its value.
+// Keep this restricted to the exact side-effect-free countdown body.
+static bool tryScaleInvariantReduction(const CgBasicBlock &BB,
+                                       SmallVectorImpl<char> &Bytes) {
+  if (BB.empty() ||
+      (BB.front().getOpcode() != X86::ADD64rm &&
+       BB.front().getOpcode() != X86::ADD32rm) ||
+      BB.back().getOpcode() != X86::JCC_1 || !BB.back().getOperand(0).isMBB() ||
+      BB.back().getOperand(0).getMBB() != &BB ||
+      !BB.back().getOperand(1).isImm() ||
+      BB.back().getOperand(1).getImm() != X86::COND_NE)
+    return false;
+  auto It = BB.begin();
+  const auto &Add = *It++;
+  const auto &Step = *It++;
+  if (Step.getOpcode() != X86::LEA64_32r)
+    return false;
+  const auto &Test = *It++;
+  if (Test.getOpcode() != X86::TEST32rr || &*It != &BB.back())
+    return false;
+  const bool Wide = Add.getOpcode() == X86::ADD64rm;
+  unsigned Dst = Add.getOperand(0).getReg();
+  unsigned A = Wide ? encodeGPR64(Dst) : encodeGPR32(Dst);
+  unsigned IV = Step.getOperand(0).getReg();
+  unsigned C = encodeGPR32(IV);
+  if (A >= 16 || C >= 16 || A == C || A == 4 || C == 4 ||
+      Add.getOperand(1).getReg() != Dst ||
+      encodeGPR64(Step.getOperand(1).getReg()) != C ||
+      Step.getOperand(3).getReg() || !Step.getOperand(4).isImm() ||
+      Step.getOperand(4).getImm() != -1 || Step.getOperand(5).getReg() ||
+      Test.getOperand(0).getReg() != IV || Test.getOperand(1).getReg() != IV)
+    return false;
+  for (unsigned I : {2u, 4u}) {
+    if (!Add.getOperand(I).isReg())
+      return false;
+    unsigned R = encodeGPR64(Add.getOperand(I).getReg());
+    if (R == A || R == C)
+      return false;
+  }
+
+  SmallVector<char, 32> Out;
+  if (Wide) {
+    // do-while: a zero input means 2^32 additions. Zero-extend (n-1)
+    // then add one in i64. In i32 the product already wraps correctly.
+    emitRR(Out, 0, 0, 0x83, 5, C, false);
+    Out.push_back(1);
+    emitRR(Out, 0, 0, 0x83, 0, C, true);
+    Out.push_back(1);
+  }
+  if (!emitMemOp(Out, Add, 2, 0, 0x0f, 0xaf, C, Wide))
+    return false;
+  emitRR(Out, 0, 0, 0x01, C, A, Wide);
+  emitRR(Out, 0, 0, 0x31, C, C, false); // Restore zero IV and TEST flags.
+  Bytes.append(Out.begin(), Out.end());
+  return true;
+}
+
 // A single-block loop can carry a stored accumulator directly into the
 // next iteration. Every entry except the local backedge still loads it.
 // Keep all stores, including those observable by aliasing reads or traps.
@@ -1777,14 +1836,14 @@ struct LoopDispatch {
   }
 };
 #ifndef ZEN_ENABLE_DWASM
-// Pair short searches with a dependent key and a pointer-chasing latch.
+// Unroll short searches with a dependent key and a pointer-chasing latch.
 // Duplicate the original header and latch before the regular header. Both
 // exits are kept, so no load moves ahead of a check or a possible trap.
 template <typename Validate>
-static bool tryPairPointerWalk(const CgBasicBlock &BB,
-                               const Validate &ValidBlock,
-                               SmallVectorImpl<char> &Bytes,
-                               SmallVectorImpl<TextFixup> &Fixups) {
+static bool tryUnrollPointerWalk(const CgBasicBlock &BB,
+                                 const Validate &ValidBlock,
+                                 SmallVectorImpl<char> &Bytes,
+                                 SmallVectorImpl<TextFixup> &Fixups) {
   if (BB.empty() || BB.front().getOpcode() != X86::MOV32rm ||
       BB.back().getOpcode() != X86::JCC_1)
     return false;
@@ -1852,13 +1911,19 @@ static bool tryPairPointerWalk(const CgBasicBlock &BB,
       Test.getOperand(0).getReg() != Link.getOperand(0).getReg() ||
       Test.getOperand(1).getReg() != Link.getOperand(0).getReg())
     return false;
-  Fixups.push_back(
-      {uint32_t(Bytes.size() + Off), Match->getNumber(), FixupKind::CondJump});
-  Bytes.append(Out.begin(), Out.end());
-  Fixups.push_back(
-      {uint32_t(Bytes.size()), Miss->getNumber(), FixupKind::CondJump});
-  Bytes.push_back(0x74);
-  Bytes.push_back(0);
+  const auto MissOff = Out.size();
+  Out.push_back(0x74);
+  Out.push_back(0);
+  // Reduce taken backedges on longer walks. Include the original iteration
+  // in a 96-byte budget before branch relaxation, keeping larger walks paired.
+  const unsigned Copies = Out.size() * 4 <= 96 ? 3 : 1;
+  for (unsigned I = 0; I < Copies; ++I) {
+    Fixups.push_back({uint32_t(Bytes.size() + Off), Match->getNumber(),
+                      FixupKind::CondJump});
+    Fixups.push_back({uint32_t(Bytes.size() + MissOff), Miss->getNumber(),
+                      FixupKind::CondJump});
+    Bytes.append(Out.begin(), Out.end());
+  }
   return true;
 }
 #endif
@@ -2057,7 +2122,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
 #ifndef ZEN_ENABLE_DWASM
-  unsigned WalkPairs = 0;
+  unsigned WalkGroups = 0;
 #endif
   bool Expanded = false;
   constexpr unsigned TableDisplacement = 1 + X86::AddrDisp;
@@ -2076,10 +2141,11 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     HasLayoutPadding |= AlignBytes != 0;
 
 #ifndef ZEN_ENABLE_DWASM
-    // Limit extra search code to two 32-byte prefixes before relaxation.
-    if (WalkPairs < 2 && tryPairPointerWalk(*BB, ValidBlock, Bytes, Fixups))
-      ++WalkPairs;
-    if (tryForwardLoopStore(*BB, Bytes) || trySinkLoopCopy(*BB, Bytes)) {
+    // Limit extra search code to two groups of at most 72 added bytes each.
+    if (WalkGroups < 2 && tryUnrollPointerWalk(*BB, ValidBlock, Bytes, Fixups))
+      ++WalkGroups;
+    if (tryForwardLoopStore(*BB, Bytes) || trySinkLoopCopy(*BB, Bytes) ||
+        tryScaleInvariantReduction(*BB, Bytes)) {
       if (Bytes.size() > MaxTextBytes)
         return false;
       continue;
