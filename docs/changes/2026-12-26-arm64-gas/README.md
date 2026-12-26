@@ -1,6 +1,6 @@
 # Change: ARM64 EVM gas register
 
-- **Status**: Proposed
+- **Status**: Implemented
 - **Date**: 2026-12-26
 - **Tier**: Light
 
@@ -21,6 +21,6 @@ frontend synchronization contract (see the compiler module specification).
 
 ## Checklist
 
-- [ ] Enable the existing option on ARM64 without x86 headers.
-- [ ] Check GAS after a cold storage read, exact gas and out-of-gas.
-- [ ] Document register allocation and validate native performance and parity.
+- [x] Enable the existing option on ARM64 without x86 headers.
+- [x] Check GAS after a cold storage read, exact gas and out-of-gas.
+- [x] Document register allocation and validate native performance and parity.
