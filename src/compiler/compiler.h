@@ -6,7 +6,11 @@
 
 #include "compiler/common/common_defs.h"
 #include "compiler/lazy_initial_ra_policy.h"
+#ifdef ZEN_USE_LLVM_IR
+#include "compiler/target/llvm/backend.h"
+#else
 #include "compiler/stub/stub_builder.h"
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -34,6 +38,10 @@ class JITCompilerBase : public NonCopyable {
 protected:
   virtual ~JITCompilerBase() = default;
 
+public:
+  static void optimizeMIR(MModule &Mod, MFunction &Func, bool VerifyMIR = true);
+
+protected:
   static void compileMIRToCgIR(MModule &Mod, MFunction &MFunc,
                                CgFunction &CgFunc, bool DisableGreedyRA,
                                bool KeepFirstParamInRegister = false,
@@ -99,7 +107,11 @@ public:
 
   void compileFunctionInBackgroud(WasmFrontendContext &Ctx, uint32_t FuncIdx);
 
+#ifdef ZEN_USE_LLVM_IR
+  uint8_t *compileFunctionOnRequest(uint32_t FuncIdx);
+#else
   uint8_t *compileFunctionOnRequest(uint8_t *FuncStubCodePtr);
+#endif
 
   /// Test seam: false for single-internal-function lazy modules (no FastRA
   /// FG / Greedy BG split) and for single-thread lazy.
@@ -249,7 +261,12 @@ private:
   std::atomic<uint32_t> PrivateProfilePublishes{0};
   std::atomic<uint32_t> PrivateGreedyPublishes{0};
 
+#ifdef ZEN_USE_LLVM_IR
+  native::Entries Stubs;
+  std::unique_ptr<native::Slot[]> Slots;
+#else
   JITStubBuilder StubBuilder;
+#endif
   WasmFrontendContext *MainContext;
   MModule *Mod;
 

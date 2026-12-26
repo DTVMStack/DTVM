@@ -3,6 +3,7 @@
 
 #include "compiler/compiler.h"
 #include "common/thread_pool.h"
+#ifndef ZEN_USE_LLVM_IR
 #include "compiler/cgir/cg_function.h"
 #include "compiler/cgir/pass/dead_cg_instruction_elim.h"
 #include "compiler/cgir/pass/expand_post_ra_pseudos.h"
@@ -12,6 +13,7 @@
 #include "compiler/cgir/pass/reg_alloc_basic.h"
 #include "compiler/cgir/pass/reg_alloc_greedy.h"
 #include "compiler/cgir/pass/register_coalescer.h"
+#endif
 #include "compiler/context.h"
 #include "compiler/frontend/parser.h"
 #include "compiler/lazy_promotion_budget.h"
@@ -20,11 +22,13 @@
 #include "compiler/mir/pass/dead_basicblock_elim.h"
 #include "compiler/mir/pass/peephole.h"
 #include "compiler/mir/pass/verifier.h"
+#ifndef ZEN_USE_LLVM_IR
 #include "compiler/target/x86/scalar_avx_policy.h"
 #include "compiler/target/x86/x86_cg_loop_opt.h"
 #include "compiler/target/x86/x86_cg_peephole.h"
 #include "compiler/target/x86/x86_mc_lowering.h"
 #include "compiler/target/x86/x86lowering.h"
+#endif
 #include "compiler/wasm_frontend/wasm_mir_compiler.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Object/ELFObjectFile.h"
@@ -77,10 +81,8 @@ static inline bool isFuncNeedGreedyRA(uint32_t FuncIdx) {
 }
 #endif // ZEN_ENABLE_DEBUG_GREEDY_RA
 
-void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
-                                       CgFunction &CgFunc, bool DisableGreedyRA,
-                                       bool KeepFirstParamInRegister,
-                                       bool VerifyMIR, bool WasmWithLoops) {
+void JITCompilerBase::optimizeMIR(MModule &MMod, MFunction &MFunc,
+                                  bool VerifyMIR) {
 #ifdef ZEN_ENABLE_MULTIPASS_JIT_LOGGING
   llvm::DebugFlag = true;
   llvm::dbgs() << "\n########## MIR Dump ##########\n\n";
@@ -106,7 +108,14 @@ void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
       throw getError(ErrorCode::MIRVerifyingFailed);
     }
   }
+}
 
+#ifndef ZEN_USE_LLVM_IR
+void JITCompilerBase::compileMIRToCgIR(MModule &MMod, MFunction &MFunc,
+                                       CgFunction &CgFunc, bool DisableGreedyRA,
+                                       bool KeepFirstParamInRegister,
+                                       bool VerifyMIR, bool WasmWithLoops) {
+  optimizeMIR(MMod, MFunc, VerifyMIR);
   CgFunction &MF = CgFunc;
   const uint32_t MFuncIdx = MFunc.getFuncIdx();
   bool UseFastRA = DisableGreedyRA;
@@ -806,8 +815,32 @@ static bool preferDemandOnlyLoops(runtime::Module &Module,
 #endif
 }
 
+#else
+void EagerJITCompiler::compile() {
+  auto Timer = Stats.startRecord(utils::StatisticPhase::JITCompilation);
+  WasmFrontendContext Ctx(*WasmMod);
+  MModule Mod(Ctx);
+  buildAllMIRFuncTypes(Ctx, Mod, *WasmMod);
+  auto &Pool = WasmMod->getJITCodeMemPool();
+  Ctx.CodeMPool = &Pool;
+  auto Entries = native::compileWasm(Ctx, Mod, Config.DisableMultipassGreedyRA);
+  for (unsigned I = 0; I < Entries.size(); ++I)
+    WasmMod->getCodeEntry(I + WasmMod->getNumImportFunctions())->JITCodePtr =
+        Entries[I];
+  WasmMod->setJITCodeAndSize(const_cast<uint8_t *>(Pool.getMemStart()),
+                             Pool.getMemEnd() - Pool.getMemStart());
+  Stats.noteEagerFunctionsCompiled(NumInternalFunctions);
+  Stats.stopRecord(Timer);
+}
+#endif
+
 LazyJITCompiler::LazyJITCompiler(Module *WasmMod)
-    : WasmJITCompiler(WasmMod), StubBuilder(WasmMod->getJITCodeMemPool()) {
+    : WasmJITCompiler(WasmMod)
+#ifndef ZEN_USE_LLVM_IR
+      ,
+      StubBuilder(WasmMod->getJITCodeMemPool())
+#endif
+{
   MainContext = new WasmFrontendContext(*WasmMod);
   MainContext->Lazy = true;
   MainContext->CodeMPool = &WasmMod->getJITCodeMemPool();
@@ -826,7 +859,9 @@ LazyJITCompiler::LazyJITCompiler(Module *WasmMod)
   const bool UseBackgroundGreedy =
       !Config.DisableMultipassMultithread && NumInternalFunctions > 1;
   if (UseBackgroundGreedy) {
+#ifndef ZEN_USE_LLVM_IR
     CompactReactor = preferDemandOnlyLoops(*WasmMod, InitialRAPolicy);
+#endif
     uint32_t MaxPoolThreads =
         std::min(Config.NumMultipassThreads, NumInternalFunctions);
     const uint32_t SeedTasks =
@@ -861,7 +896,7 @@ LazyJITCompiler::LazyJITCompiler(Module *WasmMod)
     }
   }
 
-#if !defined(ZEN_ENABLE_SGX)
+#if !defined(ZEN_ENABLE_SGX) && !defined(ZEN_USE_LLVM_IR)
   if (ThreadPool && Config.EnableLazyPrivateTiering &&
       !Config.DisableMultipassGreedyRA && Config.LazyTierMaxFunctions &&
       Config.LazyTierMaxBytes && Config.LazyTierBudgetMs) {
@@ -974,12 +1009,19 @@ void LazyJITCompiler::precompile() {
   auto Timer =
       Stats.startRecord(zen::utils::StatisticPhase::JITLazyPrecompilation);
   buildAllMIRFuncTypes(*MainContext, *Mod, *WasmMod);
+#ifdef ZEN_USE_LLVM_IR
+  Slots = std::make_unique<native::Slot[]>(NumInternalFunctions);
+  for (unsigned I = 0; I < NumInternalFunctions; ++I)
+    Slots[I] = nullptr;
+  Stubs = native::compileStubs(*Mod, *this, Slots.get());
+#else
   StubBuilder.allocateStubSpace(NumInternalFunctions);
   StubBuilder.compileStubResolver();
   for (uint32_t I = 0; I < NumInternalFunctions; ++I) {
     StubBuilder.compileFunctionToStub(I);
   }
   StubBuilder.finalizeStubs();
+#endif
   if (ThreadPool) {
     DeferredWasiEntry = findDeferredWasiEntry();
     if (DeferredWasiEntry == -1u && !CompactReactor)
@@ -992,7 +1034,11 @@ void LazyJITCompiler::precompile() {
     uint32_t RealFuncIdx = NumImportFunctions + I;
     CodeEntry *CE = WasmMod->getCodeEntry(RealFuncIdx);
     ZEN_ASSERT(CE);
+#ifdef ZEN_USE_LLVM_IR
+    CE->JITCodePtr = Stubs[I];
+#else
     CE->JITCodePtr = StubBuilder.getFuncStubCodePtr(I);
+#endif
     // JIT_DUMP_WRITE_FUNC(RealFuncIdx, CE->JITCodePtr,
     //                     MainContext.FuncSizeMap[FuncIdx]);
     // INSERT_JITED_FUNC_PTR((void *)(CE->JITCodePtr), RealFuncIdx);
@@ -1006,6 +1052,10 @@ LazyJITCompiler::compileFunction(WasmFrontendContext &Ctx, uint32_t FuncIdx,
                                  bool DisableGreedyRA, uint8_t *LoopTick,
                                  bool AllowLoopGreedy, bool *SelectedLoopGreedy,
                                  bool CollectPrivateMetadata) {
+#ifdef ZEN_USE_LLVM_IR
+  return native::compileWasm(Ctx, *Mod, DisableGreedyRA, Stubs, FuncIdx)
+      .front();
+#else
   LazyInitialRAPolicy::Timer BudgetTimer(InitialRAPolicy, AllowLoopGreedy);
   const bool LoopGreedy =
       compileWasmToMC(Ctx, *Mod, FuncIdx, DisableGreedyRA, LoopTick,
@@ -1032,6 +1082,7 @@ LazyJITCompiler::compileFunction(WasmFrontendContext &Ctx, uint32_t FuncIdx,
   if (LoopGreedy)
     ForegroundLoopGreedyCount.fetch_add(1, std::memory_order_release);
   return JITFuncCodePtr;
+#endif
 }
 
 void LazyJITCompiler::compileFunctionInBackgroud(WasmFrontendContext &Ctx,
@@ -1043,7 +1094,6 @@ void LazyJITCompiler::compileFunctionInBackgroud(WasmFrontendContext &Ctx,
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyBgCompilation);
   uint8_t *JITFuncCodePtr =
       compileFunction(Ctx, FuncIdx, Config.DisableMultipassGreedyRA);
-  uint8_t *FuncStubCodePtr = StubBuilder.getFuncStubCodePtr(FuncIdx);
   // Publish order: GreedyRA pointer, then Done, then stub patch.
   // Done-before-patch lets a foreground thread that observes Done return
   // GreedyRA even if the stub still points at the trampoline. Stub quality is
@@ -1052,13 +1102,33 @@ void LazyJITCompiler::compileFunctionInBackgroud(WasmFrontendContext &Ctx,
   // rolled back.
   GreedyRACodePtrs[FuncIdx] = JITFuncCodePtr;
   CompileStatuses[FuncIdx] = CompileStatus::Done;
-  JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, JITFuncCodePtr);
+#ifdef ZEN_USE_LLVM_IR
+  Slots[FuncIdx].store(JITFuncCodePtr, std::memory_order_release);
+#else
+  JITStubBuilder::updateStubJmpTargetPtr(
+      StubBuilder.getFuncStubCodePtr(FuncIdx), JITFuncCodePtr);
+#endif
   // Completion/publication count: after canonical pointer, Done, and stub
   // xchg. Release pairs with acquire loads of getBackgroundPublishCount.
   BackgroundPublishCount.fetch_add(1, std::memory_order_release);
   Stats.stopRecord(Timer);
 }
 
+#ifdef ZEN_USE_LLVM_IR
+uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint32_t FuncIdx) {
+  std::lock_guard<std::mutex> Guard(ForegroundMutex);
+  auto &Slot = Slots[FuncIdx];
+  if (auto *Ready = Slot.load(std::memory_order_acquire))
+    return Ready;
+  ++ForegroundCompileCount;
+  auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
+  auto *Code = compileFunction(*MainContext, FuncIdx,
+                               ThreadPool || Config.DisableMultipassGreedyRA);
+  Stats.stopRecord(Timer);
+  uint8_t *Expected = nullptr;
+  return Slot.compare_exchange_strong(Expected, Code) ? Code : Expected;
+}
+#else
 bool LazyJITCompiler::isExportedOrStartFunc(uint32_t RealFuncIdx) const {
   if (RealFuncIdx == WasmMod->getStartFuncIdx()) {
     return true;
@@ -1801,6 +1871,7 @@ void LazyJITCompiler::compilePrivateGreedy(WasmFrontendContext &Ctx,
   }
 }
 
+#endif
 LazyJITCompiler::PrivateTieringStats
 LazyJITCompiler::getPrivateTieringStats() const {
   PrivateTieringStats S;
@@ -1830,6 +1901,7 @@ LazyJITCompiler::OSRStats LazyJITCompiler::getOSRStats() const {
   return S;
 }
 
+#ifndef ZEN_USE_LLVM_IR
 std::pair<std::unique_ptr<MModule>, std::vector<void *>>
 MIRTextJITCompiler::compile(CompileContext &Context, const char *Ptr,
                             size_t Size) {
@@ -1853,3 +1925,5 @@ MIRTextJITCompiler::compile(CompileContext &Context, const char *Ptr,
   }
   return {std::move(Mod), FuncPtrs};
 }
+
+#endif

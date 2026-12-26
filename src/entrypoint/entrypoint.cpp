@@ -18,7 +18,11 @@ namespace zen::entrypoint {
 using namespace common;
 using namespace runtime;
 
-constexpr const uint32_t MaxIntRegs = 6;
+#ifdef ZEN_BUILD_TARGET_AARCH64
+constexpr uint32_t MaxIntRegs = 8;
+#else
+constexpr uint32_t MaxIntRegs = 6;
+#endif
 constexpr const uint32_t MaxFloatRegs = 8;
 
 void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
@@ -31,7 +35,7 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
   uint64_t ArgvBuf[64] = {0};
   uint64_t *ArgvNative = ArgvBuf;
 
-  uint64_t ArgcNative = 1 + MaxFloatRegs * 2 + uint32_t(Args.size()) * 2;
+  size_t ArgcNative = MaxIntRegs + MaxFloatRegs * 2 + Args.size();
   bool HeapArgv = ArgcNative > sizeof(ArgvBuf) / sizeof(uint64_t);
   if (HeapArgv) {
     ArgvNative =
@@ -47,6 +51,21 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
   uint64_t *Ints = (uint64_t *)(Fps + MaxFloatRegs); // store integer registers
   uint64_t *Stacks = Ints + MaxIntRegs; // store extra args in stack
 
+  size_t StackBytes = 0;
+  auto PushStack = [&](auto V) {
+#if defined(ZEN_BUILD_TARGET_AARCH64) && defined(ZEN_BUILD_PLATFORM_DARWIN)
+    // Darwin packs spilled arguments at their natural size and alignment.
+    constexpr size_t Slot = sizeof(V);
+#else
+    constexpr size_t Slot = sizeof(uint64_t);
+#endif
+    StackBytes = ZEN_ALIGN(StackBytes, Slot);
+    std::memcpy(reinterpret_cast<uint8_t *>(Stacks) + StackBytes, &V,
+                sizeof(V));
+    StackBytes += Slot;
+    NumStackArgs = (StackBytes + 7) / 8;
+  };
+
   if (Instance) {
     Ints[NumIntArgs++] = (uint64_t)(uintptr_t)Instance;
   } else {
@@ -61,8 +80,7 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
         std::memcpy(Ints + NumIntArgs, &Value.I32, sizeof(int32_t));
         NumIntArgs++;
       } else {
-        std::memcpy(Stacks + NumStackArgs, &Value.I32, sizeof(int32_t));
-        NumStackArgs++;
+        PushStack(Value.I32);
       }
       break;
     }
@@ -71,8 +89,7 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
         std::memcpy(Ints + NumIntArgs, &Value.I64, sizeof(int64_t));
         NumIntArgs++;
       } else {
-        std::memcpy(Stacks + NumStackArgs, &Value.I64, sizeof(int64_t));
-        NumStackArgs++;
+        PushStack(Value.I64);
       }
       break;
     }
@@ -81,8 +98,7 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
         std::memcpy(Fps + NumFpArgs, &Value.F32, sizeof(float));
         NumFpArgs++;
       } else {
-        std::memcpy(Stacks + NumStackArgs, &Value.F32, sizeof(float));
-        NumStackArgs++;
+        PushStack(Value.F32);
       }
       break;
     }
@@ -91,8 +107,7 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
         std::memcpy(Fps + NumFpArgs, &Value.F64, sizeof(double));
         NumFpArgs++;
       } else {
-        std::memcpy(Stacks + NumStackArgs, &Value.F64, sizeof(double));
-        NumStackArgs++;
+        PushStack(Value.F64);
       }
       break;
     }
@@ -183,6 +198,10 @@ void callNativeGeneral(EVMInstance *Instance, GenericFunctionPointer FuncPtr,
   if (Instance) {
     Instance->getRuntime()->startCPUTracing();
   }
+#ifdef ZEN_USE_LLVM_IR
+  // EVM instances do not have the Wasm stack/linear-memory layout.
+  SkipInstanceProcessing = true;
+#endif
   callNative_Void(FuncPtr, ArgvNative, NumStackArgs, SkipInstanceProcessing);
 
   if (Instance) {

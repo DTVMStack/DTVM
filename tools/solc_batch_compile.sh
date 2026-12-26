@@ -29,7 +29,16 @@ if [ ! -d "$BASE_DIR" ]; then
 fi
 
 pip install solc-select
-solc-select install 0.8.30
+for attempt in 1 2 3; do
+    if solc-select install 0.8.30; then
+        break
+    fi
+    if (( attempt == 3 )); then
+        exit 1
+    fi
+    echo "solc download failed; retrying (attempt $((attempt + 1))/3)" >&2
+    sleep "$((attempt * 5))"
+done
 solc-select use 0.8.30
 
 # Check if solc is available

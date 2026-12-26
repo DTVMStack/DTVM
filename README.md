@@ -65,7 +65,8 @@ The Lazy-JIT compilation framework (ZetaEngine) incorporates two execution modes
 
 `Lazy JIT` relies on `LLVM` 15 for code generation. You can install llvm-15 by download pre-built llvm 15 from github.
 
-Then, build ZetaEngine with `Lazy JIT` (multipass JIT) mode:
+**Linux ARM64 or Apple Silicon:** follow the [native LLVM 15 build and self-check](docs/start.md#native-arm64-multipass)
+for Wasm and EVM. The example below is for x86-64 Wasm.
 
 ```cpp
 cmake -B build -DCMAKE_BUILD_TYPE=Debug -DZEN_ENABLE_MULTIPASS_JIT=ON -DLLVM_DIR=<llvm-path>/lib/cmake/llvm -DLLVM_SYS_150_PREFIX=<llvm-path>
@@ -74,9 +75,9 @@ cmake --build build
 
 Consult: [docs/user-guide.md](docs/user-guide.md) for other CMake options.
 
-Note: Lazy JIT currently only supports the x86-64 target.
+MultiPass and Wasm Lazy JIT support x86-64 and ARM64. On Linux ARM64 and Apple Silicon, use LLVM 15 with the native AArch64 target and build with `-DZEN_ENABLE_SINGLEPASS_JIT=OFF`. The ARM64 backend uses explicit trap checks and atomic lazy dispatch slots. Private tiering and SinglePass OSR remain x86-only.
 
-Private WASM loop helpers can optionally upgrade from FastRA to Greedy using
+On x86-64, private Wasm loop helpers can optionally upgrade from FastRA to Greedy using
 call heat, bounded loop sampling and a per-module compilation budget:
 
 ```sh
