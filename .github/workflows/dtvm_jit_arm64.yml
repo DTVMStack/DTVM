@@ -1,6 +1,8 @@
 name: Native ARM64 JIT
 
-on: workflow_dispatch
+on:
+  push:
+    branches: [devin/1798281097-measure-llvm-private]
 
 permissions:
   contents: read
