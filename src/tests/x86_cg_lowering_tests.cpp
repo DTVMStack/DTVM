@@ -1740,10 +1740,79 @@ void runCgLoopOpt(CgFunction &MF) {
     !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
 #ifndef ZEN_ENABLE_DWASM
-TEST(X86CgLowering, ForwardOnlyStableLoopAccumulator) {
-  enum Scenario { Valid, Offset, Scale, AddressWrite, AliasWrite, SecondStore };
-  for (auto Case :
-       {Valid, Offset, Scale, AddressWrite, AliasWrite, SecondStore}) {
+TEST(X86CgLowering, PairPointerWalkKeepsBothEarlyExits) {
+  enum Variant { Fallthrough, ExplicitMiss, OtherCursor, OtherTest, Inverted };
+  for (Variant V :
+       {Fallthrough, ExplicitMiss, OtherCursor, OtherTest, Inverted}) {
+    SCOPED_TRACE(V);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Header = MF.createCgBasicBlock();
+    auto *Latch = MF.createCgBasicBlock();
+    auto *Miss = MF.createCgBasicBlock();
+    auto *Hit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Header);
+    MF.appendCgBasicBlock(Latch);
+    MF.appendCgBasicBlock(V == ExplicitMiss ? Hit : Miss);
+    MF.appendCgBasicBlock(V == ExplicitMiss ? Miss : Hit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](CgBasicBlock *BB, unsigned Op,
+                    SmallVector<CgOperand, 6> Ops) {
+      MF.createCgInstruction(*BB, MF.getTargetInstrInfo().get(Op), Ops);
+    };
+    Emit(Header, X86::MOV32rm,
+         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RBX), Imm(4), Reg(0)});
+    Emit(Header, X86::MOVZX32rm16,
+         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+    Emit(Header, X86::CMP32rr, {Reg(X86::ESI), Reg(X86::EDX)});
+    emitCondBr(MF, *Header, Hit, X86::COND_E);
+    Header->addSuccessorWithoutProb(Latch);
+    Emit(Latch, X86::MOV32rm,
+         {Def(X86::EBX), Reg(X86::RAX), Imm(1),
+          Reg(V == OtherCursor ? X86::RCX : X86::RBX), Imm(0), Reg(0)});
+    Emit(Latch, X86::TEST32rr,
+         {Reg(X86::EBX), Reg(V == OtherTest ? X86::ECX : X86::EBX)});
+    emitCondBr(MF, *Latch, Header, V == Inverted ? X86::COND_E : X86::COND_NE);
+    if (V == ExplicitMiss)
+      emitUncondBr(MF, *Latch, Miss);
+    else
+      Latch->addSuccessorWithoutProb(Miss);
+    emitRet(MF, *Miss);
+    emitRet(MF, *Hit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    auto Dest = [&](int Pos) { return Pos + 2 + int8_t(Bytes[Pos + 1]); };
+    // Each iteration has a 10-byte key check, JE, 5-byte latch and Jcc.
+    if (V == Fallthrough || V == ExplicitMiss) {
+      ASSERT_EQ(Bytes.size(), V == ExplicitMiss ? 42u : 40u);
+      EXPECT_EQ(uint8_t(Bytes[10]), 0x74);
+      EXPECT_EQ(uint8_t(Bytes[17]), 0x74);
+      EXPECT_EQ(Dest(10), V == ExplicitMiss ? 40 : 39);
+      EXPECT_EQ(Dest(17), V == ExplicitMiss ? 41 : 38);
+      EXPECT_EQ(Dest(29), Dest(10));
+      EXPECT_EQ(uint8_t(Bytes[36]), 0x75);
+      EXPECT_EQ(Dest(36), 0);
+    } else {
+      ASSERT_EQ(Bytes.size(), 21u);
+      EXPECT_EQ(Dest(17), 0);
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, SinkOnlyExitCopiesWithAnIntactSource) {
+  enum Scenario { Valid, Read, Write, Clobber, Different, Carried };
+  for (auto Case : {Valid, Read, Write, Clobber, Different, Carried}) {
     SCOPED_TRACE(Case);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -1763,17 +1832,108 @@ TEST(X86CgLowering, ForwardOnlyStableLoopAccumulator) {
       MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
     };
 
+    auto Source = Case == Carried ? X86::EDX : X86::ECX;
+    Emit(X86::MOV32rr, {Def(X86::EAX), Reg(Source)});
+    Emit(X86::MOV32rr,
+         {Def(X86::EDX), Reg(Case == Different ? X86::EBX : Source)});
     Emit(X86::MOV32rm,
-         {Def(X86::EAX), Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
-    Emit(X86::ADD32rr, {Def(X86::EAX), Reg(X86::EAX), Reg(X86::ECX)});
-    auto Store = [&]() {
-      Emit(X86::MOV32mr,
-           {Reg(X86::RBX), Imm(Case == Scale ? 2 : 1), Reg(X86::RSI),
-            Imm(Case == Offset ? 4 : 0), Reg(0), Reg(X86::EAX)});
+         {Def(X86::ECX), Reg(X86::RBX), Imm(1),
+          Reg(Case == Read ? X86::RDX : X86::RAX), Imm(0), Reg(0)});
+    if (Case == Clobber || Case == Write)
+      Emit(X86::MOV64rr,
+           {Def(Case == Write ? X86::RDX : X86::RAX), Reg(X86::RSI)});
+    Emit(X86::TEST32rr, {Reg(X86::ECX), Reg(X86::ECX)});
+    emitCondBr(MF, *Loop, Loop, X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    ASSERT_GE(Bytes.size(), 10u);
+    const int Branch = int(Bytes.size()) - (Case == Valid ? 5 : 3);
+    ASSERT_EQ(uint8_t(Bytes[Branch]), 0x75);
+    EXPECT_EQ(Branch + 2 + int8_t(Bytes[Branch + 1]), 0);
+    if (Case == Valid) {
+      EXPECT_EQ(uint8_t(Bytes[Branch + 2]), 0x89);
+      EXPECT_EQ(uint8_t(Bytes[Branch + 3]), 0xc2); // mov edx, eax
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, ForwardOnlyStableLoopAccumulator) {
+  enum Scenario {
+    Valid,
+    Offset,
+    Scale,
+    AddressWrite,
+    AliasWrite,
+    SecondStore,
+    Adjacent,
+    Partial,
+    LowNeighbor,
+    LowOverlap,
+    UnknownBase,
+    UnknownIndex,
+    Wide,
+    WideOverlap,
+    WideClobber
+  };
+  for (auto Case : {Valid, Offset, Scale, AddressWrite, AliasWrite, SecondStore,
+                    Adjacent, Partial, LowNeighbor, LowOverlap, UnknownBase,
+                    UnknownIndex, Wide, WideOverlap, WideClobber}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Loop);
+    MF.appendCgBasicBlock(Exit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](unsigned Op, SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
     };
+
+    const bool IsWide =
+        Case == Wide || Case == WideOverlap || Case == WideClobber;
+    const unsigned Acc = IsWide ? X86::RAX : X86::EAX;
+    Emit(IsWide ? X86::MOV64rm : X86::MOV32rm,
+         {Def(Acc), Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+    if (IsWide)
+      Emit(X86::ADD64rm,
+           {Def(Acc), Reg(Acc), Reg(X86::RDX), Imm(1), Reg(0), Imm(0), Reg(0)});
+    else
+      Emit(X86::ADD32rr, {Def(Acc), Reg(Acc), Reg(X86::ECX)});
+    auto Store = [&]() {
+      Emit(IsWide ? X86::MOV64mr : X86::MOV32mr,
+           {Reg(X86::RBX), Imm(Case == Scale ? 2 : 1), Reg(X86::RSI),
+            Imm(Case == Offset ? 4 : 0), Reg(0), Reg(Acc)});
+    };
+    if (Case == LowNeighbor || Case == LowOverlap)
+      Emit(X86::MOV64mr,
+           {Reg(X86::RBX), Imm(1), Reg(X86::RSI),
+            Imm(Case == LowNeighbor ? -8 : -7), Reg(0), Reg(X86::RDX)});
     Store();
     if (Case == SecondStore)
       Store();
+    if (Case == Adjacent || Case == Partial || IsWide || Case == UnknownBase ||
+        Case == UnknownIndex)
+      Emit(X86::MOV8mr,
+           {Reg(Case == UnknownBase ? X86::RDI : X86::RBX), Imm(1),
+            Reg(Case == UnknownIndex ? X86::RDI : X86::RSI),
+            Imm((IsWide ? 8 : 4) - (Case == Partial || Case == WideOverlap)),
+            Reg(0), Reg(X86::CL)});
+    if (Case == WideClobber)
+      Emit(X86::MOV32rr, {Def(X86::EAX), Reg(X86::ECX)});
     if (Case == AddressWrite || Case == AliasWrite)
       Emit(X86::MOV32rr,
            {Def(Case == AddressWrite ? X86::ESI : X86::EAX), Reg(X86::ECX)});
@@ -1786,11 +1946,19 @@ TEST(X86CgLowering, ForwardOnlyStableLoopAccumulator) {
     ASSERT_TRUE(MC.hasDirectText());
     const auto &Bytes = Ctx.getObjBuffer();
     ASSERT_GE(Bytes.size(), 10u);
-    EXPECT_EQ(uint8_t(Bytes[0]), 0x8b);
+    EXPECT_EQ(uint8_t(Bytes[IsWide ? 1 : 0]), 0x8b);
+    if (Case == Wide) {
+      // add rax, qword ptr [rdx]
+      EXPECT_EQ(uint8_t(Bytes[4]), 0x48);
+      EXPECT_EQ(uint8_t(Bytes[5]), 0x03);
+      EXPECT_EQ(uint8_t(Bytes[6]), 0x02);
+    }
     const int Branch = int(Bytes.size()) - 3;
     ASSERT_EQ(uint8_t(Bytes[Branch]), 0x75);
-    // Only the proven recurrence bypasses the three-byte initial load.
-    EXPECT_EQ(Branch + 2 + int8_t(Bytes[Branch + 1]), Case == Valid ? 3 : 0);
+    const bool Skip = Case == Valid || Case == Adjacent ||
+                      Case == LowNeighbor || Case == Wide;
+    EXPECT_EQ(Branch + 2 + int8_t(Bytes[Branch + 1]),
+              Skip ? (IsWide ? 4 : 3) : 0);
     Ctx.finalize();
     finishLitmus(F);
   }

@@ -695,6 +695,46 @@ static bool tryFastEncodeInstruction(const CgInstruction &MI,
                                      llvm::SmallVectorImpl<char> &Out);
 
 #ifndef ZEN_ENABLE_DWASM
+// Two copies of the same input can feed a recurrence and a loop result.
+// Keep the recurrence copy and materialize the result only on fallthrough.
+// The saved register may be read but must survive the whole iteration.
+static bool trySinkLoopCopy(const CgBasicBlock &BB,
+                            SmallVectorImpl<char> &Bytes) {
+  if (BB.empty() || BB.front().getOpcode() != X86::MOV32rr ||
+      BB.back().getOpcode() != X86::JCC_1 || !BB.back().getOperand(0).isMBB() ||
+      BB.back().getOperand(0).getMBB() != &BB ||
+      !BB.back().getOperand(1).isImm() ||
+      uint64_t(BB.back().getOperand(1).getImm()) >= 16)
+    return false;
+  auto It = BB.begin();
+  const auto &First = *It++;
+  const auto &Second = *It++;
+  if (Second.getOpcode() != X86::MOV32rr ||
+      First.getOperand(1).getReg() != Second.getOperand(1).getReg())
+    return false;
+  auto Saved = First.getOperand(0).getReg();
+  auto Result = Second.getOperand(0).getReg();
+  auto Src = First.getOperand(1).getReg();
+  auto A = encodeGPR32(Saved), B = encodeGPR32(Result);
+  if (A >= 16 || B >= 16 || A == 4 || B == 4 || A == B || Src == Result)
+    return false;
+  SmallVector<char, 64> Out;
+  if (!tryFastEncodeInstruction(First, Out))
+    return false;
+  auto *TRI = &BB.getParent()->getRegisterInfo();
+  for (; &*It != &BB.back(); ++It) {
+    if (It->isTerminator() || It->isCall() || It->readsRegister(Result, TRI) ||
+        It->modifiesRegister(Result, TRI) || It->modifiesRegister(Saved, TRI) ||
+        !tryFastEncodeInstruction(*It, Out) || Out.size() > 96)
+      return false;
+  }
+  Bytes.append(Out.begin(), Out.end());
+  Bytes.push_back(char(0x70 | BB.back().getOperand(1).getImm()));
+  Bytes.push_back(char(-int(Out.size() + 2)));
+  emitRR(Bytes, 0, 0, 0x89, A, B, false);
+  return true;
+}
+
 // A single-block loop can carry a stored accumulator directly into the
 // next iteration. Every entry except the local backedge still loads it.
 // Keep all stores, including those observable by aliasing reads or traps.
@@ -702,19 +742,25 @@ static bool tryFastEncodeInstruction(const CgInstruction &MI,
 // Do not use it for atomics or shared memories if those are added.
 static bool tryForwardLoopStore(const CgBasicBlock &BB,
                                 SmallVectorImpl<char> &Bytes) {
-  if (BB.empty() || BB.front().getOpcode() != X86::MOV32rm ||
+  if (BB.empty() ||
+      (BB.front().getOpcode() != X86::MOV32rm &&
+       BB.front().getOpcode() != X86::MOV64rm) ||
       BB.back().getOpcode() != X86::JCC_1 || !BB.back().getOperand(0).isMBB() ||
       BB.back().getOperand(0).getMBB() != &BB ||
       !BB.back().getOperand(1).isImm() ||
       uint64_t(BB.back().getOperand(1).getImm()) >= 16)
     return false;
   const auto &Load = BB.front();
+  const bool Wide = Load.getOpcode() == X86::MOV64rm;
+  const int64_t AccWidth = Wide ? 8 : 4;
   auto Reg = Load.getOperand(0).getReg();
   auto Base = Load.getOperand(1).getReg();
   auto Index = Load.getOperand(3).getReg();
   auto *TRI = &BB.getParent()->getRegisterInfo();
   if (!Base || Base == X86::RSP || Base == X86::RBP ||
-      !Load.getOperand(4).isImm() || encodeGPR32(Reg) >= 16 || Reg == X86::ESP)
+      !Load.getOperand(4).isImm() ||
+      (Wide ? encodeGPR64(Reg) : encodeGPR32(Reg)) >= 16 || Reg == X86::ESP ||
+      Reg == X86::RSP)
     return false;
   // A prior 32-bit definition also clears the upper half, like the
   // eliminated reload. Reject writes to any alias after the store.
@@ -731,16 +777,50 @@ static bool tryForwardLoopStore(const CgBasicBlock &BB,
     if (Stored && MI.modifiesRegister(Reg, TRI))
       return false;
     switch (MI.getOpcode()) {
+    case X86::MOV8mr:
     case X86::MOV32mr:
-      if (Stored || !Defined || MI.getOperand(5).getReg() != Reg ||
-          MI.getOperand(0).getReg() != Base ||
+    case X86::MOV64mr: {
+      // Only compare byte ranges for the same invariant address expression.
+      // The encoder requires signed disp32 and no segment override. Widen
+      // before computing either end so extreme displacements cannot wrap.
+      if (MI.getOperand(0).getReg() != Base ||
           MI.getOperand(2).getReg() != Index || !MI.getOperand(3).isImm() ||
-          MI.getOperand(3).getImm() != Load.getOperand(4).getImm() ||
           !MI.getOperand(1).isImm() ||
           MI.getOperand(1).getImm() != Load.getOperand(2).getImm())
         return false;
+      const int64_t Offset = MI.getOperand(3).getImm();
+      const int64_t Acc = Load.getOperand(4).getImm();
+      const int64_t Width = MI.getOpcode() == X86::MOV8mr    ? 1
+                            : MI.getOpcode() == X86::MOV32mr ? 4
+                                                             : 8;
+      if (Offset < INT32_MIN || Offset > INT32_MAX)
+        return false;
+      if (Offset + Width <= Acc || Acc + AccWidth <= Offset)
+        break;
+      if (Stored || !Defined || Width != AccWidth || Offset != Acc ||
+          MI.getOperand(5).getReg() != Reg)
+        return false;
       Stored = true;
       break;
+    }
+    case X86::ADD64rm: {
+      if (!Wide || MI.getOperand(0).getReg() != Reg ||
+          MI.getOperand(1).getReg() != Reg ||
+          !emitMemOp(Out, MI, 2, 0, 0, 0x03, encodeGPR64(Reg), true) ||
+          Out.size() > 96)
+        return false;
+      Defined = true;
+      continue;
+    }
+    case X86::MOV64rm:
+    case X86::MOV64rr:
+    case X86::ADD64rr:
+    case X86::SUB64rr:
+    case X86::XOR64rr:
+    case X86::LEA64r:
+      if (!Wide)
+        return false;
+      [[fallthrough]];
     case X86::MOV32rm:
     case X86::MOVZX32rm8:
     case X86::MOVZX32rm16:
@@ -1696,6 +1776,93 @@ struct LoopDispatch {
     return nullptr;
   }
 };
+#ifndef ZEN_ENABLE_DWASM
+// Pair short searches with a dependent key and a pointer-chasing latch.
+// Duplicate the original header and latch before the regular header. Both
+// exits are kept, so no load moves ahead of a check or a possible trap.
+template <typename Validate>
+static bool tryPairPointerWalk(const CgBasicBlock &BB,
+                               const Validate &ValidBlock,
+                               SmallVectorImpl<char> &Bytes,
+                               SmallVectorImpl<TextFixup> &Fixups) {
+  if (BB.empty() || BB.front().getOpcode() != X86::MOV32rm ||
+      BB.back().getOpcode() != X86::JCC_1)
+    return false;
+  const auto *Latch = LoopDispatch::next(BB);
+  if (!ValidBlock(Latch) || Latch->empty() ||
+      Latch->front().getOpcode() != X86::MOV32rm)
+    return false;
+  auto H = BB.begin();
+  const auto &Key = *H++;
+  if (H == BB.end() ||
+      (H->getOpcode() != X86::MOVZX32rm8 &&
+       H->getOpcode() != X86::MOVZX32rm16 && H->getOpcode() != X86::MOV32rm))
+    return false;
+  const auto &Value = *H++;
+  if (H == BB.end() || H->getOpcode() != X86::CMP32rr)
+    return false;
+  const auto &Cmp = *H++;
+  if (H != std::prev(BB.end()))
+    return false;
+  const auto &Hit = *H;
+  auto L = Latch->begin();
+  const auto &Link = *L++;
+  if (L == Latch->end() || L->getOpcode() != X86::TEST32rr)
+    return false;
+  const auto &Test = *L++;
+  if (L == Latch->end() || L->getOpcode() != X86::JCC_1)
+    return false;
+  const auto &Again = *L++;
+  if (Hit.getNumOperands() < 2 || Again.getNumOperands() < 2 ||
+      !Hit.getOperand(0).isMBB() || !Hit.getOperand(1).isImm() ||
+      Hit.getOperand(1).getImm() != X86::COND_E ||
+      !Again.getOperand(0).isMBB() || Again.getOperand(0).getMBB() != &BB ||
+      !Again.getOperand(1).isImm() ||
+      Again.getOperand(1).getImm() != X86::COND_NE)
+    return false;
+  const CgBasicBlock *Miss = LoopDispatch::next(*Latch);
+  if (L != Latch->end()) {
+    if (std::next(L) != Latch->end() || L->getOpcode() != X86::JMP_1 ||
+        L->getNumOperands() != 1 || !L->getOperand(0).isMBB())
+      return false;
+    Miss = L->getOperand(0).getMBB();
+  }
+  auto *Match = Hit.getOperand(0).getMBB();
+  if (!ValidBlock(Match) || !ValidBlock(Miss))
+    return false;
+  // Validate address operands with the direct encoder before reading them.
+  SmallVector<char, 32> Out;
+  if (!tryFastEncodeInstruction(Key, Out) ||
+      !tryFastEncodeInstruction(Value, Out) ||
+      !tryFastEncodeInstruction(Cmp, Out))
+    return false;
+  auto Off = Out.size();
+  Out.push_back(0x74);
+  Out.push_back(0);
+  if (!tryFastEncodeInstruction(Link, Out) ||
+      !tryFastEncodeInstruction(Test, Out) || Out.size() > 30)
+    return false;
+  const auto Cursor = encodeGPR64(Link.getOperand(3).getReg());
+  if (Cursor >= 16 || Cursor != encodeGPR32(Link.getOperand(0).getReg()) ||
+      Cursor != encodeGPR64(Key.getOperand(3).getReg()) ||
+      Key.getOperand(1).getReg() != Link.getOperand(1).getReg() ||
+      encodeGPR32(Key.getOperand(0).getReg()) !=
+          encodeGPR64(Value.getOperand(3).getReg()) ||
+      Value.getOperand(0).getReg() != Cmp.getOperand(0).getReg() ||
+      Test.getOperand(0).getReg() != Link.getOperand(0).getReg() ||
+      Test.getOperand(1).getReg() != Link.getOperand(0).getReg())
+    return false;
+  Fixups.push_back(
+      {uint32_t(Bytes.size() + Off), Match->getNumber(), FixupKind::CondJump});
+  Bytes.append(Out.begin(), Out.end());
+  Fixups.push_back(
+      {uint32_t(Bytes.size()), Miss->getNumber(), FixupKind::CondJump});
+  Bytes.push_back(0x74);
+  Bytes.push_back(0);
+  return true;
+}
+#endif
+
 // An assignment on one incoming edge can determine the next case even
 // when a shared latch contains loads and early exits. Keep the original
 // blocks for all other entries. Stage the copy until the whole path matches.
@@ -1889,6 +2056,9 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   bool HasLayoutPadding = false;
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
+#ifndef ZEN_ENABLE_DWASM
+  unsigned WalkPairs = 0;
+#endif
   bool Expanded = false;
   constexpr unsigned TableDisplacement = 1 + X86::AddrDisp;
   auto ValidBlock = [&](const CgBasicBlock *BB) {
@@ -1906,7 +2076,10 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     HasLayoutPadding |= AlignBytes != 0;
 
 #ifndef ZEN_ENABLE_DWASM
-    if (tryForwardLoopStore(*BB, Bytes)) {
+    // Limit extra search code to two 32-byte prefixes before relaxation.
+    if (WalkPairs < 2 && tryPairPointerWalk(*BB, ValidBlock, Bytes, Fixups))
+      ++WalkPairs;
+    if (tryForwardLoopStore(*BB, Bytes) || trySinkLoopCopy(*BB, Bytes)) {
       if (Bytes.size() > MaxTextBytes)
         return false;
       continue;
