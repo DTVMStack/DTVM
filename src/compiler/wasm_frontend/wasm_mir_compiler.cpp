@@ -472,6 +472,18 @@ void FunctionMirBuilder::finalizeFunctionBase() {
   setInsertBlock(ExceptionHandlingBB);
   HandleException(uintptr_t(Instance::triggerInstanceExceptionOnJIT));
   setInsertBlock(ExceptionReturnBB);
+#if defined(ZEN_USE_LLVM_IR) && defined(ZEN_ENABLE_DUMP_CALL_STACK)
+  // Lazy stubs tail-call separately linked bodies. Record guest frames
+  // leaf-first instead of walking platform-specific native frame records.
+  auto *Append = createIntConstInstruction(
+      &Ctx.I64Type, uintptr_t(Instance::appendWasmFrame));
+  uint32_t Index =
+      Ctx.getWasmMod().getNumImportFunctions() + Ctx.getCurFuncIdx();
+  CompileVector<MInstruction *> Args{
+      {InstanceAddr, createIntConstInstruction(&Ctx.I32Type, Index)},
+      Ctx.MemPool};
+  createInstruction<ICallInstruction>(true, &Ctx.VoidType, Append, Args);
+#endif
   ReturnZero();
 #endif
 }
@@ -1044,12 +1056,14 @@ bool FunctionMirBuilder::tryInlineCall(uint32_t ModuleFuncIdx,
 FunctionMirBuilder::Operand FunctionMirBuilder::handleCall(
     uint32_t FuncIdx, uintptr_t Target, bool IsImport, bool FarCall,
     const ArgumentInfo &ArgInfo, const std::vector<Operand> &Args) {
+#if !defined(ZEN_USE_LLVM_IR) || !defined(ZEN_ENABLE_DUMP_CALL_STACK)
   if (!IsImport && !IsOSR) {
     Operand InlineResult;
     if (tryInlineCall(FuncIdx, ArgInfo, Args, InlineResult)) {
       return InlineResult;
     }
   }
+#endif
 
   ++Ctx.NumGuestCalls;
   if (CollectInitialRAHints)

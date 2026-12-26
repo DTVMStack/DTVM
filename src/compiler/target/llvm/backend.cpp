@@ -10,9 +10,79 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/TargetSelect.h"
 #include <unistd.h>
+#ifdef ZEN_ENABLE_MAP_JIT
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
 
 namespace COMPILER::native {
 namespace {
+#ifdef ZEN_ENABLE_MAP_JIT
+// Relocate in ordinary writable memory. Only the final copy needs to
+// disable execution on this thread; other threads keep executing JIT code.
+class Memory final : public llvm::SectionMemoryManager {
+  common::CodeMemPool &Pool;
+  struct Section {
+    std::unique_ptr<uint8_t, decltype(&std::free)> Buffer;
+    size_t Offset;
+    size_t Size;
+  };
+  std::vector<Section> Sections;
+  size_t Total = 0;
+  uint8_t *Image = nullptr;
+
+  uint8_t *allocate(size_t Size, unsigned Alignment) {
+    if (Alignment > unsigned(getpagesize()) || Image)
+      throw getError(ErrorCode::ObjectFileCreationFailed);
+    size_t Align = std::max<size_t>(Alignment, sizeof(void *));
+    size_t Offset = llvm::alignTo(Total, Align);
+    Size = std::max<size_t>(Size, 1);
+    if (Offset > common::CodeMemPool::MaxCodeSize ||
+        Size > common::CodeMemPool::MaxCodeSize - Offset)
+      throw getError(ErrorCode::ObjectFileCreationFailed);
+    void *Buffer = nullptr;
+    if (posix_memalign(&Buffer, Align, Size))
+      throw std::bad_alloc();
+    std::memset(Buffer, 0, Size);
+    Sections.push_back(
+        {{static_cast<uint8_t *>(Buffer), &std::free}, Offset, Size});
+    Total = Offset + Size;
+    return static_cast<uint8_t *>(Buffer);
+  }
+
+public:
+  explicit Memory(common::CodeMemPool &Pool) : Pool(Pool) {}
+  uint8_t *allocateCodeSection(uintptr_t Size, unsigned Alignment, unsigned,
+                               llvm::StringRef) override {
+    return allocate(Size, Alignment);
+  }
+  uint8_t *allocateDataSection(uintptr_t Size, unsigned Alignment, unsigned,
+                               llvm::StringRef, bool) override {
+    return allocate(Size, Alignment);
+  }
+  void notifyObjectLoaded(llvm::ExecutionEngine *Engine,
+                          const llvm::object::ObjectFile &) override {
+    if (!Total)
+      return;
+    Image = Pool.reserveImage(Total);
+    for (auto &S : Sections)
+      Engine->mapSectionAddress(S.Buffer.get(), uintptr_t(Image + S.Offset));
+  }
+  bool finalizeMemory(std::string *) override {
+    if (!Image)
+      return false;
+    size_t Length = ZEN_ALIGN(Total, size_t(getpagesize()));
+    pthread_jit_write_protect_np(0);
+    std::memset(Image, 0, Length);
+    for (auto &S : Sections)
+      std::memcpy(Image + S.Offset, S.Buffer.get(), S.Size);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(Image, Total);
+    Image = nullptr;
+    return false;
+  }
+};
+#else
 // A compilation owns complete pages. Concurrent lazy compiles never reopen
 // published pages, and code and constant pools outlive the temporary linker.
 class Memory final : public llvm::SectionMemoryManager {
@@ -57,6 +127,8 @@ public:
     return false;
   }
 };
+
+#endif
 
 class Unit {
   llvm::LLVMContext Context;

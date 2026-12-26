@@ -16,6 +16,7 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 - **Register allocation**: FastRA (`fast_ra`) and Greedy RA (`reg_alloc_greedy`)
 - **x86 backend**: Machine code generation (`target/x86/x86_mc_lowering.cpp`, `x86_mc_inst_lower.*`), ELF output
 - **AArch64 backend**: `target/llvm/` lowers dMIR to LLVM IR and links native code into module-owned pages. Wasm lazy stubs acquire-load atomic entry slots; only finalized code is published. EVM uses the eager path.
+- **Hardened Apple Silicon**: With `ZEN_ENABLE_MAP_JIT`, MCJIT relocates temporary sections to their final addresses before a thread-local write window copies them into the arena. Restore execution and invalidate the instruction cache before returning any entry.
 - **EVM JIT suitability analysis**: Detect RA-expensive patterns before compilation, decide whether to fall back to interpreter
 
 ### Out of Scope
