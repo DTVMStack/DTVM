@@ -340,6 +340,20 @@ public:
     _ setOffset(CurrOffset);
   }
 
+private:
+  template <WASMType Type> void canonicalizeNaN(A64::RegNum Reg) {
+    constexpr auto FP = getA64TypeFromWASMType<Type>();
+    constexpr auto Int = getA64TypeFromWASMType<FloatAttr<Type>::IntType>();
+    auto Result = A64Reg::getRegRef<FP>(Reg);
+    auto Bits = Layout.getScopedTempReg<Int, ScopedTempReg0>();
+    auto Ordered = createLabel();
+    _ fcmp(Result, Result);
+    _ b_vc(asmjit::Label(Ordered));
+    _ mov(Bits, FloatAttr<Type>::CanonicalNan);
+    _ fmov(Result, Bits);
+    bindLabel(Ordered);
+  }
+
 public:
   //
   // templated method to handle operations
@@ -380,6 +394,8 @@ public:
         ASM, A64Reg::getRegRef<A64Type>(ResRegNum),
         A64Reg::getRegRef<A64Type>(LHSRegNum),
         A64Reg::getRegRef<A64Type>(RHSRegNum));
+    if constexpr (isWASMTypeFloat<Type>())
+      canonicalizeNaN<Type>(ResRegNum);
 
     if (ResRegNum != Layout.getScopedTemp<A64Type, ScopedTempReg1>()) {
       Layout.clearAvailReg<A64Type>(ResRegNum);
@@ -511,6 +527,8 @@ public:
     ConvertOpImpl<A64DestType, A64SrcType, Sext>::emit(
         ASM, A64Reg::getRegRef<A64DestType>(DstReg),
         A64Reg::getRegRef<A64SrcType>(SrcReg));
+    if constexpr (isWASMTypeFloat<SrcType>())
+      canonicalizeNaN<DestType>(DstReg);
 
     auto Ret = getTempOperand(DestType);
     mov<A64DestType>(Ret, DstReg);
@@ -943,6 +961,9 @@ public:
     UnaryOperatorImpl<A64Type, Opr>::emit(ASM,
                                           A64Reg::getRegRef<A64Type>(DstReg),
                                           A64Reg::getRegRef<A64Type>(SrcReg));
+    if constexpr (isWASMTypeFloat<Type>() && Opr != UnaryOperator::UO_ABS &&
+                  Opr != UnaryOperator::UO_NEG)
+      canonicalizeNaN<Type>(DstReg);
 
     if (!Ret.isReg()) {
       mov<A64Type>(Ret, DstReg);
