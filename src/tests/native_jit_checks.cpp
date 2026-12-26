@@ -22,6 +22,22 @@ using zen::common::TypedValue;
 using zen::runtime::Runtime;
 using zen::runtime::RuntimeConfig;
 
+#ifdef ZEN_USE_LLVM_IR
+namespace COMPILER {
+struct LazyJITTestPeer {
+  using Hooks = LazyJITCompiler::ResolverHooks;
+
+  static void setHooks(LazyJITCompiler &Compiler, Hooks *H) {
+    Compiler.TestHooks = H;
+  }
+
+  static const uint8_t *target(LazyJITCompiler &Compiler, unsigned Index) {
+    return Compiler.Slots[Index].load(std::memory_order_acquire);
+  }
+};
+} // namespace COMPILER
+#endif
+
 namespace {
 
 void require(bool Condition, const char *Message) {
@@ -94,6 +110,106 @@ int32_t callI32(Runtime &RT, zen::runtime::Instance &Inst, const char *Name,
   return Results[0].Value.I32;
 }
 
+void waitForPublication(COMPILER::LazyJITCompiler &Compiler, unsigned Count) {
+  auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (Compiler.getBackgroundPublishCount() < Count) {
+    require(std::chrono::steady_clock::now() < Deadline,
+            "lazy code publication timed out");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+#ifdef ZEN_USE_LLVM_IR
+void checkColdCalls(Runtime &RT, COMPILER::LazyJITCompiler &Compiler,
+                    zen::runtime::Instance &A, zen::runtime::Instance &B) {
+  using Peer = COMPILER::LazyJITTestPeer;
+  // Private unary functions in lazy_entry_seeds, untouched by start or the
+  // background export queue. There are no imports, so indices match slots.
+  constexpr unsigned Leaf = 2, Twice = 4, PlusThousand = 5, MinusThree = 6;
+  auto Call = [&](zen::runtime::Instance &Inst, unsigned Index, int X,
+                  int Expected) {
+    std::vector<TypedValue> Results;
+    require(RT.callWasmFunction(Inst, Index, {{X, zen::common::WASMType::I32}},
+                                Results) &&
+                Results.size() == 1 && Results[0].Value.I32 == Expected,
+            "wrong concurrent lazy result");
+  };
+  auto Target = [&](unsigned I) { return Peer::target(Compiler, I); };
+  auto Race = [&](unsigned Left, int ExpectedLeft, unsigned Right,
+                  int ExpectedRight) {
+    require(!Target(Left) && !Target(Right), "expected cold slots");
+    const auto Before = Compiler.getForegroundCompileCount();
+    // Rendezvous inside the resolver: both stubs must have seen null before
+    // either thread can acquire the foreground lock.
+    std::atomic<unsigned> Arrived{0};
+    Peer::Hooks Hooks;
+    Hooks.BeforeLock = [&] {
+      ++Arrived;
+      auto Deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (Arrived.load() < 2) {
+        require(std::chrono::steady_clock::now() < Deadline,
+                "second cold resolver did not arrive");
+        std::this_thread::yield();
+      }
+    };
+    Peer::setHooks(Compiler, &Hooks);
+    std::thread Worker([&] { Call(A, Left, 7, ExpectedLeft); });
+    Call(B, Right, 19, ExpectedRight);
+    Worker.join();
+    auto *L = Target(Left);
+    auto *R = Target(Right);
+    require(L && R && ((L == R) == (Left == Right)),
+            "unexpected cold-call targets");
+    Call(B, Left, 7, ExpectedLeft);
+    Call(A, Right, 19, ExpectedRight);
+    Peer::setHooks(Compiler, nullptr);
+    require(Arrived == 2 && L == Target(Left) && R == Target(Right) &&
+                Compiler.getForegroundCompileCount() ==
+                    Before + (Left == Right ? 1u : 2u),
+            "cold calls did not publish one stable body per function");
+  };
+  Race(Twice, 14, Twice, 38);
+  Race(PlusThousand, 1007, MinusThree, 16);
+
+  // Foreground first: a later background publication must upgrade the slot.
+  const auto Foreground = Compiler.getForegroundCompileCount();
+  const auto Background = Compiler.getBackgroundPublishCount();
+  auto *First = Target(Twice);
+  Compiler.dispatchCompileTask(Twice);
+  waitForPublication(Compiler, Background + 1);
+  Call(B, Twice, 9, 18);
+  require(Target(Twice) && Target(Twice) != First &&
+              Target(Twice) == Compiler.getGreedyRACodePtr(Twice) &&
+              Compiler.getForegroundCompileCount() == Foreground,
+          "background did not upgrade foreground body");
+
+  // Background first: start the worker after the foreground miss and hold
+  // the foreground CAS until the worker has published the same function.
+  require(!Target(Leaf), "expected cold leaf");
+  Peer::Hooks Hooks;
+  Hooks.BeforeCompile = [&](unsigned I) {
+    require(I == Leaf, "unexpected foreground compile");
+    Compiler.dispatchCompileTask(I);
+  };
+  Hooks.BeforePublish = [&](unsigned) {
+    waitForPublication(Compiler, Background + 2);
+    require(Target(Leaf) && Target(Leaf) == Compiler.getGreedyRACodePtr(Leaf),
+            "missing background body before foreground publication");
+  };
+  Peer::setHooks(Compiler, &Hooks);
+  Call(A, Leaf, 13, 14);
+  Peer::setHooks(Compiler, nullptr);
+  Call(B, Leaf, 23, 24);
+  require(Target(Leaf) && Target(Leaf) == Compiler.getGreedyRACodePtr(Leaf) &&
+              Compiler.getForegroundCompileCount() == Foreground + 1 &&
+              Compiler.getBackgroundCompileCount() == Background + 2 &&
+              Compiler.getBackgroundPublishCount() == Background + 2,
+          "foreground replaced or recompiled a background body");
+  std::cout << "concurrent cold calls and publication races passed\n";
+}
+#endif
+
 void checkCallsAndMemory(const std::string &Dir, RunMode Mode, bool Lazy) {
   RuntimeConfig Config;
   Config.Mode = Mode;
@@ -117,12 +233,7 @@ void checkCallsAndMemory(const std::string &Dir, RunMode Mode, bool Lazy) {
     require(Compiler && Compiler->hasBackgroundCompilePool(),
             "missing background compiler");
     // Start and the exported entry (including its alias) are the two seeds.
-    auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (Compiler->getBackgroundPublishCount() < 2) {
-      require(std::chrono::steady_clock::now() < Deadline,
-              "lazy code publication timed out");
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    waitForPublication(*Compiler, 2);
     require(Compiler->getForegroundCompileCount() == 0,
             "unexpected foreground compile before instantiation");
   }
@@ -159,6 +270,18 @@ void checkCallsAndMemory(const std::string &Dir, RunMode Mode, bool Lazy) {
     require(Compiler->getForegroundCompileCount() == Compiles,
             "concurrent callers recompiled published bodies");
     std::cout << "background publication and concurrent reuse passed\n";
+#ifdef ZEN_USE_LLVM_IR
+    auto Cold = RT->loadModule("cold", Calls.data(), Calls.size());
+    require(bool(Cold), "cannot load cold-call fixture");
+    auto *ColdCompiler = (*Cold)->getLazyJITCompiler();
+    require(ColdCompiler && ColdCompiler->hasBackgroundCompilePool(),
+            "missing cold-call background compiler");
+    waitForPublication(*ColdCompiler, 2);
+    auto A = Iso->createInstance(**Cold);
+    auto B = Iso->createInstance(**Cold);
+    require(A && B, "cannot instantiate cold callers");
+    checkColdCalls(*RT, *ColdCompiler, **A, **B);
+#endif
   }
 
   auto AbiBytes = readFixture(Dir, "native_abi");

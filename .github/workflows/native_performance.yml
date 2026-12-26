@@ -1,0 +1,105 @@
+name: Native MultiPass performance
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'benchmarks/**'
+      - 'CMakeLists.txt'
+      - 'third_party/**'
+      - '.github/workflows/native_performance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-performance-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: x86_64, binary: x86-64}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, binary: 'ARM aarch64'}
+          - {runner: macos-26, arch: arm64, binary: arm64}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: base
+          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          submodules: true
+          persist-credentials: false
+
+      - name: Check native host and comparison logic
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          fixture=benchmarks/paper/benchmarks/overflow/perf_test_swap_pool_non_dtvm_O2.wasm
+          git -C candidate lfs pull --include="$fixture"
+          test "$(head -c 4 "candidate/$fixture" | od -An -tx1 | tr -d ' ')" = 0061736d
+          python3 -m unittest discover -s candidate/benchmarks/native
+      - name: Install LLVM 15 on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-15-dev libffi-dev libncurses-dev libxml2-dev libzstd-dev zlib1g-dev ninja-build
+          echo "LLVM_DIR=$(llvm-config-15 --cmakedir)" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 15 on Apple Silicon
+        if: runner.os == 'macOS'
+        working-directory: ${{ runner.temp }}
+        run: |
+          brew install ninja
+          archive=clang+llvm-15.0.7-arm64-apple-darwin22.0
+          curl --fail --location --retry 3 -o llvm.tar.xz \
+            https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang%2Bllvm-15.0.7-arm64-apple-darwin22.0.tar.xz
+          echo '867c6afd41158c132ef05a8f1ddaecf476a26b91c85def8e124414f9a9ba188d  llvm.tar.xz' | shasum -a 256 -c -
+          tar -xf llvm.tar.xz
+          echo "LLVM_DIR=$PWD/$archive/lib/cmake/llvm" >> "$GITHUB_ENV"
+
+      - name: Build both revisions with the same benchmark
+        run: |
+          mkdir -p base/benchmarks/native
+          cp candidate/benchmarks/native/{benchmark.cpp,target.cmake} base/benchmarks/native/
+          # Bootstrap a base predating the benchmark.
+          if ! grep -q 'benchmarks/native/target.cmake' base/src/CMakeLists.txt; then
+            printf '\ninclude(../benchmarks/native/target.cmake)\n' >> base/src/CMakeLists.txt
+          fi
+          for tree in base candidate; do
+            cmake -S "$tree" -B "$tree/build" -G Ninja \
+              -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+              -DLLVM_DIR="$LLVM_DIR" -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
+              -DZEN_ENABLE_MULTIPASS_JIT=ON -DZEN_ENABLE_CPU_EXCEPTION=OFF \
+              -DZEN_ENABLE_EVM=ON
+            cmake --build "$tree/build" --target nativePerf --parallel 3
+            file "$tree/build/nativePerf" | grep -F '${{ matrix.binary }}'
+          done
+
+      - name: Compare native processes
+        shell: bash
+        run: |
+          (lscpu || sysctl -n machdep.cpu.brand_string) > host.txt
+          c++ --version >> host.txt
+          python3 candidate/benchmarks/native/compare.py base/build/nativePerf candidate/build/nativePerf \
+            --base-sha "$(git -C base rev-parse HEAD)" \
+            --candidate-sha "$(git -C candidate rev-parse HEAD)" | tee summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-perf-${{ matrix.runner }}
+          path: |
+            native.json
+            host.txt
+            summary.md
