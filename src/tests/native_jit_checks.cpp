@@ -251,6 +251,7 @@ void checkDeterminism(const std::string &Dir, RunMode Mode, bool Lazy) {
       {"round64", 0xfff8123456789abc, NaN64},
       {"mul64", 0x8000000000000000, 0x8000000000000000},
       {"div32", 0x40400000, 0x3fc00000},
+      {"loop", 0xffc12345, NaN32},
       {"store", 65535, 0, ErrorCode::OutOfBoundsMemory},
       {"read", 0, 65535},
       {"div", 0, 0, ErrorCode::IntegerDivByZero},

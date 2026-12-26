@@ -57,6 +57,9 @@ public:
       }
     }
 
+    for (auto *BB : ColdBlocks)
+      MF->appendCgBasicBlock(BB);
+
     auto &MRI = MF->getRegInfo();
     MRI.EmitLiveInCopies(EntryMBB);
     MRI.freezeReservedRegs(*MF);
@@ -809,6 +812,7 @@ protected:
 
   CgRegisterInfo &MRI;
   CgBasicBlock *CurBB = nullptr;
+  SmallVector<CgBasicBlock *, 0> ColdBlocks;
   // MIR parameters and locals share one contiguous variable index space.
   CompileVector<CgRegister> VariableRegisters;
   // Map from MIR BB to CgIR BB; the key is the index of MIR BB
