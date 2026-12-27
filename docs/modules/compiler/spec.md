@@ -119,8 +119,25 @@ These bounds depend only on the generated instructions and block order.
 The transformation leaves dMIR and the shared machine CFG unchanged.
 
 The Linux x64 direct emitter also recognizes bounded loops after register
-allocation. The following four rules are disabled for dWasm.
+allocation. These rules are disabled for dWasm.
 
+- On a repeated state with a private side transition, move up to four
+  leading i32 register copies or constants into that transition in order.
+  Within four moves or address calculations on fallthrough each destination
+  must be overwritten before any read, including a full-width address use.
+  Cross at most six independent register operations. Preserve flags and
+  adjust the offsets of all branches in the private copy.
+- For an equality-terminated self-loop with at least two scalar FP loads,
+  replace a leading unscaled i32 base plus counter with a running address.
+  Require an invariant base, an otherwise unused counter, a nonzero signed
+  byte stride and an immediate limit. Compare against the translated limit
+  modulo 2^32. The lowest set bit of the stride toggles each iteration.
+  If this bit differs between the initial counter and limit, enter the
+  second copy of the body first. This preserves the first equality even
+  across wraparound. An unreachable limit remains unreachable. Keep all
+  memory and FP operations in order. Restore the final address, counter
+  and equal flags. Limit matching to 16 instructions, 48 body bytes
+  before the address update and four loops per function in layout order.
 - A leading i32 or i64 load and one matching store can carry a value
   across a self-edge. Require equal base, index, scale and offset, invariant
   address registers, a full-width definition and an unchanged stored register
@@ -141,6 +158,19 @@ allocation. The following four rules are disabled for dWasm.
   2^32 iterations. Restore the zero counter and exit flags. This requires
   ordinary unshared memory. Existing runtime alias guards and fallback
   paths remain in force.
+- Fold a register add or subtract with the same unit countdown if
+  the addend is loop invariant or the current i32 counter. For an i64
+  counter contribution, require explicit zero extension into a separate
+  scratch register and restore its last value (one). The accumulator,
+  counter and scratch must not alias. Preserve modular arithmetic and
+  the flags of the final zero test. Reject an accumulator used as its own
+  contribution, sign extension and any additional instructions.
+- Rotate register roles in simple i32 link reversals. Peel the first
+  iteration to preserve the original full-width load index and the
+  zero-extended store index. Subsequent iterations use the zero-extended
+  cursor returned by each load. Keep each load, store and null test in
+  order. Restore all exit copies and flags, including on a partial group.
+  Limit three-way expansion to two reversals per function in layout order.
 - For a dependent key lookup followed by a non-null link test, emit a
   private copy of both blocks before the original header. Both copies test
   the key before loading the link and keep both exits. Other entries to
@@ -281,6 +311,26 @@ without repeated searches from the block start. Lower all four operands
 before emitting CMP/SBB/SETcc, preserving their order and the borrow flag chain.
 No memory access, call or potentially trapping expression is moved. This
 requires baseline x86-64 instructions and applies to either register allocator.
+
+### Observable Wasm NaN bits
+
+Both MultiPass backends use `OpcodeDesc::requiresCanonicalNaN` for
+floating-point results. Arithmetic, rounding, square root, min/max and
+promotion/demotion produce positive canonical NaNs (`0x7fc00000` or
+`0x7ff8000000000000`) before any subsequent operation, including stores
+and integer reinterpretation. Constants, loads, reinterpretation and
+sign-bit operations preserve payloads. This distinction is tested against
+the interpreter by `nativeJitChecks` in eager and lazy modes.
+
+**Upgrade boundary:** older x86 MultiPass builds could retain payloads or
+produce a negative NaN, and older interpreter conversions could retain
+payloads. A contract that reinterprets or stores those bits can return
+different bytes or update different state on a mixed-version network.
+Activate the change at the same execution boundary on all nodes, recompile
+modules and use the original engine for historical replay. The comparison
+does **not** cover SinglePass (including a SinglePass tier before OSR):
+its x86 arithmetic can propagate NaN payloads even though min/max explicitly
+canonicalize. Do not mix it with the tested modes for bit-sensitive workloads.
 
 ### Saturating Wasm float-to-integer conversions
 

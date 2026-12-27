@@ -17,6 +17,7 @@ class X86CgLowering : public CgLowering<X86CgLowering> {
 public:
   explicit X86CgLowering(CgFunction &MF, bool UseFastRA = false,
                          bool WasmWithLoops = false);
+  CgRegister canonicalizeNaN(MVT VT, CgRegister Value);
   CgRegister tryLowerScalarAVX(const MInstruction &Inst);
 
   // ==================== Unary Expressions ====================
