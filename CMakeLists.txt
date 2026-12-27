@@ -32,6 +32,9 @@ set(EXECUTABLE_OUTPUT_PATH ${CMAKE_BINARY_DIR})
 option(ZEN_ENABLE_EVM "Enable EVM support" OFF)
 option(ZEN_ENABLE_SINGLEPASS_JIT "Enable singlepass JIT" ON)
 option(ZEN_ENABLE_MULTIPASS_JIT "Enable multipass JIT" OFF)
+option(ZEN_ENABLE_MAP_JIT "Use Apple's hardened MAP_JIT for ARM64 MultiPass"
+       OFF
+)
 option(ZEN_ENABLE_CLI "Enable command line interface" ON)
 option(ZEN_ENABLE_BUILTIN_WASI "Enable builtin wasi" ON)
 option(ZEN_ENABLE_BUILTIN_LIBC "Enable builtin libc (partial)" ON)
