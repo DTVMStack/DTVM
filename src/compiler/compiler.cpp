@@ -620,7 +620,7 @@ bool WasmJITCompiler::compileWasmToMC(
   WalkMemory Memory;
 #ifndef ZEN_ENABLE_DWASM
   if (Ctx.Lazy && !Ctx.UseSoftMemCheck && !Ctx.isOSR() &&
-      Ctx.NumWasmLoops >= 3 && !FuncCode->Summary.hasGasCharge() &&
+      Ctx.NumWasmLoops >= 2 && !FuncCode->Summary.hasGasCharge() &&
       !FuncCode->Summary.hasMemoryGrow() &&
       WasmMod->getNumInternalMemories() == 1 &&
       WasmMod->getNumTotalMemories() == 1)

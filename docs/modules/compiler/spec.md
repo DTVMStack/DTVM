@@ -240,6 +240,30 @@ allocation. These rules are disabled for dWasm.
   completes a splice. Only the first search lane on entry may skip the
   link load. In the suffix, forward a root load only if every path reaches
   that instruction before any splice write with the same root fact.
+  In that case the dead reversal cursor can serve as the fourth rotating
+  register. Peel four steps, issuing the next link before the independent
+  payload load. Omit null tests only in this prefix. Every certified
+  permutation preserves at least 20 nodes. Keep each equality test and
+  reuse the corresponding ordinary hit exit. The recurring group checks
+  each successor before advancing.
+
+- Under the same memory and direct-emission restrictions, a read-only
+  search can reuse its first key, first successor and invariant key bits.
+  Require a fixed root, a unit countdown, a common hit/miss continuation
+  and a closed region of at most 48 instructions. Match either a direct
+  field or one level of indirection with a zero-extended byte, word or
+  i32 comparison. Reject stores, calls, live scratch vectors and changes
+  to the root or memory base.
+  For countdowns starting at 32 or more, observe at most eight queries
+  in their original demand order. Discard partial observations on a hit.
+  A complete miss on at least two nodes proves termination and the set
+  of bits shared by all visited keys. Activate only if this set proves
+  the observed query absent. Otherwise return to the original loop at
+  the next multiple of eight. In the specialized loop, compare the head
+  first and reject a differing invariant bit. Any inconclusive comparison
+  scans from the saved successor in order. Reconstruct the last loaded
+  key, null cursor and condition flags on rejection. All state lives in
+  dead registers and expires on exit.
 
 The direct emitter also supports the following reduction rule.
 
