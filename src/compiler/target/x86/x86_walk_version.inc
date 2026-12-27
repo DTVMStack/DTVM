@@ -259,8 +259,8 @@ struct WalkVersion {
 
   // Prove that the base still denotes the defined memory and that the
   // temporary XMM registers used by the bounded preflight are dead.
-  static bool privateBase(const Block &Outer, unsigned Base,
-                          WalkMemory Memory) {
+  static bool privateBase(const Block &Outer, unsigned Base, WalkMemory Memory,
+                          bool Tagged = false) {
     auto &MF = *Outer.getParent();
     const auto *TRI = &MF.getRegisterInfo();
     bool Found = false;
@@ -280,6 +280,10 @@ struct WalkVersion {
         for (auto &Op : MI) {
           if (!Op.isReg() || !Op.getReg())
             continue;
+          if (Tagged && (TRI->regsOverlap(Op.getReg(), X86::XMM5) ||
+                         TRI->regsOverlap(Op.getReg(), X86::XMM6) ||
+                         TRI->regsOverlap(Op.getReg(), X86::XMM7)))
+            return false;
           for (unsigned X :
                {X86::XMM0, X86::XMM1, X86::XMM2, X86::XMM3, X86::XMM4})
             if (TRI->regsOverlap(Op.getReg(), X))
@@ -550,9 +554,43 @@ struct WalkVersion {
     SmallVector<char, 16> Read, Compare, Advance;
     unsigned AddressBytes = 0;
     unsigned Address;
+    bool Tagged = false;
+    bool DisjointWrites = false;
   };
 
-  // A search with a fixed root can use its first complete miss since
+  // For direct indexed loads, an i32 shift fixes the low address bits
+  // even across wraparound. Compare byte intervals modulo that alignment,
+  // including a store straddling the next record. Widen narrow loads to
+  // four bytes conservatively. Indirect payloads have no such alignment.
+  static bool separateField(const CgInstruction &Store,
+                            const CgInstruction *Previous, unsigned Shift,
+                            const CgInstruction &Link,
+                            const CgInstruction &Key) {
+    const auto Index = Store.getOperand(2).getReg();
+    if (Index) {
+      if (!Previous || Previous->getOpcode() != X86::SHL32ri ||
+          Store.getOperand(1).getImm() != 1)
+        return false;
+      unsigned R = encodeGPR32(Previous->getOperand(0).getReg());
+      if (R >= 16 || GPR[R] != Index)
+        return false;
+      Shift = std::min(Shift, unsigned(Previous->getOperand(2).getImm()) & 31);
+    }
+    if (Shift < 3 || !Store.getOperand(3).isImm())
+      return false;
+    const uint32_t Mask = (1u << Shift) - 1;
+    const uint32_t Offset = Store.getOperand(3).getImm();
+    for (auto *Load : {&Link, &Key}) {
+      if (!Load->getOperand(4).isImm())
+        return false;
+      const uint32_t Field = Load->getOperand(4).getImm();
+      if (((Offset - Field) & Mask) < 4 || ((Field - Offset) & Mask) < 4)
+        return false;
+    }
+    return true;
+  }
+
+  // A search can use its first complete miss from this root since
   // the last write as a witness. Until then even the second node may be
   // inaccessible or part of a cycle. Keep the original demand order.
   template <typename Encode>
@@ -639,48 +677,66 @@ struct WalkVersion {
           MI->getOperand(2).getImm() != 1 || MI->getOperand(5).getReg())
         return false;
 
-    unsigned H = 16;
+    const CgInstruction *RootDef = nullptr;
     bool Defined = false;
     auto *TRI = &F.getRegisterInfo();
     for (auto &MI : Outer) {
       if (MI.isTerminator() || (!Defined && MI.readsRegister(X86::EFLAGS, TRI)))
         return false;
       Defined |= MI.modifiesRegister(X86::EFLAGS, TRI);
-      if (MI.modifiesRegister(GPR[D], TRI)) {
-        if (MI.getOpcode() != X86::MOV32rr)
-          return false;
-        H = encodeGPR32(MI.getOperand(1).getReg());
-      }
+      if (MI.modifiesRegister(GPR[D], TRI))
+        RootDef = &MI;
     }
+    // The tag is the actual zero-extended cursor after the prefix, never
+    // the scaled address or the location from which the root was read.
+    if (!RootDef || (RootDef->getOpcode() != X86::MOV32rr &&
+                     RootDef->getOpcode() != X86::MOV32rm &&
+                     RootDef->getOpcode() != X86::LEA64_32r))
+      return false;
+    const unsigned H = RootDef->getOpcode() == X86::MOV32rr
+                           ? encodeGPR32(RootDef->getOperand(1).getReg())
+                           : 16;
+    Access.Tagged = H >= 16;
     unsigned Seen = Indexed ? (1u << A) : 0;
-    for (unsigned R : {unsigned(encodeGPR64(Base)), H, D, V, K}) {
+    for (unsigned R : {unsigned(encodeGPR64(Base)), D, V, K}) {
       if (R >= 16 || R == 4 || (Seen & (1u << R)))
         return false;
       Seen |= 1u << R;
     }
     unsigned Count = 0;
     bool Writes = false;
+    Access.DisjointWrites = Indexed && !Indirect && Join != Last;
+    const unsigned Shift =
+        Access.DisjointWrites
+            ? unsigned(std::next(Scan.begin())->getOperand(2).getImm()) & 31
+            : 0;
     for (unsigned I = First; I <= Last; ++I) {
       auto &B = *F.getCgBasicBlock(I);
       const bool Update = I > Join && I < Last;
+      const CgInstruction *Previous = nullptr;
       for (auto &MI : B) {
         if (MI.mayStore()) {
           if (!Update || MI.getOpcode() != X86::MOV32mr ||
               MI.getOperand(0).getReg() != Base || MI.getOperand(4).getReg())
             return false;
           Writes = true;
+          Access.DisjointWrites = Access.DisjointWrites &&
+                                  separateField(MI, Previous, Shift, Link, Key);
         }
+        Previous = &MI;
+        if (!Access.Tagged && MI.modifiesRegister(GPR[H], TRI))
+          Access.Tagged = true;
         if (++Count > 48 || MI.isCall() || MI.isReturn() ||
             (MI.isTerminator() && (Update || &MI != &B.back())) ||
             MI.modifiesRegister(X86::RSP, TRI) ||
             MI.modifiesRegister(X86::RBP, TRI) ||
             MI.modifiesRegister(Base, TRI) ||
-            MI.modifiesRegister(GPR[H], TRI) ||
             (&MI != Decrement && MI.modifiesRegister(GPR[Trips], TRI)))
           return false;
       }
     }
-    if (Writes != (Join != Last) || !privateBase(Outer, Base, Memory))
+    if (Writes != (Join != Last) ||
+        !privateBase(Outer, Base, Memory, Access.Tagged))
       return false;
 
     return emitLookup(F, Join, Trips, D, V, K, Access, Emit);
@@ -706,9 +762,21 @@ struct WalkVersion {
     auto Reload = [&](unsigned X, unsigned R) {
       emitRR(Code, 0x66, 0x0f, 0x7e, X, R, false);
     };
-    enum { HeadKey, Second, Invariant, Temp, LastKey };
+    enum {
+      HeadKey,
+      Second,
+      Invariant,
+      Temp,
+      LastKey,
+      Tag,
+      Pending,
+      LastRejection
+    };
     enum {
       Cold,
+      Learn,
+      Other,
+      Expired,
       Probe,
       Next,
       Hot,
@@ -717,9 +785,19 @@ struct WalkVersion {
       Done,
       End,
       Update,
+      Resume,
       Retry
     };
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
+    // A unit countdown measures requests since entry or the last
+    // rejected query. Only actual avoided scans refresh this budget.
+    auto CheckWindow = [&](unsigned R) {
+      Reload(LastRejection, R);
+      emitRR(Code, 0, 0, 0x29, Trips, R, false);
+      emitRR(Code, 0, 0, 0x83, 7, R, false);
+      constexpr unsigned RelearnWindow = 64;
+      Code.push_back(RelearnWindow);
+    };
     auto Reject = [&] {
       emitRR(Code, 0, 0, 0x31, K, V, false);
       Reload(Invariant, D);
@@ -731,9 +809,16 @@ struct WalkVersion {
 
     // Learn from the demanded reads themselves. A hit discards the
     // partial witness. Every miss reaches null before publishing facts.
+    if (Access.Tagged)
+      Save(LastRejection, Trips);
     Labels[Cold] = Code.size();
     if (!Copy(First))
       return false;
+    Labels[Learn] = Code.size();
+    if (Access.Tagged) {
+      Save(Tag, D);
+      Save(Pending, D);
+    }
     Code.append(Read.begin(), Read.end());
     Code.append(Compare.begin(), Compare.end());
     jump(Next, X86::COND_E);
@@ -759,7 +844,20 @@ struct WalkVersion {
     // final scaled offset even on a rejected query.
     if (Access.AddressBytes)
       Save(Temp, Access.Address);
-    if (Mutable) {
+    if (Access.Tagged) {
+      // Repeated successful observations can still be useless on
+      // rapidly changing buckets. Check both complete and partial
+      // observations. Restore the original null cursor and test flags.
+      CheckWindow(D);
+      jump(Expired, X86::COND_AE);
+      Reload(Invariant, D);
+      emitRR(Code, 0, 0, 0x85, D, D, false);
+      jump(Next, X86::COND_E);
+      emitRR(Code, 0, 0, 0x31, D, D, false);
+      jump(Done);
+      Labels[Expired] = Code.size();
+      emitRR(Code, 0, 0, 0x31, D, D, false);
+    } else if (Mutable) {
       // A later write can restore useful common bits even if this epoch
       // has none. Keep observing writes instead of abandoning the loop.
       // D, V and the flags still describe the actual terminal load.
@@ -778,9 +876,8 @@ struct WalkVersion {
       if (!Copy(Join))
         return false;
       jump(Retry, Skip);
-      // All writes invalidate every fact, even if the new value appears
-      // unchanged. Re-enter observation within the same eight-query
-      // budget. Consecutive updates eventually return to ordinary code.
+      // Cold updates have no evidence to preserve. A potentially
+      // aliasing hot update rejoins here and forgets all saved facts.
       Labels[Update] = Code.size();
       for (unsigned I = Join + 1; I < Last; ++I)
         if (!Copy(I))
@@ -790,16 +887,32 @@ struct WalkVersion {
     if (!Copy(Last))
       return false;
     jump(End, X86::COND_E);
-    // At most eight probes before resuming the ordinary loop. The unit
-    // countdown and entry flag check make this test safe on every exit.
-    emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
-    appendU32LE(Code, 7);
-    jump(Cold, X86::COND_NE);
+    if (Access.Tagged) {
+      // A root switch or write can be phase-locked to the countdown.
+      // Bound fruitless re-observation by distance from the last saved
+      // scan instead. Temp is dead on this edge. Restore the full GPR
+      // before either exit, without clobbering the comparison flags.
+      emitRR(Code, 0x66, 0x0f, 0x6e, Temp, V, true);
+      CheckWindow(V);
+      emitRR(Code, 0x66, 0x0f, 0x7e, Temp, V, true);
+      jump(Cold, X86::COND_B);
+    } else {
+      // Keep the original eight-query limit for invariant roots.
+      emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
+      appendU32LE(Code, 7);
+      jump(Cold, X86::COND_NE);
+    }
     jump(Slow);
 
     Labels[Hot] = Code.size();
     if (!Copy(First))
       return false;
+    if (Access.Tagged) {
+      Reload(Tag, V);
+      emitRR(Code, 0, 0, 0x39, V, D, false);
+      jump(Other, X86::COND_NE);
+      Save(Pending, D);
+    }
     Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
     Reload(HeadKey, V);
     Code.append(Compare.begin(), Compare.end());
@@ -809,6 +922,17 @@ struct WalkVersion {
     Reject();
     jump(Missing, X86::COND_NE);
     Reload(Second, D);
+    if (Access.Tagged) {
+      jump(ScanPair);
+      // Keep the current witness across a one-off bucket switch. Admit
+      // another root only after two consecutive requests. The first one
+      // scans from its own head, without consuming any saved fact.
+      Labels[Other] = Code.size();
+      Reload(Pending, V);
+      emitRR(Code, 0, 0, 0x39, V, D, false);
+      jump(Learn, X86::COND_E);
+      Save(Pending, D);
+    }
     Labels[ScanPair] = Code.size();
     for (unsigned I = 0; I < 2; ++I) {
       Code.append(Read.begin(), Read.end());
@@ -821,6 +945,8 @@ struct WalkVersion {
     jump(ScanPair, X86::COND_NE);
     jump(Done);
     Labels[Missing] = Code.size();
+    if (Access.Tagged)
+      Save(LastRejection, Trips);
     if (Access.AddressBytes)
       Reload(Temp, Access.Address);
     Reload(LastKey, V);
@@ -829,7 +955,17 @@ struct WalkVersion {
     if (Mutable) {
       if (!Copy(Join))
         return false;
-      jump(Update, Skip == X86::COND_E ? X86::COND_NE : X86::COND_E);
+      if (Access.DisjointWrites) {
+        // Only a complete witness can return here after a disjoint
+        // update. Still run the stores, then check the next root.
+        jump(Resume, Skip);
+        for (unsigned I = Join + 1; I < Last; ++I)
+          if (!Copy(I))
+            return false;
+        Labels[Resume] = Code.size();
+      } else {
+        jump(Update, Skip == X86::COND_E ? X86::COND_NE : X86::COND_E);
+      }
     }
     if (!Copy(Last))
       return false;

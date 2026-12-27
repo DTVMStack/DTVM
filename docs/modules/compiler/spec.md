@@ -248,43 +248,49 @@ allocation. These rules are disabled for dWasm.
   reuse the corresponding ordinary hit exit. The recurring group checks
   each successor before advancing.
 
-- Under the same memory and direct-emission restrictions, a read-only
-  search can reuse its first key, first successor and invariant key bits.
-  Require a fixed root, a unit countdown, a common hit/miss continuation
-  and a closed region of at most 48 instructions. Match either a direct
-  field or one level of indirection with a zero-extended byte, word or
-  i32 comparison. Reject stores, calls, live scratch vectors and changes
-  to the root or memory base.
-  For countdowns starting at 32 or more, observe at most eight queries
-  in their original demand order. Discard partial observations on a hit.
-  A complete miss on at least two nodes proves termination and the set
-  of bits shared by all visited keys. Activate only if this set proves
-  the observed query absent. Otherwise return to the original loop at
-  the next multiple of eight. In the specialized loop, compare the head
-  first and reject a differing invariant bit. Any inconclusive comparison
-  scans from the saved successor in order. Reconstruct the last loaded
-  key, null cursor and condition flags on rejection. All state lives in
-  dead registers and expires on exit.
-
-- A fixed-root lookup may also use a separate copy of its i32 cursor
-  shifted left by an immediate to address both the key and the link.
-  Preserve the wrapping shift, full logical index and original offsets.
-  Recompute the address on a head hit and restore the final address on
-  a proven miss. Do not infer termination from the scaled offset.
-- Both forms can admit one conditional update between the common
-  continuation and the countdown. Require an equality or inequality
-  branch over a straight-line sequence with at least one store. Only
-  32-bit stores through the verified memory base are accepted, and only
-  on this edge. Preserve all reads, stores and exits in their original
-  order. Every executed update invalidates the entire witness, even for
-  an apparently unrelated write. Only the bypass edge can return to
-  specialized code without another complete miss.
-  In this form a complete miss on at least two nodes enables reuse even
-  when the mask cannot reject that particular query. A later update
-  may restore useful invariant bits. After a write or an incomplete
-  observation, resume learning unless the countdown reached a multiple
-  of eight, in which case resume ordinary code. Keep the original
-  countdown exit, instruction budget and memory restrictions.
+- Under the same memory and direct-emission restrictions, a search can
+  reuse its first key, first successor and invariant key bits. Require a
+  unit countdown, a common hit/miss continuation and a closed region of
+  at most 48 instructions. Match a direct field or one level of indirection
+  with a zero-extended byte, word or i32 comparison. Reject calls, live
+  scratch vectors and changes to the memory base.
+  For countdowns starting at 32 or more, observe in original demand order.
+  Discard partial observations on a hit. A complete miss on at least two
+  nodes proves termination and the bits shared by all visited keys.
+  Compare the head first and reject a differing invariant bit. Any
+  inconclusive comparison scans from the saved successor in order.
+  Reconstruct the last loaded key, null cursor and condition flags on
+  rejection. All state lives in dead registers and expires on exit.
+- A lookup may use a separate copy of its i32 cursor shifted left by
+  an immediate to address both the key and the link. Preserve wrapping,
+  the full logical index and original offsets. Recompute the address on
+  a head hit and restore the final address on a proven miss. Do not infer
+  termination from the scaled offset.
+- A single conditional update may follow the common continuation. Require
+  an equality or inequality branch over straight-line code containing one
+  or more 32-bit stores through the verified memory base. Preserve all reads,
+  writes and exits in order. Forget the entire witness on the write edge
+  unless **every** store is disjoint from both fields. This exception is
+  limited to direct indexed loads. Require a constant displacement and
+  either no store index or an immediately preceding shift defining the
+  index at scale one. Compare four-byte footprints modulo the common
+  power-of-two alignment, including both wrap directions. Treat a narrower
+  read as four bytes. Even a disjoint store can change the next root.
+- For an invariant root copied from an unchanged register, keep the
+  existing observation limit up to the next multiple of eight. A read-only
+  lookup requires a mask that rejects the observed query. A mutable one
+  may accept any complete miss of at least two nodes.
+- Otherwise require a zero-extending i32 copy, load or address calculation
+  defining the cursor, and three additional unused scratch vectors. Execute
+  the original prefix once and compare the resulting cursor with the saved
+  logical root. On a mismatch, scan from the actual head without using
+  cached facts. A second consecutive request for that other root may
+  replace the witness through normal observation. A tagged observation
+  requires at least one invariant bit. Stop relearning on a complete or
+  partial observation once the unit countdown has advanced by 64 since
+  entry or the last query rejected by the mask. Already valid evidence
+  has no time limit. Neither the window nor the replacement policy is
+  used as a correctness assumption.
 
 The direct emitter also supports the following reduction rule.
 
