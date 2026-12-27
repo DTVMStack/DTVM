@@ -316,6 +316,14 @@ Update these assertions when changing `Instance` layout.
   Both homes stay reserved for the function. Each local read still
   snapshots the value so a later assignment cannot alter a stack operand.
 
+- The same bounded scan records the last read offset per tracked index
+  in eligible leaves and straight-line wrappers. For a temporary integer
+  register followed by local.tee and the final local.get of the same
+  slot, copy the register into a distinct temporary for the second value.
+  Omit the dead local write. Inline bodies, untracked indices, later reads
+  and unsupported encodings use the ordinary visitor. This does not assume
+  any register survives a call or a change of compilation tier.
+
 ## Cross-References
 
 | Dependency | Description |

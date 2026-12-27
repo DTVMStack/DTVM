@@ -209,6 +209,12 @@ using SysMemPool = MemPool<SYS_POOL>;
 #ifndef ZEN_ENABLE_SGX
 template <> class MemPool<CODE_POOL> {
 public:
+#ifdef ZEN_ENABLE_MAP_JIT
+  MemPool() = default;
+  // Eager compilation has one contiguous image, including its constants.
+  // Lazy compilation retains further, independently linked images.
+  uint8_t *reserveImage(size_t Size);
+#else
   MemPool() {
     MemStart = reinterpret_cast<uint8_t *>(platform::mmap(
         NULL, MaxCodeSize, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
@@ -217,8 +223,6 @@ public:
   }
 
   ~MemPool() { platform::munmap(MemStart, MaxCodeSize); }
-
-  NONCOPYABLE(MemPool);
 
   void *allocate(size_t Size, size_t Align = DefaultAlign) {
     if (!Size) {
@@ -242,6 +246,9 @@ public:
     return Ptr;
   }
 
+#endif
+  NONCOPYABLE(MemPool);
+
   const auto *getMemStart() const { return MemStart; }
   const auto *getMemEnd() const { return MemEnd; }
   const auto *getMemPageEnd() const { return MemPageEnd; }
@@ -257,9 +264,12 @@ public:
   static constexpr const size_t DefaultAlign = 16;
 
 private:
-  uint8_t *MemStart;
-  uint8_t *MemEnd;
-  uint8_t *MemPageEnd;
+#ifdef ZEN_ENABLE_MAP_JIT
+  std::vector<std::shared_ptr<uint8_t>> Images;
+#endif
+  uint8_t *MemStart = nullptr;
+  uint8_t *MemEnd = nullptr;
+  uint8_t *MemPageEnd = nullptr;
   Mutex Mtx;
 };
 #else
