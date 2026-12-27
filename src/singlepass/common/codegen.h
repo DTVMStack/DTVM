@@ -780,6 +780,10 @@ public:
 
   // ==================== Variable Instruction Handlers ====================
 
+  Operand getLocalForUpdate(uint32_t LocalIdx) {
+    return Layout.getLocal(LocalIdx);
+  }
+
   Operand handleGetLocal(uint32_t LocalIdx) {
     return copyToTemp(Layout.getLocal(LocalIdx));
   }
@@ -793,6 +797,9 @@ public:
   void handleSetLocal(uint32_t LocalIdx, Operand Val) {
     auto Local = Layout.getLocal(LocalIdx);
     ZEN_ASSERT(Local.getType() == Val.getType());
+    if (Local.isReg() && Val.isReg() && Local.getReg() == Val.getReg() &&
+        (Val.getType() == WASMType::F32 || Val.getType() == WASMType::F64))
+      return;
     makeAssignment<ScopedTempReg0>(Local.getType(), Local, Val);
   }
 
@@ -905,9 +912,9 @@ public:
     return self().template handleBitCountOpImpl<Type, Opr>(Op);
   }
 
-  template <WASMType Type, BinaryOperator Opr>
+  template <WASMType Type, BinaryOperator Opr, bool CheckNaN = true>
   Operand handleBinaryOp(Operand LHS, Operand RHS) {
-    return self().template handleBinaryOpImpl<Type, Opr>(LHS, RHS);
+    return self().template handleBinaryOpImpl<Type, Opr, CheckNaN>(LHS, RHS);
   }
 
   template <WASMType Type, BinaryOperator Opr>

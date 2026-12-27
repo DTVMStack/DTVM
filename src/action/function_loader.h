@@ -71,7 +71,7 @@ class FunctionLoader final : public LoaderCommon {
     int64_t Imm = 0;
   };
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
   struct LoopLocalUse {
     uint32_t ReadDepth = 0;
     uint32_t WriteDepth = 0;
@@ -85,7 +85,7 @@ public:
     std::vector<ControlBlock> ControlBlocks;
     std::vector<WASMType> ValueTypes;
     std::vector<InterpreterPatch> InterpreterPatches;
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
     std::vector<LoopLocalUse> LoopLocalUses;
 #endif
   };
@@ -95,7 +95,7 @@ public:
                           const runtime::TypeEntry &TE, runtime::CodeEntry &CE,
                           Scratch &Buf)
       : LoaderCommon(M, PtrStart, PtrEnd),
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
         LoopLocalUses(Buf.LoopLocalUses),
 #endif
         FuncIdx(FuncIdx), FuncTypeEntry(TE), FuncCodeEntry(CE),
@@ -104,7 +104,7 @@ public:
     ControlBlocks.clear();
     ValueTypes.clear();
     InterpreterPatches.clear();
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
     LoopLocalUses.clear();
 #endif
   }
@@ -183,7 +183,7 @@ private:
                                     uint8_t BranchTargetIsLoop,
                                     uint32_t PatchStart);
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
   void selectLoopLocals();
 
   bool TrackLoopLocals = false;
