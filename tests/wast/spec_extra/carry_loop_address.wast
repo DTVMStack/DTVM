@@ -42,3 +42,30 @@
 ;; Initially equal still executes and eventually traps.
 (assert_trap (invoke "forward" (i32.const 0) (i32.const 8192)) "out of bounds memory access")
 (assert_trap (invoke "backward" (i32.const -8204) (i32.const 8204)) "out of bounds memory access")
+
+;; Publish the second input of each dot-product iteration. A trap on the
+;; first input of the next iteration must leave that last store visible.
+(module
+  (memory 1)
+  (data (i32.const 0) "\00\00\00\00\00\00\00\40\00\00\00\00\00\00\08\40")
+  (data (i32.const 128) "\00\00\00\00\00\00\10\40\00\00\00\00\00\00\14\40")
+  (func (export "last") (result f64) (f64.load (i32.const 256)))
+  (func (export "dot") (param $base i32) (param $i i32) (result f64)
+    (local $sum f64) (local $tmp f64) (local $other i32)
+    (local.set $other (i32.const 128))
+    (loop $loop
+      local.get $sum
+      local.get $base local.get $i i32.add f64.load
+      local.get $other f64.load local.tee $tmp
+      i32.const 256 local.get $tmp f64.store
+      f64.mul f64.add local.set $sum
+      local.get $other i32.const 8 i32.add local.set $other
+      local.get $i i32.const 8 i32.add local.tee $i i32.const 16384 i32.ne br_if $loop)
+    local.get $sum))
+
+(assert_return (invoke "dot" (i32.const -16376) (i32.const 16376)) (f64.const 8))
+(assert_return (invoke "last") (f64.const 4))
+(assert_return (invoke "dot" (i32.const -16368) (i32.const 16368)) (f64.const 23))
+(assert_return (invoke "last") (f64.const 5))
+(assert_trap (invoke "dot" (i32.const 49160) (i32.const 16368)) "out of bounds memory access")
+(assert_return (invoke "last") (f64.const 4))
