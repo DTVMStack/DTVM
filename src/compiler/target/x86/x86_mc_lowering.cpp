@@ -834,18 +834,23 @@ static bool tryCarryAddress(CgBasicBlock &BB, SmallVectorImpl<char> &Bytes,
 // advancing the same number of links, a successful comparison lets the CPU
 // start the remaining loads from an already available register.
 struct WalkCheckpoint {
-  static constexpr unsigned Distance = 16;
-  static constexpr unsigned Pairs = Distance / 2;
-  static constexpr unsigned Triples = (Distance - 1) / 3;
-  static_assert(2 * Pairs == Distance && 1 + 3 * Triples == Distance);
+  // Peel one step and reuse a three-step loop for both distances.
+  static constexpr unsigned Group = 3;
+  static constexpr unsigned Rounds = 4;
+  static constexpr unsigned Triples = 1 + Rounds;
+  static constexpr unsigned MaxLaneBytes = 30;
+  // Per lane add the miss branch and growth of both short exits.
+  // The byte decrement and conditional backedge take five more bytes.
+  static_assert(Group * (MaxLaneBytes + 2 + 2 * 4) + 5 <= 128);
   const CgBasicBlock *Reverse = nullptr;
   SmallVector<const CgBasicBlock *, 2> Searches;
   unsigned Hint = 16, Spare = 16;
 
   static void init(SmallVectorImpl<char> &Out, unsigned Reg, unsigned Count) {
-    emitRR(Out, 0, 0, 0xc7, 0, Reg, false);
-    Out.push_back(char(Count));
-    Out.append(3, 0);
+    if (Reg >= 8)
+      Out.push_back(0x41);
+    Out.push_back(char(0xb8 | (Reg & 7)));
+    appendU32LE(Out, Count);
   }
 
   // Only borrow a caller-saved register if every path either overwrites
@@ -1000,17 +1005,29 @@ static bool tryRotateLinks(const CgBasicBlock &BB, const WalkCheckpoint &Plan,
   // At the group entry C is current, S is previous and P is free. Each
   // step makes its old previous register available for the next load.
   // Never read the next node before completing the store and null test.
-  const auto First = Jump(0x74);
   unsigned Early[3]{};
   const unsigned Counter = R == S ? Plan.Spare : R;
   const bool Split = Counter < 16 && Plan.covers(BB);
+  // A singleton needs only the previous-node copy when the two
+  // result registers coincide. MOV preserves the peeled null test.
+  const bool DirectExit = Split && R == S;
+  if (DirectExit)
+    Copy(S, P);
+  const auto First = Jump(0x74);
   if (Split) {
     const auto Hint = Plan.Hint;
-    // Early hits leave a small countdown instead of a saved cursor.
-    emitRR(Out, 0, 0, 0x83, 7, Hint, false);
-    Out.push_back(WalkCheckpoint::Pairs);
-    const auto Skip = Jump(0x76);
     WalkCheckpoint::init(Out, Counter, WalkCheckpoint::Triples);
+    emitRR(Out, 0, 0, 0x83, 7, Hint, false);
+    Out.push_back(WalkCheckpoint::Rounds);
+    const auto Long = Jump(0x77);
+    // Extract the earlier cursor. A bare countdown or a small final
+    // cursor (1..Rounds) has an empty upper half. SHR sets ZF in both
+    // cases, so resume the ordinary reversal without a handoff.
+    emitRR(Out, 0, 0, 0xc1, 5, Hint, true);
+    Out.push_back(32);
+    const auto Skip = Jump(0x74);
+    WalkCheckpoint::init(Out, Counter, 1);
+    Here(Long);
     const int Prefix = Out.size();
     Step(C, S, P);
     Early[0] = Jump(0x74);
@@ -1060,6 +1077,10 @@ static bool tryRotateLinks(const CgBasicBlock &BB, const WalkCheckpoint &Plan,
     Copy(P, R);
   emitRR(Out, 0, 0, 0x31, C, C, false);
   Here(End);
+  // Extended registers can put the end just beyond rel8. Keep the
+  // normal exit above in that case. Its repeated MOV is harmless.
+  if (DirectExit && Out.size() - First - 1 <= 127)
+    Here(First);
   Bytes.append(Out.begin(), Out.end());
   return true;
 }
@@ -2465,7 +2486,8 @@ static bool tryPairPointerWalk(const CgBasicBlock &BB, WalkCheckpoint &Plan,
   Out.push_back(0x74);
   Out.push_back(0);
   if (!tryFastEncodeInstruction(Link, Out) ||
-      !tryFastEncodeInstruction(Test, Out) || Out.size() > 30)
+      !tryFastEncodeInstruction(Test, Out) ||
+      Out.size() > WalkCheckpoint::MaxLaneBytes)
     return false;
   const auto Cursor = encodeGPR64(Link.getOperand(3).getReg());
   if (Cursor >= 16 || Cursor != encodeGPR32(Link.getOperand(0).getReg()) ||
@@ -2488,21 +2510,48 @@ static bool tryPairPointerWalk(const CgBasicBlock &BB, WalkCheckpoint &Plan,
   };
   if (Link.getOperand(2).getImm() == 1 && !Link.getOperand(4).getImm() &&
       planCheckpoint(BB, *Latch, Match, Link.getOperand(1).getReg(), Plan)) {
-    WalkCheckpoint::init(Bytes, Plan.Hint, WalkCheckpoint::Pairs);
+    // Keep the early cursor in the upper half of the same scratch
+    // register while counting groups in the low byte. Completing the
+    // prefix replaces both with the latest zero-extended cursor.
+    const auto Hint = Plan.Hint;
+    WalkCheckpoint::init(Bytes, Hint, 1);
+    Emit(false);
     const auto Start = Bytes.size();
     const auto FirstFixup = Fixups.size();
     // Force both exits per lane wide. The local countdown displacement
     // must include their growth even if the outer layout later changes.
-    Emit(true);
-    Emit(true);
-    emitRR(Bytes, 0, 0, 0xff, 1, Plan.Hint, false);
-    Bytes.push_back(char(0x75));
-    int Backedge = int(Start) - int(Bytes.size()) - 1;
+    for (unsigned I = 0; I < WalkCheckpoint::Group; ++I)
+      Emit(true);
+    emitRR(Bytes, 0, 0, 0xfe, 1, Hint, false);
+    unsigned Growth = 0;
     for (auto I = FirstFixup; I < Fixups.size(); ++I)
-      Backedge -= int(Fixups[I].growth());
-    ZEN_ASSERT(llvm::isInt<8>(Backedge));
-    Bytes.push_back(char(Backedge));
-    emitRR(Bytes, 0, 0, 0x89, Cursor, Plan.Hint, false);
+      Growth += Fixups[I].growth();
+    auto Backedge = [&](unsigned Width) {
+      return -int(Bytes.size() - Start + Growth + Width);
+    };
+    Bytes.push_back(char(0x75));
+    ZEN_ASSERT(llvm::isInt<8>(Backedge(1)));
+    Bytes.push_back(char(Backedge(1)));
+    // After four non-null hops the countdown is zero. On the second
+    // visit the saved non-null cursor makes the full register nonzero.
+    emitRR(Bytes, 0, 0, 0x85, Hint, Hint, true);
+    Bytes.push_back(0x75);
+    const auto Done = Bytes.size();
+    Bytes.push_back(0);
+    emitRR(Bytes, 0, 0, 0x89, Cursor, Hint, false);
+    emitRR(Bytes, 0, 0, 0xc1, 4, Hint, true);
+    Bytes.push_back(32);
+    emitRR(Bytes, 0, 0, 0xc6, 0, Hint, false);
+    Bytes.push_back(WalkCheckpoint::Rounds);
+    if (llvm::isInt<8>(Backedge(2))) {
+      Bytes.push_back(char(0xeb));
+      Bytes.push_back(char(Backedge(1)));
+    } else {
+      Bytes.push_back(char(0xe9));
+      appendU32LE(Bytes, uint32_t(Backedge(4)));
+    }
+    Bytes[Done] = char(Bytes.size() - Done - 1);
+    emitRR(Bytes, 0, 0, 0x89, Cursor, Hint, false);
     // Only fallthrough enters the countdown. Branches still enter the
     // recurring search, so a long walk pays the extra cost just once.
     HeaderOffset = Bytes.size();

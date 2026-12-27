@@ -1815,6 +1815,9 @@ TEST(X86CgLowering, PairPointerWalkKeepsBothEarlyExits) {
 TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
   enum Variant {
     Valid,
+    Wide,
+    SingleResult,
+    HighRegs,
     Live,
     Reload,
     ReadBeforeReload,
@@ -1822,8 +1825,8 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
     ExtraEntry,
     OtherBase
   };
-  for (auto V : {Valid, Live, Reload, ReadBeforeReload, SideExit, ExtraEntry,
-                 OtherBase}) {
+  for (auto V : {Valid, Wide, SingleResult, HighRegs, Live, Reload,
+                 ReadBeforeReload, SideExit, ExtraEntry, OtherBase}) {
     SCOPED_TRACE(V);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -1851,9 +1854,11 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
       emitCondBr(MF, *Entry, Init, X86::COND_E);
     Entry->addSuccessorWithoutProb(Head);
     Emit(Head, X86::MOV32rm,
-         {Def(X86::ESI), Reg(X86::R10), Imm(1), Reg(X86::RBX), Imm(4), Reg(0)});
+         {Def(X86::ESI), Reg(X86::R10), Imm(1), Reg(X86::RBX),
+          Imm(V == Wide ? 4096 : 4), Reg(0)});
     Emit(Head, X86::MOVZX32rm8,
-         {Def(X86::ESI), Reg(X86::R10), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+         {Def(X86::ESI), Reg(X86::R10), Imm(1), Reg(X86::RSI),
+          Imm(V == Wide ? 1024 : 0), Reg(0)});
     Emit(Head, X86::CMP32rr, {Reg(X86::ESI), Reg(X86::EDX)});
     emitCondBr(MF, *Head, Init, X86::COND_E);
     Head->addSuccessorWithoutProb(Latch);
@@ -1865,17 +1870,22 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
     Emit(Init, X86::XOR32rr, {Def(X86::R9D), Reg(X86::R9D), Reg(X86::R9D)});
     Init->addSuccessorWithoutProb(Loop);
     const auto Base = V == OtherBase ? X86::RDI : X86::R10;
-    Emit(Loop, X86::MOV32rr, {Def(X86::EDX), Reg(X86::R13D)});
-    Emit(Loop, X86::MOV32rr, {Def(X86::R14D), Reg(X86::R13D)});
+    const bool Single = V == SingleResult || V == HighRegs;
+    const auto Saved = V == HighRegs ? X86::R15D : X86::EDX;
+    Emit(Loop, X86::MOV32rr, {Def(Saved), Reg(X86::R13D)});
+    if (!Single)
+      Emit(Loop, X86::MOV32rr, {Def(X86::R14D), Reg(X86::R13D)});
     Emit(Loop, X86::MOV32rm,
          {Def(X86::R13D), Reg(Base), Imm(1), Reg(X86::R13), Imm(0), Reg(0)});
     Emit(Loop, X86::MOV32mr,
-         {Reg(Base), Imm(1), Reg(X86::RDX), Imm(0), Reg(0), Reg(X86::R9D)});
-    Emit(Loop, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EDX)});
+         {Reg(Base), Imm(1), Reg(V == HighRegs ? X86::R15 : X86::RDX), Imm(0),
+          Reg(0), Reg(X86::R9D)});
+    Emit(Loop, X86::MOV32rr, {Def(X86::R9D), Reg(Saved)});
     Emit(Loop, X86::TEST32rr, {Reg(X86::R13D), Reg(X86::R13D)});
     emitCondBr(MF, *Loop, Loop, X86::COND_NE);
     Loop->addSuccessorWithoutProb(Exit);
-    Emit(Exit, X86::MOV32rr, {Def(X86::EAX), Reg(X86::R8D)});
+    if (!Single)
+      Emit(Exit, X86::MOV32rr, {Def(X86::EAX), Reg(X86::R8D)});
     if (V == Reload || V == ReadBeforeReload)
       Emit(Exit, X86::MOV64rm,
            {Def(X86::R11), Reg(V == Reload ? X86::RBP : X86::R11), Imm(1),
@@ -1897,9 +1907,49 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
     const unsigned char Guard[] = {0x45, 0x39, 0xdd, 0x75, 3, 0x45, 0x89, 0xdd};
     const auto *Begin = reinterpret_cast<const unsigned char *>(Bytes.data());
     const auto *End = Begin + Bytes.size();
-    EXPECT_EQ(std::search(Begin, End, std::begin(Guard), std::end(Guard)) !=
-                  End,
-              V == Valid || V == Reload);
+    const bool Expected = V == Valid || V == Wide || Single || V == Reload;
+    auto Find = [&](const auto &Pattern) {
+      return std::search(Begin, End, std::begin(Pattern), std::end(Pattern));
+    };
+    EXPECT_EQ(Find(Guard) != End, Expected);
+    // The first four hops save the cursor above the byte countdown.
+    const unsigned char Pack[] = {0x49, 0xc1, 0xe3, 0x20, 0x41, 0xc6, 0xc3, 4};
+    const unsigned char Unpack[] = {0x49, 0xc1, 0xeb, 0x20};
+    EXPECT_EQ(Find(Pack) != End, Expected);
+    EXPECT_EQ(Find(Unpack) != End, Expected);
+    if (Single) {
+      // TEST r13d / MOV r9d,saved / JE. With only extended registers
+      // the direct return is too far, so keep the normal exit copy.
+      const unsigned char Peel[] = {
+          0x45, 0x85,
+          0xed, static_cast<unsigned char>(V == HighRegs ? 0x45 : 0x41),
+          0x89, static_cast<unsigned char>(V == HighRegs ? 0xf9 : 0xd1),
+          0x74};
+      const auto *At = Find(Peel);
+      ASSERT_GT(End - At, 7);
+      ASSERT_GT(End - At, 8 + At[7]);
+      EXPECT_EQ(At[8 + At[7]], V == HighRegs ? 0x45 : 0xc3);
+    }
+    if (Expected) {
+      // Both local backedges must reach the same load after widening
+      // every hit and miss in the shared triple.
+      const unsigned char Dec[] = {0x41, 0xfe, 0xcb, 0x75};
+      const auto *Short = Find(Dec);
+      ASSERT_GE(End - Short, 5);
+      ASSERT_GE(End - Find(Pack), 13);
+      const auto *Restart = Find(Pack) + sizeof(Pack);
+      const auto Width = V == Wide ? 5 : 2;
+      ASSERT_EQ(*Restart, V == Wide ? 0xe9 : 0xeb);
+      int32_t Disp = int8_t(Restart[1]);
+      if (V == Wide)
+        Disp = llvm::support::endian::read32le(Restart + 1);
+      const auto Target = Short - Begin + 5 + int8_t(Short[4]);
+      ASSERT_GE(Target, 0);
+      ASSERT_LT(Target, Short - Begin);
+      EXPECT_EQ(Target, Restart - Begin + Width + Disp);
+      EXPECT_EQ(Begin[Target], 0x41);
+      EXPECT_EQ(Begin[Target + 1], 0x8b);
+    }
     Ctx.finalize();
     finishLitmus(F);
   }

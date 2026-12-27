@@ -195,10 +195,13 @@ allocation. These rules are disabled for dWasm.
   most 32 bytes each before branch relaxation.
 - On x64 Lazy direct emission outside dWasm, a paired search can pass a
   checked cursor to a following link reversal using the same memory base.
-  On private fallthrough, count eight pairs and save the cursor after 16
-  advances. Keep the recurring search as the ordinary branch target.
-  Early exits leave a count no greater than eight and skip the handoff.
-  After the peeled reversal step and five triples, compare the actual
+  On private fallthrough, peel one advance and reuse a three-step loop.
+  After four non-null advances, save the cursor in the upper half of the
+  scratch register and count four more triples in the low byte. After
+  sixteen advances, replace both fields with the zero-extended cursor.
+  Keep the recurring search as the ordinary branch target. Skip the
+  handoff for an incomplete first group or a final cursor at most four.
+  After the peeled reversal step and one or five triples, compare the actual
   i32 cursor with the saved one. Only equality permits copying the saved
   value. Mismatch continues with the actual cursor. Preserve every load,
   store, null check and exit in order, including with overlapping links.
