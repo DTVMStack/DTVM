@@ -1184,6 +1184,10 @@ public:
       Op = Operand(SrcType, RegNum, Operand::FLAG_NONE);
     }
 
+    // CVTSI2S[SD] merges the high lanes. Break the dependency on the
+    // previous scalar result when the source is in a different register file.
+    if constexpr (isWASMTypeInteger<SrcType>())
+      ASM.xor_<X64DestType>(RetReg, RetReg);
     ConvertOpImpl<X64DestType, X64SrcType, Sext>::emit(
         ASM, RetReg, Op.getRegRef<X64SrcType>());
     if constexpr (isWASMTypeFloat<SrcType>())
