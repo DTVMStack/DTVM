@@ -9,8 +9,11 @@
 #endif // ZEN_ENABLE_EVM
 #include <csetjmp>
 #include <csignal>
-#include <pthread.h>
 #endif // ZEN_ENABLE_CPU_EXCEPTION
+
+#if defined(ZEN_ENABLE_CPU_EXCEPTION) || defined(ZEN_USE_LLVM_IR)
+#include <pthread.h>
+#endif
 
 #include "action/interpreter.h"
 #include "common/type.h"
@@ -45,6 +48,35 @@ using namespace common;
 using namespace utils;
 
 namespace {
+
+#if defined(ZEN_USE_LLVM_IR) && !defined(ZEN_ENABLE_VIRTUAL_STACK)
+// A worker thread can have a smaller stack than PresetReservedStackSize.
+// Cache the pthread bounds, not the remaining space at the first invocation.
+size_t availableJITStack() {
+  static thread_local const uintptr_t Bottom = []() -> uintptr_t {
+#ifdef ZEN_BUILD_PLATFORM_DARWIN
+    auto Top =
+        reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(pthread_self()));
+    return Top - pthread_get_stacksize_np(pthread_self());
+#else
+    pthread_attr_t Attr;
+    if (pthread_getattr_np(pthread_self(), &Attr) != 0)
+      return 0;
+    void *Base = nullptr;
+    size_t Size = 0;
+    int Status = pthread_attr_getstack(&Attr, &Base, &Size);
+    pthread_attr_destroy(&Attr);
+    return Status == 0 ? reinterpret_cast<uintptr_t>(Base) : 0;
+#endif
+  }();
+  auto Frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  // Leave space for the entry trampoline, a guest prologue and error handling.
+  constexpr size_t Reserve = 128 * 1024;
+  if (!Bottom || Frame <= Bottom + Reserve)
+    return 0;
+  return std::min<size_t>(PresetReservedStackSize, Frame - Bottom - Reserve);
+}
+#endif
 
 class ScopedRuntimeConfig {
 public:
@@ -833,7 +865,19 @@ void Runtime::callWasmFunctionInJITMode(Instance &Inst, uint32_t FuncIdx,
                                         const std::vector<TypedValue> &Args,
                                         std::vector<TypedValue> &Results) {
   FunctionInstance *Func = Inst.getFunctionInst(FuncIdx);
-  Inst.setJITStackSize(PresetReservedStackSize);
+#if defined(ZEN_USE_LLVM_IR) && !defined(ZEN_ENABLE_VIRTUAL_STACK)
+  if (Config.Mode == RunMode::MultipassMode) {
+    size_t Budget = availableJITStack();
+    if (!Budget) {
+      Inst.setExecutionError(common::getError(ErrorCode::CallStackExhausted));
+      return;
+    }
+    Inst.setJITStackSize(Budget);
+  } else
+#endif
+  {
+    Inst.setJITStackSize(PresetReservedStackSize);
+  }
   bool IsImport = FuncIdx < Inst.getModule()->getNumImportFunctions();
   auto FuncPtr =
       GenericFunctionPointer(IsImport ? Func->CodePtr : Func->JITCodePtr);
