@@ -74,3 +74,24 @@ for w in [32,64]:
   assert len(set(out))==1,(fs[i],out)
   print(w,i,out[0]); n+=1
 print(n)
+
+for w in (32, 64):
+    for val in ("nan:0x123", "-nan:0x456", "inf", "-0", "0.125"):
+        wat = f"""(module (memory 1)
+          (func (export "run") (param $n i32) (result i{w})
+            (local $x f{w}) (local $p i32)
+            (local.set $p (i32.const 1))
+            (f{w}.store (local.get $p) (f{w}.const {val}))
+            (loop $l
+              (f{w}.store offset=16 (local.get $p)
+                (local.tee $x (f{w}.add (local.get $x)
+                  (f{w}.mul (f{w}.load (local.get $p))
+                            (f{w}.load (local.get $p))))))
+              (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+            (i{w}.reinterpret_f{w} (f{w}.load offset=16 (local.get $p)))))"""
+        Path("build/acc.wat").write_text(wat)
+        s.check_call(["wat2wasm", "build/acc.wat", "-o", "build/acc.wasm"])
+        out = [s.check_output([b, "build/acc.wasm", "-m", "singlepass",
+                               "-f", "run", "--args=5"]) for b in sys.argv[1:]]
+        assert len(set(out)) == 1, out
+        print("acc", w, val, out[0])
