@@ -45,6 +45,29 @@ const std::string &getOpcodeString(Opcode opcode);
 
 class OpcodeDesc {
 public:
+  // Only for floating-point results. Bitwise operations (including neg,
+  // abs and copysign) must preserve even signaling NaN payloads.
+  static constexpr bool requiresCanonicalNaN(Opcode Op) {
+    switch (Op) {
+    case OP_add:
+    case OP_sub:
+    case OP_mul:
+    case OP_fpdiv:
+    case OP_fpmin:
+    case OP_fpmax:
+    case OP_fpsqrt:
+    case OP_fpround_ceil:
+    case OP_fpround_floor:
+    case OP_fpround_trunc:
+    case OP_fpround_nearest:
+    case OP_fptrunc:
+    case OP_fpext:
+      return true;
+    default:
+      return false;
+    }
+  }
+
   static constexpr bool isStatement(Opcode opcode) {
     // TODO: use desc information
     switch (opcode) {
