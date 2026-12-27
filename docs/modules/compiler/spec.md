@@ -229,6 +229,17 @@ allocation. These rules are disabled for dWasm.
   Limit analysis to three candidates and one successful version per
   function, 32 blocks and 128 instructions per region, and 1536 bytes
   before final alignment and the exit jump.
+  In a certified version, compare a loaded key directly in memory for
+  full i32 equality. For byte and word equality require an immediate mask
+  on the private incoming edge proving the comparison operand fits.
+  Restore the final payload value on exit unless reversal overwrites it.
+  When every search qualifies and the loop includes a proven splice,
+  carry the current head link across iterations in the already reserved
+  XMM0. Seed it after the guard. Record the last reversed node's
+  predecessor before rotating registers and update it on the store that
+  completes a splice. Only the first search lane on entry may skip the
+  link load. In the suffix, forward a root load only if every path reaches
+  that instruction before any splice write with the same root fact.
 
 The direct emitter also supports the following reduction rule.
 

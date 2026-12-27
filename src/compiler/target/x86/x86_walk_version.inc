@@ -3,9 +3,15 @@
 
 static void emitWalkMem(SmallVectorImpl<char> &Code, uint8_t Op, unsigned B,
                         unsigned Index, unsigned Reg, bool KeyField = false) {
+  // MOVD xmm, m32 uses the same SIB address with a two-byte opcode.
+  const bool ToXMM = Op == 0x6e;
+  if (ToXMM)
+    Code.push_back(0x66);
   unsigned Rex = (Reg >> 3) * 4 + (Index >> 3) * 2 + (B >> 3);
   if (Rex)
     Code.push_back(char(0x40 | Rex));
+  if (ToXMM)
+    Code.push_back(0x0f);
   Code.push_back(char(Op));
   Code.push_back(char((KeyField ? 0x40 : 0) | ((Reg & 7) << 3) | 4));
   Code.push_back(char(((Index & 7) << 3) | (B & 7)));
@@ -13,11 +19,30 @@ static void emitWalkMem(SmallVectorImpl<char> &Code, uint8_t Op, unsigned B,
     Code.push_back(4);
 }
 
+static bool canFoldWalkKey(const CgBasicBlock &Search) {
+  auto I = std::next(Search.begin());
+  const auto &Value = *I++;
+  const auto &Cmp = *I;
+  // The checkpoint matcher requires a private nonempty fallthrough.
+  // A narrow equality compare needs a key that fits even on a miss.
+  // The search neither changes K nor observes non-equality flags.
+  const auto &Mask =
+      Search.getParent()->getCgBasicBlock(Search.getNumber() - 1)->back();
+  const bool Byte = Value.getOpcode() == X86::MOVZX32rm8;
+  const bool Word = Value.getOpcode() == X86::MOVZX32rm16;
+  return (!Byte && !Word) ||
+         (Mask.getOpcode() == X86::AND32ri &&
+          Mask.getOperand(0).getReg() == Cmp.getOperand(1).getReg() &&
+          Mask.getOperand(2).isImm() &&
+          uint64_t(Mask.getOperand(2).getImm()) <= (Byte ? 255u : 65535u));
+}
+
 // The caller has matched the search and reversal, proved a nonempty chain
 // with disjoint links and payloads, and validated all accesses for this trip.
 static bool emitFusedWalk(SmallVectorImpl<char> &Out,
                           const CgBasicBlock &Search,
-                          const CgBasicBlock &Reverse, unsigned Hint) {
+                          const CgBasicBlock &Reverse, unsigned Hint,
+                          bool Forward) {
   auto H = Search.begin();
   const auto &Key = *H++;
   const auto &Value = *H++;
@@ -57,6 +82,9 @@ static bool emitFusedWalk(SmallVectorImpl<char> &Out,
       return false;
   if (S == P || R == P)
     return false;
+  const bool Byte = Value.getOpcode() == X86::MOVZX32rm8;
+  const bool Word = Value.getOpcode() == X86::MOVZX32rm16;
+  const bool Fold = canFoldWalkKey(Search);
   SmallVector<char, 192> Code;
   auto Jump = [&](uint8_t Op) {
     Code.push_back(char(Op));
@@ -76,18 +104,39 @@ static bool emitFusedWalk(SmallVectorImpl<char> &Out,
   // Reverse each visited node, including the first match. A third
   // rotation restores the original register assignment on the backedge.
   emitRR(Code, 0, 0, 0x31, Prev, Prev, false);
-  const unsigned Start = Code.size();
+  auto SaveLink = [&](unsigned Old) {
+    if (Forward)
+      emitRR(Code, 0x66, 0x0f, 0x6e, 0, Old, false);
+  };
+  // XMM0 contains the current root link only on entry. Later groups
+  // restart at the ordinary link load with a different cursor.
+  unsigned Start = Code.size();
+  if (Forward) {
+    emitRR(Code, 0x66, 0x0f, 0x7e, 0, Hint, false);
+    auto First = Jump(0xeb);
+    Start = Code.size();
+    emitWalkMem(Code, 0x8b, B, D, Hint);
+    Bind(First, Code.size());
+  }
   const unsigned Rot[] = {D, Hint, Prev, D, Hint};
   unsigned Hit[3], Miss[2], Join[2];
   for (unsigned J = 0; J < 3; ++J) {
     unsigned Cur = Rot[J], Next = Rot[J + 1], Old = Rot[J + 2];
     emitWalkMem(Code, 0x8b, B, Cur, V, true);
-    emitWalkMem(Code, 0x8b, B, Cur, Next);
-    if (!tryFastEncodeInstruction(Value, Code))
-      return false;
-    emitWalkMem(Code, 0x89, B, Cur, Old);
-    if (!tryFastEncodeInstruction(Cmp, Code))
-      return false;
+    if (!Forward || J)
+      emitWalkMem(Code, 0x8b, B, Cur, Next);
+    if (Fold) {
+      emitWalkMem(Code, 0x89, B, Cur, Old);
+      if (!emitMemOp(Code, Value, 1, Word ? 0x66 : 0, 0, Byte ? 0x38 : 0x39, K,
+                     false, Byte && K >= 4))
+        return false;
+    } else {
+      if (!tryFastEncodeInstruction(Value, Code))
+        return false;
+      emitWalkMem(Code, 0x89, B, Cur, Old);
+      if (!tryFastEncodeInstruction(Cmp, Code))
+        return false;
+    }
     Hit[J] = Jump(0x74);
     emitRR(Code, 0, 0, 0x85, Next, Next, false);
     if (J < 2)
@@ -97,6 +146,7 @@ static bool emitFusedWalk(SmallVectorImpl<char> &Out,
   for (int J = 2; J >= 0; --J) {
     if (J < 2)
       Bind(Miss[J], Code.size());
+    SaveLink(Rot[J + 2]);
     Copy(Rot[J], P);
     if (J)
       Join[J - 1] = Jump(0xeb);
@@ -107,6 +157,7 @@ static bool emitFusedWalk(SmallVectorImpl<char> &Out,
   const auto Finish = Jump(0xeb);
   for (unsigned J = 0; J < 3; ++J) {
     Bind(Hit[J], Code.size());
+    SaveLink(Rot[J + 2]);
     Copy(Rot[J + 1], C);
     Copy(Rot[J], D);
     if (J < 2)
@@ -129,14 +180,29 @@ static bool emitFusedWalk(SmallVectorImpl<char> &Out,
       Miss[J] = Jump(0x74);
   }
   Bind(Jump(0x75), Loop);
+  // Record the predecessor before normalizing the last lane. An
+  // empty suffix keeps the predecessor already saved at the hit.
+  SaveLink(P);
   Bind(Tail, Code.size());
   Copy(S, P);
   const auto Last = Jump(0xeb);
   Bind(Miss[0], Code.size());
+  SaveLink(S);
   Copy(C, P);
+  unsigned Skip = Forward ? Jump(0xeb) : 0;
   Bind(Miss[1], Code.size());
+  if (Forward) {
+    SaveLink(C);
+    Bind(Skip, Code.size());
+  }
   Bind(Last, Code.size());
   Bind(Finish, Code.size());
+  // A folded lane retains the payload pointer in V. Restore the
+  // original zero-extended load once unless reversal overwrites V.
+  // All link stores were proved disjoint from this payload.
+  if (Fold && V != S && V != P && V != R &&
+      !tryFastEncodeInstruction(Value, Code))
+    return false;
   Copy(P, S);
   if (R != S)
     Copy(P, R);
@@ -278,6 +344,8 @@ struct WalkVersion {
     jump(Restore, X86::COND_AE);
     for (unsigned I = 0; I < 5; ++I)
       emitRR(Code, 0x66, 0x0f, 0x7e, I, G[I], true);
+    if (!Splices.empty())
+      emitWalkMem(Code, 0x6e, B, H, 0);
     jump(0);
     Labels[Restore] = Code.size();
     for (unsigned I = 0; I < 5; ++I)
@@ -301,6 +369,20 @@ struct WalkVersion {
       return R < 16 ? Values[R] : Unknown;
     }
   };
+  // Writes completing a proven splice replace the link carried
+  // from reversal. Intermediate writes can alias the root, so the
+  // carried value cannot be consumed during a partial splice.
+  SmallVector<const CgInstruction *, 4> Splices;
+  // A join may reach the same load with different facts. Keep a
+  // candidate only when every visit proves the pre-splice root link.
+  SmallVector<std::pair<const CgInstruction *, bool>, 4> LinkLoads;
+  bool forward(const CgInstruction &MI) const {
+    if (!Splices.empty() && MI.getOpcode() == X86::MOV32rm)
+      for (const auto &Load : LinkLoads)
+        if (Load.first == &MI)
+          return Load.second;
+    return false;
+  }
   unsigned Budget = 128;
   bool suffix(const Block &BB, State S, unsigned Base, unsigned Head) {
     const auto *TRI = &BB.getParent()->getRegisterInfo();
@@ -342,6 +424,13 @@ struct WalkVersion {
       };
       if (Op == X86::MOV32rm && Link(1)) {
         const Fact Index = S.get(Reg(3));
+        auto It = llvm::find_if(LinkLoads,
+                                [&](const auto &L) { return L.first == &MI; });
+        bool Available = Index == Root && !S.Phase;
+        if (It == LinkLoads.end())
+          LinkLoads.emplace_back(&MI, Available);
+        else
+          It->second &= Available;
         if (Index == Match && S.Hit && !S.Phase)
           Result = Next;
         if (Index == Next && S.HasNext && !S.Phase)
@@ -361,9 +450,10 @@ struct WalkVersion {
           S.Phase = 1;
         else if (S.Phase == 1 && Index == Next && Value == Front)
           S.Phase = 2;
-        else if (S.Phase == 2 && Index == Root && Value == Next)
+        else if (S.Phase == 2 && Index == Root && Value == Next) {
           S.Phase = 3;
-        else
+          Splices.push_back(&MI);
+        } else
           return false;
         continue;
       }
@@ -545,6 +635,11 @@ struct WalkVersion {
       S.Values[encodeGPR32(It->getOperand(0).getReg())] = Root;
     if (!suffix(*At(Rev + 1), S, Base, H))
       return false;
+    // The extra handoff costs more than it saves on some unfolded
+    // walks. Keep it paired with the shorter loop on every search path.
+    for (auto *Search : Plan.Searches)
+      if (!canFoldWalkKey(*Search))
+        Splices.clear();
     guard(encodeGPR64(Base), encodeGPR32(H), Trips, Memory.InitialPages);
     // Compute reachable entry paths in layout order. Never copy a path
     // bypassing the reversal. A certified root is necessarily non-null.
@@ -572,7 +667,8 @@ struct WalkVersion {
       Labels[I - First] = Code.size();
       bool Copy = Copied & Bit, Defined = Flags & Bit;
       if (llvm::is_contained(Plan.Searches, &B)) {
-        if (!Copy || !emitFusedWalk(Code, B, Reverse, Plan.Hint))
+        if (!Copy ||
+            !emitFusedWalk(Code, B, Reverse, Plan.Hint, !Splices.empty()))
           return false;
         jump(Rev + 1 - First);
         continue;
@@ -606,8 +702,14 @@ struct WalkVersion {
             return false;
           jump(T - First, CC);
           Fall = CC != 16;
+        } else if (I > Rev && forward(MI)) {
+          emitRR(Code, 0x66, 0x0f, 0x7e, 0,
+                 encodeGPR32(MI.getOperand(0).getReg()), false);
         } else if (!isMetaInstruction(MI) && !Emit(MI, Code))
           return false;
+        if (I > Rev && MI.mayStore() && llvm::is_contained(Splices, &MI))
+          emitRR(Code, 0x66, 0x0f, 0x6e, 0,
+                 encodeGPR32(MI.getOperand(5).getReg()), false);
       }
       if (I <= Rev && Fall && !Edge(I, I + 1, Copy, Defined))
         return false;

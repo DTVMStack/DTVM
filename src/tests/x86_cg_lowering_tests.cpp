@@ -1958,6 +1958,11 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
 TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
   enum Variant {
     Valid,
+    Splice,
+    MaskByte,
+    MaskWord,
+    HighBit,
+    FullWord,
     WrongBase,
     Reentry,
     ExtraStore,
@@ -1967,8 +1972,9 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     VectorLive,
     DifferentStart
   };
-  for (Variant V : {Valid, WrongBase, Reentry, ExtraStore, NewRoot, WideKey,
-                    NoMemory, VectorLive, DifferentStart}) {
+  for (Variant V : {Valid, Splice, MaskByte, MaskWord, HighBit, FullWord,
+                    WrongBase, Reentry, ExtraStore, NewRoot, WideKey, NoMemory,
+                    VectorLive, DifferentStart}) {
     SCOPED_TRACE(V);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -1984,7 +1990,10 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     };
     auto *Entry = Block(), *Pre = Block(), *Outer = Block(), *Scan = Block(),
          *Step = Block(), *Miss = Block(), *Init = Block(), *Reverse = Block(),
-         *Tail = Block(), *End = Block();
+         *After = V == Splice ? Block() : nullptr,
+         *Found = V == Splice ? Block() : nullptr,
+         *Move = V == Splice ? Block() : nullptr, *Tail = Block(),
+         *End = Block();
     auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
     auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
     auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
@@ -1999,13 +2008,30 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     Pre->addSuccessorWithoutProb(Outer);
     Emit(Outer, X86::MOV32rr,
          {Def(X86::EAX), Reg(V == DifferentStart ? X86::R8D : X86::ESI)});
+    const bool Masked =
+        V == Splice || V == MaskByte || V == MaskWord || V == HighBit;
+    if (Masked) {
+      Emit(Outer, X86::MOV32rr, {Def(X86::R8D), Reg(X86::R9D)});
+      Emit(Outer, X86::AND32ri,
+           {Def(X86::R8D), Reg(X86::R8D),
+            Imm(V == MaskByte  ? 255
+                : V == HighBit ? 65536
+                               : 65535)});
+    }
     Outer->addSuccessorWithoutProb(Scan);
     Emit(Scan, X86::MOV32rm,
          {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RAX), Imm(4), Reg(0)});
-    Emit(Scan, X86::MOVZX32rm16,
+    Emit(Scan,
+         V == MaskByte   ? X86::MOVZX32rm8
+         : V == FullWord ? X86::MOV32rm
+                         : X86::MOVZX32rm16,
          {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDX),
-          Imm(V == WideKey ? 3 : 2), Reg(0)});
-    Emit(Scan, X86::CMP32rr, {Reg(X86::EDX), Reg(X86::R9D)});
+          Imm(V == WideKey    ? 3
+              : V == FullWord ? 0
+                              : 2),
+          Reg(0)});
+    Emit(Scan, X86::CMP32rr,
+         {Reg(X86::EDX), Reg(Masked ? X86::R8D : X86::R9D)});
     emitCondBr(MF, *Scan, Init, X86::COND_E);
     Scan->addSuccessorWithoutProb(Step);
     Emit(Step, X86::MOV32rm,
@@ -2024,7 +2050,33 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     Emit(Reverse, X86::MOV32rr, {Def(X86::EDX), Reg(X86::EDI)});
     Emit(Reverse, X86::TEST32rr, {Reg(X86::ESI), Reg(X86::ESI)});
     emitCondBr(MF, *Reverse, Reverse, X86::COND_NE);
-    Reverse->addSuccessorWithoutProb(Tail);
+    if (V == Splice) {
+      auto LoadLink = [&](CgBasicBlock *B, unsigned Dest, unsigned Index) {
+        Emit(B, X86::MOV32rm,
+             {Def(Dest), Reg(X86::RCX), Imm(1), Reg(Index), Imm(0), Reg(0)});
+      };
+      auto StoreLink = [&](unsigned Index, unsigned Value) {
+        Emit(Move, X86::MOV32mr,
+             {Reg(X86::RCX), Imm(1), Reg(Index), Imm(0), Reg(0), Reg(Value)});
+      };
+      Reverse->addSuccessorWithoutProb(After);
+      LoadLink(After, X86::EDX, X86::RDI);
+      Emit(After, X86::TEST32rr, {Reg(X86::EAX), Reg(X86::EAX)});
+      emitCondBr(MF, *After, Tail, X86::COND_E);
+      After->addSuccessorWithoutProb(Found);
+      LoadLink(Found, X86::EDX, X86::RAX);
+      Emit(Found, X86::TEST32rr, {Reg(X86::EDX), Reg(X86::EDX)});
+      emitCondBr(MF, *Found, Tail, X86::COND_E);
+      Found->addSuccessorWithoutProb(Move);
+      LoadLink(Move, X86::ESI, X86::RDX);
+      StoreLink(X86::RAX, X86::ESI);
+      LoadLink(Move, X86::ESI, X86::RDI);
+      StoreLink(X86::RDX, X86::ESI);
+      StoreLink(X86::RDI, X86::EDX);
+      Move->addSuccessorWithoutProb(Tail);
+    } else {
+      Reverse->addSuccessorWithoutProb(Tail);
+    }
     if (V == ExtraStore)
       Emit(Tail, X86::MOV32mr,
            {Reg(X86::RCX), Imm(1), Reg(X86::RDI), Imm(4), Reg(0),
@@ -2053,7 +2105,32 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     const unsigned char Guard[] = {0x81, 0xf8, 0xf8, 0xff, 0x00, 0x00};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Guard), std::end(Guard)) !=
                   Finish,
-              V == Valid);
+              V == Valid || Masked || V == FullWord);
+    // cmp [rcx+rdx+2], r8[b/w] requires the right REX and size prefix.
+    // A high comparison bit must survive the original zero-extended load.
+    auto Has = [&](std::initializer_list<unsigned char> Seq) {
+      return std::search(Begin, Finish, Seq.begin(), Seq.end()) != Finish;
+    };
+    EXPECT_EQ(Has({0x44, 0x38, 0x44, 0x11, 0x02}), V == MaskByte);
+    EXPECT_EQ(Has({0x66, 0x44, 0x39, 0x44, 0x11, 0x02}),
+              V == MaskWord || V == Splice);
+    EXPECT_EQ(Has({0x44, 0x39, 0x0c, 0x11}), V == FullWord);
+    // Only a splice carries [rcx+rsi] into the next search. Check
+    // the pre-detach forwarded load and final store plus XMM update.
+    EXPECT_EQ(Has({0x66, 0x0f, 0x6e, 0x04, 0x31}), V == Splice);
+    EXPECT_EQ(Has({0x66, 0x0f, 0x7e, 0xc2}), V == Splice);
+    EXPECT_EQ(Has({0x89, 0x14, 0x39, 0x66, 0x0f, 0x6e, 0xc2}), V == Splice);
+    if (V == Splice) {
+      // [match] = after, then read [root] even when match == root.
+      // Require the load in the version as well as the fallback.
+      const unsigned char Reload[] = {0x89, 0x34, 0x01, 0x8b, 0x34, 0x39};
+      auto *First =
+          std::search(Begin, Finish, std::begin(Reload), std::end(Reload));
+      ASSERT_NE(First, Finish);
+      EXPECT_NE(
+          std::search(First + 1, Finish, std::begin(Reload), std::end(Reload)),
+          Finish);
+    }
     Ctx.finalize();
     finishLitmus(F);
   }

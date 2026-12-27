@@ -13,7 +13,7 @@
       block $found
         loop $scan
           local.get $node i32.load offset=4 i32.load16_u offset=2
-          local.get $count i32.eq br_if $found
+          local.get $count i32.const 65535 i32.and i32.eq br_if $found
           local.get $node i32.load local.tee $node br_if $scan
         end
       end
@@ -59,6 +59,15 @@
       local.get $count i32.const 1 i32.sub local.tee $count br_if $outer
     end
     local.get $node)
+  ;; For targeted searches, let all nodes share an unmatched payload.
+  (func (export "blank")
+    (local $p i32)
+    i32.const 8 local.set $p
+    loop $loop
+      local.get $p i32.const 65528 i32.store offset=4
+      local.get $p i32.const 8 i32.add local.tee $p i32.const 256 i32.le_u
+      br_if $loop
+    end)
   ;; Construct 32 nodes at offsets 8, 16, ..., 256 with keys 1, 2, ..., 32.
   (func (export "reset")
     (local $p i32) (local $q i32)
@@ -116,3 +125,27 @@
 (assert_return (invoke "read" (i32.const 28)) (i32.const -1))
 (assert_return (invoke "read" (i32.const 256)) (i32.const 248))
 (assert_return (invoke "read" (i32.const 8)) (i32.const 0))
+
+;; After 31 misses the final search starts at 256 and hits the last
+;; node, 8. That node is now the new head. Detaching 16 changes the
+;; head link before reinsertion, so forwarding its old link is wrong.
+(invoke "reset")
+(invoke "blank")
+(invoke "put" (i32.const 12) (i32.const 32768))
+(assert_return (invoke "walk" (i32.const 8) (i32.const 32)) (i32.const 8))
+(assert_return (invoke "read" (i32.const 8)) (i32.const 16))
+(assert_return (invoke "read" (i32.const 16)) (i32.const 24))
+(assert_return (invoke "read" (i32.const 256)) (i32.const 0))
+
+;; The penultimate search hits 248 and moves 240 after 256. The last
+;; search must see 240 as the second node and move 256 after 8.
+(invoke "reset")
+(invoke "blank")
+(invoke "put" (i32.const 252) (i32.const 32772))
+(invoke "put" (i32.const 244) (i32.const 32768))
+(assert_return (invoke "walk" (i32.const 8) (i32.const 32)) (i32.const 240))
+(assert_return (invoke "read" (i32.const 8)) (i32.const 256))
+(assert_return (invoke "read" (i32.const 256)) (i32.const 16))
+(assert_return (invoke "read" (i32.const 232)) (i32.const 248))
+(assert_return (invoke "read" (i32.const 248)) (i32.const 240))
+(assert_return (invoke "read" (i32.const 240)) (i32.const 0))
