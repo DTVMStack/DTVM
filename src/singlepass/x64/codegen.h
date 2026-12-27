@@ -974,6 +974,12 @@ public:
       if constexpr (CheckNaN && isWASMTypeFloat<Type>())
         canonicalizeNaN<Type>(Dst);
     };
+    if constexpr (isWASMTypeFloat<Type>()) {
+      if (LHS.isReg() && !LHS.isTempReg()) {
+        Emit(LHS.getRegRef<X64Type>(), RHS);
+        return LHS;
+      }
+    }
     constexpr bool IsCommutative =
         Opr == BinaryOperator::BO_ADD || Opr == BinaryOperator::BO_MUL ||
         Opr == BinaryOperator::BO_AND || Opr == BinaryOperator::BO_OR ||

@@ -428,6 +428,15 @@ private:
             push(--In.Uses[U32] ? Builder.copyToTemp(Arg) : Arg);
             break;
           }
+          if (CurBlock.getKind() == CtrlBlockKind::LOOP && Ip < IpEnd &&
+              (*Ip == Opcode::F32_CONST || *Ip == Opcode::F64_CONST) &&
+              U32 >= Ctx->FuncType->NumParams) {
+            auto Local = Builder.getLocalLoadBase(U32);
+            if (Local.isReg() && updatesSameLocal(Ip, IpEnd, U32)) {
+              Stack.push(Local);
+              break;
+            }
+          }
           if (Ctx->SelfContainedABI && Ip < IpEnd && *Ip >= Opcode::I32_LOAD &&
               *Ip <= Opcode::I64_LOAD32_U && U32 >= Ctx->FuncType->NumParams) {
             // Only the immediately following load may borrow a local home.
@@ -443,6 +452,16 @@ private:
         }
 #endif
         handleGetLocal(U32);
+        if constexpr (SinglePass) {
+          // A zero-offset float load does not modify its address register.
+          if (IpEnd - Ip >= 5 && *Ip == Opcode::GET_LOCAL && U32 < 128 &&
+              Ip[1] == U32 &&
+              (Ip[2] == Opcode::F32_LOAD || Ip[2] == Opcode::F64_LOAD) &&
+              Ip[3] < 128 && Ip[4] == 0 && getTop().isTempReg()) {
+            TeeFeedsLoad = true;
+            Ip += 2;
+          }
+        }
         break;
 
       case Opcode::SET_LOCAL:
@@ -1433,6 +1452,27 @@ private:
 
   // ==================== Variable Instruction Handlers ====================
 
+  // The local can be the destructive destination only if the entire
+  // sequence is non-trapping, unobservable and ends in a write to itself.
+  static bool updatesSameLocal(const uint8_t *P, const uint8_t *End,
+                               uint32_t Index) {
+    const bool F32 = *P == Opcode::F32_CONST;
+    const auto Const = *P;
+    const auto Size = F32 ? 5 : 9;
+    for (unsigned I = 0; I < 4 && End - P > Size && *P == Const; ++I) {
+      P += Size;
+      if (*P != (F32 ? Opcode::F32_ADD : Opcode::F64_ADD) &&
+          *P != (F32 ? Opcode::F32_SUB : Opcode::F64_SUB) &&
+          *P != (F32 ? Opcode::F32_MUL : Opcode::F64_MUL))
+        return false;
+      ++P;
+      if (End - P >= 2 && *P == Opcode::SET_LOCAL && Index < 128 &&
+          P[1] == Index)
+        return true;
+    }
+    return false;
+  }
+
   void handleGetLocal(uint32_t LocalIdx) {
     Operand Result = Builder.handleGetLocal(LocalIdx);
     push(Result);
@@ -1467,7 +1507,7 @@ private:
     Ip = readSafeLEBNumber(Ip, End, Align);
     Ip = readSafeLEBNumber(Ip, End, Offset);
     Operand Base;
-    if constexpr (FoldLoads) {
+    if constexpr (FoldLoads || SinglePass) {
       Base = TeeFeedsLoad ? getTop() : pop();
       TeeFeedsLoad = false;
     } else {
@@ -1672,9 +1712,13 @@ private:
                        *Ip == (F32 ? Opcode::F32_MUL : Opcode::F64_MUL))) {
         Operand RHS = pop();
         Operand LHS = pop();
-        push(Builder.template handleBinaryOp<Type, Opr, false>(LHS, RHS));
+        Stack.push(Builder.template handleBinaryOp<Type, Opr, false>(LHS, RHS));
         return;
       }
+      Operand RHS = pop();
+      Operand LHS = pop();
+      Stack.push(Builder.template handleBinaryOp<Type, Opr>(LHS, RHS));
+      return;
     }
     handleBinary<Type, Opr>();
   }

@@ -413,6 +413,18 @@ public:
       ResRegNum = LHSRegNum = (RegNum)LHS.getReg();
     }
 
+    if constexpr (Type == WASMType::I32 && (Opr == BinaryOperator::BO_ADD ||
+                                            Opr == BinaryOperator::BO_SUB)) {
+      if (LHS.isTempReg() && RHS.isImm() && uint32_t(RHS.getImm()) < 4096) {
+        auto Reg = A64Reg::getRegRef<A64Type>(LHSRegNum);
+        if constexpr (Opr == BinaryOperator::BO_ADD)
+          _ add(Reg, Reg, RHS.getImm());
+        else
+          _ sub(Reg, Reg, RHS.getImm());
+        Layout.clearAvailReg<A64Type>(LHSRegNum);
+        return LHS;
+      }
+    }
     // check RHS is reg and try reuse RHS for result if lhs isn't reg
     if (!RHS.isReg()) {
       RHSRegNum = Layout.getScopedTemp<A64Type, ScopedTempReg2>();
@@ -1929,6 +1941,11 @@ private:
       ZEN_ABORT();
     }
     auto Reg = A64Reg::getRegRef<Ty>(RegisterNum);
+    if (_ code()->isLabelBound(L) &&
+        _ offset() - _ code()->labelOffset(L) < (1u << 20)) {
+      Zero ? _ cbz(Reg, L) : _ cbnz(Reg, L);
+      return;
+    }
     auto Fallthrough = _ newLabel();
     Zero ? _ cbnz(Reg, Fallthrough) : _ cbz(Reg, Fallthrough);
     _ b(L);
