@@ -101,7 +101,7 @@ is eligible only when its operands differ by a constant and its
 condition has at most one potentially nonzero bit. Equality uses the
 same test on the XOR of its inputs. Shift counts wrap modulo 32.
 
-Analysis is bounded to 768 bytes, two i32 inputs, four locals including
+Leaf analysis is bounded to 768 bytes, two i32 inputs, four locals including
 parameters and eight stack values. The visitor requires at least 24
 integer arithmetic instructions in the function, four selects before
 the cut and a single stack result. Skipped local writes must be dead
@@ -117,6 +117,24 @@ If several masked terms use the same XOR of two inputs, retain one
 temporary until the last term and copy it before masking. Terms that select
 the same single bit can share a shift to bit zero. Multiplying that zero or
 one by the union of distinct destination bits gives their exact XOR.
+
+#### Composing integer calls
+
+With hardware stack probes and checked arithmetic disabled, x64 Lazy
+Tier-0 outside dWasm can apply the same analysis to a straight-line
+wrapper of at most 64 bytes with one or two direct calls. Accept only
+internal leaves satisfying the bounds above. Substitute the caller's
+expressions for parameters so known zero bits and constants can prove
+a select or equality. Require a single i32 result, complete evaluation
+of each function through its final end, at least four selects in total
+and the same cost threshold. Callee locals start fresh on each call.
+
+Allow up to eight masked shifts for the composed result. Try the bitwise
+majority of the three densest output rows as a shared parity. XOR out
+that parity only where it reduces the residual input count. The entire
+plan uses caller parameters and ordinary instruction handlers. No extra
+frame, tier counter or call is emitted for these pure leaves. A rejected
+plan emits nothing and ordinary decoding resumes at the wrapper entry.
 
 #### Fixed registers and return values
 

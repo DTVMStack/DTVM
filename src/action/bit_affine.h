@@ -5,6 +5,7 @@
 #include "runtime/module.h"
 #include "utils/wasm.h"
 #include <array>
+#include <utility>
 
 namespace zen::action {
 
@@ -13,7 +14,15 @@ namespace zen::action {
 struct BitAffinePrefix {
   static constexpr unsigned MaxLocals = 4;
   static constexpr unsigned MaxDepth = 8;
-  static constexpr unsigned MaxTerms = 6;
+  static constexpr unsigned LeafTerms = 6;
+  static constexpr unsigned MaxTerms = 8;
+
+  static bool wrapper(const runtime::CodeEntry &F) {
+    const auto &S = F.Summary;
+    return F.CodeSize <= 64 && S.hasGuestCall() && F.MaxBlockDepth <= 1 &&
+           !S.hasLoop() && !S.hasMemoryAccess() && !S.hasMemoryGrow() &&
+           !S.hasGasCharge() && !S.hasCheckedArithmetic();
+  }
 
   static bool eligible(const runtime::CodeEntry &F) {
     const auto &S = F.Summary;
@@ -118,18 +127,30 @@ public:
 private:
   // Factor a repeated dense row, then group residual coefficients by
   // diagonal. All members of a diagonal have the same shift distance.
-  bool factor(Word W) {
+  bool factor(Word W, bool Composed) {
     Bias = W.Bias;
-    unsigned Best = 1;
-    for (auto R : W.Rows) {
-      if (__builtin_popcountll(R) < 4)
-        continue;
-      unsigned N = 0;
-      for (auto S : W.Rows)
-        N += S == R;
-      if (N > Best) {
-        Best = N;
-        Parity = R;
+    if (Composed) {
+      // A common parity can differ by a few bits in each output. The
+      // majority minimizes the total residual weight of these three rows.
+      uint64_t Dense[3]{};
+      for (auto R : W.Rows)
+        for (auto &D : Dense)
+          if (__builtin_popcountll(R) > __builtin_popcountll(D))
+            std::swap(R, D);
+      Parity =
+          (Dense[0] & Dense[1]) | (Dense[0] & Dense[2]) | (Dense[1] & Dense[2]);
+    } else {
+      unsigned Best = 1;
+      for (auto R : W.Rows) {
+        if (__builtin_popcountll(R) < 4)
+          continue;
+        unsigned N = 0;
+        for (auto S : W.Rows)
+          N += S == R;
+        if (N > Best) {
+          Best = N;
+          Parity = R;
+        }
       }
     }
     for (int I = 0; I < 32; ++I) {
@@ -146,7 +167,7 @@ private:
         while (J < Count && Terms[J].Shift != Shift)
           ++J;
         if (J == Count) {
-          if (Count == MaxTerms)
+          if (Count == (Composed ? MaxTerms : LeafTerms))
             return false;
           Terms[Count++] = {0, Shift};
         }
@@ -193,31 +214,63 @@ private:
     return !Dirty;
   }
 
-public:
-  // Parse a validated function without emitting or changing local homes.
-  // Save only cuts with one stack result after repeated conditional XORs.
-  const uint8_t *analyze(const runtime::CodeEntry &F,
-                         const runtime::TypeEntry &Type) {
+  // Only a top-level wrapper may enter leaves. Each call consumes its
+  // actual argument expressions, including masks and constant bits.
+  struct Scan {
+    unsigned Ops = 0, Calls = 0, Selects = 0;
+  };
+  static const uint8_t *evaluate(const runtime::CodeEntry &F,
+                                 const runtime::TypeEntry &Type, Word &Result,
+                                 Scan &State, const runtime::Module *Mod,
+                                 const Word *Args = nullptr) {
+    const bool Exact = Mod || Args;
+    if (Exact &&
+        (Type.NumReturns != 1 || Type.getReturnType() != common::WASMType::I32))
+      return nullptr;
     unsigned Params = Type.NumParams;
     if (!Params || Params > 2 || Params + F.NumLocals > MaxLocals)
       return nullptr;
-    Word Locals[MaxLocals], Stack[MaxDepth], Result;
+    Word Locals[MaxLocals], Stack[MaxDepth];
     for (unsigned I = 0; I < Params; ++I) {
       if (Type.getParamTypes()[I] != common::WASMType::I32)
         return nullptr;
+      if (Args) {
+        Locals[I] = Args[I];
+        continue;
+      }
       for (unsigned J = 0; J < 32; ++J)
         Locals[I].Rows[J] = uint64_t(1) << (32 * I + J);
     }
     for (unsigned I = 0; I < F.NumLocals; ++I)
       if (F.LocalTypes[I] != common::WASMType::I32)
         return nullptr;
-    unsigned Ops = 0, PrefixOps = 0;
-    unsigned Depth = 0, Dirty = 0, SavedDirty = 0, Selects = 0;
+    unsigned PrefixOps = 0;
+    unsigned Depth = 0, Dirty = 0, SavedDirty = 0;
     const uint8_t *P = F.CodePtr, *End = P + F.CodeSize, *Resume = nullptr;
     while (P < End) {
-      ++Ops;
+      ++State.Ops;
       uint8_t Op = *P++;
-      if (Op == Opcode::I32_CONST) {
+      if (Exact && Op == Opcode::END && P == End && Depth == 1) {
+        Result = Stack[0];
+        return P - 1;
+      }
+      if (Mod && Op == Opcode::CALL) {
+        uint32_t Index;
+        P = utils::readSafeLEBNumber(P, End, Index);
+        if (++State.Calls > 2 || Index == Mod->getGasFuncIdx())
+          return nullptr;
+        const auto *Leaf = Mod->getCodeEntry(Index);
+        if (!Leaf || !eligible(*Leaf))
+          return nullptr;
+        const auto &Sig = *Mod->getFunctionType(Index);
+        if (!Sig.NumParams || Depth < Sig.NumParams)
+          return nullptr;
+        Depth -= Sig.NumParams;
+        Word Value;
+        if (!evaluate(*Leaf, Sig, Value, State, nullptr, Stack + Depth))
+          return nullptr;
+        Stack[Depth++] = Value;
+      } else if (Op == Opcode::I32_CONST) {
         if (Depth == MaxDepth)
           break;
         int32_t V;
@@ -259,10 +312,10 @@ public:
         for (unsigned I = 0; I < 32; ++I)
           if (Delta & (1u << I))
             A.Rows[I] ^= Row;
-        if (++Selects >= 4 && Depth == 1) {
+        if (++State.Selects >= 4 && !Exact && Depth == 1) {
           Result = A;
           Resume = P;
-          PrefixOps = Ops;
+          PrefixOps = State.Ops;
           SavedDirty = Dirty;
         }
       } else {
@@ -274,13 +327,29 @@ public:
           break;
       }
     }
-    if (!Resume || !deadWrites(Resume, End, SavedDirty) || !factor(Result))
+    if (Exact || !Resume || !deadWrites(Resume, End, SavedDirty))
+      return nullptr;
+    State.Ops = PrefixOps;
+    return Resume;
+  }
+
+public:
+  // Prefix folding keeps the ordinary suffix. Across calls, require
+  // every instruction through the wrapper's final result to be proven.
+  const uint8_t *analyze(const runtime::CodeEntry &F,
+                         const runtime::TypeEntry &Type,
+                         const runtime::Module *Mod = nullptr) {
+    Scan State;
+    Word Result;
+    const auto *Resume = evaluate(F, Type, Result, State, Mod);
+    if (!Resume || (Mod && (!State.Calls || State.Selects < 4)) ||
+        !factor(Result, Mod != nullptr))
       return nullptr;
     // Estimate the cost of masks, loads, shifts and parity. Require at
     // least two source operations per cost unit. Count opcodes so padded
     // immediates cannot inflate the saving.
     unsigned Cost = 1 + 6 * Count + (Parity ? 9 : 0);
-    return PrefixOps >= 2 * Cost ? Resume : nullptr;
+    return State.Ops >= 2 * Cost ? Resume : nullptr;
   }
 };
 } // namespace zen::action

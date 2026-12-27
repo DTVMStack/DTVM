@@ -147,9 +147,10 @@ private:
     return false;
   }
 
-  const uint8_t *foldBitPrefix(const uint8_t *Ip) {
+  const uint8_t *foldBitPrefix(const uint8_t *Ip,
+                               const runtime::Module *Mod = nullptr) {
     BitAffinePrefix Plan;
-    auto *Resume = Plan.analyze(*CurFunc, *Ctx->FuncType);
+    auto *Resume = Plan.analyze(*CurFunc, *Ctx->FuncType, Mod);
     if (!Resume)
       return Ip;
     constexpr auto I = WASMType::I32;
@@ -254,6 +255,11 @@ private:
     if constexpr (FoldLoads) {
       if (BitAffinePrefix::eligible(*CurFunc))
         Ip = foldBitPrefix(Ip);
+#if defined(ZEN_ENABLE_STACK_CHECK_CPU) &&                                     \
+    !defined(ZEN_ENABLE_CHECKED_ARITHMETIC)
+      else if (Ctx->SelfContainedABI && BitAffinePrefix::wrapper(*CurFunc))
+        Ip = foldBitPrefix(Ip, CurMod);
+#endif
     }
 #endif
     int32_t I32;

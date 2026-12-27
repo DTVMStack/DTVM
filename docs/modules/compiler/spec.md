@@ -150,8 +150,11 @@ allocation. These rules are disabled for dWasm.
 - A leading i32 or i64 load and one matching store can carry a value
   across a self-edge. Require equal base, index, scale and offset, invariant
   address registers, a full-width definition and an unchanged stored register
-  through the branch. Additional 8-, 32- or 64-bit
-  stores require the same address expression and disjoint byte ranges.
+  through the branch. For byte and word loads extending to i32, require a
+  store of the corresponding low byte or word. Repeat the sign or zero
+  extension in a register at the loop header so the final arithmetic
+  result survives on exit. Additional 8-, 16-, 32- or 64-bit stores
+  require the same address expression and disjoint byte ranges.
   Reject partial overlap and unknown aliases. Keep the initial load, every
   store and all other reads in order, even when a source read can overlap
   the accumulator. This assumes ordinary unshared memory and a call-free loop.

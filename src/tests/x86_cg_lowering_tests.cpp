@@ -2254,6 +2254,82 @@ TEST(X86CgLowering, FoldOnlyProvenCountdownReductions) {
   }
 }
 
+TEST(X86CgLowering, ForwardNarrowAccumulatorReextendsOnlyOnTheBackedge) {
+  enum Scenario {
+    Byte,
+    SignedByte,
+    Word,
+    SignedWord,
+    OtherSource,
+    WrongWidth,
+    PartialOverlap,
+    Adjacent,
+    Clobbered
+  };
+  for (auto Case : {Byte, SignedByte, Word, SignedWord, OtherSource, WrongWidth,
+                    PartialOverlap, Adjacent, Clobbered}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Loop);
+    MF.appendCgBasicBlock(Exit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](unsigned Op, SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
+    };
+    const bool IsByte = Case == Byte || Case == SignedByte;
+    const bool Signed = Case == SignedByte || Case == SignedWord;
+    const auto Acc = IsByte ? X86::EDI : X86::R9D;
+    Emit(IsByte ? (Signed ? X86::MOVSX32rm8 : X86::MOVZX32rm8)
+                : (Signed ? X86::MOVSX32rm16 : X86::MOVZX32rm16),
+         {Def(Acc), Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+    Emit(X86::ADD32rr, {Def(Acc), Reg(Acc), Reg(X86::ECX)});
+    auto Src = IsByte                ? X86::DIL
+               : Case == WrongWidth  ? X86::R9B
+               : Case == OtherSource ? X86::DX
+                                     : X86::R9W;
+    Emit(IsByte || Case == WrongWidth ? X86::MOV8mr : X86::MOV16mr,
+         {Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0), Reg(Src)});
+    if (Case == PartialOverlap || Case == Adjacent)
+      Emit(X86::MOV16mr, {Reg(X86::RBX), Imm(1), Reg(X86::RSI),
+                          Imm(Case == Adjacent ? 2 : 1), Reg(0), Reg(X86::DX)});
+    if (Case == Clobbered)
+      Emit(X86::MOV32rr, {Def(Acc), Reg(X86::ECX)});
+    Emit(X86::TEST32rr, {Reg(X86::ECX), Reg(X86::ECX)});
+    emitCondBr(MF, *Loop, Loop, X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    ASSERT_GE(Bytes.size(), 12u);
+    const int Branch = int(Bytes.size()) - 3;
+    ASSERT_EQ(uint8_t(Bytes[Branch]), 0x75);
+    const int Target = Branch + 2 + int8_t(Bytes[Branch + 1]);
+    if (IsByte || Case == Word || Case == SignedWord || Case == Adjacent) {
+      ASSERT_EQ(Target, IsByte ? 4 : 5);
+      EXPECT_EQ(uint8_t(Bytes[Target]), IsByte ? 0x40 : 0x45);
+      EXPECT_EQ(uint8_t(Bytes[Target + 1]), 0x0f);
+      EXPECT_EQ(uint8_t(Bytes[Target + 2]), (Signed ? 0xbe : 0xb6) + !IsByte);
+      EXPECT_EQ(uint8_t(Bytes[Target + 3]), IsByte ? 0xff : 0xc9);
+    } else {
+      EXPECT_EQ(Target, 0);
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, ForwardOnlyStableLoopAccumulator) {
   enum Scenario {
     Valid,
