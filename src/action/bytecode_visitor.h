@@ -118,6 +118,7 @@ private:
       In.Uses[I] = 0;
     }
     auto *P = F.CodePtr, *End = P + F.CodeSize;
+    unsigned LastArg = Type.NumParams;
     while (P < End) {
       auto Op = *P++;
       if (Op == Opcode::GET_LOCAL) {
@@ -126,6 +127,19 @@ private:
         if (Index >= Type.NumParams)
           return false;
         ++In.Uses[Index];
+        LastArg = Index;
+        continue;
+      } else if ((Op >= Opcode::I32_DIV_S && Op <= Opcode::I32_REM_U) ||
+                 (Op >= Opcode::I64_DIV_S && Op <= Opcode::I64_REM_U)) {
+        // Only the immediately preceding local.get proves the divisor.
+        // Unknown divisors, zero and possible signed overflow retain a call.
+        if (LastArg >= Type.NumParams)
+          return false;
+        const auto &Divisor = Stack.peek(Type.NumParams - 1 - LastArg);
+        if (!Divisor.isImm() || !Divisor.getImm() ||
+            (Divisor.getImm() == -1 &&
+             (Op == Opcode::I32_DIV_S || Op == Opcode::I64_DIV_S)))
+          return false;
       } else if (Op == Opcode::I32_CONST || Op == Opcode::I64_CONST) {
         while (P < End && (*P++ & 0x80)) {
         }
@@ -143,6 +157,7 @@ private:
                    (Op >= Opcode::I64_AND && Op <= Opcode::I64_ROTR))) {
         return false;
       }
+      LastArg = Type.NumParams;
     }
     return false;
   }
@@ -163,8 +178,10 @@ private:
     // Count uses after merging broadcasts. Keep a single owning operand
     // outside the Wasm stack and copy it before destructive masks.
     uint32_t Outputs[BitAffinePrefix::MaxTerms]{};
-    auto Shared = [](uint64_t Bits) {
-      return Bits != 0 && uint32_t(Bits) == uint32_t(Bits >> 32);
+    const unsigned Pairs = Mod ? Plan.groupAdjacentShifts() : 0;
+    const uint32_t Keep = Mod ? Plan.commonInputMask() : UINT32_MAX;
+    auto Shared = [Keep](uint64_t Bits) {
+      return Bits != 0 && (uint32_t(Bits) & Keep) == uint32_t(Bits >> 32);
     };
     unsigned Uses = Shared(Plan.Parity);
     for (unsigned J = 0; J < Plan.Count; ++J) {
@@ -175,6 +192,7 @@ private:
     if (Uses >= 2) {
       handleGetLocal(0);
       handleGetLocal(1);
+      Mask(Keep);
       handleBinary<I, BinaryOperator::BO_XOR>();
       Common = Stack.pop();
     }
@@ -183,7 +201,7 @@ private:
     auto Masked = [&](uint64_t Bits) {
       const uint32_t A = static_cast<uint32_t>(Bits);
       const uint32_t B = static_cast<uint32_t>(Bits >> 32);
-      if (Common.isTempReg() && A == B) {
+      if (Common.isTempReg() && Shared(Bits)) {
         push(Builder.copyToTemp(Common));
         Mask(A);
         return;
@@ -226,6 +244,12 @@ private:
         handleBinary<I, BinaryOperator::BO_MUL>();
       }
       Accumulate();
+      if (J + 1 == Pairs) {
+        push(Builder.copyToTemp(getTop()));
+        handleConst<I>(1);
+        handleShift<I, BinaryOperator::BO_SHL>();
+        Accumulate();
+      }
     }
     if (Plan.Parity) {
       // Multiply a 0/1 bit by the output mask to broadcast the parity.
@@ -431,7 +455,10 @@ private:
           if (In.Resume) {
             auto Arg = In.Args[U32];
             // Preserve the caller's operand until the final destructive use.
-            push(--In.Uses[U32] ? Builder.copyToTemp(Arg) : Arg);
+            // Immediates are immutable. All uses can keep their constant
+            // value, including division and remainder by the same argument.
+            push(--In.Uses[U32] && !Arg.isImm() ? Builder.copyToTemp(Arg)
+                                                : Arg);
             break;
           }
           if (Ctx->SelfContainedABI && Ip < IpEnd && *Ip >= Opcode::I32_LOAD &&
