@@ -69,7 +69,11 @@ struct RuntimeConfig {
 
   // Continuation-based Loop OSR from Tier-0 Singlepass to Multipass Greedy.
   // Zero LazyLoopOSRMaxSites disables OSR.
+#ifdef ZEN_BUILD_TARGET_AARCH64
+  bool EnableLazyLoopOSR = false;
+#else
   bool EnableLazyLoopOSR = true;
+#endif
   uint64_t LazyLoopOSRThreshold = 65536;
   uint64_t LazyLoopOSRCooldown = 4096;
   uint32_t LazyLoopOSRMaxSites = 64;

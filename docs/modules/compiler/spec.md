@@ -1112,3 +1112,16 @@ relocations when handing off to that loader.
 | vm-interface | EVMAnalyzer, JIT fallback decisions |
 
 - [EVM JIT spec (archived)](../../_archive/2026-02/add-jit-suitability-checker/specs/evm-jit/spec.md): EVM JIT requirements (Multipass-only, suitability analysis, RA-expensive classification)
+
+### Native LLVM loop continuations
+
+ARM64 lazy Wasm can opt into the [SinglePass transfer protocol](../singlepass/spec.md#arm64-loop-osr).
+Compile the selected loop ordinal with the OSR frontend, not the regular
+Wasm signature. LLVM verifies and links a separate unit before release
+publication. OSRStats.LLVMEntries counts calls inside these continuations;
+compiling or queueing a site is not proof of entry.
+
+Both loop OSR and private tiering default to off on ARM64. When both are
+enabled, a successful SinglePass body with an OSR site owns promotion.
+Only if no such body is available may the resolver install a private
+entry gate. Repeated calls must retain the published optimized target.

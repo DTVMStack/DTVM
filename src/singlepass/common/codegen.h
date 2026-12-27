@@ -313,7 +313,10 @@ public:
     CurFuncState = FunctionState();
 
     // Initialize stack layout
-    Patcher.initFunction(Ctx->Func, Ctx->InternalFuncIdx);
+#ifdef ZEN_BUILD_TARGET_AARCH64
+    if (!Ctx->SelfContainedABI)
+#endif
+      Patcher.initFunction(Ctx->Func, Ctx->InternalFuncIdx);
 
     // Initialize stack layout
     Layout.initFunction(Ctx);
@@ -577,9 +580,7 @@ public:
       self().emitLoopEntryCounter();
 #endif
     bindLabel(Label);
-#ifdef ZEN_BUILD_TARGET_X86_64
     self().onLoopHeader(Estack, false);
-#endif
   }
 
   void handleLoop(const TypeEntry *Type,
@@ -593,9 +594,7 @@ public:
                        std::move(ResultSlots), std::move(EntryTempMem), Label,
                        Estack);
     bindLabel(Label);
-#ifdef ZEN_BUILD_TARGET_X86_64
     self().onLoopHeader(Estack, Type->NumParams > 0 || Type->NumReturns > 1);
-#endif
     pushParamCopies(Stack.back().getParams(), OutPushedParams);
   }
 

@@ -251,3 +251,11 @@ if(ZEN_USE_LLVM_IR
   add_executable(jitStressChecks EXCLUDE_FROM_ALL tests/jit_stress_checks.cpp)
   target_link_libraries(jitStressChecks PRIVATE dtvmcore)
 endif()
+
+if(ZEN_ENABLE_MULTIPASS_JIT
+   AND ZEN_ENABLE_SINGLEPASS_JIT
+   AND ZEN_USE_LLVM_IR
+)
+  add_executable(nativeLoopOSR EXCLUDE_FROM_ALL tests/native_loop_osr.cpp)
+  target_link_libraries(nativeLoopOSR PRIVATE dtvmcore)
+endif()

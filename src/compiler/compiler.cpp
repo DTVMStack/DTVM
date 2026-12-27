@@ -54,6 +54,13 @@
 #define ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
 #endif
 
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_AARCH64) && \
+    defined(ZEN_USE_LLVM_IR) && !defined(ZEN_ENABLE_DWASM) &&                  \
+    !defined(ZEN_ENABLE_SGX) && !defined(ZEN_ENABLE_SINGLEPASS_JIT_LOGGING) && \
+    !defined(ZEN_ENABLE_DUMP_CALL_STACK) && !defined(ZEN_ENABLE_LINUX_PERF)
+#define ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
+#endif
+
 #if defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) || defined(ZEN_ENABLE_LINUX_PERF)
 #include "utils/asm_dump.h"
 #endif
@@ -1137,7 +1144,24 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint32_t FuncIdx) {
   if (TestHooks && TestHooks->BeforeCompile)
     TestHooks->BeforeCompile(FuncIdx);
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
-  if (PrivateFunctions && isPrivateCandidate(FuncIdx) &&
+  uint8_t *Code = nullptr;
+#if defined(ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS) &&                            \
+    defined(ZEN_BUILD_TARGET_AARCH64)
+  if (Config.EnableLazyLoopOSR && Config.LazyLoopOSRMaxSites &&
+      !Config.DisableMultipassGreedyRA && canUseTier0Singlepass()) {
+    const auto Real = FuncIdx + WasmMod->getNumImportFunctions();
+    const auto *Body = WasmMod->getCodeEntry(Real);
+    const auto *Type = WasmMod->getFunctionType(Real);
+    const auto &Summary = Body->Summary;
+    if (Summary.hasLoop() && !Summary.hasIndirectCall() &&
+        !isExportedOrStartFunc(Real) && Type->NumReturns <= 1 &&
+        Body->CodeSize <= 40 * 1024 && Summary.LoopCount <= 64 &&
+        Type->NumParams + Body->NumLocals <= 4096) {
+      Code = compileTier0Function(FuncIdx);
+    }
+  }
+#endif
+  if (!Code && PrivateFunctions && isPrivateCandidate(FuncIdx) &&
       canInstallPrivateGate()) {
     auto &P = PrivateFunctions[FuncIdx];
     const native::Counter Entry{
@@ -1170,15 +1194,17 @@ uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint32_t FuncIdx) {
     return Slot.compare_exchange_strong(Expected, P.EntryGate) ? P.OriginalFast
                                                                : Expected;
   }
-  auto *Code = compileFunction(*MainContext, FuncIdx,
-                               ThreadPool || Config.DisableMultipassGreedyRA);
+  if (!Code)
+    Code = compileFunction(*MainContext, FuncIdx,
+                           ThreadPool || Config.DisableMultipassGreedyRA);
   Stats.stopRecord(Timer);
   if (TestHooks && TestHooks->BeforePublish)
     TestHooks->BeforePublish(FuncIdx);
   uint8_t *Expected = nullptr;
   return Slot.compare_exchange_strong(Expected, Code) ? Code : Expected;
 }
-#else
+#endif
+
 bool LazyJITCompiler::isExportedOrStartFunc(uint32_t RealFuncIdx) const {
   if (RealFuncIdx == WasmMod->getStartFuncIdx()) {
     return true;
@@ -1211,7 +1237,8 @@ uint8_t *LazyJITCompiler::compileTier0Function(uint32_t FuncIdx) {
         EnableOSR ? &LazyJITCompiler::requestLoopOSR : nullptr);
   });
   uint8_t *BodyPtr = Tier0Compiler->compileFunction(FuncIdx);
-  ForegroundTier0CompileCount.fetch_add(1, std::memory_order_release);
+  if (BodyPtr)
+    ForegroundTier0CompileCount.fetch_add(1, std::memory_order_release);
   return BodyPtr;
 #else
   (void)FuncIdx;
@@ -1226,11 +1253,24 @@ LazyJITCompiler::requestLoopOSR(runtime::Instance *Inst,
   if (!Inst || !Site) {
     return nullptr;
   }
-  if (uint8_t *Ready = Site->OSRCodePtr.load(std::memory_order_acquire)) {
-    return Ready;
-  }
   try {
     auto *Compiler = Inst->getModule()->getLazyJITCompiler();
+    if (uint8_t *Ready = Site->OSRCodePtr.load(std::memory_order_acquire)) {
+#ifdef ZEN_BUILD_TARGET_AARCH64
+      if (Compiler) {
+        const auto *Body = Compiler->WasmMod->getCodeEntry(
+            Site->FuncIdx + Compiler->WasmMod->getNumImportFunctions());
+        const auto Limit = Compiler->Config.osrPromotionReentries(
+            Body->CodeSize, Body->Summary.LoopCount);
+        if (Limit &&
+            Site->Entries.fetch_add(1, std::memory_order_relaxed) + 1 ==
+                Limit &&
+            Compiler->tryDispatchCompileTask(Site->FuncIdx))
+          Compiler->OSRPromotedCount.fetch_add(1, std::memory_order_release);
+      }
+#endif
+      return Ready;
+    }
     if (!Compiler || !Compiler->ThreadPool) {
       Site->State.store(3, std::memory_order_relaxed);
       Site->Countdown.store(1000000000LL, std::memory_order_relaxed);
@@ -1325,7 +1365,9 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
     Ctx.OSRLoopOrdinal = Site->LoopOrdinal;
 
     MFunction MFunc(Ctx, NumInternalFunctions);
+#ifndef ZEN_USE_LLVM_IR
     CgFunction CgFunc(Ctx, MFunc);
+#endif
     MType *MRetType = Ctx.getMIRTypeFromWASMType(
         FuncType->NumReturns > 0 ? FuncType->ReturnTypes[0] : WASMType::VOID);
     MType *VoidPtrTy = MPointerType::create(Ctx, Ctx.VoidType);
@@ -1362,6 +1404,10 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
       return;
     }
 
+#ifdef ZEN_USE_LLVM_IR
+    optimizeMIR(*Mod, MFunc);
+    auto *PublishPtr = native::compileOSR(MFunc, Stubs, LLVMOSREntries);
+#else
     const bool FP = MIRBuilder.hasCallFreeNestedFPLoop();
     const bool Word = MIRBuilder.hasCallFreeDeepWordLoop();
     const bool AutoScalarAVX = FP || Word;
@@ -1441,6 +1487,7 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
       }
     }
 
+#endif
     Site->OSRCodePtr.store(PublishPtr, std::memory_order_release);
     Site->State.store(2, std::memory_order_release);
     Site->Countdown.store(0, std::memory_order_release);
@@ -1477,6 +1524,7 @@ void LazyJITCompiler::osrPromoteCallback(void *Cookie) noexcept {
 }
 #endif
 
+#ifndef ZEN_USE_LLVM_IR
 uint8_t *LazyJITCompiler::installPrivateEntryGate(
     uint32_t FuncIdx, uint8_t *FuncStubCodePtr, uint8_t *FastCodePtr,
     uint32_t SpillSlots, uint64_t FastCompileNs, bool FromTier0) {
@@ -1975,6 +2023,9 @@ LazyJITCompiler::OSRStats LazyJITCompiler::getOSRStats() const {
   S.CompiledSites = OSRCompiledCount.load(std::memory_order_acquire);
   S.PromotedFunctions = OSRPromotedCount.load(std::memory_order_acquire);
   S.FailedSites = OSRFailedCount.load(std::memory_order_acquire);
+#ifdef ZEN_USE_LLVM_IR
+  S.LLVMEntries = LLVMOSREntries.load(std::memory_order_relaxed);
+#endif
   return S;
 }
 

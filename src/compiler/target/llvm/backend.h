@@ -31,6 +31,8 @@ Entries compileWasm(WasmFrontendContext &Ctx, MModule &Mod, bool Fast,
                     const Entries &Stubs = {}, unsigned Index = 0,
                     const Counter *Entry = nullptr);
 Entries compileStubs(MModule &Mod, LazyJITCompiler &Compiler, Slot *Slots);
+uint8_t *compileOSR(MFunction &Func, const Entries &Stubs,
+                    std::atomic<uint64_t> &EntriesTaken);
 uint8_t *compileEVM(MFunction &Func, bool Fast);
 } // namespace native
 } // namespace COMPILER

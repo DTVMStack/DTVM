@@ -1,0 +1,41 @@
+(module
+  (memory 1)
+  (func $id (param i32) (result i32) local.get 0)
+  (func $bits (param $n i32) (param $x f32) (param $y f64) (result i32)
+    (local $bad i32) (local $sum i64)
+    ;; A direct call and an observable prefix must not be replayed.
+    (i32.store (i32.const 0) (call $id (i32.add (i32.load (i32.const 0)) (i32.const 1))))
+    (loop $cold (br_if $cold (i32.const 0)))
+    (loop $hot
+      ;; Accumulate all mismatches, including those before the transfer.
+      (local.set $bad (i32.or (local.get $bad)
+        (i32.ne (i32.reinterpret_f32 (f32.add (local.get $x) (f32.const 1)))
+                (i32.const 0x7fc00000))))
+      (local.set $bad (i32.or (local.get $bad)
+        (i64.ne (i64.reinterpret_f64 (f64.mul (local.get $y) (f64.const 2)))
+                (i64.const 0x7ff8000000000000))))
+      (local.set $sum (i64.add (local.get $sum) (i64.extend_i32_u (local.get $n))))
+      (br_if $hot (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (if (i32.or (local.get $bad)
+          (i32.or (i32.ne (i32.reinterpret_f32 (local.get $x)) (i32.const 0xff812345))
+                  (i64.ne (i64.reinterpret_f64 (local.get $y)) (i64.const 0xfff8123456789abc))))
+      (then unreachable))
+    (call $id (i32.add (i32.wrap_i64 (local.get $sum)) (i32.load (i32.const 0)))))
+  (func (export "bits") (param i32) (result i32)
+    (call $bits (local.get 0) (f32.reinterpret_i32 (i32.const 0xff812345))
+          (f64.reinterpret_i64 (i64.const 0xfff8123456789abc))))
+  (func $fib (param $n i32) (result i32)
+    (local $a i32) (local $b i32) (local $t i32)
+    (local.set $b (i32.const 1))
+    (loop $hot
+      (local.set $t (i32.add (local.get $a) (local.get $b)))
+      (local.set $a (local.get $b))
+      (local.set $b (local.get $t))
+      (br_if $hot (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (local.get $a))
+  (func (export "fib") (param i32) (result i32) (call $fib (local.get 0)))
+  (func $live (param $n i32) (result i32)
+    i32.const 42
+    (loop $hot
+      (br_if $hot (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+  (func (export "live") (param i32) (result i32) (call $live (local.get 0))))
