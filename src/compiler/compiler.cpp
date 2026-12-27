@@ -624,8 +624,18 @@ bool WasmJITCompiler::compileWasmToMC(
 #endif
   compileMIRToCgIR(Mod, MFunc, CgFunc, DisableGreedyRA, false, VerifyWasmMIR,
                    Ctx.NumWasmLoops != 0);
-  Ctx.getMCLowering().runOnCgFunction(CgFunc,
-                                      Ctx.Lazy ? NumInternalFunctions : 0);
+  WalkMemory Memory;
+#ifndef ZEN_ENABLE_DWASM
+  if (Ctx.Lazy && !Ctx.UseSoftMemCheck && !Ctx.isOSR() &&
+      Ctx.NumWasmLoops >= 3 && !FuncCode->Summary.hasGasCharge() &&
+      !FuncCode->Summary.hasMemoryGrow() &&
+      WasmMod->getNumInternalMemories() == 1 &&
+      WasmMod->getNumTotalMemories() == 1)
+    Memory = {WasmMod->getLayout().MemoryBaseOffset,
+              WasmMod->getDefaultMemoryEntry().InitSize};
+#endif
+  Ctx.getMCLowering().runOnCgFunction(
+      CgFunc, Ctx.Lazy ? NumInternalFunctions : 0, Memory);
   return LoopGreedy;
 }
 
