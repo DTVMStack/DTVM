@@ -111,8 +111,26 @@ public:
       }
     } // for (...)
 
+    const auto &Homes = Ctx->Mod->getLoopLocals(Ctx->InternalFuncIdx);
+    const bool Promote = !Ctx->SelfContainedABI && !Ctx->EnableLoopOSR &&
+                         Func->Summary.FloatOpCount != 0;
     // layout rest locals
     for (uint32_t I = 0; I < Func->NumLocals; ++I) {
+      if (Promote && Homes.Float[0] == I && FpParamCnt < 8) {
+        VmState.clearAvailReg<A64::F64>(A64::V7);
+        Locals.emplace_back(Func->LocalTypes[I], A64::V7, 0);
+        continue;
+      }
+      if (Promote) {
+        auto Home = std::find(Homes.Int.begin(), Homes.Int.end(), I);
+        if (Home != Homes.Int.end()) {
+          static constexpr A64::GP Regs[] = {A64::X9, A64::X10, A64::X11};
+          auto Reg = Regs[Home - Homes.Int.begin()];
+          VmState.clearAvailReg<A64::I64>(Reg);
+          Locals.emplace_back(Func->LocalTypes[I], Reg, 0);
+          continue;
+        }
+      }
       switch (Func->LocalTypes[I]) {
       case WASMType::I32:
         layoutLocal<WASMType::I32>(StackTop);

@@ -25,6 +25,7 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cstring>
 #include <gtest/gtest.h>
 #include <string>
 #include <utility>
@@ -1863,6 +1864,116 @@ TEST(X86CgLowering, SinkOnlyExitCopiesWithAnIntactSource) {
   }
 }
 
+TEST(X86CgLowering, CompactGuardWhenFlagsDieOnBothEdges) {
+  enum Scenario {
+    Low,
+    Rex,
+    High,
+    Signed,
+    Large,
+    WrongMask,
+    TakenRead,
+    FallRead,
+    Cycle,
+    Zero,
+    ZeroRead,
+    ZeroPrefix,
+    ZeroAligned
+  };
+  for (Scenario V :
+       {Low, Rex, High, Signed, Large, WrongMask, TakenRead, FallRead, Cycle,
+        Zero, ZeroRead, ZeroPrefix, ZeroAligned}) {
+    SCOPED_TRACE(V);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    const auto &TII = MF.getTargetInstrInfo();
+    auto Block = [&]() {
+      auto *BB = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(BB);
+      return BB;
+    };
+    auto *Guard = Block(), *Fall = Block(), *Taken = Block(), *Join = Block(),
+         *Exit = Block();
+    unsigned R = V == Rex ? X86::EDI : V == High ? X86::R13D : X86::ECX;
+    auto Reg = [](unsigned R, bool Def = false) {
+      return CgOperand::createRegOperand(R, Def);
+    };
+    SmallVector<CgOperand, 3> Mask{
+        Reg(R, true), Reg(R),
+        CgOperand::createImmOperand(V == WrongMask ? 1023 : 255)};
+    const bool ZeroCompare =
+        V == Zero || V == ZeroRead || V == ZeroPrefix || V == ZeroAligned;
+    if (!ZeroCompare || V == ZeroPrefix)
+      MF.createCgInstruction(*Guard, TII.get(X86::AND32ri), Mask);
+    SmallVector<CgOperand, 2> Cmp{
+        Reg(R), CgOperand::createImmOperand(ZeroCompare  ? 0
+                                            : V == Large ? 256
+                                                         : 246)};
+    MF.createCgInstruction(
+        *Guard, TII.get(ZeroCompare ? X86::CMP32ri8 : X86::CMP32ri), Cmp);
+    if (V == ZeroAligned)
+      Guard->setAlignBackedge(true);
+    emitCondBr(MF, *Guard, V == ZeroAligned ? Guard : Taken,
+               ZeroCompare   ? X86::COND_E
+               : V == Signed ? X86::COND_L
+                             : X86::COND_B);
+    Guard->addSuccessorWithoutProb(Fall);
+
+    // Both paths observe the masked value. Signed consumers in a
+    // successor must also retain the wide flags of the comparison.
+    for (auto *BB : {Fall, Taken}) {
+      SmallVector<CgOperand, 2> Copy{Reg(X86::EAX, true), Reg(R)};
+      MF.createCgInstruction(*BB, TII.get(X86::MOV32rr), Copy);
+      if (BB == Fall && V == FallRead)
+        emitCondBr(MF, *BB, Taken, X86::COND_S);
+      emitUncondBr(MF, *BB, BB == Taken ? Join : Exit);
+    }
+    if (V == Cycle) {
+      emitUncondBr(MF, *Join, Join);
+    } else if (V == TakenRead || V == ZeroRead) {
+      emitCondBr(MF, *Join, Guard, X86::COND_O);
+      Join->addSuccessorWithoutProb(Exit);
+    } else {
+      SmallVector<CgOperand, 2> Test{Reg(R), Reg(R)};
+      MF.createCgInstruction(*Join, TII.get(X86::TEST32rr), Test);
+      Join->addSuccessorWithoutProb(Exit);
+    }
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    ASSERT_GE(Bytes.size(), 9u);
+    if (V == Zero) {
+      EXPECT_EQ(std::memcmp(Bytes.data(), "\x85\xc9\x74", 3), 0);
+    } else if (V == ZeroAligned || V == ZeroRead) {
+      EXPECT_EQ(uint8_t(Bytes[0]), 0x83);
+    } else if (V == ZeroPrefix) {
+      EXPECT_EQ(uint8_t(Bytes[6]), 0x83);
+    } else if (V == Low) {
+      EXPECT_EQ(std::memcmp(Bytes.data(), "\x0f\xb6\xc9\x80\xf9\xf6\x72", 7),
+                0);
+    } else if (V == Rex) {
+      EXPECT_EQ(
+          std::memcmp(Bytes.data(), "\x40\x0f\xb6\xff\x40\x80\xff\xf6\x72", 9),
+          0);
+    } else if (V == High) {
+      EXPECT_EQ(
+          std::memcmp(Bytes.data(), "\x45\x0f\xb6\xed\x41\x80\xfd\xf6\x72", 9),
+          0);
+    } else {
+      EXPECT_EQ(uint8_t(Bytes[0]), 0x81);
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, CarryAddressRequiresInvariantBaseAndUnusedCounter) {
   enum Case {
     Forward,
@@ -2137,6 +2248,111 @@ TEST(X86CgLowering, FoldOnlyProvenCountdownReductions) {
       ASSERT_GE(Bytes.size(), 3u);
       EXPECT_EQ(uint8_t(Bytes[Bytes.size() - 3]),
                 Case == WrongBranch ? 0x74 : 0x75);
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, ForwardNarrowAccumulatorReextendsOnlyOnTheBackedge) {
+  enum Scenario {
+    Byte,
+    SignedByte,
+    Word,
+    SignedWord,
+    OtherSource,
+    SourceClobbered,
+    Prefix,
+    PrefixReadsAcc,
+    PrefixWritesAcc,
+    WrongWidth,
+    PartialOverlap,
+    Adjacent,
+    Clobbered
+  };
+  for (auto Case : {Byte, SignedByte, Word, SignedWord, OtherSource,
+                    SourceClobbered, Prefix, PrefixReadsAcc, PrefixWritesAcc,
+                    WrongWidth, PartialOverlap, Adjacent, Clobbered}) {
+    SCOPED_TRACE(Case);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Loop);
+    MF.appendCgBasicBlock(Exit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](unsigned Op, SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
+    };
+    const bool IsByte = Case == Byte || Case == SignedByte;
+    const bool Signed = Case == SignedByte || Case == SignedWord;
+    const auto Acc = IsByte ? X86::EDI : X86::R9D;
+    const bool Different = Case == OtherSource || Case == SourceClobbered ||
+                           Case == Prefix || Case == PrefixReadsAcc ||
+                           Case == PrefixWritesAcc;
+    if (Case == Prefix || Case == PrefixReadsAcc || Case == PrefixWritesAcc)
+      Emit(X86::MOVZX32rm8,
+           {Def(Case == PrefixWritesAcc ? Acc : X86::EDX), Reg(X86::RBX),
+            Imm(1), Reg(Case == PrefixReadsAcc ? X86::R9 : X86::RSI), Imm(4),
+            Reg(0)});
+    Emit(IsByte ? (Signed ? X86::MOVSX32rm8 : X86::MOVZX32rm8)
+                : (Signed ? X86::MOVSX32rm16 : X86::MOVZX32rm16),
+         {Def(Acc), Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+    Emit(X86::ADD32rr, {Def(Acc), Reg(Acc), Reg(X86::ECX)});
+    auto Src = IsByte               ? X86::DIL
+               : Case == WrongWidth ? X86::R9B
+               : Different          ? X86::DX
+                                    : X86::R9W;
+    Emit(IsByte || Case == WrongWidth ? X86::MOV8mr : X86::MOV16mr,
+         {Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0), Reg(Src)});
+    if (Case == PartialOverlap || Case == Adjacent)
+      Emit(X86::MOV16mr, {Reg(X86::RBX), Imm(1), Reg(X86::RSI),
+                          Imm(Case == Adjacent ? 2 : 1), Reg(0), Reg(X86::DX)});
+    if (Case == SourceClobbered)
+      Emit(X86::MOV32rr, {Def(X86::EDX), Reg(X86::ECX)});
+    if (Case == Clobbered)
+      Emit(X86::MOV32rr, {Def(Acc), Reg(X86::ECX)});
+    Emit(X86::TEST32rr, {Reg(X86::ECX), Reg(X86::ECX)});
+    emitCondBr(MF, *Loop, Loop, X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    ASSERT_GE(Bytes.size(), 12u);
+    const int Branch = int(Bytes.size()) - 3;
+    ASSERT_EQ(uint8_t(Bytes[Branch]), 0x75);
+    const int Target = Branch + 2 + int8_t(Bytes[Branch + 1]);
+    if (IsByte || Case == Word || Case == SignedWord || Case == Adjacent) {
+      ASSERT_EQ(Target, IsByte ? 4 : 5);
+      EXPECT_EQ(uint8_t(Bytes[Target]), IsByte ? 0x40 : 0x45);
+      EXPECT_EQ(uint8_t(Bytes[Target + 1]), 0x0f);
+      EXPECT_EQ(uint8_t(Bytes[Target + 2]), (Signed ? 0xbe : 0xb6) + !IsByte);
+      EXPECT_EQ(uint8_t(Bytes[Target + 3]), IsByte ? 0xff : 0xc9);
+    } else if (Case == OtherSource || Case == Prefix) {
+      // The first entry skips MOVZX r9d,dx and the optional replay of the
+      // preceding load into EDX, which clobbers the stored value.
+      const int PrefixBytes = Case == Prefix ? 5 : 0;
+      ASSERT_EQ(Target, 7 + PrefixBytes);
+      ASSERT_GT(Branch, Target + 4 + PrefixBytes);
+      EXPECT_EQ(uint8_t(Bytes[Target - 2]), 0xeb);
+      EXPECT_EQ(uint8_t(Bytes[Target - 1]), 4 + PrefixBytes);
+      EXPECT_EQ(uint8_t(Bytes[Target]), 0x44);
+      EXPECT_EQ(uint8_t(Bytes[Target + 1]), 0x0f);
+      EXPECT_EQ(uint8_t(Bytes[Target + 2]), 0xb7);
+      EXPECT_EQ(uint8_t(Bytes[Target + 3]), 0xca);
+      for (int J = 0; J < PrefixBytes; ++J)
+        EXPECT_EQ(Bytes[J], Bytes[Target + 4 + J]);
+    } else {
+      EXPECT_EQ(Target, 0);
     }
     Ctx.finalize();
     finishLitmus(F);
@@ -2592,8 +2808,16 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     const auto &Bytes = Ctx.getObjBuffer();
     auto Dest = [&](int P) { return P + 2 + int8_t(Bytes[P + 1]); };
     ASSERT_GT(Bytes.size(), 22u);
-    const int Source = Dest(8);
-    ASSERT_EQ(Source, 21);
+    // The first selector compares against zero. Overwrite has a
+    // wide LEA outside the supported flag-lifetime proof.
+    int FirstBranch = 8;
+#ifndef ZEN_ENABLE_DWASM
+    if (Case != Overwrite)
+      --FirstBranch;
+#endif
+    ASSERT_EQ(uint8_t(Bytes[FirstBranch]), 0x74);
+    const int Source = Dest(FirstBranch);
+    ASSERT_EQ(Source, FirstBranch + 13);
     int Moved = 0;
 #ifndef ZEN_ENABLE_DWASM
     if (Case == SideTransition || Case == SidePair)
@@ -2663,7 +2887,7 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
       EXPECT_EQ(Dest(Copy + 13), Source);
     } else {
       EXPECT_EQ(uint8_t(Bytes[Branch]), 0xeb);
-      EXPECT_EQ(Dest(Branch), Dest(13) + 2);
+      EXPECT_EQ(Dest(Branch), Dest(FirstBranch + 5) + 2);
     }
     EXPECT_EQ(From->back().getOperand(0).getMBB(), Latch);
     Ctx.finalize();
