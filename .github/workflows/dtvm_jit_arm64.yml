@@ -19,6 +19,11 @@ jobs:
     name: ${{ matrix.profile }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    # Request one Apple Silicon runner at a time per run. The default queue
+    # replaces pending profiles, so keep all five while Linux runs in parallel.
+    concurrency:
+      group: native-jit-${{ github.run_id }}-${{ matrix.runner }}-${{ startsWith(matrix.runner, 'macos-') && 'serial' || matrix.profile }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
