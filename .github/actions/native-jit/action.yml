@@ -1,0 +1,143 @@
+name: Native JIT profile
+description: Build and test one native configuration on the current runner
+inputs:
+  profile:
+    description: JIT build profile
+    required: true
+  runner-label:
+    description: Runner label for cross-architecture artifacts
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Start each Apple Silicon profile with a fresh build
+      if: runner.os == 'macOS'
+      shell: bash
+      run: rm -rf build
+
+    - name: Build all default targets and run SinglePass
+      if: inputs.profile == 'default'
+      shell: bash
+      run: |
+        cmake -S . -B build -G Ninja -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        cmake --build build --parallel 3
+        wat2wasm tests/wast/multipass/fib_iter_onefn.wat -o build/fib.wasm
+        ./build/dtvm --mode singlepass -f fib build/fib.wasm --args 10 | grep -Fx '0x37:i32'
+
+    - name: Build all MultiPass targets and checks
+      if: inputs.profile != 'default'
+      env:
+        PROFILE: ${{ inputs.profile }}
+      shell: bash
+      run: |
+        args=(-DZEN_ENABLE_CPU_EXCEPTION=OFF)
+        targets=(all)
+        case "$PROFILE" in
+          *-debug) args+=(-DCMAKE_BUILD_TYPE=Debug) ;;
+          *) args+=(-DCMAKE_BUILD_TYPE=Release) ;;
+        esac
+        if [[ "$PROFILE" != wasm-debug ]]; then
+          args+=(-DZEN_ENABLE_EVM=ON)
+          targets+=(nativeJitChecks)
+        fi
+        if [[ "$PROFILE" != evm-release ]]; then
+          args+=(-DZEN_ENABLE_DUMP_CALL_STACK=ON)
+          targets+=(jitStressChecks)
+        fi
+        if [[ "$PROFILE" == hardened ]]; then
+          args+=(-DZEN_ENABLE_MAP_JIT=ON)
+        fi
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+          -DLLVM_DIR="$LLVM_DIR" \
+          -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
+          -DZEN_ENABLE_MULTIPASS_JIT=ON "${args[@]}"
+        cmake --build build --target "${targets[@]}" --parallel 3
+
+    - name: Sign hardened executables with only the JIT entitlement
+      if: inputs.profile == 'hardened'
+      shell: bash
+      run: |
+        python3 -c 'import plistlib; plistlib.dump({"com.apple.security.cs.allow-jit": True}, open("build/jit.plist", "wb"))'
+        for exe in build/nativeJitChecks build/jitStressChecks; do
+          codesign --force --sign - --options runtime --entitlements build/jit.plist "$exe"
+          codesign --verify --strict "$exe"
+          codesign -dv --verbose=4 "$exe" 2>&1 | grep 'flags=.*runtime'
+          codesign -d --entitlements - --xml "$exe" | python3 -c 'import plistlib,sys; sys.exit(plistlib.loads(sys.stdin.buffer.read()) != {"com.apple.security.cs.allow-jit": True})'
+        done
+
+    - name: Check large modules, worker stack exhaustion and guest traces
+      if: inputs.profile != 'default' && inputs.profile != 'evm-release'
+      shell: bash
+      run: python3 tests/wast/multipass/jit_stress.py build
+
+    - name: Check interpreter, eager and lazy execution across fresh processes
+      if: inputs.profile != 'default' && inputs.profile != 'wasm-debug'
+      shell: bash
+      run: |
+        if [[ "${{ runner.arch }}" == ARM64 ]]; then
+          file build/nativeJitChecks | grep -E 'ARM aarch64|arm64'
+        else
+          file build/nativeJitChecks | grep 'x86-64'
+        fi
+        for fixture in fib_iter_onefn lazy_entry_seeds bucket_memory_grow native_abi determinism; do
+          wat2wasm "tests/wast/multipass/$fixture.wat" -o "build/$fixture.wasm"
+        done
+        for run in 1 2; do
+          ./build/nativeJitChecks build | tee "build/result-$run"
+        done
+        diff -u build/result-1 build/result-2
+
+    - name: Compare per-case results with the interpreter
+      if: inputs.profile != 'default' && inputs.profile != 'wasm-debug'
+      shell: bash
+      run: |
+        grep -E '^(interp|eager|lazy)[[:space:]]' build/result-1 > build/native.tsv
+        for vm in wasm evm; do
+          for mode in interp eager lazy; do
+            if [[ "$vm:$mode" == evm:lazy ]]; then continue; fi
+            awk -v mode="$mode" -v vm="$vm" '$1 == mode && $2 == vm' build/native.tsv |
+              cut -f2- > "build/$vm-$mode"
+            test -s "build/$vm-$mode"
+            if [[ "$mode" != interp ]]; then
+              diff -u "build/$vm-interp" "build/$vm-$mode"
+            fi
+          done
+        done
+
+    - uses: actions/upload-artifact@v4
+      if: inputs.profile == 'evm-release'
+      with:
+        name: native-${{ inputs.runner-label }}
+        path: build/native.tsv
+        if-no-files-found: error
+
+    # Run the separate Wasm-only Release suite once per ARM64 runner.
+    - name: Build native Wasm conformance suite
+      if: inputs.profile == 'evm-release' && runner.arch == 'ARM64'
+      shell: bash
+      run: |
+        git -C tests/wast/spec apply ../spec.patch
+        cmake -S . -B build-spec -G Ninja \
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DLLVM_DIR="$LLVM_DIR" \
+          -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
+          -DZEN_ENABLE_MULTIPASS_JIT=ON \
+          -DZEN_ENABLE_CPU_EXCEPTION=OFF \
+          -DZEN_ENABLE_EVM=OFF \
+          -DZEN_ENABLE_SPEC_TEST=ON
+        cmake --build build-spec --target specUnitTests --parallel 3
+        file build-spec/specUnitTests | grep -E 'ARM aarch64|arm64'
+
+    - name: Check private promotion and compare warm execution
+      if: inputs.profile == 'evm-release' && runner.arch == 'ARM64'
+      shell: bash
+      run: |
+        cmake --build build-spec --target llvmPrivateTierTests --parallel 3
+        ./build-spec/llvmPrivateTierTests --gtest_repeat=2
+
+    - name: Run all Wasm spec units in interpreter, eager and lazy modes
+      if: inputs.profile == 'evm-release' && runner.arch == 'ARM64'
+      shell: bash
+      run: bash .ci/run_native_wasm_specs.sh build-spec
