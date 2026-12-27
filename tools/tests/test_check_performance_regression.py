@@ -76,6 +76,61 @@ class BenchmarkTimeTests(unittest.TestCase):
 
 
 class InterleavedBenchmarkTests(unittest.TestCase):
+    @patch.object(perf, "available_cpus", return_value=[2, 4, 6])
+    @patch.object(perf, "list_benchmark_names")
+    @patch.object(perf, "sample_dup_round")
+    @patch.object(perf, "parse_benchmark_json_file")
+    @patch.object(perf.subprocess, "Popen")
+    def test_isolation_preserves_other_shards(self, popen, parse, sample, listing, cpus):
+        names = ["external/total/synth/" + case for case in ("DUP8/d0", "DUP8/d1", "SWAP1/s0")]
+        listing.return_value = names
+        rows = [perf.BenchmarkResult(n, 10000, 10000, 1) for n in names]
+        sample.return_value = rows[:1]
+        parse.side_effect = [[rows[1]], [rows[2]]]
+        popen.return_value.wait.return_value = 0
+        with patch.object(perf.shutil, "which", return_value="/usr/bin/taskset"):
+            results = perf.run_benchmark("A", "interpreter", "bench", repetitions=1,
+                                         benchmark_jobs=3, interleaved=True)
+        self.assertEqual(results, rows)
+        sample.assert_called_once_with("A", "interpreter", "bench", names[:1], [], 2)
+        cmds = [c.args[0] for c in popen.call_args_list]
+        self.assertEqual([cmd[2] for cmd in cmds], ["4", "6"])
+        self.assertEqual([cmd[-1] for cmd in cmds],
+                         ["--benchmark_filter=" + perf.exact_filter([n]) for n in names[1:]])
+
+    @patch.object(perf, "available_cpus", return_value=[2, 4, 6])
+    @patch.object(perf, "list_benchmark_names")
+    @patch.object(perf, "run_benchmark_shard")
+    def test_bimodal_dup_samples_and_sustained_regression(self, run, listing, cpus):
+        names = [f"external/total/synth/DUP{i}/d0" for i in range(4, 9)]
+        listing.return_value = names
+        # A and B start in opposite modes, with the same underlying mix.
+        def sample(lib, mode, directory, pattern, args, repetitions, duration, cpu):
+            self.assertEqual((cpu, repetitions, duration), (2, 1, "0.05s"))
+            self.assertEqual(pattern, perf.exact_filter(names))
+            slow = (run.call_count % 2 == 0) == (lib == "A")
+            t = 3500000 if slow else 1400000
+            return [perf.BenchmarkResult(n, t, t * (factor if lib == "B" else 1), 10)
+                    for n in names]
+
+        run.side_effect = sample
+        for factor, fails in [(1, False), (1.30, True)]:
+            base, head = perf.run_interleaved(
+                "A", "B", 5, mode="interpreter", benchmark_dir="bench", benchmark_jobs=3
+            )
+            self.assertEqual([r.name for r in base], names)
+            self.assertEqual(base[0].time_ns, 2450000)
+            self.assertEqual(base[0].iterations, 1000)
+            self.assertEqual(perf.compare_benchmarks(head, base, 0.25)[0], fails)
+
+    @patch.object(perf, "run_benchmark_shard")
+    def test_invalid_subsample_cannot_be_averaged_away(self, run):
+        rows = self.rows(100000)
+        for invalid in [rows[:-1], rows[:-1] + rows[:1], self.rows(0)]:
+            run.side_effect = [rows, invalid]
+            with self.assertRaises(ValueError):
+                perf.sample_dup_round("A", "interpreter", "bench", [r.name for r in rows], [], 0)
+
     @patch.dict("os.environ", {"BENCHMARK_REPETITIONS": "5"})
     def test_single_round_overrides_google_benchmark_environment(self):
         cmd = perf.build_benchmark_cmd(
