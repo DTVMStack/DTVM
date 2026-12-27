@@ -2438,6 +2438,106 @@ struct GuardedDispatch {
   }
 };
 
+#ifndef ZEN_ENABLE_DWASM
+// An unsigned byte comparison agrees with the masked i32 comparison on
+// CF and ZF, but not necessarily on SF and OF. Walk both successor paths
+// through short straight-line regions to a fresh flag definition or return.
+template <typename Valid>
+static bool discardsCompareFlags(const CgBasicBlock *BB, Valid ValidBlock) {
+  unsigned Budget = 16;
+  for (unsigned N = 0; N < 4 && ValidBlock(BB); ++N) {
+    const auto *Next = LoopDispatch::next(*BB);
+    for (const auto &MI : *BB) {
+      if (!Budget--)
+        return false;
+      switch (MI.getOpcode()) {
+      case X86::TEST32rr:
+      case X86::CMP32ri:
+      case X86::CMP32ri8:
+      case X86::RET64:
+        return true;
+      case X86::JMP_1:
+        if (&MI != &BB->back() || !MI.getOperand(0).isMBB())
+          return false;
+        Next = MI.getOperand(0).getMBB();
+        break;
+      case X86::AND32ri:
+      case X86::MOV32ri:
+      case X86::MOV32rr:
+      case X86::MOV32rm:
+      case X86::MOV32mr:
+      case X86::LEA64_32r:
+      case X86::MOVZX32rm8:
+      case X86::POP64r:
+        break;
+      default:
+        return false;
+      }
+    }
+    BB = Next;
+  }
+  return false;
+}
+
+// Keep a standalone dispatch test and its branch compact. TEST r,r has
+// the same condition codes as CMP r,0 except AF, which no Jcc reads.
+// Require the flags to die on both edges and leave aligned pairs alone.
+template <typename Valid>
+static bool tryZeroGuard(const CgBasicBlock &BB, SmallVectorImpl<char> &Bytes,
+                         Valid ValidBlock) {
+  if (!LoopDispatch::isPair(BB) || !GuardedDispatch::isBranch(BB.back()) ||
+      BB.front().getOpcode() != X86::CMP32ri8 ||
+      !BB.front().getOperand(1).isImm() || BB.front().getOperand(1).getImm())
+    return false;
+  const auto Reg = encodeGPR32(BB.front().getOperand(0).getReg());
+  if (Reg >= 16 ||
+      !discardsCompareFlags(BB.back().getOperand(0).getMBB(), ValidBlock) ||
+      !discardsCompareFlags(LoopDispatch::next(BB), ValidBlock))
+    return false;
+  emitRR(Bytes, 0, 0, 0x85, Reg, Reg, false);
+  return true;
+}
+
+template <typename Valid>
+static const CgInstruction *tryByteGuard(CgBasicBlock &BB, CgInstruction &Mask,
+                                         SmallVectorImpl<char> &Bytes,
+                                         Valid ValidBlock) {
+  if (!Mask.getOperand(2).isImm() || Mask.getOperand(2).getImm() != 255 ||
+      Mask.getOperand(0).getReg() != Mask.getOperand(1).getReg() ||
+      !GuardedDispatch::isBranch(BB.back()))
+    return nullptr;
+  const auto Cmp = std::next(Mask.getIterator());
+  if (Cmp == BB.end() || Cmp->getOpcode() != X86::CMP32ri ||
+      &*std::next(Cmp) != &BB.back() || !Cmp->getOperand(1).isImm() ||
+      !llvm::isUInt<8>(Cmp->getOperand(1).getImm()) ||
+      Cmp->getOperand(0).getReg() != Mask.getOperand(0).getReg())
+    return nullptr;
+  const auto &Br = BB.back();
+  switch (Br.getOperand(1).getImm()) {
+  case X86::COND_E:
+  case X86::COND_NE:
+  case X86::COND_B:
+  case X86::COND_BE:
+  case X86::COND_A:
+  case X86::COND_AE:
+    break;
+  default:
+    return nullptr;
+  }
+  const uint8_t Reg = encodeGPR32(Mask.getOperand(0).getReg());
+  if (Reg >= 16 || Reg == 4 ||
+      !discardsCompareFlags(Br.getOperand(0).getMBB(), ValidBlock) ||
+      !discardsCompareFlags(LoopDispatch::next(BB), ValidBlock))
+    return nullptr;
+  // Retain the zero-extended result even if it is live on either edge.
+  // REX selects the low bytes instead of AH..BH for encodings 4..7.
+  emitRR(Bytes, 0, 0x0f, 0xb6, Reg, Reg, false, Reg >= 4);
+  emitRR(Bytes, 0, 0, 0x80, 7, Reg, false, Reg >= 4);
+  Bytes.push_back(char(Cmp->getOperand(1).getImm()));
+  return &*Cmp;
+}
+#endif
+
 } // namespace
 
 bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
@@ -2537,8 +2637,21 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
       return false;
     uint32_t BoundaryStartOffset = 0;
     bool TrackingBoundary = false;
+#ifndef ZEN_ENABLE_DWASM
+    const CgInstruction *ByteCmp = nullptr;
+#endif
 
     for (auto &MI : *BB) {
+#ifndef ZEN_ENABLE_DWASM
+      if (MI.getOpcode() == X86::CMP32ri8 && !Boundary.Start &&
+          tryZeroGuard(*BB, Bytes, ValidBlock))
+        continue;
+      if (&MI == ByteCmp)
+        continue;
+      if (MI.getOpcode() == X86::AND32ri && !Boundary.Start &&
+          (ByteCmp = tryByteGuard(*BB, MI, Bytes, ValidBlock)))
+        continue;
+#endif
       if (&MI == Boundary.Start) {
         BoundaryStartOffset = uint32_t(Bytes.size());
         TrackingBoundary = true;

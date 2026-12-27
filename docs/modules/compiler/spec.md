@@ -117,6 +117,16 @@ predecessors.
 These bounds depend only on the generated instructions and block order.
 The transformation leaves dMIR and the shared machine CFG unchanged.
 
+Outside dWasm the Linux x64 Lazy direct emitter can shorten a register
+mask by 255 followed by a byte-range immediate comparison and an unsigned
+or equality branch. MOVZX preserves the full masked value on both edges.
+A byte comparison preserves carry and zero but may change sign and overflow.
+Also allow TEST in place of a standalone i32 comparison with zero before
+a branch. For both forms require a fresh flag definition or return on
+each edge within four blocks and sixteen instructions. Reject unrecognized
+consumers, unsupported transfers and aligned backedge pairs. The original
+CgIR remains available to dispatch specialization and fallback emission.
+
 The Linux x64 direct emitter also recognizes bounded loops after register
 allocation. These rules are disabled for dWasm.
 
