@@ -11,6 +11,7 @@ The common module is DTVM's core infrastructure layer, providing project-wide sh
 - **Shared types and constants**: WASM/EVM type system, opcode enumerations, WebAssembly preset limit constants
 - **Error system**: Unified `Error` exception class, error code enumeration, error query and formatting API
 - **Memory pools**: Memory allocators with multiple strategies (system pool, code pool, etc.), with STL allocator adapter support
+- **Apple JIT arena**: In MAP_JIT builds a code pool retains page leases for all its linked images. The first image supplies the contiguous eager cache range. Lazy images are not exported to the cache.
 - **String pool**: Constant string deduplication and reference counting (WASM symbol management)
 - **Opcodes and operators**: WASM opcode definitions, binary/unary/comparison operator enumerations
 - **Trap handling**: JIT trap capture and rollback based on CPU signals (SIGILL/SIGSEGV, etc.), with separate implementations for WASM and EVM

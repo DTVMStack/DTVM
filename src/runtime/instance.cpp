@@ -391,6 +391,12 @@ void Instance::setExecutionError(const Error &NewErr, uint32_t IgnoredDepth,
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
   auto Mode = getRuntime()->getConfig().Mode;
   using common::RunMode;
+#ifdef ZEN_USE_LLVM_IR
+  // LLVM Wasm bodies record their own frames during explicit error returns.
+  if (Mode == RunMode::MultipassMode) {
+    return;
+  }
+#endif
   if (Mode == RunMode::SinglepassMode || Mode == RunMode::MultipassMode) {
     if (NumTraces == 0 &&
         !(NewErr.isEmpty() || NewErr.getCode() == ErrorCode::InstanceExit)) {
