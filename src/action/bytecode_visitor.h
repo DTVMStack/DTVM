@@ -434,6 +434,15 @@ private:
             push(--In.Uses[U32] ? Builder.copyToTemp(Arg) : Arg);
             break;
           }
+          if (CurBlock.getKind() == CtrlBlockKind::LOOP && Ip < IpEnd &&
+              *Ip == Opcode::GET_LOCAL && U32 >= Ctx->FuncType->NumParams) {
+            auto Local = Builder.getLocalForUpdate(U32);
+            if (Local.isReg() &&
+                isAccumulatorUpdate(Ip, IpEnd, U32, Local.getType())) {
+              Stack.push(Local);
+              break;
+            }
+          }
           if (Ctx->SelfContainedABI && Ip < IpEnd && *Ip >= Opcode::I32_LOAD &&
               *Ip <= Opcode::I64_LOAD32_U && U32 >= Ctx->FuncType->NumParams) {
             // Only the immediately following load may borrow a local home.
@@ -1449,6 +1458,38 @@ private:
   }
 
   // ==================== Variable Instruction Handlers ====================
+
+  // Track only the right-hand expression above a register accumulator.
+  // Loads can trap, but no instruction can write the home until the final
+  // arithmetic op. A tee may only forward the checked result to a store.
+  static bool isAccumulatorUpdate(const uint8_t *P, const uint8_t *End,
+                                  uint32_t Index, WASMType Type) {
+    if (Index >= 128 || (Type != WASMType::F32 && Type != WASMType::F64))
+      return false;
+    const bool F32 = Type == WASMType::F32;
+    unsigned Depth = 0;
+    for (unsigned I = 0; I < 16 && P < End; ++I) {
+      const auto Op = *P++;
+      if (Op == Opcode::GET_LOCAL && P < End && *P < 128) {
+        ++P;
+        ++Depth;
+      } else if (Op == (F32 ? Opcode::F32_LOAD : Opcode::F64_LOAD) && Depth &&
+                 End - P >= 2 && P[0] < 128 && P[1] < 128) {
+        P += 2;
+      } else if (Depth >= 2 &&
+                 (Op == Opcode::I32_ADD ||
+                  Op == (F32 ? Opcode::F32_MUL : Opcode::F64_MUL))) {
+        --Depth;
+      } else {
+        return Depth == 1 && Op == (F32 ? Opcode::F32_ADD : Opcode::F64_ADD) &&
+               End - P >= 2 && P[1] == Index &&
+               (P[0] == Opcode::SET_LOCAL ||
+                (P[0] == Opcode::TEE_LOCAL && End - P >= 3 &&
+                 P[2] == (F32 ? Opcode::F32_STORE : Opcode::F64_STORE)));
+      }
+    }
+    return false;
+  }
 
   // The local can be the destructive destination only if the entire
   // sequence is non-trapping, unobservable and ends in a write to itself.

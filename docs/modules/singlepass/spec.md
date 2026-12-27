@@ -188,6 +188,12 @@ of same-width constant adds, subtracts and multiplies ending in a set
 of that same local. No other operand can read the partially updated
 value. The last operation still checks for NaN before the local write.
 
+On x64 a register accumulator can also stay in its home while a read-only
+right operand is computed. Only local reads, address adds, float loads and
+multiplies are allowed. The final add consumes the accumulator and the
+single right operand, immediately updating that same local. A tee is
+allowed only before a store of the result. Loads retain their trap order.
+
 With hardware bounds checks on x64, standalone Singlepass can keep up to
 three integer locals read before an update in a loop in registers. The
 callee preserves the first home (`r12`); calls save and restore `r10` and

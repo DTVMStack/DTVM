@@ -42,6 +42,7 @@ jobs:
             ubuntu-24.04:x86_64|ubuntu-24.04-arm:aarch64) ;;
             *) exit 1 ;;
           esac
+          lscpu
           sudo apt-get update
           sudo apt-get install -y ninja-build wabt
           for src in base . previous; do
