@@ -102,6 +102,57 @@ public:
   uint64_t Parity = 0;
   uint32_t Broadcast = 0;
 
+  // If every high mask B equals A & Keep, all terms can start from
+  // x XOR (y & Keep). Include the parity row in the same proof.
+  uint32_t commonInputMask() const {
+    uint32_t Keep = Parity >> 32;
+    for (unsigned I = 0; I < Count; ++I)
+      Keep |= Terms[I].Mask >> 32;
+    auto Matches = [Keep](uint64_t M) {
+      return (uint32_t(M) & Keep) == (M >> 32);
+    };
+    if (!Keep || !Matches(Parity))
+      return UINT32_MAX;
+    for (unsigned I = 0; I < Count; ++I)
+      if (!Matches(Terms[I].Mask))
+        return UINT32_MAX;
+    return Keep;
+  }
+
+  // Several pairs T, T << 1 can share one shift of their XOR. The
+  // diagonals contain only bits with valid destinations, so even a
+  // right shift in the first term cannot discard a selected bit.
+  unsigned groupAdjacentShifts() {
+    if (Count < 4)
+      return 0;
+    Term Ordered[MaxTerms];
+    unsigned Pairs = 0, Used = 0;
+    for (unsigned I = 0; I < Count; ++I) {
+      const auto T = Terms[I];
+      const uint32_t Bits = uint32_t(T.Mask) | uint32_t(T.Mask >> 32);
+      if ((Used & (1u << I)) || !(Bits & (Bits - 1)))
+        continue; // Single-bit terms use collectBroadcast instead.
+      for (unsigned J = 0; J < Count; ++J) {
+        if (!(Used & (1u << J)) && Terms[J].Mask == T.Mask &&
+            Terms[J].Shift == T.Shift + 1) {
+          Ordered[Pairs++] = T;
+          Used |= (1u << I) | (1u << J);
+          break;
+        }
+      }
+    }
+    if (Pairs < 2)
+      return 0;
+    unsigned N = Pairs;
+    for (unsigned I = 0; I < Count; ++I)
+      if (!(Used & (1u << I)))
+        Ordered[N++] = Terms[I];
+    Count = N;
+    for (unsigned I = 0; I < Count; ++I)
+      Terms[I] = Ordered[I];
+    return Pairs;
+  }
+
   // Terms with the same one-bit input can broadcast it with a single
   // multiply. The shift of each diagonal maps that bit to a distinct output.
   uint32_t collectBroadcast(unsigned J) {

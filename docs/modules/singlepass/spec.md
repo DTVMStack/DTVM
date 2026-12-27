@@ -136,6 +136,14 @@ plan uses caller parameters and ordinary instruction handlers. No extra
 frame, tier counter or call is emitted for these pure leaves. A rejected
 plan emits nothing and ordinary decoding resumes at the wrapper entry.
 
+If two or more pairs of shifts have identical input masks within
+each pair and adjacent shift amounts, combine their lower terms with
+XOR and apply the extra left shift once. Every masked bit already has
+a valid destination in both terms. Keep single-bit broadcasts separate.
+For a common mask K, require B = A & K for the two input masks A and B
+in every term, including parity. Then x XOR (y & K) can be computed
+once for all terms. Otherwise share only inputs with equal masks.
+
 #### Fixed registers and return values
 
 On x64 outside dWasm, Tier-0 initializes and preserves the memory and
@@ -158,8 +166,12 @@ using the ordinary instruction handlers. Each candidate is at most 24
 bytes and the caller spends up to 128 bytes scanning candidate bodies.
 Accept up to four integer parameters, a single integer result, no declared
 locals and only parameter reads, integer constants, wrapping add, subtract,
-multiply, shifts, rotates and bitwise operations. Calls, gas charges, traps,
-globals and memory operations retain the original call path.
+multiply, shifts, rotates and bitwise operations. Integer division and
+remainder are also allowed immediately after a parameter read when the
+caller supplies a nonzero immediate divisor. Signed division by -1 retains
+the call because the minimum signed dividend would overflow. Repeated
+reads of any immediate argument reuse the immediate. Calls, gas charges,
+traps, globals and memory operations retain the original call path.
 
 A temporary register remains owned until the final read, with copies made
 for earlier reads. Unread arguments are released at entry. A spilled

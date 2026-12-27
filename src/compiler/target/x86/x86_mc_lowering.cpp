@@ -1097,15 +1097,8 @@ static bool tryFoldCountdownReduction(const CgBasicBlock &BB,
 // Keep all stores, including those observable by aliasing reads or traps.
 // This assumes ordinary unshared Wasm memory (ModuleLoader::readLimits).
 // Do not use it for atomics or shared memories if those are added.
-static bool tryForwardLoopStore(const CgBasicBlock &BB,
-                                SmallVectorImpl<char> &Bytes) {
-  if (BB.empty() || BB.back().getOpcode() != X86::JCC_1 ||
-      !BB.back().getOperand(0).isMBB() ||
-      BB.back().getOperand(0).getMBB() != &BB ||
-      !BB.back().getOperand(1).isImm() ||
-      uint64_t(BB.back().getOperand(1).getImm()) >= 16)
-    return false;
-  const auto &Load = BB.front();
+static bool tryCarryFrom(const CgBasicBlock &BB, const CgInstruction &Load,
+                         SmallVectorImpl<char> &Bytes) {
   const unsigned Op = Load.getOpcode();
   const bool Wide = Op == X86::MOV64rm;
   const bool Byte = Op == X86::MOVZX32rm8 || Op == X86::MOVSX32rm8;
@@ -1123,28 +1116,26 @@ static bool tryForwardLoopStore(const CgBasicBlock &BB,
     return false;
   // A prior 32-bit definition also clears the upper half, like the
   // eliminated reload. Reject writes to any alias after the store.
-  bool Stored = false, Defined = false;
+  unsigned Stored = 0;
+  uint8_t Source = Dst;
+  bool Defined = false;
   unsigned Budget = 15;
   SmallVector<char, 64> Out;
   unsigned Start = 0;
+  const uint8_t Extend =
+      ((Op == X86::MOVSX32rm8 || Op == X86::MOVSX32rm16) ? 0xbe : 0xb6) + Word;
   for (const auto &MI : BB) {
     if (&MI == &BB.back())
       break;
     if (!Budget-- || MI.modifiesRegister(Base, TRI) ||
         (Index && MI.modifiesRegister(Index, TRI)))
       return false;
-    if (Stored && MI.modifiesRegister(Reg, TRI))
+    if (Stored && MI.modifiesRegister(Stored, TRI))
       return false;
     if (&MI == &Load && (Byte || Word)) {
-      // The next iteration sees exactly the low byte or word written by
-      // the store. Re-extend at the header, never before the exit branch:
-      // the full arithmetic result and flags can both be live on exit.
-      const bool Signed = Op == X86::MOVSX32rm8 || Op == X86::MOVSX32rm16;
-      const uint8_t Extend = (Signed ? 0xbe : 0xb6) + Word;
       if (!emitMemOp(Out, Load, 1, 0, 0x0f, Extend, Dst, false))
         return false;
       Start = Out.size();
-      emitRR(Out, 0, 0x0f, Extend, Dst, Dst, false, Byte && Dst >= 4);
       continue;
     }
     switch (MI.getOpcode()) {
@@ -1170,14 +1161,17 @@ static bool tryForwardLoopStore(const CgBasicBlock &BB,
         return false;
       const unsigned Src = MI.getOperand(5).getReg();
       if (Offset + Width > Acc && Acc + AccWidth > Offset) {
-        bool NeedRex = false;
-        const bool Matches = Byte   ? encodeGPR8(Src, NeedRex) == Dst
-                             : Word ? encodeGPR16(Src) == Dst
-                                    : Src == Reg;
-        if (Stored || !Defined || Width != AccWidth || Offset != Acc ||
-            !Matches)
+        if (Stored || Width != AccWidth || Offset != Acc)
           return false;
-        Stored = true;
+        if (Byte || Word) {
+          bool NeedRex = false;
+          Source = Byte ? encodeGPR8(Src, NeedRex) : encodeGPR16(Src);
+          if (Source >= 16 || Source == 4)
+            return false;
+        } else if (!Defined || Src != Reg) {
+          return false;
+        }
+        Stored = Src;
       }
       if (Width == 2) {
         const auto R = encodeGPR16(Src);
@@ -1197,6 +1191,27 @@ static bool tryForwardLoopStore(const CgBasicBlock &BB,
       Defined = true;
       continue;
     }
+    case X86::IMUL32rr: {
+      const auto D = encodeGPR32(MI.getOperand(0).getReg());
+      const auto S = encodeGPR32(MI.getOperand(2).getReg());
+      if (D >= 16 || S >= 16 ||
+          MI.getOperand(0).getReg() != MI.getOperand(1).getReg())
+        return false;
+      emitRR(Out, 0, 0x0f, 0xaf, D, S, false);
+      if (Out.size() > 96)
+        return false;
+      if (MI.getOperand(0).getReg() == Reg)
+        Defined = true;
+      continue;
+    }
+    case X86::SHL32ri:
+    case X86::SHR32ri:
+    case X86::SAR32ri:
+      if (MI.getOperand(0).getReg() != MI.getOperand(1).getReg())
+        return false;
+      if (MI.getOperand(0).getReg() == Reg)
+        Defined = true;
+      break;
     case X86::MOV64rm:
     case X86::MOV64rr:
     case X86::ADD64rr:
@@ -1234,10 +1249,46 @@ static bool tryForwardLoopStore(const CgBasicBlock &BB,
   }
   if (!Stored)
     return false;
-  Bytes.append(Out.begin(), Out.end());
+  // Re-extend on the local backedge only. Initial entry performs the
+  // original loads in order and skips any copy from a different source.
+  // Every store, exit value and flag remains observable as before.
+  SmallVector<char, 16> Carry;
+  if (Byte || Word)
+    emitRR(Carry, 0, 0x0f, Extend, Dst, Source, false, Byte && Source >= 4);
+  if (&Load != &BB.front()) {
+    // A single independent read can precede the accumulator. Repeat it
+    // after the register copy, even if that read would overwrite Source.
+    const auto &First = BB.front();
+    if (First.modifiesRegister(Reg, TRI) || First.readsRegister(Reg, TRI) ||
+        !tryFastEncodeInstruction(First, Carry))
+      return false;
+  }
+  Bytes.append(Out.begin(), Out.begin() + Start);
+  if (Source != Dst || &Load != &BB.front()) {
+    Bytes.push_back(char(0xeb));
+    Bytes.push_back(char(Carry.size()));
+  }
+  Bytes.append(Carry.begin(), Carry.end());
+  Bytes.append(Out.begin() + Start, Out.end());
   Bytes.push_back(char(0x70 | BB.back().getOperand(1).getImm()));
-  Bytes.push_back(char(-int(Out.size() - Start + 2)));
+  Bytes.push_back(char(-int(Carry.size() + Out.size() - Start + 2)));
   return true;
+}
+
+static bool tryForwardLoopStore(const CgBasicBlock &BB,
+                                SmallVectorImpl<char> &Bytes) {
+  if (BB.empty() || BB.back().getOpcode() != X86::JCC_1 ||
+      !BB.back().getOperand(0).isMBB() ||
+      BB.back().getOperand(0).getMBB() != &BB ||
+      !BB.back().getOperand(1).isImm() ||
+      uint64_t(BB.back().getOperand(1).getImm()) >= 16)
+    return false;
+  if (tryCarryFrom(BB, BB.front(), Bytes))
+    return true;
+  const auto Op = BB.front().getOpcode();
+  if (Op != X86::MOVZX32rm8 && Op != X86::MOVZX32rm16 && Op != X86::MOV32rm)
+    return false;
+  return tryCarryFrom(BB, *std::next(BB.begin()), Bytes);
 }
 #endif
 
