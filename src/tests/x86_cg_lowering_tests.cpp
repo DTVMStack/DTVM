@@ -1955,6 +1955,95 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
   }
 }
 
+TEST(X86CgLowering, LearnOnlyFromImmutableLookups) {
+  enum Variant {
+    Inline,
+    Indirect,
+    Writes,
+    RootChange,
+    KeyAlias,
+    LiveVector,
+    WrongStep,
+    NoMemory
+  };
+  for (auto V : {Inline, Indirect, Writes, RootChange, KeyAlias, LiveVector,
+                 WrongStep, NoMemory}) {
+    SCOPED_TRACE(V);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto Block = [&]() {
+      auto *B = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(B);
+      return B;
+    };
+    auto *Entry = Block(), *Pre = Block(), *Outer = Block(), *Scan = Block(),
+         *Step = Block(), *Tail = Block(), *End = Block();
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](CgBasicBlock *B, unsigned Op,
+                    SmallVector<CgOperand, 6> Ops) {
+      MF.createCgInstruction(*B, MF.getTargetInstrInfo().get(Op), Ops);
+    };
+    Emit(Entry, X86::MOV64rm,
+         {Def(X86::RCX), Reg(X86::RDI), Imm(1), Reg(0), Imm(320), Reg(0)});
+    Entry->addSuccessorWithoutProb(Pre);
+    Emit(Pre, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EDX)});
+    Pre->addSuccessorWithoutProb(Outer);
+    Emit(Outer, X86::MOV32rr, {Def(X86::EAX), Reg(X86::ESI)});
+    Outer->addSuccessorWithoutProb(Scan);
+    Emit(Scan, X86::MOV32rm,
+         {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RAX), Imm(4), Reg(0)});
+    if (V == Indirect)
+      Emit(Scan, X86::MOVZX32rm8,
+           {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDX), Imm(0),
+            Reg(0)});
+    Emit(Scan, X86::CMP32rr,
+         {Reg(X86::EDX), Reg(V == KeyAlias ? X86::EAX : X86::R9D)});
+    emitCondBr(MF, *Scan, Tail, X86::COND_E);
+    Scan->addSuccessorWithoutProb(Step);
+    Emit(Step, X86::MOV32rm,
+         {Def(X86::EAX), Reg(X86::RCX), Imm(1), Reg(X86::RAX), Imm(0), Reg(0)});
+    Emit(Step, X86::TEST32rr, {Reg(X86::EAX), Reg(X86::EAX)});
+    emitCondBr(MF, *Step, Scan, X86::COND_NE);
+    Step->addSuccessorWithoutProb(Tail);
+    if (V == Writes)
+      Emit(Tail, X86::MOV32mr,
+           {Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(4), Reg(0),
+            Reg(X86::EDX)});
+    if (V == RootChange)
+      Emit(Tail, X86::MOV32rr, {Def(X86::ESI), Reg(X86::EAX)});
+    Emit(Tail, X86::LEA64_32r,
+         {Def(X86::R9D), Reg(X86::R9), Imm(1), Reg(0),
+          Imm(V == WrongStep ? -2 : -1), Reg(0)});
+    Emit(Tail, X86::TEST32rr, {Reg(X86::R9D), Reg(X86::R9D)});
+    emitCondBr(MF, *Tail, Outer, X86::COND_NE);
+    Tail->addSuccessorWithoutProb(End);
+    if (V == LiveVector)
+      Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
+    emitRet(MF, *End);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1, {320u, V == NoMemory ? 0u : 1u});
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    const auto *Begin = reinterpret_cast<const unsigned char *>(Bytes.data());
+    const auto *Finish = Begin + Bytes.size();
+    // pxor xmm3,xmm0 then por xmm2,xmm3 collects the varying key bits.
+    const unsigned char Reduce[] = {0x66, 0x0f, 0xef, 0xd8,
+                                    0x66, 0x0f, 0xeb, 0xd3};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Reduce),
+                          std::end(Reduce)) != Finish,
+              V == Inline || V == Indirect);
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
   enum Variant {
     Valid,
@@ -2120,6 +2209,9 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     EXPECT_EQ(Has({0x66, 0x0f, 0x6e, 0x04, 0x31}), V == Splice);
     EXPECT_EQ(Has({0x66, 0x0f, 0x7e, 0xc2}), V == Splice);
     EXPECT_EQ(Has({0x89, 0x14, 0x39, 0x66, 0x0f, 0x6e, 0xc2}), V == Splice);
+    // The peeled prefix branches to the same hit exits as the loop.
+    EXPECT_EQ(Has({0x66, 0x44, 0x39, 0x44, 0x11, 0x02, 0x0f, 0x84}),
+              V == Splice);
     if (V == Splice) {
       // [match] = after, then read [root] even when match == root.
       // Require the load in the version as well as the fallback.

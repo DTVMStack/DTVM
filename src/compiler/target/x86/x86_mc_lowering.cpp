@@ -2943,7 +2943,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions,
       for (auto *Latch : BB->predecessors()) {
         if (Prev->succ_size() != 1 || !Prev->isSuccessor(BB) ||
             (!Prev->empty() && Prev->back().isTerminator()) ||
-            Latch->getNumber() < BB->getNumber() + 6 ||
+            Latch->getNumber() < BB->getNumber() + 3 ||
             Latch->getNumber() - BB->getNumber() >= WalkVersion::Limit ||
             Latch->getNumber() + 1 >= MF->size() || Latch->empty())
           continue;

@@ -85,7 +85,7 @@ static bool emitFusedWalk(SmallVectorImpl<char> &Out,
   const bool Byte = Value.getOpcode() == X86::MOVZX32rm8;
   const bool Word = Value.getOpcode() == X86::MOVZX32rm16;
   const bool Fold = canFoldWalkKey(Search);
-  SmallVector<char, 192> Code;
+  SmallVector<char, 448> Code;
   auto Jump = [&](uint8_t Op) {
     Code.push_back(char(Op));
     Code.push_back(0);
@@ -101,29 +101,34 @@ static bool emitFusedWalk(SmallVectorImpl<char> &Out,
     if (From != To)
       emitRR(Code, 0, 0, 0x89, From, To, false);
   };
-  // Reverse each visited node, including the first match. A third
-  // rotation restores the original register assignment on the backedge.
-  emitRR(Code, 0, 0, 0x31, Prev, Prev, false);
+  // Under the root-link handoff use the dead reversal cursor C as
+  // a fourth lane. This restores the original register assignment after
+  // one peeled group and on each backedge. Unfolded walks retain the
+  // compact three-way rotation.
+  const unsigned Lanes = Forward ? 4 : 3;
+  const unsigned Rot[] = {D, Hint, Forward ? C : Prev, Prev};
+  auto Lane = [&](unsigned J) { return Rot[J % Lanes]; };
   auto SaveLink = [&](unsigned Old) {
     if (Forward)
       emitRR(Code, 0x66, 0x0f, 0x6e, 0, Old, false);
   };
-  // XMM0 contains the current root link only on entry. Later groups
-  // restart at the ordinary link load with a different cursor.
-  unsigned Start = Code.size();
-  if (Forward) {
+  emitRR(Code, 0, 0, 0x31, Prev, Prev, false);
+  if (Forward)
     emitRR(Code, 0x66, 0x0f, 0x7e, 0, Hint, false);
-    auto First = Jump(0xeb);
-    Start = Code.size();
-    emitWalkMem(Code, 0x8b, B, D, Hint);
-    Bind(First, Code.size());
-  }
-  const unsigned Rot[] = {D, Hint, Prev, D, Hint};
-  unsigned Hit[3], Miss[2], Join[2];
-  for (unsigned J = 0; J < 3; ++J) {
-    unsigned Cur = Rot[J], Next = Rot[J + 1], Old = Rot[J + 2];
+  // Peel one complete rotation. The preflight proves more than four
+  // nodes and all allowed topology edits preserve their count. No null
+  // test is needed in the prefix, but every equality test is retained.
+  unsigned Start = 0, PrefixHit[4]{}, Hit[4]{}, Miss[3]{}, Join[3]{};
+  for (unsigned I = 0; I < (Forward ? 8u : 3u); ++I) {
+    const bool Prefix = Forward && I < Lanes;
+    const unsigned J = I % Lanes;
+    if (!Prefix && !J)
+      Start = Code.size();
+    unsigned Cur = Lane(J), Next = Lane(J + 1), Old = Lane(J + Lanes - 1);
+    if (Forward && I)
+      emitWalkMem(Code, 0x8b, B, Cur, Next);
     emitWalkMem(Code, 0x8b, B, Cur, V, true);
-    if (!Forward || J)
+    if (!Forward)
       emitWalkMem(Code, 0x8b, B, Cur, Next);
     if (Fold) {
       emitWalkMem(Code, 0x89, B, Cur, Old);
@@ -137,34 +142,51 @@ static bool emitFusedWalk(SmallVectorImpl<char> &Out,
       if (!tryFastEncodeInstruction(Cmp, Code))
         return false;
     }
+    if (Prefix) {
+      // Prefix hits share the ordinary hit exits, beyond rel8 reach.
+      Code.push_back(0x0f);
+      Code.push_back(char(0x84));
+      PrefixHit[J] = Code.size();
+      appendU32LE(Code, 0);
+      continue;
+    }
     Hit[J] = Jump(0x74);
     emitRR(Code, 0, 0, 0x85, Next, Next, false);
-    if (J < 2)
+    if (J + 1 < Lanes)
       Miss[J] = Jump(0x74);
   }
   Bind(Jump(0x75), Start);
-  for (int J = 2; J >= 0; --J) {
-    if (J < 2)
+  for (unsigned J = Lanes; J--;) {
+    if (J + 1 < Lanes)
       Bind(Miss[J], Code.size());
-    SaveLink(Rot[J + 2]);
-    Copy(Rot[J], P);
+    SaveLink(Lane(J + Lanes - 1));
+    Copy(Lane(J), P);
     if (J)
       Join[J - 1] = Jump(0xeb);
   }
-  for (auto At : Join)
-    Bind(At, Code.size());
+  auto BindJoins = [&] {
+    for (unsigned J = 0; J + 1 < Lanes; ++J)
+      Bind(Join[J], Code.size());
+  };
+  BindJoins();
   emitRR(Code, 0, 0, 0x31, D, D, false);
   const auto Finish = Jump(0xeb);
-  for (unsigned J = 0; J < 3; ++J) {
+  for (unsigned J = 0; J < Lanes; ++J) {
+    if (Forward)
+      llvm::support::endian::write32le(Code.data() + PrefixHit[J],
+                                       Code.size() - PrefixHit[J] - 4);
     Bind(Hit[J], Code.size());
-    SaveLink(Rot[J + 2]);
-    Copy(Rot[J + 1], C);
-    Copy(Rot[J], D);
-    if (J < 2)
+    SaveLink(Lane(J + Lanes - 1));
+    // Preserve the matched cursor before restoring its successor.
+    if (Lane(J) == C)
+      Copy(C, D);
+    Copy(Lane(J + 1), C);
+    if (Lane(J) != C)
+      Copy(Lane(J), D);
+    if (J + 1 < Lanes)
       Join[J] = Jump(0xeb);
   }
-  for (auto At : Join)
-    Bind(At, Code.size());
+  BindJoins();
   Copy(D, S);
   emitRR(Code, 0, 0, 0x85, C, C, false);
   const auto Tail = Jump(0x74);
@@ -319,6 +341,7 @@ struct WalkVersion {
     WalkCheckpoint::init(Code, Max, 0);
     WalkCheckpoint::init(Code, Min, ~0u);
     constexpr unsigned MaxProbes = 4096, MinNodes = 20;
+    static_assert(MinNodes > 4, "the peeled rotation must have a successor");
     WalkCheckpoint::init(Code, Left, MaxProbes);
     const auto Loop = Code.size();
     LimitAddress(P, 8);
@@ -520,6 +543,208 @@ struct WalkVersion {
            Zero.getOperand(1).getReg() == P && Zero.getOperand(2).getReg() == P;
   }
 
+  // A read-only search with a fixed root can use its first complete miss
+  // as a witness. Until then even the second node may be inaccessible or
+  // part of a cycle. Keep the original demand order on this path.
+  template <typename Encode>
+  bool buildLookup(const Block &Outer, const Block &Latch, WalkMemory Memory,
+                   unsigned Trips, const CgInstruction *Decrement,
+                   const Encode &Emit) {
+    auto &F = *Outer.getParent();
+    auto &Scan = *F.getCgBasicBlock(First + 1);
+    auto &Step = *F.getCgBasicBlock(First + 2);
+    for (unsigned I = First + 3; I < Last; ++I)
+      if (!F.getCgBasicBlock(I)->empty())
+        return false;
+    const auto N = std::distance(Scan.begin(), Scan.end());
+    if (!Decrement || (N != 3 && N != 4) ||
+        std::distance(Step.begin(), Step.end()) != 3)
+      return false;
+    auto IsBranch = [](const CgInstruction &MI, const Block &To, unsigned CC) {
+      return MI.getOpcode() == X86::JCC_1 && MI.getOperand(0).getMBB() == &To &&
+             MI.getOperand(1).getImm() == CC;
+    };
+    const auto &Link = Step.front();
+    const auto &Test = *std::next(Step.begin());
+    const auto &Key = Scan.front();
+    const auto &Value = *std::prev(Scan.end(), 3);
+    const auto &Cmp = *std::prev(Scan.end(), 2);
+    if (!IsBranch(Scan.back(), Latch, X86::COND_E) ||
+        !IsBranch(Step.back(), Scan, X86::COND_NE) ||
+        Link.getOpcode() != X86::MOV32rm ||
+        (N == 4 && Key.getOpcode() != X86::MOV32rm) ||
+        (Value.getOpcode() != X86::MOV32rm &&
+         Value.getOpcode() != X86::MOVZX32rm8 &&
+         Value.getOpcode() != X86::MOVZX32rm16) ||
+        Cmp.getOpcode() != X86::CMP32rr ||
+        !test(Test, Link.getOperand(0).getReg()))
+      return false;
+    SmallVector<char, 16> Read, Compare, Advance;
+    if ((N == 4 && !tryFastEncodeInstruction(Key, Read)) ||
+        !tryFastEncodeInstruction(Value, Read) ||
+        !tryFastEncodeInstruction(Cmp, Compare) ||
+        !tryFastEncodeInstruction(Link, Advance) ||
+        !tryFastEncodeInstruction(Test, Advance))
+      return false;
+    const unsigned Base = Link.getOperand(1).getReg();
+    const unsigned D = encodeGPR32(Link.getOperand(0).getReg());
+    const unsigned V = encodeGPR32(Value.getOperand(0).getReg());
+    const unsigned K = encodeGPR32(Cmp.getOperand(1).getReg());
+    if (D >= 16 || V >= 16 || K >= 16 ||
+        Key.getOperand(0).getReg() != Value.getOperand(0).getReg() ||
+        Value.getOperand(0).getReg() != Cmp.getOperand(0).getReg() ||
+        Link.getOperand(3).getReg() != GPR[D] ||
+        Key.getOperand(3).getReg() != GPR[D] ||
+        Value.getOperand(3).getReg() != GPR[N == 4 ? V : D])
+      return false;
+    for (auto *MI : {&Key, &Value, &Link})
+      if (MI->getOperand(1).getReg() != Base ||
+          MI->getOperand(2).getImm() != 1 || MI->getOperand(5).getReg())
+        return false;
+
+    unsigned H = 16;
+    bool Defined = false;
+    auto *TRI = &F.getRegisterInfo();
+    for (auto &MI : Outer) {
+      if (MI.isTerminator() || (!Defined && MI.readsRegister(X86::EFLAGS, TRI)))
+        return false;
+      Defined |= MI.modifiesRegister(X86::EFLAGS, TRI);
+      if (MI.modifiesRegister(GPR[D], TRI)) {
+        if (MI.getOpcode() != X86::MOV32rr)
+          return false;
+        H = encodeGPR32(MI.getOperand(1).getReg());
+      }
+    }
+    unsigned Seen = 0;
+    for (unsigned R : {unsigned(encodeGPR64(Base)), H, D, V, K}) {
+      if (R >= 16 || R == 4 || (Seen & (1u << R)))
+        return false;
+      Seen |= 1u << R;
+    }
+    unsigned Count = 0;
+    for (unsigned I = First; I <= Last; ++I) {
+      auto &B = *F.getCgBasicBlock(I);
+      for (auto &MI : B)
+        if (++Count > 48 || MI.isCall() || MI.isReturn() || MI.mayStore() ||
+            (MI.isTerminator() && &MI != &B.back()) ||
+            MI.modifiesRegister(X86::RSP, TRI) ||
+            MI.modifiesRegister(X86::RBP, TRI) ||
+            MI.modifiesRegister(Base, TRI) ||
+            MI.modifiesRegister(GPR[H], TRI) ||
+            (&MI != Decrement && MI.modifiesRegister(GPR[Trips], TRI)))
+          return false;
+    }
+    if (!privateBase(Outer, Base, Memory))
+      return false;
+
+    return emitLookup(F, Trips, D, V, K, Read, Compare, Advance, Emit);
+  }
+
+  template <typename Encode>
+  bool emitLookup(const CgFunction &F, unsigned Trips, unsigned D, unsigned V,
+                  unsigned K, llvm::ArrayRef<char> Read,
+                  llvm::ArrayRef<char> Compare, llvm::ArrayRef<char> Advance,
+                  const Encode &Emit) {
+    auto Copy = [&](unsigned Number) {
+      for (auto &MI : *F.getCgBasicBlock(Number))
+        if (!MI.isTerminator() && !isMetaInstruction(MI) && !Emit(MI, Code))
+          return false;
+      return true;
+    };
+    auto Save = [&](unsigned X, unsigned R) {
+      emitRR(Code, 0x66, 0x0f, 0x6e, X, R, false);
+    };
+    auto Reload = [&](unsigned X, unsigned R) {
+      emitRR(Code, 0x66, 0x0f, 0x7e, X, R, false);
+    };
+    enum { HeadKey, Second, Invariant, Temp, LastKey };
+    enum { Cold, Probe, Next, Hot, ScanPair, Missing, Done, End };
+    auto Reject = [&] {
+      emitRR(Code, 0, 0, 0x31, K, V, false);
+      Reload(Invariant, D);
+      emitRR(Code, 0, 0, 0x85, D, V, false);
+    };
+    emitRR(Code, 0, 0, 0x83, 7, Trips, false);
+    Code.push_back(32);
+    jump(Slow, X86::COND_L);
+
+    // Learn from the demanded reads themselves. A hit discards the
+    // partial witness. Every miss reaches null before publishing facts.
+    Labels[Cold] = Code.size();
+    if (!Copy(First))
+      return false;
+    Code.append(Read.begin(), Read.end());
+    Code.append(Compare.begin(), Compare.end());
+    jump(Next, X86::COND_E);
+    Save(HeadKey, V);
+    Code.append(Advance.begin(), Advance.end());
+    jump(Next, X86::COND_E);
+    Save(Second, D);
+    emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Invariant, false);
+    Labels[Probe] = Code.size();
+    Code.append(Read.begin(), Read.end());
+    Code.append(Compare.begin(), Compare.end());
+    jump(Next, X86::COND_E);
+    // Varying = OR(key XOR head). Complement it only on completion.
+    Save(Temp, V);
+    emitRR(Code, 0x66, 0x0f, 0xef, Temp, HeadKey, false);
+    emitRR(Code, 0x66, 0x0f, 0xeb, Invariant, Temp, false);
+    Code.append(Advance.begin(), Advance.end());
+    jump(Probe, X86::COND_NE);
+    Save(LastKey, V);
+    emitRR(Code, 0x66, 0x0f, 0x76, Temp, Temp, false);
+    emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Temp, false);
+    // Require evidence that this summary can actually reject a query.
+    Reload(HeadKey, V);
+    Reject();
+    jump(Missing, X86::COND_NE);
+    Reload(LastKey, V);
+    emitRR(Code, 0, 0, 0x31, D, D, false);
+
+    Labels[Next] = Code.size();
+    if (!Copy(Last))
+      return false;
+    jump(End, X86::COND_E);
+    // At most eight probes before resuming the ordinary loop. The unit
+    // countdown and entry flag check make this test safe on every exit.
+    emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
+    appendU32LE(Code, 7);
+    jump(Cold, X86::COND_NE);
+    jump(Slow);
+
+    Labels[Hot] = Code.size();
+    if (!Copy(First))
+      return false;
+    Reload(HeadKey, V);
+    Code.append(Compare.begin(), Compare.end());
+    jump(Done, X86::COND_E);
+    // A differing invariant bit proves absence. All other keys still
+    // require an ordered scan, starting at the proven second node.
+    Reject();
+    jump(Missing, X86::COND_NE);
+    Reload(Second, D);
+    Labels[ScanPair] = Code.size();
+    for (unsigned I = 0; I < 2; ++I) {
+      Code.append(Read.begin(), Read.end());
+      Code.append(Compare.begin(), Compare.end());
+      jump(Done, X86::COND_E);
+      Code.append(Advance.begin(), Advance.end());
+      if (!I)
+        jump(Done, X86::COND_E);
+    }
+    jump(ScanPair, X86::COND_NE);
+    jump(Done);
+    Labels[Missing] = Code.size();
+    Reload(LastKey, V);
+    emitRR(Code, 0, 0, 0x31, D, D, false);
+    Labels[Done] = Code.size();
+    if (!Copy(Last))
+      return false;
+    jump(Hot, X86::COND_NE);
+    Labels[End] = Code.size();
+    return finish();
+  }
+
   template <typename Validate, typename Encode>
   bool build(const Block &Outer, const Block &Latch, WalkMemory Memory,
              const Validate &Valid, const Encode &Emit) {
@@ -528,6 +753,39 @@ struct WalkVersion {
     auto &F = *Outer.getParent();
     auto At = [&](unsigned I) { return F.getCgBasicBlock(I); };
     auto *TRI = &F.getRegisterInfo();
+    auto &Branch = Latch.back();
+    if (Branch.getOpcode() != X86::JCC_1 ||
+        Branch.getOperand(0).getMBB() != &Outer ||
+        llvm::hasSingleElement(Latch))
+      return false;
+    auto &Cmp = *std::prev(Latch.end(), 2);
+    if (Cmp.getOpcode() != X86::CMP32rr && Cmp.getOpcode() != X86::TEST32rr)
+      return false;
+    unsigned Trips = encodeGPR32(Cmp.getOperand(1).getReg());
+    if (Trips >= 16)
+      return false;
+    // A profitability gate only. For count-up loops use the invariant
+    // upper bound. For countdowns require a unit decrement of the tested
+    // register. Neither heuristic is used as a safety proof.
+    const auto CC = Branch.getOperand(1).getImm();
+    const CgInstruction *Decrement = nullptr;
+    if (Cmp.getOpcode() == X86::TEST32rr) {
+      if (CC != X86::COND_NE || !test(Cmp, Cmp.getOperand(1).getReg()) ||
+          &Cmp == &Latch.front())
+        return false;
+      Decrement = &*std::prev(Latch.end(), 3);
+      if (Decrement->getOpcode() != X86::LEA64_32r ||
+          encodeGPR32(Decrement->getOperand(0).getReg()) != Trips ||
+          Decrement->getOperand(1).getReg() != GPR[Trips] ||
+          Decrement->getOperand(3).getReg() ||
+          !Decrement->getOperand(4).isImm() ||
+          Decrement->getOperand(4).getImm() != -1)
+        return false;
+    } else if (CC != X86::COND_L && CC != X86::COND_B)
+      return false;
+
+    if (Last <= First + 5)
+      return buildLookup(Outer, Latch, Memory, Trips, Decrement, Emit);
     WalkCheckpoint Plan;
     unsigned Base = 0, D = 0, H = 0;
     // A region must be a closed natural loop. Branches from outside
@@ -568,37 +826,6 @@ struct WalkVersion {
         !privateBase(Outer, Base, Memory))
       return false;
     const auto Rev = Plan.Reverse->getNumber();
-    auto &Branch = Latch.back();
-    if (Branch.getOpcode() != X86::JCC_1 ||
-        Branch.getOperand(0).getMBB() != &Outer ||
-        llvm::hasSingleElement(Latch))
-      return false;
-    auto &Cmp = *std::prev(Latch.end(), 2);
-    if (Cmp.getOpcode() != X86::CMP32rr && Cmp.getOpcode() != X86::TEST32rr)
-      return false;
-    unsigned Trips = encodeGPR32(Cmp.getOperand(1).getReg());
-    if (Trips >= 16)
-      return false;
-    // A profitability gate only. For count-up loops use the invariant
-    // upper bound. For countdowns require a unit decrement of the tested
-    // register. Neither heuristic is used as a safety proof.
-    const auto CC = Branch.getOperand(1).getImm();
-    const CgInstruction *Decrement = nullptr;
-    if (Cmp.getOpcode() == X86::TEST32rr) {
-      if (CC != X86::COND_NE || !test(Cmp, Cmp.getOperand(1).getReg()) ||
-          &Cmp == &Latch.front())
-        return false;
-      Decrement = &*std::prev(Latch.end(), 3);
-      if (Decrement->getOpcode() != X86::LEA64_32r ||
-          encodeGPR32(Decrement->getOperand(0).getReg()) != Trips ||
-          Decrement->getOperand(1).getReg() != GPR[Trips] ||
-          Decrement->getOperand(3).getReg() ||
-          !Decrement->getOperand(4).isImm() ||
-          Decrement->getOperand(4).getImm() != -1)
-        return false;
-    } else if (CC != X86::COND_L && CC != X86::COND_B)
-      return false;
-
     // No indirect exits, calls, unknown stores, changed memory bases or
     // other backedges. Flags must be defined before use on entry.
     unsigned Count = 0;
@@ -714,6 +941,10 @@ struct WalkVersion {
       if (I <= Rev && Fall && !Edge(I, I + 1, Copy, Defined))
         return false;
     }
+    return finish();
+  }
+
+  bool finish() {
     if (Code.size() > 1536)
       return false;
     // The final external jump to the common exit is forced to rel32.
