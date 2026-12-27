@@ -201,6 +201,14 @@ private:
     // initialize all locals to zero
     for (uint32_t I = 0; I < Ctx->Func->NumLocals; ++I) {
       auto Local = Layout.getLocal(I + Ctx->FuncType->NumParams);
+      if (Local.isReg()) {
+        if (Local.getType() == WASMType::F32 ||
+            Local.getType() == WASMType::F64)
+          _ fmov(A64Reg::getRegRef<A64::F64>(Local.getReg()), asmjit::a64::xzr);
+        else
+          _ mov(A64Reg::getRegRef<A64::I64>(Local.getReg()), asmjit::a64::xzr);
+        continue;
+      }
       ZEN_ASSERT(Local.isMem());
       if (Local.getType() == WASMType::I32 ||
           Local.getType() == WASMType::F32) {
@@ -409,7 +417,7 @@ public:
       LHSRegNum = Layout.getScopedTemp<A64Type, ScopedTempReg1>();
       mov<A64Type>((A64::RegNum)LHSRegNum, LHS);
     } else {
-      ZEN_ASSERT(LHS.isTempReg());
+      ZEN_ASSERT(LHS.isTempReg() || isWASMTypeFloat<Type>());
       ResRegNum = LHSRegNum = (RegNum)LHS.getReg();
     }
 
@@ -432,6 +440,10 @@ public:
     if constexpr (CheckNaN && isWASMTypeFloat<Type>())
       canonicalizeNaN<Type>(ResRegNum);
 
+    if constexpr (isWASMTypeFloat<Type>()) {
+      if (LHS.isReg() && !LHS.isTempReg())
+        return LHS;
+    }
     if (ResRegNum != Layout.getScopedTemp<A64Type, ScopedTempReg1>()) {
       Layout.clearAvailReg<A64Type>(ResRegNum);
       return Operand(Type, ResRegNum, Operand::FLAG_TEMP_REG);

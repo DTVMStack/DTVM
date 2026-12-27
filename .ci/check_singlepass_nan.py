@@ -36,6 +36,17 @@ def cases(width, payload, canonical):
     yield "abs", f"({f}.abs {x})", snan, snan ^ sign
     yield "neg", f"({f}.neg {x})", snan, snan ^ sign
     yield "copy", f"({f}.copysign {x} {one})", snan, snan ^ sign
+    # Exercise the register-backed recurrence and its first bit observer.
+    for name, arg, expected in [("loop_nan", snan, sign | canonical),
+                                ("loop_zero", sign, 0)]:
+        yield name, f"""(local.set $x {x})
+            (local.set $done (i32.const 3))
+            (loop $repeat
+              (local.set $x ({f}.add ({f}.mul (local.get $x) {one}) ({f}.const -0)))
+              (br_if $repeat (local.tee $done (i32.sub (local.get $done) (i32.const 1)))))
+            ({f}.neg (local.get $x))""", arg, expected
+    yield "convert", f"({f}.convert_i{width}_s (local.get 0))", 1, (
+        0x3F800000 if width == 32 else 0x3FF0000000000000)
     if width == 32:
         yield "promote", f"(f64.promote_f32 {x})", snan, 0x7FF8000000000000
     else:
@@ -58,8 +69,11 @@ def check(dtvm, mode, wasm, base):
         for op, expr, arg, expected in cases(width, payload, canonical):
             name = f"{op}{width}"
             out = {"promote": 64, "demote": 32}.get(op, width)
-            functions.append(f'(func (export "{name}") (param i{width}) (result i{out}) '
-                             f'(i{out}.reinterpret_f{out} {expr}))')
+            if op.startswith("loop_"):
+                body = f"(local $x f{width}) (local $done i32) {expr} i{out}.reinterpret_f{out}"
+            else:
+                body = f"(i{out}.reinterpret_f{out} {expr})"
+            functions.append(f'(func (export "{name}") (param i{width}) (result i{out}) {body})')
             signed = arg - (1 << width) if arg >> (width - 1) else arg
             tests.append((name, signed, f"{expected:#x}:i{out}"))
     wat = wasm.with_suffix(".wat")

@@ -159,6 +159,17 @@ accounts for any extra temporaries in its own frame.
 
 #### Loop local registers
 
+Standalone SinglePass can reserve a register for a single f32 loop local
+as well as f64. On AArch64, functions with floating-point operations
+outside the self-contained ABI and loop OSR can use v7 if not occupied
+by parameters and x9–x11 for ranked integer locals with hardware bounds
+checks. Calls preserve occupied temporaries.
+
+A register local may be updated in place for a straight-line sequence
+of same-width constant adds, subtracts and multiplies ending in a set
+of that same local. No other operand can read the partially updated
+value. The last operation still checks for NaN before the local write.
+
 With hardware bounds checks on x64, standalone Singlepass can keep up to
 three integer locals read before an update in a loop in registers. The
 callee preserves the first home (`r12`); calls save and restore `r10` and

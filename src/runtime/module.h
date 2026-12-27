@@ -570,7 +570,7 @@ public:
 
   CodeEntry *getCodeEntry(uint32_t FuncIdx) const;
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
   static constexpr uint16_t NoLoopLocal = UINT16_MAX;
   using FloatLoopLocalIndices = std::array<uint16_t, 3>;
   struct LoopLocalIndices {
@@ -790,7 +790,7 @@ private:
 
   uint8_t *copyInterpreterBody(uint32_t InternalFuncIdx);
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
   void setLoopLocals(uint32_t InternalFuncIdx, LoopLocalIndices LocalIndices) {
     ZEN_ASSERT(InternalFuncIdx < NumCodeSegments);
     if (LoopLocals.empty()) {
@@ -868,7 +868,7 @@ private:
   // Same-size private execution views, populated during interpreter loading.
   std::vector<uint8_t *> InterpreterBodies;
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
   // Populated for Singlepass modules with qualifying locals. Indices are
   // relative to the first non-parameter local in each function.
   std::vector<LoopLocalIndices> LoopLocals;

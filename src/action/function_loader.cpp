@@ -250,7 +250,7 @@ const FunctionLoader::ControlBlock &FunctionLoader::checkBranch() {
   return TargetBlock;
 }
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
 static constexpr uint32_t MinIntLoopLocalDepth = 1;
 #endif
 
@@ -543,7 +543,7 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
       LastLocalWide = getWASMTypeCellNum(Type) == 2 ? 1 : 0;
     }
   }
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
   if (!IsParameter && LoopDepth != 0 &&
       (ControlBlocks.back().UnreachableState & 1u) == 0) {
     const bool IsFloat = Type == WASMType::F32 || Type == WASMType::F64;
@@ -1278,7 +1278,7 @@ void FunctionLoader::recordInterpreterInstruction(
   }
 }
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
 void FunctionLoader::selectLoopLocals() {
   struct RankedLocal {
     uint32_t Depth = 0;
@@ -1343,8 +1343,7 @@ void FunctionLoader::selectLoopLocals() {
   }
   if (BestF64.Depth != 0) {
     Selected.Float[0] = BestF64.Index;
-  } else if (BestF32[1].Depth != 0) {
-    // Reserve f32 registers only when several locals can share the benefit.
+  } else if (BestF32[0].Depth != 0) {
     for (size_t I = 0; I < Selected.Float.size(); ++I) {
       Selected.Float[I] = BestF32[I].Index;
     }
@@ -1364,7 +1363,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       FuncCodeEntry.CodeSize <= MaxPreparedBodySize &&
       FuncCodeEntry.CodeSize <= InterpreterByteBudget;
 #endif
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
   TrackLoopLocals =
       FuncCodeEntry.NumLocals != 0 &&
       Mod.getRuntime()->getConfig().Mode == RunMode::SinglepassMode;
@@ -1478,7 +1477,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         PrepareInterpreter = true;
         ShouldCommitPrepared = true;
       }
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
       if (BlockLabelTy == LABEL_LOOP && TrackLoopLocals) {
         ++LoopDepth;
       }
@@ -1568,7 +1567,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     case END: {
       ControlBlock &Block = ControlBlocks.back();
       checkBlockStack();
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
       if (Block.LabelType == LABEL_LOOP && TrackLoopLocals) {
         --LoopDepth;
       }
@@ -2462,7 +2461,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     throw getError(ErrorCode::UnexpectedEnd);
   }
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT)
   selectLoopLocals();
 #endif
 
