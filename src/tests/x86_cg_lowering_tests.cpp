@@ -1958,6 +1958,10 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
 TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
   enum Variant {
     Valid,
+    MaskByte,
+    MaskWord,
+    HighBit,
+    FullWord,
     WrongBase,
     Reentry,
     ExtraStore,
@@ -1967,8 +1971,9 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     VectorLive,
     DifferentStart
   };
-  for (Variant V : {Valid, WrongBase, Reentry, ExtraStore, NewRoot, WideKey,
-                    NoMemory, VectorLive, DifferentStart}) {
+  for (Variant V :
+       {Valid, MaskByte, MaskWord, HighBit, FullWord, WrongBase, Reentry,
+        ExtraStore, NewRoot, WideKey, NoMemory, VectorLive, DifferentStart}) {
     SCOPED_TRACE(V);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -1999,13 +2004,29 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     Pre->addSuccessorWithoutProb(Outer);
     Emit(Outer, X86::MOV32rr,
          {Def(X86::EAX), Reg(V == DifferentStart ? X86::R8D : X86::ESI)});
+    const bool Masked = V == MaskByte || V == MaskWord || V == HighBit;
+    if (Masked) {
+      Emit(Outer, X86::MOV32rr, {Def(X86::R8D), Reg(X86::R9D)});
+      Emit(Outer, X86::AND32ri,
+           {Def(X86::R8D), Reg(X86::R8D),
+            Imm(V == MaskByte   ? 255
+                : V == MaskWord ? 65535
+                                : 65536)});
+    }
     Outer->addSuccessorWithoutProb(Scan);
     Emit(Scan, X86::MOV32rm,
          {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RAX), Imm(4), Reg(0)});
-    Emit(Scan, X86::MOVZX32rm16,
+    Emit(Scan,
+         V == MaskByte   ? X86::MOVZX32rm8
+         : V == FullWord ? X86::MOV32rm
+                         : X86::MOVZX32rm16,
          {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDX),
-          Imm(V == WideKey ? 3 : 2), Reg(0)});
-    Emit(Scan, X86::CMP32rr, {Reg(X86::EDX), Reg(X86::R9D)});
+          Imm(V == WideKey    ? 3
+              : V == FullWord ? 0
+                              : 2),
+          Reg(0)});
+    Emit(Scan, X86::CMP32rr,
+         {Reg(X86::EDX), Reg(Masked ? X86::R8D : X86::R9D)});
     emitCondBr(MF, *Scan, Init, X86::COND_E);
     Scan->addSuccessorWithoutProb(Step);
     Emit(Step, X86::MOV32rm,
@@ -2053,7 +2074,15 @@ TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
     const unsigned char Guard[] = {0x81, 0xf8, 0xf8, 0xff, 0x00, 0x00};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Guard), std::end(Guard)) !=
                   Finish,
-              V == Valid);
+              V == Valid || Masked || V == FullWord);
+    // cmp [rcx+rdx+2], r8[b/w] requires the right REX and size prefix.
+    // A high comparison bit must survive the original zero-extended load.
+    auto Has = [&](std::initializer_list<unsigned char> Seq) {
+      return std::search(Begin, Finish, Seq.begin(), Seq.end()) != Finish;
+    };
+    EXPECT_EQ(Has({0x44, 0x38, 0x44, 0x11, 0x02}), V == MaskByte);
+    EXPECT_EQ(Has({0x66, 0x44, 0x39, 0x44, 0x11, 0x02}), V == MaskWord);
+    EXPECT_EQ(Has({0x44, 0x39, 0x0c, 0x11}), V == FullWord);
     Ctx.finalize();
     finishLitmus(F);
   }
