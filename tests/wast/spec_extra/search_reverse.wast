@@ -90,3 +90,17 @@
 (assert_return (invoke "find" (i32.const 512) (i32.const -1)) (i32.const 0))
 (assert_return (invoke "read" (i32.const 240)) (i32.const 511))
 (assert_return (invoke "read" (i32.const 8432)) (i32.const 0))
+
+;; The same overlap changes the cursor after just four advances. The
+;; search stops at the fifth node while the shorter hint is still packed.
+(invoke "put" (i32.const 508) (i32.const 0xf0000000))
+(invoke "put" (i32.const 512) (i32.const 32))
+(invoke "put" (i32.const 32) (i32.const 1024))
+(invoke "put" (i32.const 1024) (i32.const 511))
+(invoke "put" (i32.const 240) (i32.const 0))
+(invoke "put" (i32.const 8436) (i32.const 4096))
+(invoke "put" (i32.const 4098) (i32.const 7))
+(assert_return (invoke "read" (i32.const 511)) (i32.const 8432))
+(assert_return (invoke "find" (i32.const 512) (i32.const 7)) (i32.const 8432))
+(assert_return (invoke "read" (i32.const 240)) (i32.const 511))
+(assert_return (invoke "read" (i32.const 8432)) (i32.const 0))
