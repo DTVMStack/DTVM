@@ -196,10 +196,13 @@ allocation. These rules are disabled for dWasm.
   most 32 bytes each before branch relaxation.
 - On x64 Lazy direct emission outside dWasm, a paired search can pass a
   checked cursor to a following link reversal using the same memory base.
-  On private fallthrough, count eight pairs and save the cursor after 16
-  advances. Keep the recurring search as the ordinary branch target.
-  Early exits leave a count no greater than eight and skip the handoff.
-  After the peeled reversal step and five triples, compare the actual
+  On private fallthrough, peel one advance and reuse a three-step loop.
+  After four non-null advances, save the cursor in the upper half of the
+  scratch register and count four more triples in the low byte. After
+  sixteen advances, replace both fields with the zero-extended cursor.
+  Keep the recurring search as the ordinary branch target. Skip the
+  handoff for an incomplete first group or a final cursor at most four.
+  After the peeled reversal step and one or five triples, compare the actual
   i32 cursor with the saved one. Only equality permits copying the saved
   value. Mismatch continues with the actual cursor. Preserve every load,
   store, null check and exit in order, including with overlapping links.
@@ -207,6 +210,37 @@ allocation. These rules are disabled for dWasm.
   Limit the plan to one reversal and two searches per function. Require
   covered incoming paths and scratch registers proven dead by bounded
   walks of up to 16 blocks and 80 instructions per liveness query.
+
+- A repeated search and reversal may use a separate version entered only by
+  fallthrough. Require a single defined memory with hardware bounds checks,
+  a known instance base, no gas charges, growth or OSR, and no jump tables.
+  Check the entry chain before any store. Each nonzero node must name an
+  aligned eight-byte record containing a link and a pointer to an aligned
+  four-byte payload. Require all records below all payloads and both within
+  the initial memory, capped at 2 GiB. Require null termination in fewer
+  than 4096 probes. On failure restore scratch registers and enter the
+  original loop. Short chains below 20 nodes and loop bounds below 32 skip
+  specialization. The bound is a profitability estimate only.
+  Fuse the search and reversal up to the first match, then reverse the
+  untouched suffix without further payload reads. At every backedge prove
+  that the new head names the reversed chain, optionally after moving the
+  matched node's successor just after that head. Require a complete splice
+  in detach, read head link, insert order. Reject unknown guest stores,
+  calls, other roots and incomplete paths. All facts expire on exit.
+  Limit analysis to three candidates and one successful version per
+  function, 32 blocks and 128 instructions per region, and 1536 bytes
+  before final alignment and the exit jump.
+  In a certified version, compare a loaded key directly in memory for
+  full i32 equality. For byte and word equality require an immediate mask
+  on the private incoming edge proving the comparison operand fits.
+  Restore the final payload value on exit unless reversal overwrites it.
+  When every search qualifies and the loop includes a proven splice,
+  carry the current head link across iterations in the already reserved
+  XMM0. Seed it after the guard. Record the last reversed node's
+  predecessor before rotating registers and update it on the store that
+  completes a splice. Only the first search lane on entry may skip the
+  link load. In the suffix, forward a root load only if every path reaches
+  that instruction before any splice write with the same root fact.
 
 The direct emitter also supports the following reduction rule.
 
