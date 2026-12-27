@@ -170,7 +170,9 @@ public:
     uint32_t CompiledSites = 0;
     uint32_t PromotedFunctions = 0;
     uint32_t FailedSites = 0;
+#ifdef ZEN_USE_LLVM_IR
     uint64_t LLVMEntries = 0;
+#endif
   };
   OSRStats getOSRStats() const;
   uint32_t getOSRCompiledCount() const {
@@ -317,7 +319,9 @@ private:
   std::atomic<uint32_t> OSRCompiledCount{0};
   std::atomic<uint32_t> OSRPromotedCount{0};
   std::atomic<uint32_t> OSRFailedCount{0};
+#ifdef ZEN_USE_LLVM_IR
   std::atomic<uint64_t> LLVMOSREntries{0};
+#endif
 };
 
 class MIRTextJITCompiler final : public JITCompilerBase {

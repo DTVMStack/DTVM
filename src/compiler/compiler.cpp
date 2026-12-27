@@ -2013,7 +2013,9 @@ LazyJITCompiler::OSRStats LazyJITCompiler::getOSRStats() const {
   S.CompiledSites = OSRCompiledCount.load(std::memory_order_acquire);
   S.PromotedFunctions = OSRPromotedCount.load(std::memory_order_acquire);
   S.FailedSites = OSRFailedCount.load(std::memory_order_acquire);
+#ifdef ZEN_USE_LLVM_IR
   S.LLVMEntries = LLVMOSREntries.load(std::memory_order_relaxed);
+#endif
   return S;
 }
 
