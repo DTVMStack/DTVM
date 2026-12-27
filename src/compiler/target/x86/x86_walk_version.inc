@@ -543,9 +543,18 @@ struct WalkVersion {
            Zero.getOperand(1).getReg() == P && Zero.getOperand(2).getReg() == P;
   }
 
-  // A read-only search with a fixed root can use its first complete miss
-  // as a witness. Until then even the second node may be inaccessible or
-  // part of a cycle. Keep the original demand order on this path.
+  // Keep the access recipe separate from the lifetime of its facts.
+  // Direct pointers have an empty address prefix. Indexed pools replay
+  // that prefix even on a head hit, where the key load itself is elided.
+  struct LookupAccess {
+    SmallVector<char, 16> Read, Compare, Advance;
+    unsigned AddressBytes = 0;
+    unsigned Address;
+  };
+
+  // A search with a fixed root can use its first complete miss since
+  // the last write as a witness. Until then even the second node may be
+  // inaccessible or part of a cycle. Keep the original demand order.
   template <typename Encode>
   bool buildLookup(const Block &Outer, const Block &Latch, WalkMemory Memory,
                    unsigned Trips, const CgInstruction *Decrement,
@@ -553,49 +562,77 @@ struct WalkVersion {
     auto &F = *Outer.getParent();
     auto &Scan = *F.getCgBasicBlock(First + 1);
     auto &Step = *F.getCgBasicBlock(First + 2);
-    for (unsigned I = First + 3; I < Last; ++I)
-      if (!F.getCgBasicBlock(I)->empty())
-        return false;
+    unsigned Join = First + 3;
+    while (Join < Last && F.getCgBasicBlock(Join)->empty())
+      ++Join;
     const auto N = std::distance(Scan.begin(), Scan.end());
-    if (!Decrement || (N != 3 && N != 4) ||
+    const bool Indexed = N == 5 || N == 6;
+    const bool Indirect = N == 4 || N == 6;
+    if (!Decrement || N < 3 || N > 6 ||
         std::distance(Step.begin(), Step.end()) != 3)
       return false;
     auto IsBranch = [](const CgInstruction &MI, const Block &To, unsigned CC) {
       return MI.getOpcode() == X86::JCC_1 && MI.getOperand(0).getMBB() == &To &&
              MI.getOperand(1).getImm() == CC;
     };
+    // Hit and miss converge before an optional conditional update.
+    // Only its taken edge may preserve the witness. Fallthrough must be
+    // straight-line guest writes followed by the ordinary countdown.
+    const auto &Tail = *F.getCgBasicBlock(Join);
+    if (Join != Last && !IsBranch(Tail.back(), Latch, X86::COND_NE) &&
+        !IsBranch(Tail.back(), Latch, X86::COND_E))
+      return false;
     const auto &Link = Step.front();
     const auto &Test = *std::next(Step.begin());
-    const auto &Key = Scan.front();
+    const auto &Key = *std::next(Scan.begin(), Indexed ? 2 : 0);
     const auto &Value = *std::prev(Scan.end(), 3);
     const auto &Cmp = *std::prev(Scan.end(), 2);
-    if (!IsBranch(Scan.back(), Latch, X86::COND_E) ||
+    if (!IsBranch(Scan.back(), Tail, X86::COND_E) ||
         !IsBranch(Step.back(), Scan, X86::COND_NE) ||
         Link.getOpcode() != X86::MOV32rm ||
-        (N == 4 && Key.getOpcode() != X86::MOV32rm) ||
+        (Indirect && Key.getOpcode() != X86::MOV32rm) ||
         (Value.getOpcode() != X86::MOV32rm &&
          Value.getOpcode() != X86::MOVZX32rm8 &&
          Value.getOpcode() != X86::MOVZX32rm16) ||
         Cmp.getOpcode() != X86::CMP32rr ||
         !test(Test, Link.getOperand(0).getReg()))
       return false;
-    SmallVector<char, 16> Read, Compare, Advance;
-    if ((N == 4 && !tryFastEncodeInstruction(Key, Read)) ||
+    LookupAccess Access;
+    auto &Read = Access.Read;
+    const unsigned D = encodeGPR32(Link.getOperand(0).getReg());
+    unsigned &A = Access.Address;
+    A = D;
+    if (Indexed) {
+      // Preserve the wrapping i32 calculation separately from the logical
+      // index. Distinct nonzero indices can address the same record.
+      const auto &Copy = Scan.front();
+      const auto &Shift = *std::next(Scan.begin());
+      if (Copy.getOpcode() != X86::MOV32rr ||
+          Shift.getOpcode() != X86::SHL32ri ||
+          Copy.getOperand(1).getReg() != Link.getOperand(0).getReg() ||
+          Copy.getOperand(0).getReg() != Shift.getOperand(0).getReg() ||
+          Copy.getOperand(0).getReg() != Shift.getOperand(1).getReg() ||
+          !tryFastEncodeInstruction(Copy, Read) ||
+          !tryFastEncodeInstruction(Shift, Read))
+        return false;
+      A = encodeGPR32(Copy.getOperand(0).getReg());
+      Access.AddressBytes = Read.size();
+    }
+    if ((Indirect && !tryFastEncodeInstruction(Key, Read)) ||
         !tryFastEncodeInstruction(Value, Read) ||
-        !tryFastEncodeInstruction(Cmp, Compare) ||
-        !tryFastEncodeInstruction(Link, Advance) ||
-        !tryFastEncodeInstruction(Test, Advance))
+        !tryFastEncodeInstruction(Cmp, Access.Compare) ||
+        !tryFastEncodeInstruction(Link, Access.Advance) ||
+        !tryFastEncodeInstruction(Test, Access.Advance))
       return false;
     const unsigned Base = Link.getOperand(1).getReg();
-    const unsigned D = encodeGPR32(Link.getOperand(0).getReg());
     const unsigned V = encodeGPR32(Value.getOperand(0).getReg());
     const unsigned K = encodeGPR32(Cmp.getOperand(1).getReg());
-    if (D >= 16 || V >= 16 || K >= 16 ||
+    if (D >= 16 || A >= 16 || A == 4 || V >= 16 || K >= 16 ||
         Key.getOperand(0).getReg() != Value.getOperand(0).getReg() ||
         Value.getOperand(0).getReg() != Cmp.getOperand(0).getReg() ||
-        Link.getOperand(3).getReg() != GPR[D] ||
-        Key.getOperand(3).getReg() != GPR[D] ||
-        Value.getOperand(3).getReg() != GPR[N == 4 ? V : D])
+        Link.getOperand(3).getReg() != GPR[A] ||
+        Key.getOperand(3).getReg() != GPR[A] ||
+        Value.getOperand(3).getReg() != GPR[Indirect ? V : A])
       return false;
     for (auto *MI : {&Key, &Value, &Link})
       if (MI->getOperand(1).getReg() != Base ||
@@ -615,36 +652,48 @@ struct WalkVersion {
         H = encodeGPR32(MI.getOperand(1).getReg());
       }
     }
-    unsigned Seen = 0;
+    unsigned Seen = Indexed ? (1u << A) : 0;
     for (unsigned R : {unsigned(encodeGPR64(Base)), H, D, V, K}) {
       if (R >= 16 || R == 4 || (Seen & (1u << R)))
         return false;
       Seen |= 1u << R;
     }
     unsigned Count = 0;
+    bool Writes = false;
     for (unsigned I = First; I <= Last; ++I) {
       auto &B = *F.getCgBasicBlock(I);
-      for (auto &MI : B)
-        if (++Count > 48 || MI.isCall() || MI.isReturn() || MI.mayStore() ||
-            (MI.isTerminator() && &MI != &B.back()) ||
+      const bool Update = I > Join && I < Last;
+      for (auto &MI : B) {
+        if (MI.mayStore()) {
+          if (!Update || MI.getOpcode() != X86::MOV32mr ||
+              MI.getOperand(0).getReg() != Base || MI.getOperand(4).getReg())
+            return false;
+          Writes = true;
+        }
+        if (++Count > 48 || MI.isCall() || MI.isReturn() ||
+            (MI.isTerminator() && (Update || &MI != &B.back())) ||
             MI.modifiesRegister(X86::RSP, TRI) ||
             MI.modifiesRegister(X86::RBP, TRI) ||
             MI.modifiesRegister(Base, TRI) ||
             MI.modifiesRegister(GPR[H], TRI) ||
             (&MI != Decrement && MI.modifiesRegister(GPR[Trips], TRI)))
           return false;
+      }
     }
-    if (!privateBase(Outer, Base, Memory))
+    if (Writes != (Join != Last) || !privateBase(Outer, Base, Memory))
       return false;
 
-    return emitLookup(F, Trips, D, V, K, Read, Compare, Advance, Emit);
+    return emitLookup(F, Join, Trips, D, V, K, Access, Emit);
   }
 
   template <typename Encode>
-  bool emitLookup(const CgFunction &F, unsigned Trips, unsigned D, unsigned V,
-                  unsigned K, llvm::ArrayRef<char> Read,
-                  llvm::ArrayRef<char> Compare, llvm::ArrayRef<char> Advance,
-                  const Encode &Emit) {
+  bool emitLookup(const CgFunction &F, unsigned Join, unsigned Trips,
+                  unsigned D, unsigned V, unsigned K,
+                  const LookupAccess &Access, const Encode &Emit) {
+    const auto &Read = Access.Read;
+    const auto &Compare = Access.Compare;
+    const auto &Advance = Access.Advance;
+    const bool Mutable = Join != Last;
     auto Copy = [&](unsigned Number) {
       for (auto &MI : *F.getCgBasicBlock(Number))
         if (!MI.isTerminator() && !isMetaInstruction(MI) && !Emit(MI, Code))
@@ -658,7 +707,19 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0x7e, X, R, false);
     };
     enum { HeadKey, Second, Invariant, Temp, LastKey };
-    enum { Cold, Probe, Next, Hot, ScanPair, Missing, Done, End };
+    enum {
+      Cold,
+      Probe,
+      Next,
+      Hot,
+      ScanPair,
+      Missing,
+      Done,
+      End,
+      Update,
+      Retry
+    };
+    const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     auto Reject = [&] {
       emitRR(Code, 0, 0, 0x31, K, V, false);
       Reload(Invariant, D);
@@ -694,14 +755,38 @@ struct WalkVersion {
     Save(LastKey, V);
     emitRR(Code, 0x66, 0x0f, 0x76, Temp, Temp, false);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Temp, false);
-    // Require evidence that this summary can actually reject a query.
-    Reload(HeadKey, V);
-    Reject();
-    jump(Missing, X86::COND_NE);
-    Reload(LastKey, V);
-    emitRR(Code, 0, 0, 0x31, D, D, false);
+    // Temp is dead after reduction. The continuation may observe the
+    // final scaled offset even on a rejected query.
+    if (Access.AddressBytes)
+      Save(Temp, Access.Address);
+    if (Mutable) {
+      // A later write can restore useful common bits even if this epoch
+      // has none. Keep observing writes instead of abandoning the loop.
+      // D, V and the flags still describe the actual terminal load.
+      jump(Done);
+    } else {
+      // Without writes require evidence that the mask can reject a query.
+      Reload(HeadKey, V);
+      Reject();
+      jump(Missing, X86::COND_NE);
+      Reload(LastKey, V);
+      emitRR(Code, 0, 0, 0x31, D, D, false);
+    }
 
     Labels[Next] = Code.size();
+    if (Mutable) {
+      if (!Copy(Join))
+        return false;
+      jump(Retry, Skip);
+      // All writes invalidate every fact, even if the new value appears
+      // unchanged. Re-enter observation within the same eight-query
+      // budget. Consecutive updates eventually return to ordinary code.
+      Labels[Update] = Code.size();
+      for (unsigned I = Join + 1; I < Last; ++I)
+        if (!Copy(I))
+          return false;
+      Labels[Retry] = Code.size();
+    }
     if (!Copy(Last))
       return false;
     jump(End, X86::COND_E);
@@ -715,6 +800,7 @@ struct WalkVersion {
     Labels[Hot] = Code.size();
     if (!Copy(First))
       return false;
+    Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
     Reload(HeadKey, V);
     Code.append(Compare.begin(), Compare.end());
     jump(Done, X86::COND_E);
@@ -735,9 +821,16 @@ struct WalkVersion {
     jump(ScanPair, X86::COND_NE);
     jump(Done);
     Labels[Missing] = Code.size();
+    if (Access.AddressBytes)
+      Reload(Temp, Access.Address);
     Reload(LastKey, V);
     emitRR(Code, 0, 0, 0x31, D, D, false);
     Labels[Done] = Code.size();
+    if (Mutable) {
+      if (!Copy(Join))
+        return false;
+      jump(Update, Skip == X86::COND_E ? X86::COND_NE : X86::COND_E);
+    }
     if (!Copy(Last))
       return false;
     jump(Hot, X86::COND_NE);
@@ -786,6 +879,14 @@ struct WalkVersion {
 
     if (Last <= First + 5)
       return buildLookup(Outer, Latch, Memory, Trips, Decrement, Emit);
+    if (Decrement && Last <= First + 8) {
+      unsigned I = First + 3;
+      while (I < Last && At(I)->empty())
+        ++I;
+      if (I < Last && At(I)->back().getOpcode() == X86::JCC_1 &&
+          At(I)->back().getOperand(0).getMBB() == &Latch)
+        return buildLookup(Outer, Latch, Memory, Trips, Decrement, Emit);
+    }
     WalkCheckpoint Plan;
     unsigned Base = 0, D = 0, H = 0;
     // A region must be a closed natural loop. Branches from outside
