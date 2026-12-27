@@ -830,10 +830,95 @@ static bool tryCarryAddress(CgBasicBlock &BB, SmallVectorImpl<char> &Bytes,
   return true;
 }
 
+// The search and reversal still execute every memory operation. After
+// advancing the same number of links, a successful comparison lets the CPU
+// start the remaining loads from an already available register.
+struct WalkCheckpoint {
+  static constexpr unsigned Distance = 16;
+  static constexpr unsigned Pairs = Distance / 2;
+  static constexpr unsigned Triples = (Distance - 1) / 3;
+  static_assert(2 * Pairs == Distance && 1 + 3 * Triples == Distance);
+  const CgBasicBlock *Reverse = nullptr;
+  SmallVector<const CgBasicBlock *, 2> Searches;
+  unsigned Hint = 16, Spare = 16;
+
+  static void init(SmallVectorImpl<char> &Out, unsigned Reg, unsigned Count) {
+    emitRR(Out, 0, 0, 0xc7, 0, Reg, false);
+    Out.push_back(char(Count));
+    Out.append(3, 0);
+  }
+
+  // Only borrow a caller-saved register if every path either overwrites
+  // the entire register before a read or returns without using it.
+  static bool available(const CgBasicBlock &Start, unsigned Reg) {
+    const auto *TRI = &Start.getParent()->getRegisterInfo();
+    SmallVector<const CgBasicBlock *, 16> Blocks{&Start};
+    unsigned Budget = 80;
+    for (unsigned I = 0; I < Blocks.size(); ++I) {
+      const auto *B = Blocks[I];
+      bool Dead = false;
+      for (const auto &MI : *B) {
+        if (!Budget-- || MI.isCall() || MI.readsRegister(Reg, TRI))
+          return false;
+        // A conditional exit before RET may still use the incoming value.
+        if (MI.isReturn() && B->succ_size())
+          return false;
+        if (MI.isReturn() || (MI.getOpcode() == X86::MOV64rm &&
+                              MI.getOperand(0).getReg() == Reg)) {
+          Dead = true;
+          break;
+        }
+        if (MI.modifiesRegister(Reg, TRI))
+          return false;
+      }
+      if (Dead)
+        continue;
+      if (!B->succ_size() || B->succ_size() > 2)
+        return false;
+      for (auto *Next : B->successors()) {
+        if (!Next || Blocks.size() == 16)
+          return false;
+        if (!llvm::is_contained(Blocks, Next))
+          Blocks.push_back(Next);
+      }
+    }
+    return true;
+  }
+
+  // Reject unrelated entries. A latch has only its search header as
+  // predecessor, and each search has one private fallthrough entry.
+  bool covers(const CgBasicBlock &BB) const {
+    if (&BB != Reverse)
+      return false;
+    SmallVector<const CgBasicBlock *, 16> Blocks{&BB};
+    unsigned Budget = 80;
+    for (unsigned I = 0; I < Blocks.size(); ++I) {
+      auto *B = Blocks[I];
+      // A reload on a side exit ends liveness. On a path to the
+      // reversal it would also replace the saved guest cursor.
+      for (const auto &MI : *B)
+        if (!Budget-- || (MI.getOpcode() == X86::MOV64rm &&
+                          encodeGPR64(MI.getOperand(0).getReg()) == Hint))
+          return false;
+      if (!B->pred_size() || B->pred_size() > 4)
+        return false;
+      for (auto *P : B->predecessors()) {
+        if ((B == &BB && P == B) || llvm::is_contained(Searches, P))
+          continue;
+        if (P->getNumber() >= B->getNumber() || Blocks.size() == 16)
+          return false;
+        if (!llvm::is_contained(Blocks, P))
+          Blocks.push_back(P);
+      }
+    }
+    return true;
+  }
+};
+
 // Rotate a link reversal (save cursor, load next, store previous, advance).
 // Peel the first iteration: its load can see a full 64-bit input index, while
 // the store uses the zero-extended saved cursor. Later cursors are i32 loads.
-static bool tryRotateLinks(const CgBasicBlock &BB,
+static bool tryRotateLinks(const CgBasicBlock &BB, const WalkCheckpoint &Plan,
                            SmallVectorImpl<char> &Bytes) {
   if (BB.empty() || BB.front().getOpcode() != X86::MOV32rr ||
       BB.back().getOpcode() != X86::JCC_1 || !BB.back().getOperand(0).isMBB() ||
@@ -916,6 +1001,34 @@ static bool tryRotateLinks(const CgBasicBlock &BB,
   // step makes its old previous register available for the next load.
   // Never read the next node before completing the store and null test.
   const auto First = Jump(0x74);
+  unsigned Early[3]{};
+  const unsigned Counter = R == S ? Plan.Spare : R;
+  const bool Split = Counter < 16 && Plan.covers(BB);
+  if (Split) {
+    const auto Hint = Plan.Hint;
+    // Early hits leave a small countdown instead of a saved cursor.
+    emitRR(Out, 0, 0, 0x83, 7, Hint, false);
+    Out.push_back(WalkCheckpoint::Pairs);
+    const auto Skip = Jump(0x76);
+    WalkCheckpoint::init(Out, Counter, WalkCheckpoint::Triples);
+    const int Prefix = Out.size();
+    Step(C, S, P);
+    Early[0] = Jump(0x74);
+    Step(P, C, S);
+    Early[1] = Jump(0x74);
+    Step(S, P, C);
+    Early[2] = Jump(0x74);
+    emitRR(Out, 0, 0, 0xff, 1, Counter, false);
+    Out.push_back(char(0x75));
+    Out.push_back(char(Prefix - int(Out.size()) - 1));
+    // The branch, unlike CMOV, breaks the address dependency on a hit.
+    // Both inputs are i32. Never use the hint as an unchecked address.
+    emitRR(Out, 0, 0, 0x39, Hint, C, false);
+    const auto Mismatch = Jump(0x75);
+    Copy(Hint, C);
+    Here(Mismatch);
+    Here(Skip);
+  }
   const int Start = Out.size();
   Step(C, S, P);
   const auto One = Jump(0x74);
@@ -927,13 +1040,21 @@ static bool tryRotateLinks(const CgBasicBlock &BB,
   // The peel and the third step leave the last node in S and C zero.
   // The other exits have the last node in C or P. Reconstruct all live
   // copies and the flags of TEST 0,0 on each path.
+  if (Out.size() - First - 1 > 127)
+    return false;
   Here(First);
+  if (Split)
+    Here(Early[2]);
   Copy(S, P);
   Copy(S, R);
   const auto End = Jump(0xeb);
   Here(One);
+  if (Split)
+    Here(Early[0]);
   Copy(C, P);
   Here(Two);
+  if (Split)
+    Here(Early[1]);
   Copy(P, S);
   if (R != S)
     Copy(P, R);
@@ -2213,11 +2334,79 @@ struct LoopDispatch {
   }
 };
 #ifndef ZEN_ENABLE_DWASM
+// Look for a nearby reversal after an optional empty-list test and
+// initialization of the previous pointer. Require a private fallthrough
+// entry so the search latch cannot run the countdown a second time.
+static bool planCheckpoint(const CgBasicBlock &Header,
+                           const CgBasicBlock &Latch, const CgBasicBlock *Hit,
+                           unsigned Base, WalkCheckpoint &Plan) {
+  if (!Header.getNumber() || Header.pred_size() != 2 ||
+      Latch.pred_size() != 1 || Header.getAlignmentBytes() ||
+      !Header.isSuccessor(&Latch))
+    return false;
+  const auto *Prev =
+      Header.getParent()->getCgBasicBlock(Header.getNumber() - 1);
+  if (!Prev->isSuccessor(&Header) || !Latch.isSuccessor(&Header) ||
+      Prev->empty() || Prev->back().isTerminator() || Prev->succ_size() != 1)
+    return false;
+  auto *Init = Hit;
+  if (!Hit->empty() && Hit->front().getOpcode() == X86::TEST32rr &&
+      Hit->back().getOpcode() == X86::JCC_1 &&
+      Hit->back().getOperand(0).isMBB() && Hit->back().getOperand(1).isImm() &&
+      Hit->back().getOperand(1).getImm() == X86::COND_NE)
+    Init = Hit->back().getOperand(0).getMBB();
+  if (!Init || !llvm::hasSingleElement(*Init) ||
+      Init->front().getOpcode() != X86::XOR32rr)
+    return false;
+  auto *Rev = LoopDispatch::next(*Init);
+  if (!Rev || Rev->getNumber() <= Header.getNumber() ||
+      (Plan.Reverse && Plan.Reverse != Rev) || Rev->empty() ||
+      Rev->front().getOpcode() != X86::MOV32rr ||
+      Rev->back().getOpcode() != X86::JCC_1 ||
+      !Rev->back().getOperand(0).isMBB() ||
+      Rev->back().getOperand(0).getMBB() != Rev)
+    return false;
+  auto It = std::next(Rev->begin());
+  const bool Extra = It->getOpcode() == X86::MOV32rr;
+  if (Extra)
+    ++It;
+  if (It->getOpcode() != X86::MOV32rm || It->getOperand(1).getReg() != Base)
+    return false;
+
+  // Confirm the complete reversal before adding a prefix to the search.
+  SmallVector<char, 96> Check;
+  if (!tryRotateLinks(*Rev, WalkCheckpoint{}, Check))
+    return false;
+
+  unsigned Hint = 16, Spare = 16;
+  for (unsigned Reg : {X86::R11, X86::R8, X86::R9, X86::R10}) {
+    if (!WalkCheckpoint::available(Header, Reg) ||
+        !WalkCheckpoint::available(*Rev, Reg))
+      continue;
+    const unsigned Id = encodeGPR64(Reg);
+    if (Hint == 16)
+      Hint = Id;
+    else
+      Spare = Id;
+    if (Extra || Spare != 16)
+      break;
+  }
+  if (Hint == 16 || (!Extra && Spare == 16) ||
+      (Plan.Reverse && (Hint != Plan.Hint || Spare != Plan.Spare)))
+    return false;
+  Plan.Reverse = Rev;
+  Plan.Hint = Hint;
+  Plan.Spare = Spare;
+  Plan.Searches.push_back(&Header);
+  return true;
+}
+
 // Pair short searches with a dependent key and a pointer-chasing latch.
 // Duplicate the original header and latch before the regular header. Both
 // exits are kept, so no load moves ahead of a check or a possible trap.
 template <typename Validate>
-static bool tryPairPointerWalk(const CgBasicBlock &BB,
+static bool tryPairPointerWalk(const CgBasicBlock &BB, WalkCheckpoint &Plan,
+                               uint32_t &HeaderOffset,
                                const Validate &ValidBlock,
                                SmallVectorImpl<char> &Bytes,
                                SmallVectorImpl<TextFixup> &Fixups) {
@@ -2288,13 +2477,37 @@ static bool tryPairPointerWalk(const CgBasicBlock &BB,
       Test.getOperand(0).getReg() != Link.getOperand(0).getReg() ||
       Test.getOperand(1).getReg() != Link.getOperand(0).getReg())
     return false;
-  Fixups.push_back(
-      {uint32_t(Bytes.size() + Off), Match->getNumber(), FixupKind::CondJump});
-  Bytes.append(Out.begin(), Out.end());
-  Fixups.push_back(
-      {uint32_t(Bytes.size()), Miss->getNumber(), FixupKind::CondJump});
-  Bytes.push_back(0x74);
-  Bytes.push_back(0);
+  auto Emit = [&](bool Wide) {
+    Fixups.push_back({uint32_t(Bytes.size() + Off), Match->getNumber(),
+                      FixupKind::CondJump, Wide});
+    Bytes.append(Out.begin(), Out.end());
+    Fixups.push_back(
+        {uint32_t(Bytes.size()), Miss->getNumber(), FixupKind::CondJump, Wide});
+    Bytes.push_back(0x74);
+    Bytes.push_back(0);
+  };
+  if (Link.getOperand(2).getImm() == 1 && !Link.getOperand(4).getImm() &&
+      planCheckpoint(BB, *Latch, Match, Link.getOperand(1).getReg(), Plan)) {
+    WalkCheckpoint::init(Bytes, Plan.Hint, WalkCheckpoint::Pairs);
+    const auto Start = Bytes.size();
+    const auto FirstFixup = Fixups.size();
+    // Force both exits per lane wide. The local countdown displacement
+    // must include their growth even if the outer layout later changes.
+    Emit(true);
+    Emit(true);
+    emitRR(Bytes, 0, 0, 0xff, 1, Plan.Hint, false);
+    Bytes.push_back(char(0x75));
+    int Backedge = int(Start) - int(Bytes.size()) - 1;
+    for (auto I = FirstFixup; I < Fixups.size(); ++I)
+      Backedge -= int(Fixups[I].growth());
+    ZEN_ASSERT(llvm::isInt<8>(Backedge));
+    Bytes.push_back(char(Backedge));
+    emitRR(Bytes, 0, 0, 0x89, Cursor, Plan.Hint, false);
+    // Only fallthrough enters the countdown. Branches still enter the
+    // recurring search, so a long walk pays the extra cost just once.
+    HeaderOffset = Bytes.size();
+  }
+  Emit(false);
   return true;
 }
 #endif
@@ -2656,6 +2869,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
 #ifndef ZEN_ENABLE_DWASM
+  WalkCheckpoint Plan;
   unsigned WalkPairs = 0, Rotations = 0, AddressLoops = 0;
 #endif
   bool Expanded = false;
@@ -2690,11 +2904,12 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
         return false;
       continue;
     }
-    // Limit extra search code to two 32-byte prefixes before relaxation.
-    if (WalkPairs < 2 && tryPairPointerWalk(*BB, ValidBlock, Bytes, Fixups))
+    // Bound the paired walk and optional checkpoints to two searches.
+    if (WalkPairs < 2 && tryPairPointerWalk(*BB, Plan, BlockOffsets.back(),
+                                            ValidBlock, Bytes, Fixups))
       ++WalkPairs;
     // Limit three-way expansion to two reversals in layout order.
-    const bool Rotated = Rotations < 2 && tryRotateLinks(*BB, Bytes);
+    const bool Rotated = Rotations < 2 && tryRotateLinks(*BB, Plan, Bytes);
     Rotations += Rotated;
     if (Rotated || tryForwardLoopStore(*BB, Bytes) ||
         trySinkLoopCopy(*BB, Bytes) || tryFoldCountdownReduction(*BB, Bytes)) {

@@ -25,6 +25,7 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <string>
@@ -1806,6 +1807,99 @@ TEST(X86CgLowering, PairPointerWalkKeepsBothEarlyExits) {
       ASSERT_EQ(Bytes.size(), 21u);
       EXPECT_EQ(Dest(17), 0);
     }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
+TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
+  enum Variant {
+    Valid,
+    Live,
+    Reload,
+    ReadBeforeReload,
+    SideExit,
+    ExtraEntry,
+    OtherBase
+  };
+  for (auto V : {Valid, Live, Reload, ReadBeforeReload, SideExit, ExtraEntry,
+                 OtherBase}) {
+    SCOPED_TRACE(V);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto Block = [&]() {
+      auto *B = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(B);
+      return B;
+    };
+    auto *Entry = Block(), *Head = Block(), *Latch = Block(), *Init = Block(),
+         *Loop = Block(), *Exit = Block();
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](CgBasicBlock *BB, unsigned Op,
+                    SmallVector<CgOperand, 6> Ops) {
+      MF.createCgInstruction(*BB, MF.getTargetInstrInfo().get(Op), Ops);
+    };
+    Emit(Entry, X86::MOV32rr, {Def(X86::EBX), Reg(X86::R13D)});
+    if (V == ExtraEntry)
+      emitCondBr(MF, *Entry, Init, X86::COND_E);
+    Entry->addSuccessorWithoutProb(Head);
+    Emit(Head, X86::MOV32rm,
+         {Def(X86::ESI), Reg(X86::R10), Imm(1), Reg(X86::RBX), Imm(4), Reg(0)});
+    Emit(Head, X86::MOVZX32rm8,
+         {Def(X86::ESI), Reg(X86::R10), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+    Emit(Head, X86::CMP32rr, {Reg(X86::ESI), Reg(X86::EDX)});
+    emitCondBr(MF, *Head, Init, X86::COND_E);
+    Head->addSuccessorWithoutProb(Latch);
+    Emit(Latch, X86::MOV32rm,
+         {Def(X86::EBX), Reg(X86::R10), Imm(1), Reg(X86::RBX), Imm(0), Reg(0)});
+    Emit(Latch, X86::TEST32rr, {Reg(X86::EBX), Reg(X86::EBX)});
+    emitCondBr(MF, *Latch, Head, X86::COND_NE);
+    Latch->addSuccessorWithoutProb(Init);
+    Emit(Init, X86::XOR32rr, {Def(X86::R9D), Reg(X86::R9D), Reg(X86::R9D)});
+    Init->addSuccessorWithoutProb(Loop);
+    const auto Base = V == OtherBase ? X86::RDI : X86::R10;
+    Emit(Loop, X86::MOV32rr, {Def(X86::EDX), Reg(X86::R13D)});
+    Emit(Loop, X86::MOV32rr, {Def(X86::R14D), Reg(X86::R13D)});
+    Emit(Loop, X86::MOV32rm,
+         {Def(X86::R13D), Reg(Base), Imm(1), Reg(X86::R13), Imm(0), Reg(0)});
+    Emit(Loop, X86::MOV32mr,
+         {Reg(Base), Imm(1), Reg(X86::RDX), Imm(0), Reg(0), Reg(X86::R9D)});
+    Emit(Loop, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EDX)});
+    Emit(Loop, X86::TEST32rr, {Reg(X86::R13D), Reg(X86::R13D)});
+    emitCondBr(MF, *Loop, Loop, X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    Emit(Exit, X86::MOV32rr, {Def(X86::EAX), Reg(X86::R8D)});
+    if (V == Reload || V == ReadBeforeReload)
+      Emit(Exit, X86::MOV64rm,
+           {Def(X86::R11), Reg(V == Reload ? X86::RBP : X86::R11), Imm(1),
+            Reg(0), Imm(-8), Reg(0)});
+    if (V == SideExit) {
+      auto *Taken = Block();
+      emitCondBr(MF, *Exit, Taken, X86::COND_E);
+      Emit(Taken, X86::MOV32rr, {Def(X86::EAX), Reg(X86::R11D)});
+      emitRet(MF, *Taken);
+    }
+    if (V == Live || V == Reload || V == ReadBeforeReload)
+      Emit(Exit, X86::MOV32rr, {Def(X86::EAX), Reg(X86::R11D)});
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    // cmp r13d,r11d / jne +3 / mov r13d,r11d
+    const unsigned char Guard[] = {0x45, 0x39, 0xdd, 0x75, 3, 0x45, 0x89, 0xdd};
+    const auto *Begin = reinterpret_cast<const unsigned char *>(Bytes.data());
+    const auto *End = Begin + Bytes.size();
+    EXPECT_EQ(std::search(Begin, End, std::begin(Guard), std::end(Guard)) !=
+                  End,
+              V == Valid || V == Reload);
     Ctx.finalize();
     finishLitmus(F);
   }
