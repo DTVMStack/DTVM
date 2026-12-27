@@ -3,6 +3,10 @@
 
 set(COMMON_SRCS const_string_pool.cpp errors.cpp traphandler.cpp)
 
+if(ZEN_ENABLE_MAP_JIT)
+  list(APPEND COMMON_SRCS jit_arena.cpp)
+endif()
+
 if(ZEN_ENABLE_EVM)
   list(APPEND COMMON_SRCS evm_traphandler.cpp)
 endif()

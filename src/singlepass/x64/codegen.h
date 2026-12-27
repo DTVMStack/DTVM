@@ -176,9 +176,15 @@ private:
     return false;
   }
 
-  static bool canRetainParams([[maybe_unused]] const JITCompilerContext *Ctx,
-                              [[maybe_unused]] uint32_t &ReadOnEntry,
-                              [[maybe_unused]] bool &AfterCall) {
+#if defined(ZEN_ENABLE_STACK_CHECK_CPU) && !defined(ZEN_ENABLE_DWASM)
+  // End offsets of validated local.get instructions in the bounded
+  // straight-line scan. No runtime state and no changes to frame slots.
+  uint16_t LastLocalRead[32]{};
+#endif
+
+  bool canRetainParams([[maybe_unused]] const JITCompilerContext *Ctx,
+                       [[maybe_unused]] uint32_t &ReadOnEntry,
+                       [[maybe_unused]] bool &AfterCall) {
 #if defined(ZEN_ENABLE_STACK_CHECK_CPU) && !defined(ZEN_ENABLE_DWASM)
     constexpr uint32_t MaxLeafBytes = 768, MaxWrapperBytes = 96;
     const auto &F = *Ctx->Func;
@@ -209,10 +215,12 @@ private:
         // Linear control flow makes every prior write unconditional.
         if (Index < 32) {
           const uint32_t Bit = 1u << Index;
-          if (Code == Op::GET_LOCAL)
+          if (Code == Op::GET_LOCAL) {
             ReadOnEntry |= Bit & ~Written;
-          else
+            LastLocalRead[Index] = static_cast<uint16_t>(P - F.CodePtr);
+          } else {
             Written |= Bit;
+          }
         }
         break;
       }
@@ -835,6 +843,18 @@ public:
   //
   // temporary, stack and vm state management
   //
+
+#ifndef ZEN_ENABLE_DWASM
+  bool isLastLinearRead([[maybe_unused]] uint32_t Index,
+                        [[maybe_unused]] const uint8_t *End) const {
+#ifdef ZEN_ENABLE_STACK_CHECK_CPU
+    return (SkipFixedRegs || KeepUntilCall) && Index < 32 &&
+           End - Ctx->Func->CodePtr == LastLocalRead[Index];
+#else
+    return false;
+#endif
+  }
+#endif
 
   void callAbsolute(uintptr_t Addr) { _ call(Addr); }
 

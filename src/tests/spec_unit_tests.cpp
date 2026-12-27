@@ -52,6 +52,14 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
   }
 #endif
   std::unique_ptr<Runtime> Runtime = Runtime::newRuntime(Config);
+  ASSERT_NE(Runtime, nullptr);
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+  if (Config.Mode == RunMode::MultipassMode) {
+    ASSERT_EQ(Runtime->getConfig().Mode, Config.Mode);
+    ASSERT_EQ(Runtime->getConfig().EnableMultipassLazy,
+              Config.EnableMultipassLazy);
+  }
+#endif
   LOAD_HOST_MODULE(Runtime, host, wasi_snapshot_preview1);
   LOAD_HOST_MODULE(Runtime, host, spectest);
   std::unordered_map<std::string, Instance *> InstanceMap;
@@ -116,6 +124,18 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
       return {Results, "cannot find function " + MethodName, Inst.getGas()};
     }
 
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+    if (Config.Mode == RunMode::MultipassMode &&
+        FuncIdx >= Inst.getModule()->getNumImportFunctions()) {
+      auto *Func = Inst.getFunctionInst(FuncIdx);
+      EXPECT_TRUE(Func && Func->JITCodePtr) << MethodName;
+      if (Config.EnableMultipassLazy) {
+        EXPECT_NE(Inst.getModule()->getLazyJITCompiler(), nullptr);
+      } else {
+        EXPECT_GT(Inst.getModule()->getJITCodeSize(), 0u);
+      }
+    }
+#endif
     Runtime->callWasmFunction(Inst, FuncIdx, Params, Results);
 #ifdef ZEN_ENABLE_DWASM
     EXPECT_EQ(Inst.getStackCost(), 0u) << MethodName;

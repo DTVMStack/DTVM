@@ -20,12 +20,12 @@ Instructions for AI assistants working in this repo.
 
 ## Build (CMake)
 
-- Default interpreter build:
+- Default Wasm build (interpreter and SinglePass):
   - `cmake -B build -DCMAKE_BUILD_TYPE=Debug`
   - `cmake --build build`
 - Singlepass JIT:
   - `cmake -B build -DCMAKE_BUILD_TYPE=Debug -DZEN_ENABLE_SINGLEPASS_JIT=ON`
-- Multipass JIT (LLVM 15 required; x86-64 only):
+- Multipass JIT (LLVM 15 required; for ARM64 see [native build and checks](docs/start.md#native-arm64-multipass)):
   - `cmake -B build -DCMAKE_BUILD_TYPE=Debug -DZEN_ENABLE_MULTIPASS_JIT=ON -DLLVM_DIR=<llvm>/lib/cmake/llvm`
 - Common flags: `ZEN_ENABLE_SPEC_TEST`, `ZEN_ENABLE_ASAN`, `ZEN_ENABLE_JIT_LOGGING`, `ZEN_ENABLE_JIT_BOUND_CHECK`
 

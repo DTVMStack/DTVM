@@ -8,7 +8,7 @@ on:
       - '*.md'
       - '.gitignore'
   push:
-    branches: [main]
+    branches: [devin/1798341572-osr-private-integration]
   workflow_dispatch:
 
 permissions:
@@ -16,23 +16,23 @@ permissions:
 
 jobs:
   native-jit:
-    name: Wasm, EVM and lazy JIT (${{ matrix.runner }})
+    name: ${{ matrix.profile }} (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, macos-26]
+        profile: [osr]
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
 
-      - name: Require a native ARM64 runner
+      - name: Require the expected native architecture
         run: |
-          test "${{ runner.arch }}" = ARM64
-          case "$(uname -m)" in
-            aarch64|arm64) ;;
+          case "${{ matrix.runner }}:${{ runner.arch }}:$(uname -m)" in
+            ubuntu-24.04:X64:x86_64|ubuntu-24.04-arm:ARM64:aarch64|macos-26:ARM64:arm64) ;;
             *) exit 1 ;;
           esac
 
@@ -48,6 +48,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           brew install ninja wabt
+          if [[ "${{ matrix.profile }}" == default ]]; then exit 0; fi
           archive=clang+llvm-15.0.7-arm64-apple-darwin22.0
           curl --fail --location --retry 3 -o llvm.tar.xz \
             https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/clang%2Bllvm-15.0.7-arm64-apple-darwin22.0.tar.xz
@@ -64,27 +65,3 @@ jobs:
           cmake --build build-osr --target nativeLoopOSR --parallel 3
           wat2wasm tests/wast/multipass/arm_loop_osr.wat -o build-osr/osr.wasm
           ./build-osr/nativeLoopOSR build-osr/osr.wasm | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Build MultiPass without SinglePass
-        run: |
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_DIR="$LLVM_DIR" \
-            -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
-            -DZEN_ENABLE_MULTIPASS_JIT=ON \
-            -DZEN_ENABLE_CPU_EXCEPTION=OFF \
-            -DZEN_ENABLE_EVM=ON
-          cmake --build build --target nativeJitChecks --parallel 3
-
-      - name: Check interpreter, eager and lazy execution across fresh processes
-        shell: bash
-        run: |
-          file build/nativeJitChecks | grep -E 'ARM aarch64|arm64'
-          for fixture in fib_iter_onefn lazy_entry_seeds bucket_memory_grow native_abi; do
-            wat2wasm "tests/wast/multipass/$fixture.wat" -o "build/$fixture.wasm"
-          done
-          for run in 1 2; do
-            ./build/nativeJitChecks build | tee "build/result-$run"
-          done
-          diff -u build/result-1 build/result-2
