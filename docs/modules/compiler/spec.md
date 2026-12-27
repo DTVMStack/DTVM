@@ -265,6 +265,26 @@ allocation. These rules are disabled for dWasm.
   key, null cursor and condition flags on rejection. All state lives in
   dead registers and expires on exit.
 
+- A fixed-root lookup may also use a separate copy of its i32 cursor
+  shifted left by an immediate to address both the key and the link.
+  Preserve the wrapping shift, full logical index and original offsets.
+  Recompute the address on a head hit and restore the final address on
+  a proven miss. Do not infer termination from the scaled offset.
+- Both forms can admit one conditional update between the common
+  continuation and the countdown. Require an equality or inequality
+  branch over a straight-line sequence with at least one store. Only
+  32-bit stores through the verified memory base are accepted, and only
+  on this edge. Preserve all reads, stores and exits in their original
+  order. Every executed update invalidates the entire witness, even for
+  an apparently unrelated write. Only the bypass edge can return to
+  specialized code without another complete miss.
+  In this form a complete miss on at least two nodes enables reuse even
+  when the mask cannot reject that particular query. A later update
+  may restore useful invariant bits. After a write or an incomplete
+  observation, resume learning unless the countdown reached a multiple
+  of eight, in which case resume ordinary code. Keep the original
+  countdown exit, instruction budget and memory restrictions.
+
 The direct emitter also supports the following reduction rule.
 
 - A load-only multiply reduction with an independent i32 countdown can

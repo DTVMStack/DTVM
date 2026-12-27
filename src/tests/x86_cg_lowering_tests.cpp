@@ -1955,10 +1955,20 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
   }
 }
 
-TEST(X86CgLowering, LearnOnlyFromImmutableLookups) {
+TEST(X86CgLowering, ReuseLookupFactsOnlyUntilAWrite) {
   enum Variant {
     Inline,
     Indirect,
+    Indexed,
+    IndexedIndirect,
+    AddressAlias,
+    WrongCursor,
+    WrongLink,
+    GuardedWrite,
+    GuardedIndexed,
+    WrongBase,
+    ChangedCounter,
+    UpdateJump,
     Writes,
     RootChange,
     KeyAlias,
@@ -1966,9 +1976,17 @@ TEST(X86CgLowering, LearnOnlyFromImmutableLookups) {
     WrongStep,
     NoMemory
   };
-  for (auto V : {Inline, Indirect, Writes, RootChange, KeyAlias, LiveVector,
-                 WrongStep, NoMemory}) {
+  for (auto V : {Inline, Indirect, Indexed, IndexedIndirect, AddressAlias,
+                 WrongCursor, WrongLink, GuardedWrite, GuardedIndexed,
+                 WrongBase, ChangedCounter, UpdateJump, Writes, RootChange,
+                 KeyAlias, LiveVector, WrongStep, NoMemory}) {
     SCOPED_TRACE(V);
+    const bool Scaled = V == Indexed || V == IndexedIndirect ||
+                        V == AddressAlias || V == WrongCursor ||
+                        V == WrongLink || V == GuardedIndexed;
+    const bool Guarded = V == GuardedWrite || V == GuardedIndexed ||
+                         V == WrongBase || V == ChangedCounter ||
+                         V == UpdateJump;
     CompileContext Ctx;
     Ctx.Lazy = true;
     Ctx.initialize();
@@ -1982,7 +2000,9 @@ TEST(X86CgLowering, LearnOnlyFromImmutableLookups) {
       return B;
     };
     auto *Entry = Block(), *Pre = Block(), *Outer = Block(), *Scan = Block(),
-         *Step = Block(), *Tail = Block(), *End = Block();
+         *Step = Block(), *Guard = Guarded ? Block() : nullptr,
+         *Update = Guarded ? Block() : nullptr, *Tail = Block(), *End = Block();
+    auto *Join = Guarded ? Guard : Tail;
     auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
     auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
     auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
@@ -1997,21 +2017,48 @@ TEST(X86CgLowering, LearnOnlyFromImmutableLookups) {
     Pre->addSuccessorWithoutProb(Outer);
     Emit(Outer, X86::MOV32rr, {Def(X86::EAX), Reg(X86::ESI)});
     Outer->addSuccessorWithoutProb(Scan);
+    // A separate i32 address temporary must index both fields without
+    // overwriting the logical cursor, comparison value or query.
+    const unsigned Addr = V == AddressAlias ? X86::EDX : X86::EDI;
+    const unsigned Index = !Scaled             ? X86::RAX
+                           : V == AddressAlias ? X86::RDX
+                                               : X86::RDI;
+    if (Scaled) {
+      Emit(Scan, X86::MOV32rr,
+           {Def(Addr), Reg(V == WrongCursor ? X86::ESI : X86::EAX)});
+      Emit(Scan, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(3)});
+    }
     Emit(Scan, X86::MOV32rm,
-         {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RAX), Imm(4), Reg(0)});
-    if (V == Indirect)
+         {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(Index), Imm(4), Reg(0)});
+    if (V == Indirect || V == IndexedIndirect)
       Emit(Scan, X86::MOVZX32rm8,
            {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDX), Imm(0),
             Reg(0)});
     Emit(Scan, X86::CMP32rr,
          {Reg(X86::EDX), Reg(V == KeyAlias ? X86::EAX : X86::R9D)});
-    emitCondBr(MF, *Scan, Tail, X86::COND_E);
+    emitCondBr(MF, *Scan, Join, X86::COND_E);
     Scan->addSuccessorWithoutProb(Step);
     Emit(Step, X86::MOV32rm,
-         {Def(X86::EAX), Reg(X86::RCX), Imm(1), Reg(X86::RAX), Imm(0), Reg(0)});
+         {Def(X86::EAX), Reg(X86::RCX), Imm(1),
+          Reg(V == WrongLink ? unsigned(X86::RAX) : Index), Imm(0), Reg(0)});
     Emit(Step, X86::TEST32rr, {Reg(X86::EAX), Reg(X86::EAX)});
     emitCondBr(MF, *Step, Scan, X86::COND_NE);
-    Step->addSuccessorWithoutProb(Tail);
+    Step->addSuccessorWithoutProb(Join);
+    if (Guarded) {
+      Emit(Guard, X86::TEST32rr, {Reg(X86::EAX), Reg(X86::EAX)});
+      emitCondBr(MF, *Guard, Tail,
+                 V == GuardedWrite ? X86::COND_E : X86::COND_NE);
+      Guard->addSuccessorWithoutProb(Update);
+      Emit(Update, X86::MOV32mr,
+           {Reg(V == WrongBase ? X86::RDI : X86::RCX), Imm(1), Reg(X86::RSI),
+            Imm(4), Reg(0), Reg(X86::EDX)});
+      if (V == ChangedCounter)
+        Emit(Update, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EAX)});
+      if (V == UpdateJump)
+        emitUncondBr(MF, *Update, End);
+      else
+        Update->addSuccessorWithoutProb(Tail);
+    }
     if (V == Writes)
       Emit(Tail, X86::MOV32mr,
            {Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(4), Reg(0),
@@ -2038,7 +2085,9 @@ TEST(X86CgLowering, LearnOnlyFromImmutableLookups) {
                                     0x66, 0x0f, 0xeb, 0xd3};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Reduce),
                           std::end(Reduce)) != Finish,
-              V == Inline || V == Indirect);
+              V == Inline || V == Indirect || V == Indexed ||
+                  V == IndexedIndirect || V == GuardedWrite ||
+                  V == GuardedIndexed);
     Ctx.finalize();
     finishLitmus(F);
   }
