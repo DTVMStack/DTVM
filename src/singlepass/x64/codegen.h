@@ -114,6 +114,24 @@ public:
   }
 
 private:
+  struct NaNFixup {
+    asmjit::Label Entry, Resume;
+    asmjit::x86::Xmm Result;
+    WASMType Type;
+  };
+  std::vector<NaNFixup> NaNFixups;
+
+  template <WASMType Type>
+  void canonicalizeNaN(const asmjit::x86::Xmm &Result) {
+    // Keep the ordered path straight-line, including inside hot loops.
+    auto Entry = _ newLabel();
+    auto Resume = _ newLabel();
+    ASM.cmp<getX64TypeFromWASMType<Type>()>(Result, Result);
+    _ jp(Entry);
+    _ bind(Resume);
+    NaNFixups.push_back({Entry, Resume, Result, Type});
+  }
+
   struct Literal {
     uint64_t Bits;
     asmjit::Label Label;
@@ -793,6 +811,19 @@ public:
     _ long_().sub(ABI.getStackPointerReg(), Layout.getStackBudget());
     _ setOffset(CurrOffset);
     emitOSRStubs();
+    for (const auto &Fixup : NaNFixups) {
+      _ bind(Fixup.Entry);
+      if (Fixup.Type == WASMType::F32) {
+        auto Bits = Layout.getScopedTempReg<X64::I32, ScopedTempReg0>();
+        _ mov(Bits, FloatAttr<WASMType::F32>::CanonicalNan);
+        ASM.fmov(Fixup.Result, Bits);
+      } else {
+        auto Bits = Layout.getScopedTempReg<X64::I64, ScopedTempReg0>();
+        _ mov(Bits, FloatAttr<WASMType::F64>::CanonicalNan);
+        ASM.fmov(Fixup.Result, Bits);
+      }
+      _ jmp(Fixup.Resume);
+    }
     // Emit jump tables and literals after the return and exception paths so
     // hot loop bodies stay free of embedded table data and alignment padding.
     for (const auto &JT : JumpTables) {
@@ -935,9 +966,20 @@ public:
 
   // in alphabetical order
   // binary operator
-  template <WASMType Type, BinaryOperator Opr>
+  template <WASMType Type, BinaryOperator Opr, bool CheckNaN = true>
   Operand handleBinaryOpImpl(Operand LHS, Operand RHS) {
     constexpr X64::Type X64Type = getX64TypeFromWASMType<Type>();
+    auto Emit = [&](const auto &Dst, Operand Src) {
+      BinaryOperatorImpl<X64Type, Opr>::emit(ASM, Dst, Src);
+      if constexpr (CheckNaN && isWASMTypeFloat<Type>())
+        canonicalizeNaN<Type>(Dst);
+    };
+    if constexpr (isWASMTypeFloat<Type>()) {
+      if (LHS.isReg() && !LHS.isTempReg()) {
+        Emit(LHS.getRegRef<X64Type>(), RHS);
+        return LHS;
+      }
+    }
     constexpr bool IsCommutative =
         Opr == BinaryOperator::BO_ADD || Opr == BinaryOperator::BO_MUL ||
         Opr == BinaryOperator::BO_AND || Opr == BinaryOperator::BO_OR ||
@@ -949,8 +991,7 @@ public:
     // load LHS straight into the destination register when it does not alias
     // RHS.
     if (LHS.isReg() && LHS.isTempReg()) {
-      BinaryOperatorImpl<X64Type, Opr>::emit(ASM, LHS.getRegRef<X64Type>(),
-                                             RHS);
+      Emit(LHS.getRegRef<X64Type>(), RHS);
       Layout.clearAvailReg<X64Type>(
           static_cast<typename X64TypeAttr<X64Type>::RegNum>(LHS.getReg()));
       return LHS;
@@ -958,8 +999,7 @@ public:
 
     if constexpr (IsCommutative) {
       if (RHS.isReg() && RHS.isTempReg()) {
-        BinaryOperatorImpl<X64Type, Opr>::emit(ASM, RHS.getRegRef<X64Type>(),
-                                               LHS);
+        Emit(RHS.getRegRef<X64Type>(), LHS);
         Layout.clearAvailReg<X64Type>(
             static_cast<typename X64TypeAttr<X64Type>::RegNum>(RHS.getReg()));
         return RHS;
@@ -970,14 +1010,12 @@ public:
     if (Ret.isReg() && !(RHS.isReg() && RHS.getReg() == Ret.getReg())) {
       auto RetReg = Ret.getReg();
       mov<X64Type>(RetReg, LHS);
-      BinaryOperatorImpl<X64Type, Opr>::emit(
-          ASM, X64Reg::getRegRef<X64Type>(RetReg), RHS);
+      Emit(X64Reg::getRegRef<X64Type>(RetReg), RHS);
       return Ret;
     }
 
     auto ResReg = toReg<X64Type, ScopedTempReg0>(LHS);
-    BinaryOperatorImpl<X64Type, Opr>::emit(
-        ASM, X64Reg::getRegRef<X64Type>(ResReg), RHS);
+    Emit(X64Reg::getRegRef<X64Type>(ResReg), RHS);
     mov<X64Type>(Ret, ResReg);
     return Ret;
   }
@@ -1146,8 +1184,14 @@ public:
       Op = Operand(SrcType, RegNum, Operand::FLAG_NONE);
     }
 
+    // CVTSI2S[SD] merges the high lanes. Break the dependency on the
+    // previous scalar result when the source is in a different register file.
+    if constexpr (isWASMTypeInteger<SrcType>())
+      ASM.xor_<X64DestType>(RetReg, RetReg);
     ConvertOpImpl<X64DestType, X64SrcType, Sext>::emit(
         ASM, RetReg, Op.getRegRef<X64SrcType>());
+    if constexpr (isWASMTypeFloat<SrcType>())
+      canonicalizeNaN<DestType>(RetReg);
 
     if (!Ret.isReg()) {
       ASM.mov<X64DestType>(Ret.getMem<X64DestType>(), RetReg);
@@ -1221,6 +1265,7 @@ public:
     }
 
     BinaryOperatorImpl<X64Type, Opr>::emit(ASM, LHS, RHS);
+    canonicalizeNaN<Type>(LHS.getRegRef<X64Type>());
 
     if (LHSIsReg) {
       return LHS;
@@ -2792,6 +2837,7 @@ private:
       ZEN_ABORT();
     }
 
+    canonicalizeNaN<Type>(TmpReg);
     auto Ret = getTempOperand(Type);
     mov<X64Type, ScopedTempReg0>(Ret,
                                  Operand(Type, TmpRegNum, Operand::FLAG_NONE));
@@ -2836,6 +2882,7 @@ private:
       ZEN_ABORT();
     }
 
+    canonicalizeNaN<Type>(TmpReg);
     auto Ret = getTempOperand(Type);
     mov<X64Type, ScopedTempReg0>(Ret,
                                  Operand(Type, TmpRegNum, Operand::FLAG_NONE));

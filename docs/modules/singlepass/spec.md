@@ -71,6 +71,14 @@ one full-width store to a temporary stack slot. Both paths preserve exact
 bits, including signed zeros and NaN payloads. Finalization binds all
 literal labels before flattening and relocation.
 
+On both backends, f32 and f64 add, sub, mul, div, min, max, sqrt, ceil,
+floor, trunc, nearest, promote and demote produce positive canonical NaNs
+(`0x7fc00000` or `0x7ff8000000000000`) before the next instruction can
+observe the bits. Adjacent same-width add/sub/mul operations, optionally
+separated by one constant of that width, can share the final NaN check:
+the intermediate has one consumer and a NaN necessarily propagates.
+No rounding steps are fused. Reinterpretation, abs, neg and copysign preserve payloads.
+
 The x64 backend reduces unsigned `i32` and `i64` division and remainder by
 eligible immediate constants to shifts, masks, or compact reciprocal
 multiplication. For `i64` the optimized literal is positive and fits its
@@ -180,6 +188,23 @@ or dispatch counter at that site. The caller retains stack checks and
 accounts for any extra temporaries in its own frame.
 
 #### Loop local registers
+
+Standalone SinglePass can reserve a register for a single f32 loop local
+as well as f64. On AArch64, functions with floating-point operations
+outside the self-contained ABI and loop OSR can use v7 if not occupied
+by parameters and x9–x11 for ranked integer locals with hardware bounds
+checks. Calls preserve occupied temporaries.
+
+A register local may be updated in place for a straight-line sequence
+of same-width constant adds, subtracts and multiplies ending in a set
+of that same local. No other operand can read the partially updated
+value. The last operation still checks for NaN before the local write.
+
+On x64 a register accumulator can also stay in its home while a read-only
+right operand is computed. Only local reads, address adds, float loads and
+multiplies are allowed. The final add consumes the accumulator and the
+single right operand, immediately updating that same local. A tee is
+allowed only before a store of the result. Loads retain their trap order.
 
 With hardware bounds checks on x64, standalone Singlepass can keep up to
 three integer locals read before an update in a loop in registers. The
