@@ -1908,7 +1908,7 @@ private:
   size_t GasChunkSize = 0;
 
 #ifdef ZEN_ENABLE_EVM_GAS_REGISTER
-  // Gas register variable - keeps gas value in R14 during execution
+  // Gas local: LLVM allocates registers on ARM64; native x86 uses R14.
   Variable *GasRegVar = nullptr;
 
   // Gas register management methods

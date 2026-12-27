@@ -44,6 +44,9 @@ runs:
           args+=(-DZEN_ENABLE_DUMP_CALL_STACK=ON)
           targets+=(jitStressChecks)
         fi
+        if [[ "$PROFILE" == evm-release && "$RUNNER_ARCH" == ARM64 ]]; then
+          args+=(-DZEN_ENABLE_EVM_GAS_REGISTER=ON)
+        fi
         if [[ "$PROFILE" == hardened ]]; then
           args+=(-DZEN_ENABLE_MAP_JIT=ON)
         fi

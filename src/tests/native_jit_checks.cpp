@@ -416,7 +416,11 @@ void checkDeterminism(const std::string &Dir, RunMode Mode, bool Lazy) {
 // 64 JUMPDEST, eight very-low operations and one word of memory.
 constexpr int64_t CarryGas = 64 + 8 * 3 + 3;
 
-enum class Contract { Carry, StorageLog, Revert };
+// 64 JUMPDEST, PUSH1, cold SLOAD, POP, GAS, four very-low operations
+// and one word of memory. At exactly this budget GAS must return 15.
+constexpr int64_t StorageGas = 64 + 3 + 2100 + 2 + 2 + 4 * 3 + 3;
+
+enum class Contract { Carry, StorageLog, Revert, StorageGasRead };
 
 void checkEVM(RunMode Mode, int64_t Gas, Contract Test = Contract::Carry) {
   RuntimeConfig Config;
@@ -427,11 +431,19 @@ void checkEVM(RunMode Mode, int64_t Gas, Contract Test = Contract::Carry) {
   auto RT = Runtime::newEVMRuntime(Config, &Host);
   require(RT && RT->getConfig().Mode == Mode, "unexpected EVM runtime mode");
 
-  // Exceed the small-contract interpreter threshold. Return calldata[0] + 1
-  // with a carry across a 64-bit limb.
+  // Exceed the small-contract interpreter threshold.
   std::vector<uint8_t> Code(64, 0x5b);
   const char *Name = "carry";
-  Code.insert(Code.end(), {0x60, 0, 0x35, 0x60, 1, 0x01, 0x60, 0, 0x52});
+  const bool ReadsGas = Test == Contract::StorageGasRead;
+  if (ReadsGas) {
+    Name = "storage-gas";
+    // Observe the gas reloaded after the runtime charges a cold slot.
+    Code.insert(Code.end(), {0x60, 0, 0x54, 0x50, 0x5a});
+  } else {
+    // Add one to calldata[0] with a carry across a 64-bit limb.
+    Code.insert(Code.end(), {0x60, 0, 0x35, 0x60, 1, 0x01});
+  }
+  Code.insert(Code.end(), {0x60, 0, 0x52});
   if (Test == Contract::StorageLog) {
     Name = "storage-log";
     // Clear slot 8 for a refund, store the result at 7 and emit LOG1.
@@ -491,11 +503,14 @@ void checkEVM(RunMode Mode, int64_t Gas, Contract Test = Contract::Carry) {
     std::cout << "\tstorage=" << Slot;
   std::cout << std::endl;
   const bool Writes = Test == Contract::StorageLog;
+  // MockedHost materializes a zero slot when SLOAD warms it.
+  const size_t ExpectedSlots = Writes ? 2 : size_t(ReadsGas);
   require(Host.recorded_logs.size() == size_t(Writes) &&
-              Storage.size() == (Writes ? 2 : 0),
+              Storage.size() == ExpectedSlots,
           "unexpected host side effects");
   require(Result.gas_refund == (Writes ? 4800 : 0), "wrong gas refund");
-  if (Gas < CarryGas) {
+  const auto Cost = ReadsGas ? StorageGas : CarryGas;
+  if (Gas < Cost) {
     require(Result.status_code == EVMC_OUT_OF_GAS && Result.gas_left == 0 &&
                 !Result.output_size,
             "expected EVM out-of-gas with no output");
@@ -506,7 +521,10 @@ void checkEVM(RunMode Mode, int64_t Gas, Contract Test = Contract::Carry) {
               (Test == Contract::Revert ? EVMC_REVERT : EVMC_SUCCESS),
           "EVM call failed");
   std::vector<uint8_t> Expected(32);
-  Expected[23] = 1;
+  if (ReadsGas)
+    Expected.back() = 15;
+  else
+    Expected[23] = 1;
   require(Result.output_size == Expected.size() &&
               std::equal(Expected.begin(), Expected.end(), Result.output_data),
           "wrong EVM return data");
@@ -527,7 +545,7 @@ void checkEVM(RunMode Mode, int64_t Gas, Contract Test = Contract::Carry) {
   }
   // Two cold SSTOREs, LOG1 with 32 bytes, seven PUSH1 and one MLOAD.
   require(Gas - Result.gas_left ==
-              CarryGas + (Writes ? 5000 + 22100 + 1006 + 24 : 0),
+              Cost + (Writes ? 5000 + 22100 + 1006 + 24 : 0),
           "wrong EVM gas");
 }
 
@@ -543,6 +561,8 @@ int main(int Argc, char **Argv) {
     checkEVM(Mode, 1000000);
     checkEVM(Mode, CarryGas);
     checkEVM(Mode, CarryGas - 1);
+    checkEVM(Mode, StorageGas, Contract::StorageGasRead);
+    checkEVM(Mode, StorageGas - 1, Contract::StorageGasRead);
     checkEVM(Mode, 1000000, Contract::StorageLog);
     checkEVM(Mode, 1000000, Contract::Revert);
     checkDeterminism(Argv[1], Mode, false);
