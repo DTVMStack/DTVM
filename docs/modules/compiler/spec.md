@@ -193,6 +193,19 @@ allocation. These rules are disabled for dWasm.
   the key before loading the link and keep both exits. Other entries to
   the latch remain valid. Allow at most two prefixes per function of at
   most 32 bytes each before branch relaxation.
+- On x64 Lazy direct emission outside dWasm, a paired search can pass a
+  checked cursor to a following link reversal using the same memory base.
+  On private fallthrough, count eight pairs and save the cursor after 16
+  advances. Keep the recurring search as the ordinary branch target.
+  Early exits leave a count no greater than eight and skip the handoff.
+  After the peeled reversal step and five triples, compare the actual
+  i32 cursor with the saved one. Only equality permits copying the saved
+  value. Mismatch continues with the actual cursor. Preserve every load,
+  store, null check and exit in order, including with overlapping links.
+  Never assume a list is aligned, acyclic or immutable.
+  Limit the plan to one reversal and two searches per function. Require
+  covered incoming paths and scratch registers proven dead by bounded
+  walks of up to 16 blocks and 80 instructions per liveness query.
 
 The direct emitter also supports the following reduction rule.
 
