@@ -22,6 +22,13 @@ The runtime module is DTVM's **core runtime**, responsible for:
 - **Responsibilities**: Symbol pool, memory pool, module pool, Isolation pool, WASI environment (optional)
 - **Thread safety**: Most methods marked `not thread-safe`; `createManagedIsolation` / `deleteManagedIsolation` guarded by `Mtx`
 
+### LLVM Wasm traps
+
+Physical-stack calls cap the guest budget by the remaining pthread stack with
+128 KiB reserved for native work. With call stack dumping, explicit error
+returns append up to 16 guest indexes leaf-first; clearing the instance error
+also clears the trace. Native frame walking is not used for LLVM bodies.
+
 ### Module and Instance
 
 - **Module**: Parsed WASM bytecode; type table, import/export table, code segment, data segment, JIT metadata. `Module::InstanceLayout::getGlobalTypeAndOffset(GlobalIdx)` resolves both imported globals (`GlobalIdx < Mod.getNumImportGlobals()`) and module-defined globals within the unified contiguous `Instance::GlobalVarData` region across Interpreter, Singlepass, and Multipass JITs. Cross-module runtime global linking remains unimplemented (imported global slots are zero-initialized per instance in `Instantiator::instantiateGlobals()`), and `ZEN_ENABLE_DWASM` strictly rejects mutable global imports.

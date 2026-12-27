@@ -147,9 +147,10 @@ private:
     return false;
   }
 
-  const uint8_t *foldBitPrefix(const uint8_t *Ip) {
+  const uint8_t *foldBitPrefix(const uint8_t *Ip,
+                               const runtime::Module *Mod = nullptr) {
     BitAffinePrefix Plan;
-    auto *Resume = Plan.analyze(*CurFunc, *Ctx->FuncType);
+    auto *Resume = Plan.analyze(*CurFunc, *Ctx->FuncType, Mod);
     if (!Resume)
       return Ip;
     constexpr auto I = WASMType::I32;
@@ -254,6 +255,11 @@ private:
     if constexpr (FoldLoads) {
       if (BitAffinePrefix::eligible(*CurFunc))
         Ip = foldBitPrefix(Ip);
+#if defined(ZEN_ENABLE_STACK_CHECK_CPU) &&                                     \
+    !defined(ZEN_ENABLE_CHECKED_ARITHMETIC)
+      else if (Ctx->SelfContainedABI && BitAffinePrefix::wrapper(*CurFunc))
+        Ip = foldBitPrefix(Ip, CurMod);
+#endif
     }
 #endif
     int32_t I32;
@@ -463,6 +469,22 @@ private:
 
       case Opcode::TEE_LOCAL:
         Ip = readSafeLEBNumber(Ip, IpEnd, U32);
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+        if constexpr (FoldLoads) {
+          // In a straight-line leaf or wrapper, an adjacent final get
+          // needs only a second independently owned snapshot. Leave the
+          // original on the stack and avoid a round trip via its home.
+          if (!In.Resume && IpEnd - Ip >= 2 && *Ip == Opcode::GET_LOCAL &&
+              U32 < 32 && Ip[1] == U32 && getTop().isTempReg() &&
+              (getTop().getType() == WASMType::I32 ||
+               getTop().getType() == WASMType::I64) &&
+              Builder.isLastLinearRead(U32, Ip + 2)) {
+            push(Builder.copyToTemp(getTop()));
+            Ip += 2;
+            break;
+          }
+        }
+#endif
         handleTeeLocal(U32);
         if constexpr (FoldLoads) {
           if (CurBlock.getKind() == CtrlBlockKind::LOOP && Ip < IpEnd &&

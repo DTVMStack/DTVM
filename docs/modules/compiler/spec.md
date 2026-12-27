@@ -16,6 +16,7 @@ The compiler module is responsible for DTVM's multi-pass JIT compilation pipelin
 - **Register allocation**: FastRA (`fast_ra`) and Greedy RA (`reg_alloc_greedy`)
 - **x86 backend**: Machine code generation (`target/x86/x86_mc_lowering.cpp`, `x86_mc_inst_lower.*`), ELF output
 - **AArch64 backend**: `target/llvm/` lowers dMIR to LLVM IR and links native code into module-owned pages. Wasm lazy stubs acquire-load atomic entry slots; only finalized code is published. EVM uses the eager path.
+- **Hardened Apple Silicon**: With `ZEN_ENABLE_MAP_JIT`, MCJIT relocates temporary sections to their final addresses before a thread-local write window copies them into the arena. Restore execution and invalidate the instruction cache before returning any entry.
 - **EVM JIT suitability analysis**: Detect RA-expensive patterns before compilation, decide whether to fall back to interpreter
 
 ### Out of Scope
@@ -116,14 +117,44 @@ predecessors.
 These bounds depend only on the generated instructions and block order.
 The transformation leaves dMIR and the shared machine CFG unchanged.
 
-The Linux x64 direct emitter also recognizes bounded loops after register
-allocation. The following three rules are disabled for dWasm.
+Outside dWasm the Linux x64 Lazy direct emitter can shorten a register
+mask by 255 followed by a byte-range immediate comparison and an unsigned
+or equality branch. MOVZX preserves the full masked value on both edges.
+A byte comparison preserves carry and zero but may change sign and overflow.
+Also allow TEST in place of a standalone i32 comparison with zero before
+a branch. For both forms require a fresh flag definition or return on
+each edge within four blocks and sixteen instructions. Reject unrecognized
+consumers, unsupported transfers and aligned backedge pairs. The original
+CgIR remains available to dispatch specialization and fallback emission.
 
+The Linux x64 direct emitter also recognizes bounded loops after register
+allocation. These rules are disabled for dWasm.
+
+- On a repeated state with a private side transition, move up to four
+  leading i32 register copies or constants into that transition in order.
+  Within four moves or address calculations on fallthrough each destination
+  must be overwritten before any read, including a full-width address use.
+  Cross at most six independent register operations. Preserve flags and
+  adjust the offsets of all branches in the private copy.
+- For an equality-terminated self-loop with at least two scalar FP loads,
+  replace a leading unscaled i32 base plus counter with a running address.
+  Require an invariant base, an otherwise unused counter, a nonzero signed
+  byte stride and an immediate limit. Compare against the translated limit
+  modulo 2^32. The lowest set bit of the stride toggles each iteration.
+  If this bit differs between the initial counter and limit, enter the
+  second copy of the body first. This preserves the first equality even
+  across wraparound. An unreachable limit remains unreachable. Keep all
+  memory and FP operations in order. Restore the final address, counter
+  and equal flags. Limit matching to 16 instructions, 48 body bytes
+  before the address update and four loops per function in layout order.
 - A leading i32 or i64 load and one matching store can carry a value
   across a self-edge. Require equal base, index, scale and offset, invariant
   address registers, a full-width definition and an unchanged stored register
-  through the branch. Additional 8-, 32- or 64-bit
-  stores require the same address expression and disjoint byte ranges.
+  through the branch. For byte and word loads extending to i32, require a
+  store of the corresponding low byte or word. Repeat the sign or zero
+  extension in a register at the loop header so the final arithmetic
+  result survives on exit. Additional 8-, 16-, 32- or 64-bit stores
+  require the same address expression and disjoint byte ranges.
   Reject partial overlap and unknown aliases. Keep the initial load, every
   store and all other reads in order, even when a source read can overlap
   the accumulator. This assumes ordinary unshared memory and a call-free loop.
@@ -131,6 +162,27 @@ allocation. The following three rules are disabled for dWasm.
   until fallthrough if the first copy survives and the second destination
   is neither read nor written in the body or needed on reentry. Use the
   saved copy on exit. The move leaves the branch flags unchanged.
+- Fold a self-loop containing exactly a tied i32 or i64 memory add,
+  a unit i32 decrement, a zero test and a nonzero backedge. Require
+  invariant address registers independent of both the accumulator and
+  the counter. Read the original address once even for zero input, multiply
+  by the trip count and add modulo the operand width. Zero input means
+  2^32 iterations. Restore the zero counter and exit flags. This requires
+  ordinary unshared memory. Existing runtime alias guards and fallback
+  paths remain in force.
+- Fold a register add or subtract with the same unit countdown if
+  the addend is loop invariant or the current i32 counter. For an i64
+  counter contribution, require explicit zero extension into a separate
+  scratch register and restore its last value (one). The accumulator,
+  counter and scratch must not alias. Preserve modular arithmetic and
+  the flags of the final zero test. Reject an accumulator used as its own
+  contribution, sign extension and any additional instructions.
+- Rotate register roles in simple i32 link reversals. Peel the first
+  iteration to preserve the original full-width load index and the
+  zero-extended store index. Subsequent iterations use the zero-extended
+  cursor returned by each load. Keep each load, store and null test in
+  order. Restore all exit copies and flags, including on a partial group.
+  Limit three-way expansion to two reversals per function in layout order.
 - For a dependent key lookup followed by a non-null link test, emit a
   private copy of both blocks before the original header. Both copies test
   the key before loading the link and keep both exits. Other entries to
@@ -271,6 +323,26 @@ without repeated searches from the block start. Lower all four operands
 before emitting CMP/SBB/SETcc, preserving their order and the borrow flag chain.
 No memory access, call or potentially trapping expression is moved. This
 requires baseline x86-64 instructions and applies to either register allocator.
+
+### Observable Wasm NaN bits
+
+Both MultiPass backends use `OpcodeDesc::requiresCanonicalNaN` for
+floating-point results. Arithmetic, rounding, square root, min/max and
+promotion/demotion produce positive canonical NaNs (`0x7fc00000` or
+`0x7ff8000000000000`) before any subsequent operation, including stores
+and integer reinterpretation. Constants, loads, reinterpretation and
+sign-bit operations preserve payloads. This distinction is tested against
+the interpreter by `nativeJitChecks` in eager and lazy modes.
+
+**Upgrade boundary:** older x86 MultiPass builds could retain payloads or
+produce a negative NaN, and older interpreter conversions could retain
+payloads. A contract that reinterprets or stores those bits can return
+different bytes or update different state on a mixed-version network.
+Activate the change at the same execution boundary on all nodes, recompile
+modules and use the original engine for historical replay. The comparison
+does **not** cover SinglePass (including a SinglePass tier before OSR):
+its x86 arithmetic can propagate NaN payloads even though min/max explicitly
+canonicalize. Do not mix it with the tested modes for bit-sensitive workloads.
 
 ### Saturating Wasm float-to-integer conversions
 
@@ -523,7 +595,12 @@ both verification passes active.
 `EnableLazyPrivateTiering` permits demand-compiled private WASM helpers to
 upgrade under lazy MT (non-SGX, Greedy enabled). Eligibility requires no exported
 or start/entry role, no guest calls or memory/global/table effects, at least one
-loop and two FastRA spill slots, at most 32 locals and the configured source size.
+loop, at most 32 locals and the configured source size. The x86 FastRA path
+also requires two spill slots. On LLVM, the initial and profiling tiers use
+CodeGenOpt::None; the optimized tier uses CodeGenOpt::Default. LLVM uses local
+count as a pressure estimate for the budgeted policy, not a spill threshold.
+Its entry gates forward the exact signature with musttail. Relaxed atomic
+counters detect heat; slot CAS and acquire loads publish code, not counters.
 A native entry gate first measures calls. `calls` queues Greedy directly;
 `loops` and `budgeted` first compile a profiling FastRA body and measure at most
 4096 loop-header visits (including first entries, not only backedges).
@@ -537,7 +614,7 @@ limits. Private profiling and Greedy tasks share one serialized soft elapsed
 compile budget; one active task may overrun. A bounded number of entry gates
 is allocated. Exhaustion retires profiling gates; failures retain FastRA.
 Profile transitions use expected-target CAS and may never overwrite canonical
-Greedy. Workers join before counters/cookies are freed. Native loop callbacks
+Greedy. Workers join before counters/cookies are freed. x86 loop callbacks
 preserve GPR/x87/SSE state, with arithmetic flags modeled as clobbered. There is
 no OSR: a live profiling frame can keep inactive CALL/RET ticks until return.
 
