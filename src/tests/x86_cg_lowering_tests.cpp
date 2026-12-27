@@ -1955,6 +1955,110 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
   }
 }
 
+TEST(X86CgLowering, VersionOnlyClosedPointerWalks) {
+  enum Variant {
+    Valid,
+    WrongBase,
+    Reentry,
+    ExtraStore,
+    NewRoot,
+    WideKey,
+    NoMemory,
+    VectorLive,
+    DifferentStart
+  };
+  for (Variant V : {Valid, WrongBase, Reentry, ExtraStore, NewRoot, WideKey,
+                    NoMemory, VectorLive, DifferentStart}) {
+    SCOPED_TRACE(V);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto Block = [&]() {
+      auto *B = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(B);
+      return B;
+    };
+    auto *Entry = Block(), *Pre = Block(), *Outer = Block(), *Scan = Block(),
+         *Step = Block(), *Miss = Block(), *Init = Block(), *Reverse = Block(),
+         *Tail = Block(), *End = Block();
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](CgBasicBlock *B, unsigned Op,
+                    SmallVector<CgOperand, 6> Ops) {
+      MF.createCgInstruction(*B, MF.getTargetInstrInfo().get(Op), Ops);
+    };
+    Emit(Entry, X86::MOV64rm,
+         {Def(X86::RCX), Reg(X86::RDI), Imm(1), Reg(0), Imm(320), Reg(0)});
+    Entry->addSuccessorWithoutProb(Pre);
+    Emit(Pre, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EDX)});
+    Pre->addSuccessorWithoutProb(Outer);
+    Emit(Outer, X86::MOV32rr,
+         {Def(X86::EAX), Reg(V == DifferentStart ? X86::R8D : X86::ESI)});
+    Outer->addSuccessorWithoutProb(Scan);
+    Emit(Scan, X86::MOV32rm,
+         {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RAX), Imm(4), Reg(0)});
+    Emit(Scan, X86::MOVZX32rm16,
+         {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDX),
+          Imm(V == WideKey ? 3 : 2), Reg(0)});
+    Emit(Scan, X86::CMP32rr, {Reg(X86::EDX), Reg(X86::R9D)});
+    emitCondBr(MF, *Scan, Init, X86::COND_E);
+    Scan->addSuccessorWithoutProb(Step);
+    Emit(Step, X86::MOV32rm,
+         {Def(X86::EAX), Reg(X86::RCX), Imm(1), Reg(X86::RAX), Imm(0), Reg(0)});
+    Emit(Step, X86::TEST32rr, {Reg(X86::EAX), Reg(X86::EAX)});
+    emitCondBr(MF, *Step, Scan, X86::COND_NE);
+    Step->addSuccessorWithoutProb(Miss);
+    Miss->addSuccessorWithoutProb(Init);
+    Emit(Init, X86::XOR32rr, {Def(X86::EDX), Reg(X86::EDX), Reg(X86::EDX)});
+    Init->addSuccessorWithoutProb(Reverse);
+    Emit(Reverse, X86::MOV32rr, {Def(X86::EDI), Reg(X86::ESI)});
+    Emit(Reverse, X86::MOV32rm,
+         {Def(X86::ESI), Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
+    Emit(Reverse, X86::MOV32mr,
+         {Reg(X86::RCX), Imm(1), Reg(X86::RDI), Imm(0), Reg(0), Reg(X86::EDX)});
+    Emit(Reverse, X86::MOV32rr, {Def(X86::EDX), Reg(X86::EDI)});
+    Emit(Reverse, X86::TEST32rr, {Reg(X86::ESI), Reg(X86::ESI)});
+    emitCondBr(MF, *Reverse, Reverse, X86::COND_NE);
+    Reverse->addSuccessorWithoutProb(Tail);
+    if (V == ExtraStore)
+      Emit(Tail, X86::MOV32mr,
+           {Reg(X86::RCX), Imm(1), Reg(X86::RDI), Imm(4), Reg(0),
+            Reg(X86::EDX)});
+    Emit(Tail, X86::MOV32rr,
+         {Def(X86::ESI), Reg(V == NewRoot ? X86::EAX : X86::EDI)});
+    Emit(Tail, X86::LEA64_32r,
+         {Def(X86::R9D), Reg(X86::R9), Imm(1), Reg(0), Imm(-1), Reg(0)});
+    Emit(Tail, X86::TEST32rr, {Reg(X86::R9D), Reg(X86::R9D)});
+    emitCondBr(MF, *Tail, Outer, X86::COND_NE);
+    Tail->addSuccessorWithoutProb(End);
+    if (V == VectorLive)
+      Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM0)});
+    if (V == Reentry)
+      emitUncondBr(MF, *End, Pre);
+    else
+      emitRet(MF, *End);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1,
+                       {V == WrongBase ? 328u : 320u, V == NoMemory ? 0u : 1u});
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    const auto *Begin = reinterpret_cast<const unsigned char *>(Bytes.data());
+    const auto *Finish = Begin + Bytes.size();
+    // cmp eax, 65536-8 checks the last possible aligned record.
+    const unsigned char Guard[] = {0x81, 0xf8, 0xf8, 0xff, 0x00, 0x00};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Guard), std::end(Guard)) !=
+                  Finish,
+              V == Valid);
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, SinkOnlyExitCopiesWithAnIntactSource) {
   enum Scenario { Valid, Read, Write, Clobber, Different, Carried };
   for (auto Case : {Valid, Read, Write, Clobber, Different, Carried}) {
