@@ -1863,6 +1863,89 @@ TEST(X86CgLowering, SinkOnlyExitCopiesWithAnIntactSource) {
   }
 }
 
+TEST(X86CgLowering, CarryAddressRequiresInvariantBaseAndUnusedCounter) {
+  enum Case {
+    Forward,
+    Reverse,
+    Scaled,
+    ReadIV,
+    WriteAddr,
+    WriteBase,
+    Ordered,
+    SingleLoad,
+    ZeroStep
+  };
+  for (Case V : {Forward, Reverse, Scaled, ReadIV, WriteAddr, WriteBase,
+                 Ordered, SingleLoad, ZeroStep}) {
+    SCOPED_TRACE(V);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto *Loop = MF.createCgBasicBlock();
+    auto *Exit = MF.createCgBasicBlock();
+    MF.appendCgBasicBlock(Loop);
+    MF.appendCgBasicBlock(Exit);
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](unsigned Op, SmallVector<CgOperand, 6> Args) {
+      MF.createCgInstruction(*Loop, MF.getTargetInstrInfo().get(Op), Args);
+    };
+    Emit(X86::LEA64_32r,
+         {Def(X86::R12D), Reg(V == Reverse ? X86::R13 : X86::R8),
+          Imm(V == Scaled ? 2 : 1), Reg(V == Reverse ? X86::R8 : X86::R13),
+          Imm(8), Reg(0)});
+    Emit(X86::MOVSDrm, {Def(X86::XMM0), Reg(V == ReadIV ? X86::R13 : X86::RAX),
+                        Imm(1), Reg(X86::R12), Imm(0), Reg(0)});
+    if (V != SingleLoad)
+      Emit(X86::MOVSDrm,
+           {Def(X86::XMM1), Reg(X86::RSI), Imm(1), Reg(0), Imm(0), Reg(0)});
+    if (V == WriteBase || V == WriteAddr)
+      Emit(X86::LEA64_32r, {Def(V == WriteBase ? X86::R8D : X86::R12D),
+                            Reg(X86::RAX), Imm(1), Reg(0), Imm(4), Reg(0)});
+    Emit(X86::LEA64_32r, {Def(X86::R13D), Reg(X86::R13), Imm(1), Reg(0),
+                          Imm(V == ZeroStep  ? 0
+                              : V == Reverse ? -4
+                                             : 4),
+                          Reg(0)});
+    const int Limit = V == Reverse ? 8196 : 8192;
+    Emit(X86::CMP32ri, {Reg(X86::R13D), Imm(Limit)});
+    emitCondBr(MF, *Loop, Loop, V == Ordered ? X86::COND_B : X86::COND_NE);
+    Loop->addSuccessorWithoutProb(Exit);
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1);
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    ASSERT_GE(Bytes.size(), 14u);
+    const int N = Bytes.size();
+    if (V == Forward || V == Reverse) {
+      // The parity branch skips exactly two loads and one ADD. The paired
+      // backedge returns to the first copy, bypassing setup.
+      ASSERT_GE(N, 48);
+      const int Start = N - 12 - 5 - 2 * 14;
+      EXPECT_EQ(uint8_t(Bytes[Start - 2]), V == Reverse ? 0x74 : 0x75);
+      EXPECT_EQ(uint8_t(Bytes[Start - 1]), 14);
+      EXPECT_EQ(uint8_t(Bytes[N - 14]), 0x75);
+      EXPECT_EQ(N - 12 + int8_t(Bytes[N - 13]), Start);
+      // lea r12d,[r12-step] (including SIB), mov r13d,Limit.
+      EXPECT_EQ(uint8_t(Bytes[N - 9]), 0x24);
+      EXPECT_EQ(int8_t(Bytes[N - 8]), V == Reverse ? 4 : -4);
+      EXPECT_EQ(uint8_t(Bytes[N - 6]), 0xbd);
+      EXPECT_EQ(llvm::support::endian::read32le(Bytes.data() + N - 5),
+                uint32_t(Limit));
+    } else {
+      EXPECT_EQ(N - 1 + int8_t(Bytes[N - 2]), 0);
+    }
+    Ctx.finalize();
+    finishLitmus(F);
+  }
+}
+
 TEST(X86CgLowering, RotateLinksOnlyWithStableAddressAndBackedge) {
   enum Scenario {
     Valid,
@@ -2368,6 +2451,9 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     Known,
     Conditional,
     SideTransition,
+    SidePair,
+    SideRead,
+    SideAlias,
     Memory,
     Clobber,
     Unknown,
@@ -2376,9 +2462,12 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     Early,
     WrongCC
   };
-  for (auto Case : {Known, Conditional, SideTransition, Memory, Clobber,
-                    Unknown, Overwrite, Stop, Early, WrongCC}) {
+  for (auto Case :
+       {Known, Conditional, SideTransition, SidePair, SideRead, SideAlias,
+        Memory, Clobber, Unknown, Overwrite, Stop, Early, WrongCC}) {
     SCOPED_TRACE(Case);
+    const bool SideEdge = Case == SideTransition || Case == SidePair ||
+                          Case == SideRead || Case == SideAlias;
     CompileContext Ctx;
     Ctx.Lazy = true;
     Ctx.initialize();
@@ -2395,7 +2484,7 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     auto *Header = Block(), *First = Block(), *Second = Block(),
          *Third = Block();
     auto *Default = Block(), *From = Block(), *Other = Block();
-    auto *Fall = Case == SideTransition ? Block() : nullptr;
+    auto *Fall = SideEdge ? Block() : nullptr;
     auto *Latch = Block();
     auto *Back = Block(), *Exit = Block();
     auto Guard = [&](CgBasicBlock *BB, unsigned Reg, int Value,
@@ -2421,13 +2510,31 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
                                                                     : 2)};
       MF.createCgInstruction(*From, TII.get(X86::MOV32ri), Set);
     }
-    if (Case == SideTransition)
-      Guard(From, X86::ECX, 6, Latch, Other);
+    if (Case == SidePair) {
+      SmallVector<CgOperand, 2> Copy{
+          CgOperand::createRegOperand(X86::EAX, true),
+          CgOperand::createRegOperand(X86::ESI, false)};
+      MF.createCgInstruction(*From, TII.get(X86::MOV32rr), Copy);
+    }
+    if (SideEdge)
+      Guard(From, Case == SideRead ? X86::EDX : X86::ECX, 6, Latch, Other);
     else if (Case == Conditional)
       Guard(From, X86::ECX, 6, Latch, Other, X86::COND_NE);
     else
       emitUncondBr(MF, *From, Latch);
-    if (Case == SideTransition) {
+    if (SideEdge) {
+      if (Case == SideAlias || Case == SidePair) {
+        // A full-width address input can observe the moved 32-bit write.
+        SmallVector<CgOperand, 6> Ops{
+            CgOperand::createRegOperand(X86::EAX, true),
+            CgOperand::createRegOperand(Case == SideAlias ? X86::RDX : X86::RSI,
+                                        false),
+            CgOperand::createImmOperand(1),
+            CgOperand::createRegOperand(0, false),
+            CgOperand::createImmOperand(1),
+            CgOperand::createRegOperand(0, false)};
+        MF.createCgInstruction(*Other, TII.get(X86::LEA64_32r), Ops);
+      }
       SmallVector<CgOperand, 2> Set{CgOperand::createRegOperand(X86::EDX, true),
                                     CgOperand::createImmOperand(2)};
       MF.createCgInstruction(*Other, TII.get(X86::MOV32ri), Set);
@@ -2469,7 +2576,7 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     Guard(Latch, X86::ESI, 7, Exit, Back);
     Guard(Back, X86::EDX, 3, Header, Exit, X86::COND_NE);
     // Force relaxation of both the branch to the private copy and its exits.
-    if (Case == SideTransition) {
+    if (SideEdge) {
       for (unsigned N = 0; N < 32; ++N) {
         SmallVector<CgOperand, 2> Set{
             CgOperand::createRegOperand(X86::EAX, true),
@@ -2487,10 +2594,16 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
     ASSERT_GT(Bytes.size(), 22u);
     const int Source = Dest(8);
     ASSERT_EQ(Source, 21);
+    int Moved = 0;
+#ifndef ZEN_ENABLE_DWASM
+    if (Case == SideTransition || Case == SidePair)
+      Moved = Case == SidePair ? 7 : 5;
+#endif
     const int Branch = Source + (Case == Unknown ? 0 : 5) +
-                       (Case == Conditional || Case == SideTransition ? 3 : 0);
+                       (Case == SidePair ? 2 : 0) - Moved +
+                       (Case == Conditional || SideEdge ? 3 : 0);
     ASSERT_GE(Bytes.size(), size_t(Branch + 2));
-    if (Case == SideTransition) {
+    if (SideEdge) {
       ASSERT_GE(Bytes.size(), size_t(Branch + 6));
       ASSERT_EQ(uint8_t(Bytes[Branch]), 0x0f);
       ASSERT_EQ(uint8_t(Bytes[Branch + 1]), 0x84);
@@ -2498,16 +2611,29 @@ TEST(X86CgLowering, ThreadGuardedStateThroughSharedLoopLatch) {
         return P + 4 +
                int32_t(llvm::support::endian::read32le(Bytes.data() + P));
       };
-      const int Side = Rel32(Branch + 2);
+      int Side = Rel32(Branch + 2);
       ASSERT_GT(Side, Dest(3) + 128);
       ASSERT_GE(Bytes.size(), size_t(Side + 23));
       EXPECT_EQ(uint8_t(Bytes[Side - 1]), 0xc3);
+      if (Moved) {
+        EXPECT_EQ(uint8_t(Bytes[Side]), 0xba);
+        EXPECT_EQ(uint8_t(Bytes[Side + 1]), 2);
+        if (Case == SidePair) {
+          EXPECT_EQ(uint8_t(Bytes[Side + 5]), 0x89);
+          EXPECT_EQ(uint8_t(Bytes[Side + 6]), 0xf0);
+        }
+        Side += Moved;
+        ASSERT_GE(Bytes.size(), size_t(Side + 23));
+      } else {
+        EXPECT_EQ(uint8_t(Bytes[Source]), 0xba);
+      }
       EXPECT_EQ(Rel32(Side + 5), Dest(3));
       EXPECT_EQ(uint8_t(Bytes[Side + 13]), 0x85);
       EXPECT_EQ(Rel32(Side + 14), Source);
       EXPECT_EQ(Rel32(Side + 19), Dest(3));
       // The recurring path starts immediately after the outlined transition.
-      EXPECT_EQ(uint8_t(Bytes[Branch + 6]), 0xba);
+      EXPECT_EQ(uint8_t(Bytes[Branch + 6]),
+                Case == SidePair || Case == SideAlias ? 0x8d : 0xba);
     } else if (Case == Conditional) {
       // The arm defines fresh flags, so the header can branch to it directly.
       const int Copy = Branch + 2;

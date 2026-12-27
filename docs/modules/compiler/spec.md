@@ -120,6 +120,23 @@ The transformation leaves dMIR and the shared machine CFG unchanged.
 The Linux x64 direct emitter also recognizes bounded loops after register
 allocation. These rules are disabled for dWasm.
 
+- On a repeated state with a private side transition, move up to four
+  leading i32 register copies or constants into that transition in order.
+  Within four moves or address calculations on fallthrough each destination
+  must be overwritten before any read, including a full-width address use.
+  Cross at most six independent register operations. Preserve flags and
+  adjust the offsets of all branches in the private copy.
+- For an equality-terminated self-loop with at least two scalar FP loads,
+  replace a leading unscaled i32 base plus counter with a running address.
+  Require an invariant base, an otherwise unused counter, a nonzero signed
+  byte stride and an immediate limit. Compare against the translated limit
+  modulo 2^32. The lowest set bit of the stride toggles each iteration.
+  If this bit differs between the initial counter and limit, enter the
+  second copy of the body first. This preserves the first equality even
+  across wraparound. An unreachable limit remains unreachable. Keep all
+  memory and FP operations in order. Restore the final address, counter
+  and equal flags. Limit matching to 16 instructions, 48 body bytes
+  before the address update and four loops per function in layout order.
 - A leading i32 or i64 load and one matching store can carry a value
   across a self-edge. Require equal base, index, scale and offset, invariant
   address registers, a full-width definition and an unchanged stored register
