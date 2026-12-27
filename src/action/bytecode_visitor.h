@@ -428,14 +428,10 @@ private:
             push(--In.Uses[U32] ? Builder.copyToTemp(Arg) : Arg);
             break;
           }
-          if (CurBlock.getKind() == CtrlBlockKind::LOOP && Ip < IpEnd &&
-              (*Ip == Opcode::F32_CONST || *Ip == Opcode::F64_CONST) &&
-              U32 >= Ctx->FuncType->NumParams) {
-            auto Local = Builder.getLocalLoadBase(U32);
-            if (Local.isReg() && updatesSameLocal(Ip, IpEnd, U32)) {
-              Stack.push(Local);
-              break;
-            }
+          if (Ip < IpEnd && *Ip == Opcode::I32_ADD && getTop().isTempReg() &&
+              CurBlock.getKind() == CtrlBlockKind::LOOP) {
+            Stack.push(Builder.getLocalLoadBase(U32));
+            break;
           }
           if (Ctx->SelfContainedABI && Ip < IpEnd && *Ip >= Opcode::I32_LOAD &&
               *Ip <= Opcode::I64_LOAD32_U && U32 >= Ctx->FuncType->NumParams) {
@@ -451,6 +447,17 @@ private:
           }
         }
 #endif
+        if constexpr (SinglePass) {
+          if (CurBlock.getKind() == CtrlBlockKind::LOOP && Ip < IpEnd &&
+              (*Ip == Opcode::F32_CONST || *Ip == Opcode::F64_CONST) &&
+              U32 >= Ctx->FuncType->NumParams) {
+            auto Local = Builder.getLocalForUpdate(U32);
+            if (Local.isReg() && updatesSameLocal(Ip, IpEnd, U32)) {
+              Stack.push(Local);
+              break;
+            }
+          }
+        }
         handleGetLocal(U32);
         if constexpr (SinglePass) {
           // A zero-offset float load does not modify its address register.

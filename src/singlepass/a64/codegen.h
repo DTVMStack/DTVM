@@ -201,6 +201,14 @@ private:
     // initialize all locals to zero
     for (uint32_t I = 0; I < Ctx->Func->NumLocals; ++I) {
       auto Local = Layout.getLocal(I + Ctx->FuncType->NumParams);
+      if (Local.isReg()) {
+        if (Local.getType() == WASMType::F32 ||
+            Local.getType() == WASMType::F64)
+          _ fmov(A64Reg::getRegRef<A64::F64>(Local.getReg()), asmjit::a64::xzr);
+        else
+          _ mov(A64Reg::getRegRef<A64::I64>(Local.getReg()), asmjit::a64::xzr);
+        continue;
+      }
       ZEN_ASSERT(Local.isMem());
       if (Local.getType() == WASMType::I32 ||
           Local.getType() == WASMType::F32) {
@@ -409,22 +417,10 @@ public:
       LHSRegNum = Layout.getScopedTemp<A64Type, ScopedTempReg1>();
       mov<A64Type>((A64::RegNum)LHSRegNum, LHS);
     } else {
-      ZEN_ASSERT(LHS.isTempReg());
+      ZEN_ASSERT(LHS.isTempReg() || isWASMTypeFloat<Type>());
       ResRegNum = LHSRegNum = (RegNum)LHS.getReg();
     }
 
-    if constexpr (Type == WASMType::I32 && (Opr == BinaryOperator::BO_ADD ||
-                                            Opr == BinaryOperator::BO_SUB)) {
-      if (LHS.isTempReg() && RHS.isImm() && uint32_t(RHS.getImm()) < 4096) {
-        auto Reg = A64Reg::getRegRef<A64Type>(LHSRegNum);
-        if constexpr (Opr == BinaryOperator::BO_ADD)
-          _ add(Reg, Reg, RHS.getImm());
-        else
-          _ sub(Reg, Reg, RHS.getImm());
-        Layout.clearAvailReg<A64Type>(LHSRegNum);
-        return LHS;
-      }
-    }
     // check RHS is reg and try reuse RHS for result if lhs isn't reg
     if (!RHS.isReg()) {
       RHSRegNum = Layout.getScopedTemp<A64Type, ScopedTempReg2>();
@@ -444,6 +440,10 @@ public:
     if constexpr (CheckNaN && isWASMTypeFloat<Type>())
       canonicalizeNaN<Type>(ResRegNum);
 
+    if constexpr (isWASMTypeFloat<Type>()) {
+      if (LHS.isReg() && !LHS.isTempReg())
+        return LHS;
+    }
     if (ResRegNum != Layout.getScopedTemp<A64Type, ScopedTempReg1>()) {
       Layout.clearAvailReg<A64Type>(ResRegNum);
       return Operand(Type, ResRegNum, Operand::FLAG_TEMP_REG);
@@ -1941,11 +1941,6 @@ private:
       ZEN_ABORT();
     }
     auto Reg = A64Reg::getRegRef<Ty>(RegisterNum);
-    if (_ code()->isLabelBound(L) &&
-        _ offset() - _ code()->labelOffset(L) < (1u << 20)) {
-      Zero ? _ cbz(Reg, L) : _ cbnz(Reg, L);
-      return;
-    }
     auto Fallthrough = _ newLabel();
     Zero ? _ cbnz(Reg, Fallthrough) : _ cbz(Reg, Fallthrough);
     _ b(L);
