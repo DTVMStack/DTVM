@@ -48,7 +48,7 @@ using utils::skipCurrentBlock;
 //
 // ============================================================================
 
-template <typename IRBuilder, bool FoldLoads = false>
+template <typename IRBuilder, bool FoldLoads = false, bool SinglePass = false>
 class WASMByteCodeVisitor {
   typedef typename IRBuilder::CtrlBlockKind CtrlBlockKind;
   typedef typename IRBuilder::ArgumentInfo ArgumentInfo;
@@ -147,9 +147,10 @@ private:
     return false;
   }
 
-  const uint8_t *foldBitPrefix(const uint8_t *Ip) {
+  const uint8_t *foldBitPrefix(const uint8_t *Ip,
+                               const runtime::Module *Mod = nullptr) {
     BitAffinePrefix Plan;
-    auto *Resume = Plan.analyze(*CurFunc, *Ctx->FuncType);
+    auto *Resume = Plan.analyze(*CurFunc, *Ctx->FuncType, Mod);
     if (!Resume)
       return Ip;
     constexpr auto I = WASMType::I32;
@@ -254,6 +255,11 @@ private:
     if constexpr (FoldLoads) {
       if (BitAffinePrefix::eligible(*CurFunc))
         Ip = foldBitPrefix(Ip);
+#if defined(ZEN_ENABLE_STACK_CHECK_CPU) &&                                     \
+    !defined(ZEN_ENABLE_CHECKED_ARITHMETIC)
+      else if (Ctx->SelfContainedABI && BitAffinePrefix::wrapper(*CurFunc))
+        Ip = foldBitPrefix(Ip, CurMod);
+#endif
     }
 #endif
     int32_t I32;
@@ -442,6 +448,17 @@ private:
           }
         }
 #endif
+        if constexpr (SinglePass) {
+          if (CurBlock.getKind() == CtrlBlockKind::LOOP && Ip < IpEnd &&
+              (*Ip == Opcode::F32_CONST || *Ip == Opcode::F64_CONST) &&
+              U32 >= Ctx->FuncType->NumParams) {
+            auto Local = Builder.getLocalForUpdate(U32);
+            if (Local.isReg() && updatesSameLocal(Ip, IpEnd, U32)) {
+              Stack.push(Local);
+              break;
+            }
+          }
+        }
         handleGetLocal(U32);
         break;
 
@@ -452,6 +469,22 @@ private:
 
       case Opcode::TEE_LOCAL:
         Ip = readSafeLEBNumber(Ip, IpEnd, U32);
+#if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
+        if constexpr (FoldLoads) {
+          // In a straight-line leaf or wrapper, an adjacent final get
+          // needs only a second independently owned snapshot. Leave the
+          // original on the stack and avoid a round trip via its home.
+          if (!In.Resume && IpEnd - Ip >= 2 && *Ip == Opcode::GET_LOCAL &&
+              U32 < 32 && Ip[1] == U32 && getTop().isTempReg() &&
+              (getTop().getType() == WASMType::I32 ||
+               getTop().getType() == WASMType::I64) &&
+              Builder.isLastLinearRead(U32, Ip + 2)) {
+            push(Builder.copyToTemp(getTop()));
+            Ip += 2;
+            break;
+          }
+        }
+#endif
         handleTeeLocal(U32);
         if constexpr (FoldLoads) {
           if (CurBlock.getKind() == CtrlBlockKind::LOOP && Ip < IpEnd &&
@@ -839,13 +872,13 @@ private:
         break;
 
       case Opcode::F32_ADD:
-        handleBinary<WASMType::F32, BinaryOperator::BO_ADD>();
+        handleFloatBinary<WASMType::F32, BinaryOperator::BO_ADD>(Ip, IpEnd);
         break;
       case Opcode::F32_SUB:
-        handleBinary<WASMType::F32, BinaryOperator::BO_SUB>();
+        handleFloatBinary<WASMType::F32, BinaryOperator::BO_SUB>(Ip, IpEnd);
         break;
       case Opcode::F32_MUL:
-        handleBinary<WASMType::F32, BinaryOperator::BO_MUL>();
+        handleFloatBinary<WASMType::F32, BinaryOperator::BO_MUL>(Ip, IpEnd);
         break;
       case Opcode::F32_DIV:
         handleFDiv<WASMType::F32, BinaryOperator::BO_DIV>();
@@ -883,13 +916,13 @@ private:
         break;
 
       case Opcode::F64_ADD:
-        handleBinary<WASMType::F64, BinaryOperator::BO_ADD>();
+        handleFloatBinary<WASMType::F64, BinaryOperator::BO_ADD>(Ip, IpEnd);
         break;
       case Opcode::F64_SUB:
-        handleBinary<WASMType::F64, BinaryOperator::BO_SUB>();
+        handleFloatBinary<WASMType::F64, BinaryOperator::BO_SUB>(Ip, IpEnd);
         break;
       case Opcode::F64_MUL:
-        handleBinary<WASMType::F64, BinaryOperator::BO_MUL>();
+        handleFloatBinary<WASMType::F64, BinaryOperator::BO_MUL>(Ip, IpEnd);
         break;
       case Opcode::F64_DIV:
         handleFDiv<WASMType::F64, BinaryOperator::BO_DIV>();
@@ -1417,6 +1450,27 @@ private:
 
   // ==================== Variable Instruction Handlers ====================
 
+  // The local can be the destructive destination only if the entire
+  // sequence is non-trapping, unobservable and ends in a write to itself.
+  static bool updatesSameLocal(const uint8_t *P, const uint8_t *End,
+                               uint32_t Index) {
+    const bool F32 = *P == Opcode::F32_CONST;
+    const auto Const = *P;
+    const auto Size = F32 ? 5 : 9;
+    for (unsigned I = 0; I < 4 && End - P > Size && *P == Const; ++I) {
+      P += Size;
+      if (*P != (F32 ? Opcode::F32_ADD : Opcode::F64_ADD) &&
+          *P != (F32 ? Opcode::F32_SUB : Opcode::F64_SUB) &&
+          *P != (F32 ? Opcode::F32_MUL : Opcode::F64_MUL))
+        return false;
+      ++P;
+      if (End - P >= 2 && *P == Opcode::SET_LOCAL && Index < 128 &&
+          P[1] == Index)
+        return true;
+    }
+    return false;
+  }
+
   void handleGetLocal(uint32_t LocalIdx) {
     Operand Result = Builder.handleGetLocal(LocalIdx);
     push(Result);
@@ -1638,6 +1692,33 @@ private:
     Operand Opnd = pop();
     Operand Result = Builder.template handleBitCountOp<Type, Opr>(Opnd);
     push(Result);
+  }
+
+  template <WASMType Type, BinaryOperator Opr>
+  void handleFloatBinary(const uint8_t *Ip, const uint8_t *End) {
+    if constexpr (SinglePass) {
+      // A straight-line arithmetic consumer propagates any NaN and checks
+      // its own result. Only a fixed-width constant may intervene: no
+      // control flow, local writes, bit observers or tier boundaries.
+      constexpr bool F32 = Type == WASMType::F32;
+      constexpr auto Const = F32 ? Opcode::F32_CONST : Opcode::F64_CONST;
+      constexpr int Size = F32 ? 5 : 9;
+      if (End - Ip > Size && *Ip == Const)
+        Ip += Size;
+      if (Ip < End && (*Ip == (F32 ? Opcode::F32_ADD : Opcode::F64_ADD) ||
+                       *Ip == (F32 ? Opcode::F32_SUB : Opcode::F64_SUB) ||
+                       *Ip == (F32 ? Opcode::F32_MUL : Opcode::F64_MUL))) {
+        Operand RHS = pop();
+        Operand LHS = pop();
+        Stack.push(Builder.template handleBinaryOp<Type, Opr, false>(LHS, RHS));
+        return;
+      }
+      Operand RHS = pop();
+      Operand LHS = pop();
+      Stack.push(Builder.template handleBinaryOp<Type, Opr>(LHS, RHS));
+      return;
+    }
+    handleBinary<Type, Opr>();
   }
 
   template <WASMType Type, BinaryOperator Opr> void handleBinary() {

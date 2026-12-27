@@ -65,7 +65,8 @@ The Lazy-JIT compilation framework (ZetaEngine) incorporates two execution modes
 
 `Lazy JIT` relies on `LLVM` 15 for code generation. You can install llvm-15 by download pre-built llvm 15 from github.
 
-Then, build ZetaEngine with `Lazy JIT` (multipass JIT) mode:
+**Linux ARM64 or Apple Silicon:** follow the [native LLVM 15 build and self-check](docs/start.md#native-arm64-multipass)
+for Wasm and EVM. The example below is for x86-64 Wasm.
 
 ```cpp
 cmake -B build -DCMAKE_BUILD_TYPE=Debug -DZEN_ENABLE_MULTIPASS_JIT=ON -DLLVM_DIR=<llvm-path>/lib/cmake/llvm -DLLVM_SYS_150_PREFIX=<llvm-path>
@@ -74,10 +75,19 @@ cmake --build build
 
 Consult: [docs/user-guide.md](docs/user-guide.md) for other CMake options.
 
-MultiPass and Wasm Lazy JIT support x86-64 and ARM64. On Linux ARM64 and Apple Silicon, use LLVM 15 with the native AArch64 target and build with `-DZEN_ENABLE_SINGLEPASS_JIT=OFF`. The ARM64 backend uses explicit trap checks and atomic lazy dispatch slots. Private tiering remains x86-only. For opt-in ARM64 Wasm loop OSR, build both JITs with EVM off, enable multithreaded Lazy JIT and set `RuntimeConfig::EnableLazyLoopOSR` on the runtime. See [SinglePass](docs/modules/singlepass/spec.md#arm64-loop-osr).
+MultiPass and Wasm Lazy JIT support x86-64 and ARM64. On Linux ARM64 and Apple Silicon, use LLVM 15 with the native AArch64 target and build with `-DZEN_ENABLE_SINGLEPASS_JIT=OFF`. The ARM64 backend uses explicit trap checks and atomic lazy dispatch slots. Private tiering and loop OSR are off by default on ARM64. With both enabled, OSR takes priority for eligible loops. For opt-in ARM64 Wasm loop OSR, build both JITs with EVM off, enable multithreaded Lazy JIT and set `RuntimeConfig::EnableLazyLoopOSR` on the runtime. See [SinglePass](docs/modules/singlepass/spec.md#arm64-loop-osr).
 
-Private WASM loop helpers can optionally upgrade from FastRA to Greedy using
-call heat, bounded loop sampling and a per-module compilation budget:
+For hardened Apple Silicon applications, add `-DZEN_ENABLE_MAP_JIT=ON` to
+the MultiPass-only build and sign the executable with the
+`com.apple.security.cs.allow-jit` entitlement. DTVM needs the process's
+single JIT mapping (1 GiB virtual arena); this option is not for processes
+that already allocate one. It does not require unsigned executable memory
+or disabling library validation. Enable `ZEN_ENABLE_DUMP_CALL_STACK` for
+Wasm guest traces (disables guest inlining on this backend).
+
+With multithreaded Lazy JIT, private Wasm loop helpers can optionally upgrade
+from FastRA to Greedy on x86-64 or from fast to optimized LLVM code generation
+on ARM64. Both use call heat, bounded loop sampling and a per-module compilation budget:
 
 ```sh
 dtvm -m multipass --enable-multipass-lazy --enable-lazy-private-tiering program.wasm
@@ -86,7 +96,9 @@ dtvm -m multipass --enable-multipass-lazy --enable-lazy-private-tiering program.
 This experimental policy is disabled by default. Use `--lazy-tier-policy`
 (`calls`, `loops`, `budgeted`) for comparisons; see the
 [design and measurements](docs/changes/2026-11-06-private-loop-tiering/README.md)
-for eligibility, budget controls and limitations.
+for x86 eligibility, budget controls and limitations. The
+[LLVM policy](docs/changes/2026-12-26-arm64-private-tiering/README.md)
+uses local count instead of measured spills and changes only future calls.
 
 ### Other Modes
 

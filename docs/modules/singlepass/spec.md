@@ -74,7 +74,10 @@ literal labels before flattening and relocation.
 On both backends, f32 and f64 add, sub, mul, div, min, max, sqrt, ceil,
 floor, trunc, nearest, promote and demote produce positive canonical NaNs
 (`0x7fc00000` or `0x7ff8000000000000`) before the next instruction can
-observe the bits. Reinterpretation, abs, neg and copysign preserve payloads.
+observe the bits. Adjacent same-width add/sub/mul operations, optionally
+separated by one constant of that width, can share the final NaN check:
+the intermediate has one consumer and a NaN necessarily propagates.
+No rounding steps are fused. Reinterpretation, abs, neg and copysign preserve payloads.
 
 The x64 backend reduces unsigned `i32` and `i64` division and remainder by
 eligible immediate constants to shifts, masks, or compact reciprocal
@@ -106,7 +109,7 @@ is eligible only when its operands differ by a constant and its
 condition has at most one potentially nonzero bit. Equality uses the
 same test on the XOR of its inputs. Shift counts wrap modulo 32.
 
-Analysis is bounded to 768 bytes, two i32 inputs, four locals including
+Leaf analysis is bounded to 768 bytes, two i32 inputs, four locals including
 parameters and eight stack values. The visitor requires at least 24
 integer arithmetic instructions in the function, four selects before
 the cut and a single stack result. Skipped local writes must be dead
@@ -122,6 +125,24 @@ If several masked terms use the same XOR of two inputs, retain one
 temporary until the last term and copy it before masking. Terms that select
 the same single bit can share a shift to bit zero. Multiplying that zero or
 one by the union of distinct destination bits gives their exact XOR.
+
+#### Composing integer calls
+
+With hardware stack probes and checked arithmetic disabled, x64 Lazy
+Tier-0 outside dWasm can apply the same analysis to a straight-line
+wrapper of at most 64 bytes with one or two direct calls. Accept only
+internal leaves satisfying the bounds above. Substitute the caller's
+expressions for parameters so known zero bits and constants can prove
+a select or equality. Require a single i32 result, complete evaluation
+of each function through its final end, at least four selects in total
+and the same cost threshold. Callee locals start fresh on each call.
+
+Allow up to eight masked shifts for the composed result. Try the bitwise
+majority of the three densest output rows as a shared parity. XOR out
+that parity only where it reduces the residual input count. The entire
+plan uses caller parameters and ordinary instruction handlers. No extra
+frame, tier counter or call is emitted for these pure leaves. A rejected
+plan emits nothing and ordinary decoding resumes at the wrapper entry.
 
 #### Fixed registers and return values
 
@@ -155,6 +176,17 @@ or dispatch counter at that site. The caller retains stack checks and
 accounts for any extra temporaries in its own frame.
 
 #### Loop local registers
+
+Standalone SinglePass can reserve a register for a single f32 loop local
+as well as f64. On AArch64, functions with floating-point operations
+outside the self-contained ABI and loop OSR can use v7 if not occupied
+by parameters and x9–x11 for ranked integer locals with hardware bounds
+checks. Calls preserve occupied temporaries.
+
+A register local may be updated in place for a straight-line sequence
+of same-width constant adds, subtracts and multiplies ending in a set
+of that same local. No other operand can read the partially updated
+value. The last operation still checks for NaN before the local write.
 
 With hardware bounds checks on x64, standalone Singlepass can keep up to
 three integer locals read before an update in a loop in registers. The
@@ -312,6 +344,14 @@ Update these assertions when changing `Instance` layout.
   RSI stay there. Move live RDX to R10 before using RDX as scratch.
   Both homes stay reserved for the function. Each local read still
   snapshots the value so a later assignment cannot alter a stack operand.
+
+- The same bounded scan records the last read offset per tracked index
+  in eligible leaves and straight-line wrappers. For a temporary integer
+  register followed by local.tee and the final local.get of the same
+  slot, copy the register into a distinct temporary for the second value.
+  Omit the dead local write. Inline bodies, untracked indices, later reads
+  and unsupported encodings use the ordinary visitor. This does not assume
+  any register survives a call or a change of compilation tier.
 
 ## Cross-References
 

@@ -1,6 +1,6 @@
 # Change: ARM64 SinglePass loop OSR
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-26
 - **Tier**: Full
 

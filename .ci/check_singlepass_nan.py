@@ -25,12 +25,28 @@ def cases(width, payload, canonical):
     yield "infinity", f"({f}.div {one} {x})", 0, canonical ^ quiet
     # Signaling NaNs must not even be quieted by bitwise operations.
     snan = payload ^ quiet
+    yield "imm", f"({f}.const -0.25)", 0, (0xBE800000 if width == 32 else 0xBFD0000000000000)
+    yield "raw", f"({f}.const -nan:0x12345)", 0, sign | (canonical ^ quiet) | 0x12345
+    product = f"({f}.mul {x} {one})"
+    yield "chain", f"({f}.sub {one} ({f}.add {product} {one}))", snan, canonical
+    yield "boundary", f"({f}.copysign {product} {x})", snan, sign | canonical
     yield "signal", f"({f}.add {x} {one})", snan, canonical
     yield "after", f"({f}.neg ({f}.add {x} {one}))", payload, sign | canonical
     yield "bits", x, snan, snan
     yield "abs", f"({f}.abs {x})", snan, snan ^ sign
     yield "neg", f"({f}.neg {x})", snan, snan ^ sign
     yield "copy", f"({f}.copysign {x} {one})", snan, snan ^ sign
+    # Exercise the register-backed recurrence and its first bit observer.
+    for name, arg, expected in [("loop_nan", snan, sign | canonical),
+                                ("loop_zero", sign, 0)]:
+        yield name, f"""(local.set $x {x})
+            (local.set $done (i32.const 3))
+            (loop $repeat
+              (local.set $x ({f}.add ({f}.mul (local.get $x) {one}) ({f}.const -0)))
+              (br_if $repeat (local.tee $done (i32.sub (local.get $done) (i32.const 1)))))
+            ({f}.neg (local.get $x))""", arg, expected
+    yield "convert", f"({f}.convert_i{width}_s (local.get 0))", 1, (
+        0x3F800000 if width == 32 else 0x3FF0000000000000)
     if width == 32:
         yield "promote", f"(f64.promote_f32 {x})", snan, 0x7FF8000000000000
     else:
@@ -53,8 +69,11 @@ def check(dtvm, mode, wasm, base):
         for op, expr, arg, expected in cases(width, payload, canonical):
             name = f"{op}{width}"
             out = {"promote": 64, "demote": 32}.get(op, width)
-            functions.append(f'(func (export "{name}") (param i{width}) (result i{out}) '
-                             f'(i{out}.reinterpret_f{out} {expr}))')
+            if op.startswith("loop_"):
+                body = f"(local $x f{width}) (local $done i32) {expr} i{out}.reinterpret_f{out}"
+            else:
+                body = f"(i{out}.reinterpret_f{out} {expr})"
+            functions.append(f'(func (export "{name}") (param i{width}) (result i{out}) {body})')
             signed = arg - (1 << width) if arg >> (width - 1) else arg
             tests.append((name, signed, f"{expected:#x}:i{out}"))
     wat = wasm.with_suffix(".wat")

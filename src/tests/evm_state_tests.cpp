@@ -21,9 +21,6 @@ using namespace zen::evm_test_utils;
 
 namespace {
 
-// TODO: RunMode selection logic will be refactored in the future.
-constexpr auto STATE_TEST_RUN_MODE = common::RunMode::InterpMode;
-
 struct TxIntrinsicCost {
   int64_t Intrinsic = 0;
   int64_t Min = 0;
@@ -127,27 +124,17 @@ evmc_revision getTargetRevision() {
 RuntimeConfig buildRuntimeConfig() {
   RuntimeConfig Config;
 
-  const bool MultipassSupported =
-#ifdef ZEN_ENABLE_MULTIPASS_JIT
-      true;
-#else
-      false;
-#endif
-
-  if (STATE_TEST_RUN_MODE == common::RunMode::MultipassMode &&
-      !MultipassSupported) {
-#ifndef NDEBUG
-    std::cerr << "Multipass requested but not built, falling back to "
-                 "interpreter"
-              << std::endl;
-#endif // NDEBUG
+  const char *Mode = std::getenv("DTVM_STATE_TEST_MODE");
+  if (!Mode || std::strcmp(Mode, "interpreter") == 0) {
     Config.Mode = common::RunMode::InterpMode;
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+  } else if (std::strcmp(Mode, "multipass") == 0) {
+    Config.Mode = common::RunMode::MultipassMode;
+    Config.DisableMultipassMultithread = true;
+#endif
   } else {
-    Config.Mode = STATE_TEST_RUN_MODE;
-    if (Config.Mode == common::RunMode::UnknownMode) {
-      Config.Mode = MultipassSupported ? common::RunMode::MultipassMode
-                                       : common::RunMode::InterpMode;
-    }
+    throw std::runtime_error(std::string("Unsupported state test mode: ") +
+                             Mode);
   }
 
   Config.EnableEvmGasMetering = true;
@@ -631,6 +618,17 @@ ExecutionResult executeStateTest(const StateTestFixture &Fixture,
     ExecConfig.MaxFeePerBlobGas = PT.MaxFeePerBlobGas;
 
     auto ExecResult = MockedHost->executeTransaction(ExecConfig);
+    const auto &Output = MockedHost->getReturnData();
+    testing::Test::RecordProperty("calls",
+                                  std::to_string(MockedHost->getVMCalls()));
+    testing::Test::RecordProperty("jit",
+                                  std::to_string(MockedHost->getJITCalls()));
+    testing::Test::RecordProperty("evmc", std::to_string(ExecResult.Status));
+    testing::Test::RecordProperty("gas", std::to_string(ExecResult.GasUsed));
+    testing::Test::RecordProperty("charged",
+                                  std::to_string(ExecResult.GasCharged));
+    testing::Test::RecordProperty(
+        "output", zen::utils::toHex(Output.data(), Output.size()));
 
 #ifndef NDEBUG
     std::cout << "ExecutionSucceeded: " << ExecResult.Success << std::endl;
@@ -664,6 +662,7 @@ ExecutionResult executeStateTest(const StateTestFixture &Fixture,
     std::vector<std::string> AllErrors;
 
     std::string ActualStateRoot = calculateStateRootHash(*MockedHost);
+    testing::Test::RecordProperty("root", ActualStateRoot);
     if (ActualStateRoot != ExpectedResult.ExpectedHash) {
       AllErrors.push_back("State root mismatch" +
                           std::string("\n  Expected: ") +
@@ -673,6 +672,7 @@ ExecutionResult executeStateTest(const StateTestFixture &Fixture,
 
     std::string ActualLogsHash =
         "0x" + calculateLogsHash(MockedHost->recorded_logs);
+    testing::Test::RecordProperty("logs", ActualLogsHash);
     if (ActualLogsHash != ExpectedResult.ExpectedLogs) {
       AllErrors.push_back("Logs hash mismatch" + std::string("\n  Expected: ") +
                           ExpectedResult.ExpectedLogs +
@@ -861,6 +861,7 @@ TEST_P(EVMStateTest, ExecutesStateTest) {
 
   ASSERT_NE(Param.Fixture, nullptr);
 
+  RecordProperty("fork", Param.ForkName);
   ExecutionResult Result =
       executeStateTest(*Param.Fixture, Param.ForkName, Param.Expected);
 
