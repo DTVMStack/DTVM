@@ -147,17 +147,22 @@ allocation. These rules are disabled for dWasm.
   memory and FP operations in order. Restore the final address, counter
   and equal flags. Limit matching to 16 instructions, 48 body bytes
   before the address update and four loops per function in layout order.
-- A leading i32 or i64 load and one matching store can carry a value
-  across a self-edge. Require equal base, index, scale and offset, invariant
-  address registers, a full-width definition and an unchanged stored register
-  through the branch. For byte and word loads extending to i32, require a
-  store of the corresponding low byte or word. Repeat the sign or zero
-  extension in a register at the loop header so the final arithmetic
-  result survives on exit. Additional 8-, 16-, 32- or 64-bit stores
-  require the same address expression and disjoint byte ranges.
-  Reject partial overlap and unknown aliases. Keep the initial load, every
-  store and all other reads in order, even when a source read can overlap
-  the accumulator. This assumes ordinary unshared memory and a call-free loop.
+- A fixed-address load and one matching store can carry a value across
+  a self-edge. Require equal base, index, scale and offset, invariant
+  address registers and an unchanged store source through the branch.
+  Full-width i32 and i64 updates require a definition in the load register.
+  For byte and word loads extending to i32, re-extend the low byte or
+  word from the actual store source on the backedge. This preserves the
+  full result and flags on exit. Allow one preceding independent i32
+  load (including zero-extended bytes or words). Repeat that load after
+  recovering the accumulator, even if the load overwrites the store
+  source. Skip this replay on ordinary entry. Bound each of the two
+  candidate scans to 15 body instructions and 96 encoded body bytes.
+  Additional 8-, 16-, 32- or 64-bit stores require the same address
+  expression and disjoint byte ranges. Reject partial overlap and
+  unknown aliases. Keep the initial load, every store and all other
+  reads in order, even when a source read can overlap the accumulator.
+  This assumes ordinary unshared memory and a call-free loop.
 - When a loop starts with two i32 copies of one input, defer the second
   until fallthrough if the first copy survives and the second destination
   is neither read nor written in the body or needed on reentry. Use the

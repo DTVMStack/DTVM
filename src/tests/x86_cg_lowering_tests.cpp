@@ -2261,13 +2261,18 @@ TEST(X86CgLowering, ForwardNarrowAccumulatorReextendsOnlyOnTheBackedge) {
     Word,
     SignedWord,
     OtherSource,
+    SourceClobbered,
+    Prefix,
+    PrefixReadsAcc,
+    PrefixWritesAcc,
     WrongWidth,
     PartialOverlap,
     Adjacent,
     Clobbered
   };
-  for (auto Case : {Byte, SignedByte, Word, SignedWord, OtherSource, WrongWidth,
-                    PartialOverlap, Adjacent, Clobbered}) {
+  for (auto Case : {Byte, SignedByte, Word, SignedWord, OtherSource,
+                    SourceClobbered, Prefix, PrefixReadsAcc, PrefixWritesAcc,
+                    WrongWidth, PartialOverlap, Adjacent, Clobbered}) {
     SCOPED_TRACE(Case);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -2289,19 +2294,29 @@ TEST(X86CgLowering, ForwardNarrowAccumulatorReextendsOnlyOnTheBackedge) {
     const bool IsByte = Case == Byte || Case == SignedByte;
     const bool Signed = Case == SignedByte || Case == SignedWord;
     const auto Acc = IsByte ? X86::EDI : X86::R9D;
+    const bool Different = Case == OtherSource || Case == SourceClobbered ||
+                           Case == Prefix || Case == PrefixReadsAcc ||
+                           Case == PrefixWritesAcc;
+    if (Case == Prefix || Case == PrefixReadsAcc || Case == PrefixWritesAcc)
+      Emit(X86::MOVZX32rm8,
+           {Def(Case == PrefixWritesAcc ? Acc : X86::EDX), Reg(X86::RBX),
+            Imm(1), Reg(Case == PrefixReadsAcc ? X86::R9 : X86::RSI), Imm(4),
+            Reg(0)});
     Emit(IsByte ? (Signed ? X86::MOVSX32rm8 : X86::MOVZX32rm8)
                 : (Signed ? X86::MOVSX32rm16 : X86::MOVZX32rm16),
          {Def(Acc), Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0)});
     Emit(X86::ADD32rr, {Def(Acc), Reg(Acc), Reg(X86::ECX)});
-    auto Src = IsByte                ? X86::DIL
-               : Case == WrongWidth  ? X86::R9B
-               : Case == OtherSource ? X86::DX
-                                     : X86::R9W;
+    auto Src = IsByte               ? X86::DIL
+               : Case == WrongWidth ? X86::R9B
+               : Different          ? X86::DX
+                                    : X86::R9W;
     Emit(IsByte || Case == WrongWidth ? X86::MOV8mr : X86::MOV16mr,
          {Reg(X86::RBX), Imm(1), Reg(X86::RSI), Imm(0), Reg(0), Reg(Src)});
     if (Case == PartialOverlap || Case == Adjacent)
       Emit(X86::MOV16mr, {Reg(X86::RBX), Imm(1), Reg(X86::RSI),
                           Imm(Case == Adjacent ? 2 : 1), Reg(0), Reg(X86::DX)});
+    if (Case == SourceClobbered)
+      Emit(X86::MOV32rr, {Def(X86::EDX), Reg(X86::ECX)});
     if (Case == Clobbered)
       Emit(X86::MOV32rr, {Def(Acc), Reg(X86::ECX)});
     Emit(X86::TEST32rr, {Reg(X86::ECX), Reg(X86::ECX)});
@@ -2322,6 +2337,20 @@ TEST(X86CgLowering, ForwardNarrowAccumulatorReextendsOnlyOnTheBackedge) {
       EXPECT_EQ(uint8_t(Bytes[Target + 1]), 0x0f);
       EXPECT_EQ(uint8_t(Bytes[Target + 2]), (Signed ? 0xbe : 0xb6) + !IsByte);
       EXPECT_EQ(uint8_t(Bytes[Target + 3]), IsByte ? 0xff : 0xc9);
+    } else if (Case == OtherSource || Case == Prefix) {
+      // The first entry skips MOVZX r9d,dx and the optional replay of the
+      // preceding load into EDX, which clobbers the stored value.
+      const int PrefixBytes = Case == Prefix ? 5 : 0;
+      ASSERT_EQ(Target, 7 + PrefixBytes);
+      ASSERT_GT(Branch, Target + 4 + PrefixBytes);
+      EXPECT_EQ(uint8_t(Bytes[Target - 2]), 0xeb);
+      EXPECT_EQ(uint8_t(Bytes[Target - 1]), 4 + PrefixBytes);
+      EXPECT_EQ(uint8_t(Bytes[Target]), 0x44);
+      EXPECT_EQ(uint8_t(Bytes[Target + 1]), 0x0f);
+      EXPECT_EQ(uint8_t(Bytes[Target + 2]), 0xb7);
+      EXPECT_EQ(uint8_t(Bytes[Target + 3]), 0xca);
+      for (int J = 0; J < PrefixBytes; ++J)
+        EXPECT_EQ(Bytes[J], Bytes[Target + 4 + J]);
     } else {
       EXPECT_EQ(Target, 0);
     }

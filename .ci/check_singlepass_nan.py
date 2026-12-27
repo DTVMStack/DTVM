@@ -2,6 +2,7 @@
 """Check observable Wasm float bits, not the spec suite's NaN classes."""
 
 import argparse
+import json
 import statistics
 import subprocess
 import tempfile
@@ -45,6 +46,19 @@ def cases(width, payload, canonical):
               (local.set $x ({f}.add ({f}.mul (local.get $x) {one}) ({f}.const -0)))
               (br_if $repeat (local.tee $done (i32.sub (local.get $done) (i32.const 1)))))
             ({f}.neg (local.get $x))""", arg, expected
+    for name, arg, expected in [("loop_store_nan", snan, canonical),
+                                ("loop_store_one", 0x3F800000 if width == 32 else
+                                 0x3FF0000000000000, 0x40400000 if width == 32 else
+                                 0x4008000000000000)]:
+        yield name, f"""(local.set $p (i32.const 1))
+            ({f}.store (local.get $p) {x})
+            (local.set $done (i32.const 3))
+            (loop $repeat
+              ({f}.store offset=16 (local.get $p)
+                (local.tee $x ({f}.add (local.get $x)
+                  ({f}.mul ({f}.load (local.get $p)) ({f}.load (local.get $p))))))
+              (br_if $repeat (local.tee $done (i32.sub (local.get $done) (i32.const 1)))))
+            ({f}.load offset=16 (local.get $p))""", arg, expected
     yield "convert", f"({f}.convert_i{width}_s (local.get 0))", 1, (
         0x3F800000 if width == 32 else 0x3FF0000000000000)
     if width == 32:
@@ -70,14 +84,14 @@ def check(dtvm, mode, wasm, base):
             name = f"{op}{width}"
             out = {"promote": 64, "demote": 32}.get(op, width)
             if op.startswith("loop_"):
-                body = f"(local $x f{width}) (local $done i32) {expr} i{out}.reinterpret_f{out}"
+                body = f"(local $x f{width}) (local $done i32) (local $p i32) {expr} i{out}.reinterpret_f{out}"
             else:
                 body = f"(i{out}.reinterpret_f{out} {expr})"
             functions.append(f'(func (export "{name}") (param i{width}) (result i{out}) {body})')
             signed = arg - (1 << width) if arg >> (width - 1) else arg
             tests.append((name, signed, f"{expected:#x}:i{out}"))
     wat = wasm.with_suffix(".wat")
-    wat.write_text("(module\n" + "\n".join(functions) + "\n)")
+    wat.write_text("(module (memory 1)\n" + "\n".join(functions) + "\n)")
     subprocess.run(["wat2wasm", wat, "-o", wasm], check=True)
     failures = 0
     for name, arg, expected in tests:
@@ -130,6 +144,7 @@ def measure(base, head, module, options, name, divisor=1_000_000, unit="ms"):
             outputs.add(output)
             if i:  # discard warm-up
                 samples[binary].append(elapsed / divisor)
+    print("samples", name, json.dumps({str(b): times for b, times in samples.items()}))
     if len(outputs) != 1:
         raise SystemExit(f"{name} results differ")
     before, after = (statistics.median(samples[b]) for b in (base, head))
