@@ -968,15 +968,19 @@ private:
 
       case Opcode::F32_CONVERT_S_I32:
         handleConvert<WASMType::F32, WASMType::I32, true>();
+        Ip = foldNormalDivisor<WASMType::F32>(Ip, IpEnd);
         break;
       case Opcode::F32_CONVERT_U_I32:
         handleConvert<WASMType::F32, WASMType::I32, false>();
+        Ip = foldNormalDivisor<WASMType::F32>(Ip, IpEnd);
         break;
       case Opcode::F32_CONVERT_S_I64:
         handleConvert<WASMType::F32, WASMType::I64, true>();
+        Ip = foldNormalDivisor<WASMType::F32>(Ip, IpEnd);
         break;
       case Opcode::F32_CONVERT_U_I64:
         handleConvert<WASMType::F32, WASMType::I64, false>();
+        Ip = foldNormalDivisor<WASMType::F32>(Ip, IpEnd);
         break;
       case Opcode::F32_DEMOTE_F64:
         handleConvert<WASMType::F32, WASMType::F64, false>();
@@ -984,15 +988,19 @@ private:
 
       case Opcode::F64_CONVERT_S_I32:
         handleConvert<WASMType::F64, WASMType::I32, true>();
+        Ip = foldNormalDivisor<WASMType::F64>(Ip, IpEnd);
         break;
       case Opcode::F64_CONVERT_U_I32:
         handleConvert<WASMType::F64, WASMType::I32, false>();
+        Ip = foldNormalDivisor<WASMType::F64>(Ip, IpEnd);
         break;
       case Opcode::F64_CONVERT_S_I64:
         handleConvert<WASMType::F64, WASMType::I64, true>();
+        Ip = foldNormalDivisor<WASMType::F64>(Ip, IpEnd);
         break;
       case Opcode::F64_CONVERT_U_I64:
         handleConvert<WASMType::F64, WASMType::I64, false>();
+        Ip = foldNormalDivisor<WASMType::F64>(Ip, IpEnd);
         break;
       case Opcode::F64_PROMOTE_F32:
         handleConvert<WASMType::F64, WASMType::F32, false>();
@@ -1516,19 +1524,6 @@ private:
         return Ip + 1;
       }
     }
-    if constexpr (FoldLoads && DestType == SrcType &&
-                  (DestType == WASMType::F32 || DestType == WASMType::F64)) {
-      constexpr bool F32 = DestType == WASMType::F32;
-      if (End - Ip >= 2 && Ip[0] == (F32 ? Opcode::F32_MUL : Opcode::F64_MUL) &&
-          Ip[1] == (F32 ? Opcode::F32_ADD : Opcode::F64_ADD) &&
-          Builder.getCurrentBlockInfo().getKind() == CtrlBlockKind::LOOP &&
-          getTop().isTempReg()) {
-        // Keep the existing multiply and add separate. The adjacent add
-        // checks for NaN before any use can observe the product.
-        Builder.template multiplyByLoad<DestType>(getTop(), Base, Offset);
-        return Ip + 1;
-      }
-    }
     Operand Result = Builder.template handleLoad<DestType, SrcType, Sext>(
         Base, Offset, Align);
     push(Result);
@@ -1753,6 +1748,35 @@ private:
     Operand Opnd = pop();
     Operand Result = Builder.template handleUnaryOp<Type, Opr>(Opnd);
     push(Result);
+  }
+
+  // An integer conversion is finite. Division by a normal constant can
+  // overflow but cannot yield NaN. Keep subnormals on the checked path.
+  template <WASMType Type>
+  const uint8_t *foldNormalDivisor(const uint8_t *Ip, const uint8_t *End) {
+    if constexpr (SinglePass) {
+      constexpr bool F32 = Type == WASMType::F32;
+      using Bits = std::conditional_t<F32, uint32_t, uint64_t>;
+      constexpr unsigned Size = sizeof(Bits) + 1;
+      if (End - Ip > Size &&
+          Ip[0] == (F32 ? Opcode::F32_CONST : Opcode::F64_CONST) &&
+          Ip[Size] == (F32 ? Opcode::F32_DIV : Opcode::F64_DIV)) {
+        Bits Value;
+        readFixedNumber(Ip + 1, End, Value);
+        constexpr Bits Mask = F32 ? 0x7f800000u : 0x7ff0000000000000ull;
+        if ((Value & Mask) && (Value & Mask) != Mask) {
+          std::conditional_t<F32, float, double> Divisor;
+          readFixedNumber(Ip + 1, End, Divisor);
+          handleConst<Type>(Divisor);
+          Operand RHS = pop();
+          Operand LHS = pop();
+          push(Builder.template handleBinaryOp<Type, BinaryOperator::BO_DIV,
+                                               false>(LHS, RHS));
+          return Ip + Size + 1;
+        }
+      }
+    }
+    return Ip;
   }
 
   template <WASMType Type, BinaryOperator Opr> void handleFDiv() {

@@ -56,3 +56,21 @@ for w in (32, 64):
                                    "-f", "run", "--args=5"]) for b in sys.argv[1:]]
         assert len(set(results)) == 1, results
         print("address", w, value, results[0])
+import sys
+import subprocess as s
+from pathlib import Path
+n=0
+for w in [32,64]:
+ fs=[]
+ for v in [32,64]:
+  for sign in ['u','s']:
+   for val in ['0','-0','1','-2.5','0x1p-145','nan:0x123','inf','-inf','0x1p-110']:
+    for num in [0,-1]:
+     fs.append(f'(func (export "f{len(fs)}") (result i{w}) (i{w}.reinterpret_f{w} (f{w}.div (f{w}.convert_i{v}_{sign} (i{v}.const {num})) (f{w}.const {val}))))')
+ Path('build/div5.wat').write_text('(module '+' '.join(fs)+')')
+ s.check_call(['wat2wasm','build/div5.wat','-o','build/div5.wasm'])
+ for i in range(len(fs)):
+  out=[s.check_output([b,'build/div5.wasm','-m','singlepass','-f',f'f{i}']) for b in sys.argv[1:]]
+  assert len(set(out))==1,(fs[i],out)
+  print(w,i,out[0]); n+=1
+print(n)
