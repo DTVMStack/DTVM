@@ -1814,6 +1814,12 @@ public:
 #endif
 
   template <WASMType Type>
+  void multiplyByLoad(Operand LHS, Operand Base, uint32_t Offset) {
+    constexpr auto Ty = getX64TypeFromWASMType<Type>();
+    ASM.imul<Ty>(LHS.getRegRef<Ty>(), getLoadAddress<Type>(Base, Offset));
+  }
+
+  template <WASMType Type>
   Operand handleLoadAdd(Operand LHS, Operand Base, uint32_t Offset) {
     constexpr auto Ty = getX64TypeFromWASMType<Type>();
     auto Addr = getLoadAddress<Type>(Base, Offset);

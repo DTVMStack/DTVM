@@ -428,11 +428,6 @@ private:
             push(--In.Uses[U32] ? Builder.copyToTemp(Arg) : Arg);
             break;
           }
-          if (Ip < IpEnd && *Ip == Opcode::I32_ADD && getTop().isTempReg() &&
-              CurBlock.getKind() == CtrlBlockKind::LOOP) {
-            Stack.push(Builder.getLocalLoadBase(U32));
-            break;
-          }
           if (Ctx->SelfContainedABI && Ip < IpEnd && *Ip >= Opcode::I32_LOAD &&
               *Ip <= Opcode::I64_LOAD32_U && U32 >= Ctx->FuncType->NumParams) {
             // Only the immediately following load may borrow a local home.
@@ -459,16 +454,6 @@ private:
           }
         }
         handleGetLocal(U32);
-        if constexpr (SinglePass) {
-          // A zero-offset float load does not modify its address register.
-          if (IpEnd - Ip >= 5 && *Ip == Opcode::GET_LOCAL && U32 < 128 &&
-              Ip[1] == U32 &&
-              (Ip[2] == Opcode::F32_LOAD || Ip[2] == Opcode::F64_LOAD) &&
-              Ip[3] < 128 && Ip[4] == 0 && getTop().isTempReg()) {
-            TeeFeedsLoad = true;
-            Ip += 2;
-          }
-        }
         break;
 
       case Opcode::SET_LOCAL:
@@ -1514,7 +1499,7 @@ private:
     Ip = readSafeLEBNumber(Ip, End, Align);
     Ip = readSafeLEBNumber(Ip, End, Offset);
     Operand Base;
-    if constexpr (FoldLoads || SinglePass) {
+    if constexpr (FoldLoads) {
       Base = TeeFeedsLoad ? getTop() : pop();
       TeeFeedsLoad = false;
     } else {
@@ -1528,6 +1513,19 @@ private:
           Builder.getCurrentBlockInfo().getKind() == CtrlBlockKind::LOOP) {
         Operand LHS = pop();
         push(Builder.template handleLoadAdd<DestType>(LHS, Base, Offset));
+        return Ip + 1;
+      }
+    }
+    if constexpr (FoldLoads && DestType == SrcType &&
+                  (DestType == WASMType::F32 || DestType == WASMType::F64)) {
+      constexpr bool F32 = DestType == WASMType::F32;
+      if (End - Ip >= 2 && Ip[0] == (F32 ? Opcode::F32_MUL : Opcode::F64_MUL) &&
+          Ip[1] == (F32 ? Opcode::F32_ADD : Opcode::F64_ADD) &&
+          Builder.getCurrentBlockInfo().getKind() == CtrlBlockKind::LOOP &&
+          getTop().isTempReg()) {
+        // Keep the existing multiply and add separate. The adjacent add
+        // checks for NaN before any use can observe the product.
+        Builder.template multiplyByLoad<DestType>(getTop(), Base, Offset);
         return Ip + 1;
       }
     }
