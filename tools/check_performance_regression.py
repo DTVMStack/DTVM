@@ -30,7 +30,7 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass
-from statistics import median
+from statistics import mean, median
 from typing import Dict, List, Optional, Tuple
 
 
@@ -262,6 +262,42 @@ def run_benchmark_shard(
                 pass
 
 
+def validate_timing(result: BenchmarkResult, lib: str) -> None:
+    if not all(math.isfinite(t) and t > 0 for t in (result.time_ns, result.cpu_time_ns)):
+        raise ValueError(f"Invalid timing for {result.name} in {lib}")
+
+
+def sample_dup_round(
+    lib_path: str, mode: str, benchmark_dir: str, names: List[str],
+    extra_args: List[str], cpu: Optional[int],
+) -> List[BenchmarkResult]:
+    """Measure alternating DUP/POP loops without competing benchmark shards."""
+    # These loops can settle at very different speeds even within one build.
+    # Average independent launches before the outer median picks a speed mode.
+    # 20 x 50 ms gives each case at least the usual 500 ms timing budget.
+    samples = {name: [] for name in names}
+    for _ in range(20):
+        rows = run_benchmark_shard(
+            lib_path, mode, benchmark_dir, exact_filter(names), extra_args,
+            1, "0.05s", cpu,
+        )
+        if len(rows) != len(names) or {row.name for row in rows} != samples.keys():
+            raise ValueError("Missing or duplicate DUP samples")
+        for row in rows:
+            validate_timing(row, lib_path)
+            samples[row.name].append(row)
+
+    return [
+        BenchmarkResult(
+            name,
+            mean(r.time_ns for r in rows),
+            mean(r.cpu_time_ns for r in rows),
+            sum(r.iterations for r in rows),
+        )
+        for name, rows in samples.items()
+    ]
+
+
 def run_benchmark_parallel(
     lib_path: str,
     mode: str,
@@ -271,6 +307,7 @@ def run_benchmark_parallel(
     benchmark_min_time: Optional[str],
     benchmark_jobs: int,
     keep_json_outputs: bool = False,
+    interleaved: bool = False,
 ) -> List[BenchmarkResult]:
     benchmark_filter, remaining_args = split_benchmark_args(extra_args)
 
@@ -299,11 +336,24 @@ def run_benchmark_parallel(
         print(f"::notice::Reduced benchmark jobs from {benchmark_jobs} to {jobs}")
 
     shards = [names[i::jobs] for i in range(jobs)]
+    results: List[BenchmarkResult] = []
+    if interleaved and mode == "interpreter" and not benchmark_min_time:
+        dup_names = [n for n in names if re.fullmatch(r"external/total/synth/DUP[0-9]+/d0", n)]
+        if dup_names:
+            results = sample_dup_round(
+                lib_path, mode, benchmark_dir, dup_names, remaining_args,
+                cpus[0] if cpus else None,
+            )
+            # Keep every other workload on its original CPU.
+            shards = [[n for n in shard if n not in dup_names] for shard in shards]
     temp_paths: List[str] = []
     processes: List[subprocess.Popen] = []
+    shard_numbers = []
 
     try:
         for index, shard_names in enumerate(shards):
+            if not shard_names:
+                continue
             fd, json_out_path = tempfile.mkstemp(suffix=".json")
             os.close(fd)
             temp_paths.append(json_out_path)
@@ -331,12 +381,13 @@ def run_benchmark_parallel(
             processes.append(
                 subprocess.Popen(cmd, env=benchmark_env(lib_path, mode))
             )
+            shard_numbers.append(index + 1)
 
         failures = []
-        for index, process in enumerate(processes):
+        for shard_number, process in zip(shard_numbers, processes):
             return_code = process.wait()
             if return_code != 0:
-                failures.append((index + 1, return_code))
+                failures.append((shard_number, return_code))
 
         if failures:
             for shard, return_code in failures:
@@ -345,7 +396,6 @@ def run_benchmark_parallel(
                 )
             sys.exit(2)
 
-        results: List[BenchmarkResult] = []
         for json_out_path in temp_paths:
             results.extend(parse_benchmark_json_file(json_out_path))
             if keep_json_outputs:
@@ -379,6 +429,7 @@ def run_benchmark(
     benchmark_min_time: Optional[str] = None,
     benchmark_jobs: int = 1,
     keep_json_outputs: bool = False,
+    interleaved: bool = False,
 ) -> List[BenchmarkResult]:
     """Run benchmark and parse JSON output.
 
@@ -403,6 +454,7 @@ def run_benchmark(
         benchmark_min_time,
         benchmark_jobs,
         keep_json_outputs,
+        interleaved,
     )
 
 
@@ -420,7 +472,7 @@ def run_interleaved(
         for side in ((0, 1) if index % 2 == 0 else (1, 0)):
             lib = libraries[side]
             print(f"Round {index + 1}/{repetitions}: {lib}", flush=True)
-            results = run_benchmark(lib_path=lib, repetitions=1, **options)
+            results = run_benchmark(lib_path=lib, repetitions=1, interleaved=True, **options)
             names = {r.name for r in results}
             if not names or len(names) != len(results):
                 raise ValueError(f"Empty or duplicate benchmark results for {lib}")
@@ -429,11 +481,7 @@ def run_interleaved(
             elif names != expected:
                 raise ValueError(f"Benchmark set changed for {lib}: {sorted(names ^ expected)}")
             for result in results:
-                if not all(
-                    math.isfinite(t) and t > 0
-                    for t in (result.time_ns, result.cpu_time_ns)
-                ):
-                    raise ValueError(f"Invalid timing for {result.name} in {lib}")
+                validate_timing(result, lib)
                 samples[side].setdefault(result.name, []).append(result)
 
     def summarize(groups):

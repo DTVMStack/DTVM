@@ -466,36 +466,6 @@ for STACK_TYPE in ${STACK_TYPES[@]}; do
             fi
             print_sccache_stats "before benchmarks"
 
-            if [[ "$BENCHMARK_MODE" == interpreter && -n "$BENCHMARK_BASELINE_LIB" ]]; then
-                python3 - <<'PY'
-import os, subprocess, tempfile, json
-from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
-
-cpus = sorted(os.sched_getaffinity(0))[:3]
-for cpu in cpus:
-    print(cpu, Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text())
-def sample(cpu, repeat, duration, pattern):
-    with tempfile.NamedTemporaryFile() as out:
-        subprocess.run(["taskset", "-c", str(cpu), "./build/bin/evmone-bench",
-                        "./libdtvmapi.so,mode=interpreter", "test/evm-benchmarks/benchmarks",
-                        "--benchmark_out="+out.name, "--benchmark_out_format=json",
-                        f"--benchmark_repetitions={repeat}", f"--benchmark_min_time={duration}",
-                        "--benchmark_filter=^external/total/synth/"+pattern+"$"],
-                       stdout=subprocess.DEVNULL, check=True)
-        return [round(row["real_time"]) for row in json.load(out)["benchmarks"]
-                if row["run_type"] == "iteration"]
-with ThreadPoolExecutor(3) as pool:
-    for i in range(10):
-        for group in ([cpus, cpus[-1:]] if i%2 else [cpus[-1:], cpus]):
-            samples = list(pool.map(lambda cpu: sample(cpu, 1, "0.5s", "DUP8/d[01]"), group))
-            print("control", i, group, samples, flush=True)
-    for i in range(6):
-        print("repeat", i, sample(cpus[-1], 24, "0.05s", "DUP8/d0"), flush=True)
-        print("sweep", i, sample(cpus[-1], 1, "0.1s", "DUP[0-9]+/d0"), flush=True)
-PY
-            fi
-
             BASELINE_CACHE=${BENCHMARK_BASELINE_CACHE:-}
 
             if [ -n "$BASELINE_CACHE" ] && [ -f "$BASELINE_CACHE" ]; then
