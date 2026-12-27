@@ -1,0 +1,53 @@
+name: Native EVM parity
+description: Build and compare differential and state suites on the current runner
+inputs:
+  runner-label:
+    description: Runner label for cross-architecture artifacts
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Start with a fresh build after Apple Silicon JIT checks
+      if: runner.os == 'macOS'
+      shell: bash
+      run: rm -rf build
+
+    - name: Build MultiPass without SinglePass
+      shell: bash
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DLLVM_DIR="$LLVM_DIR" \
+          -DZEN_ENABLE_SINGLEPASS_JIT=OFF \
+          -DZEN_ENABLE_MULTIPASS_JIT=ON \
+          -DZEN_ENABLE_CPU_EXCEPTION=OFF \
+          -DZEN_ENABLE_SPEC_TEST=ON \
+          -DZEN_ENABLE_EVM=ON
+        cmake --build build --target evmDifferentialTests evmStateTests --parallel 3
+
+    - name: Run differential and multi-revision state suites
+      env:
+        DTVM_TEST_REVISION: ALL
+      shell: bash
+      run: |
+        mkdir reports
+        ./tools/easm2bytecode.sh ./tests/evm_asm ./tests/evm_asm
+        build/evmDifferentialTests --gtest_output=xml:reports/differential.xml
+        # The mock host does not implement all Prague transaction rules.
+        filter='ExecuteAllStateTests/*_frontier_opcodes_*_Prague_*_Case_*'
+        for fork in Frontier Homestead Byzantium ConstantinopleFix Istanbul Berlin London Paris Shanghai Cancun; do
+          filter="$filter:ExecuteAllStateTests/*_${fork}_*_Case_*"
+        done
+        for mode in interpreter multipass; do
+          DTVM_STATE_TEST_MODE="$mode" build/evmStateTests \
+            --gtest_filter="$filter" --gtest_brief=1 \
+            --gtest_output="xml:reports/$mode.xml"
+        done
+        python3 tools/native_evm_parity.py reports
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: native-evm-${{ inputs.runner-label }}
+        path: reports/results.json
+        if-no-files-found: error

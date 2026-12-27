@@ -90,6 +90,12 @@ jobs:
           profile: hardened
           runner-label: ${{ matrix.runner }}
 
+      - name: EVM differential and state (${{ matrix.runner }})
+        if: ${{ !cancelled() && steps.apple-setup.outcome == 'success' }}
+        uses: ./.github/actions/native-evm
+        with:
+          runner-label: ${{ matrix.runner }}
+
       - name: Check evm-release
         if: ${{ !cancelled() && steps.apple-setup.outcome == 'success' }}
         uses: ./.github/actions/native-jit
@@ -100,11 +106,58 @@ jobs:
   compare-native:
     name: Cross-architecture Wasm and EVM results
     needs: native-jit
+    # A parity failure must not suppress the independent JIT comparison.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: native-*
+          pattern: native-{ubuntu,macos}-*
       - run: |
           diff -u native-ubuntu-24.04/native.tsv native-ubuntu-24.04-arm/native.tsv
           diff -u native-ubuntu-24.04/native.tsv native-macos-26/native.tsv
+
+  native-evm:
+    name: EVM differential and state (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: X64
+          - runner: ubuntu-24.04-arm
+            arch: ARM64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Check native runner architecture
+        run: test "${{ runner.arch }}" = "${{ matrix.arch }}"
+
+      - name: Install LLVM 15 on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-15-dev libffi-dev libncurses-dev libxml2-dev libzstd-dev zlib1g-dev ninja-build
+          echo "LLVM_DIR=$(llvm-config-15 --cmakedir)" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/native-evm
+        with:
+          runner-label: ${{ matrix.runner }}
+
+  compare:
+    needs: [native-evm, native-jit]
+    # Compare all three reports even if an unrelated JIT profile failed.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-evm-*
+      - name: Compare per-case results with Linux x86-64
+        run: |
+          for runner in ubuntu-24.04-arm macos-26; do
+            diff -u native-evm-ubuntu-24.04/results.json "native-evm-$runner/results.json"
+          done
