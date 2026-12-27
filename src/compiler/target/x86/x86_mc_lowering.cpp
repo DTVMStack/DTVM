@@ -1099,25 +1099,27 @@ static bool tryFoldCountdownReduction(const CgBasicBlock &BB,
 // Do not use it for atomics or shared memories if those are added.
 static bool tryForwardLoopStore(const CgBasicBlock &BB,
                                 SmallVectorImpl<char> &Bytes) {
-  if (BB.empty() ||
-      (BB.front().getOpcode() != X86::MOV32rm &&
-       BB.front().getOpcode() != X86::MOV64rm) ||
-      BB.back().getOpcode() != X86::JCC_1 || !BB.back().getOperand(0).isMBB() ||
+  if (BB.empty() || BB.back().getOpcode() != X86::JCC_1 ||
+      !BB.back().getOperand(0).isMBB() ||
       BB.back().getOperand(0).getMBB() != &BB ||
       !BB.back().getOperand(1).isImm() ||
       uint64_t(BB.back().getOperand(1).getImm()) >= 16)
     return false;
   const auto &Load = BB.front();
-  const bool Wide = Load.getOpcode() == X86::MOV64rm;
-  const int64_t AccWidth = Wide ? 8 : 4;
+  const unsigned Op = Load.getOpcode();
+  const bool Wide = Op == X86::MOV64rm;
+  const bool Byte = Op == X86::MOVZX32rm8 || Op == X86::MOVSX32rm8;
+  const bool Word = Op == X86::MOVZX32rm16 || Op == X86::MOVSX32rm16;
+  if (!Wide && !Byte && !Word && Op != X86::MOV32rm)
+    return false;
+  const int64_t AccWidth = Wide ? 8 : Byte ? 1 : Word ? 2 : 4;
   auto Reg = Load.getOperand(0).getReg();
+  const uint8_t Dst = Wide ? encodeGPR64(Reg) : encodeGPR32(Reg);
   auto Base = Load.getOperand(1).getReg();
   auto Index = Load.getOperand(3).getReg();
   auto *TRI = &BB.getParent()->getRegisterInfo();
   if (!Base || Base == X86::RSP || Base == X86::RBP ||
-      !Load.getOperand(4).isImm() ||
-      (Wide ? encodeGPR64(Reg) : encodeGPR32(Reg)) >= 16 || Reg == X86::ESP ||
-      Reg == X86::RSP)
+      !Load.getOperand(4).isImm() || Dst >= 16 || Dst == 4)
     return false;
   // A prior 32-bit definition also clears the upper half, like the
   // eliminated reload. Reject writes to any alias after the store.
@@ -1133,8 +1135,21 @@ static bool tryForwardLoopStore(const CgBasicBlock &BB,
       return false;
     if (Stored && MI.modifiesRegister(Reg, TRI))
       return false;
+    if (&MI == &Load && (Byte || Word)) {
+      // The next iteration sees exactly the low byte or word written by
+      // the store. Re-extend at the header, never before the exit branch:
+      // the full arithmetic result and flags can both be live on exit.
+      const bool Signed = Op == X86::MOVSX32rm8 || Op == X86::MOVSX32rm16;
+      const uint8_t Extend = (Signed ? 0xbe : 0xb6) + Word;
+      if (!emitMemOp(Out, Load, 1, 0, 0x0f, Extend, Dst, false))
+        return false;
+      Start = Out.size();
+      emitRR(Out, 0, 0x0f, Extend, Dst, Dst, false, Byte && Dst >= 4);
+      continue;
+    }
     switch (MI.getOpcode()) {
     case X86::MOV8mr:
+    case X86::MOV16mr:
     case X86::MOV32mr:
     case X86::MOV64mr: {
       // Only compare byte ranges for the same invariant address expression.
@@ -1148,16 +1163,29 @@ static bool tryForwardLoopStore(const CgBasicBlock &BB,
       const int64_t Offset = MI.getOperand(3).getImm();
       const int64_t Acc = Load.getOperand(4).getImm();
       const int64_t Width = MI.getOpcode() == X86::MOV8mr    ? 1
+                            : MI.getOpcode() == X86::MOV16mr ? 2
                             : MI.getOpcode() == X86::MOV32mr ? 4
                                                              : 8;
       if (Offset < INT32_MIN || Offset > INT32_MAX)
         return false;
-      if (Offset + Width <= Acc || Acc + AccWidth <= Offset)
-        break;
-      if (Stored || !Defined || Width != AccWidth || Offset != Acc ||
-          MI.getOperand(5).getReg() != Reg)
-        return false;
-      Stored = true;
+      const unsigned Src = MI.getOperand(5).getReg();
+      if (Offset + Width > Acc && Acc + AccWidth > Offset) {
+        bool NeedRex = false;
+        const bool Matches = Byte   ? encodeGPR8(Src, NeedRex) == Dst
+                             : Word ? encodeGPR16(Src) == Dst
+                                    : Src == Reg;
+        if (Stored || !Defined || Width != AccWidth || Offset != Acc ||
+            !Matches)
+          return false;
+        Stored = true;
+      }
+      if (Width == 2) {
+        const auto R = encodeGPR16(Src);
+        if (R >= 16 || !emitMemOp(Out, MI, 0, 0x66, 0, 0x89, R, false) ||
+            Out.size() > 96)
+          return false;
+        continue;
+      }
       break;
     }
     case X86::ADD64rm: {
