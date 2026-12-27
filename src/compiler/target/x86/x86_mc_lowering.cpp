@@ -95,16 +95,18 @@ BackedgeBoundary findBackedgeBoundaryPair(CgBasicBlock &MBB,
 } // namespace
 
 void X86MCLowering::runOnCgFunction(CgFunction &Function,
-                                    uint32_t LazyWasmFunctions) {
+                                    uint32_t LazyWasmFunctions,
+                                    WalkMemory Memory) {
   MF = &Function;
   DirectText = false;
 #if defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_LINUX_PERF) &&    \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING)
   if (LazyWasmFunctions && DirectEncoder &&
       (!Streamer || !Streamer->getAllowAutoPadding()))
-    DirectText = tryEmitDirectText(LazyWasmFunctions);
+    DirectText = tryEmitDirectText(LazyWasmFunctions, Memory);
 #else
   (void)LazyWasmFunctions;
+  (void)Memory;
 #endif
   if (!DirectText) {
     ensureStreamer();
@@ -2559,6 +2561,8 @@ static bool tryPairPointerWalk(const CgBasicBlock &BB, WalkCheckpoint &Plan,
   Emit(false);
   return true;
 }
+
+#include "compiler/target/x86/x86_walk_version.inc"
 #endif
 
 // An assignment on one incoming edge can determine the next case even
@@ -2881,7 +2885,8 @@ static const CgInstruction *tryByteGuard(CgBasicBlock &BB, CgInstruction &Mask,
 
 } // namespace
 
-bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
+bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions,
+                                      [[maybe_unused]] WalkMemory Memory) {
   using namespace llvm;
   constexpr uint32_t MaxTextBytes = 16 * 1024 * 1024;
 
@@ -2918,6 +2923,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
 #ifndef ZEN_ENABLE_DWASM
+  unsigned WalkBudget = Memory.InitialPages && JumpTables.empty() ? 3 : 0;
   WalkCheckpoint Plan;
   unsigned WalkPairs = 0, Rotations = 0, AddressLoops = 0;
 #endif
@@ -2931,6 +2937,38 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   for (auto *BB : *MF) {
     if (BB->getNumber() != BlockOffsets.size())
       return false;
+#ifndef ZEN_ENABLE_DWASM
+    if (WalkBudget && BB->getNumber() && BB->pred_size() == 2) {
+      const auto *Prev = MF->getCgBasicBlock(BB->getNumber() - 1);
+      for (auto *Latch : BB->predecessors()) {
+        if (Prev->succ_size() != 1 || !Prev->isSuccessor(BB) ||
+            (!Prev->empty() && Prev->back().isTerminator()) ||
+            Latch->getNumber() < BB->getNumber() + 6 ||
+            Latch->getNumber() - BB->getNumber() >= WalkVersion::Limit ||
+            Latch->getNumber() + 1 >= MF->size() || Latch->empty())
+          continue;
+        --WalkBudget;
+        WalkVersion V;
+        if (!V.build(*BB, *Latch, Memory, ValidBlock,
+                     [&](CgInstruction &MI, SmallVectorImpl<char> &Out) {
+                       raw_svector_ostream Buffer(Out);
+                       SmallVector<MCFixup, 2> Local;
+                       emitInstructions(&MI, [&](const MCInst &Inst) {
+                         Encoder.encodeInstruction(Inst, Buffer, Local, *STI);
+                       });
+                       return Local.empty();
+                     }))
+          break;
+        Bytes.append(V.Code.begin(), V.Code.end());
+        Fixups.push_back({uint32_t(Bytes.size()), Latch->getNumber() + 1,
+                          FixupKind::Jump, true});
+        Bytes.push_back(char(0xeb));
+        Bytes.push_back(0);
+        WalkBudget = 0;
+        break;
+      }
+    }
+#endif
     BlockOffsets.push_back(Bytes.size());
     const uint32_t AlignBytes = BB->getAlignmentBytes();
     BlockAlignBytes.push_back(AlignBytes);

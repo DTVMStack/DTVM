@@ -210,6 +210,26 @@ allocation. These rules are disabled for dWasm.
   covered incoming paths and scratch registers proven dead by bounded
   walks of up to 16 blocks and 80 instructions per liveness query.
 
+- A repeated search and reversal may use a separate version entered only by
+  fallthrough. Require a single defined memory with hardware bounds checks,
+  a known instance base, no gas charges, growth or OSR, and no jump tables.
+  Check the entry chain before any store. Each nonzero node must name an
+  aligned eight-byte record containing a link and a pointer to an aligned
+  four-byte payload. Require all records below all payloads and both within
+  the initial memory, capped at 2 GiB. Require null termination in fewer
+  than 4096 probes. On failure restore scratch registers and enter the
+  original loop. Short chains below 20 nodes and loop bounds below 32 skip
+  specialization. The bound is a profitability estimate only.
+  Fuse the search and reversal up to the first match, then reverse the
+  untouched suffix without further payload reads. At every backedge prove
+  that the new head names the reversed chain, optionally after moving the
+  matched node's successor just after that head. Require a complete splice
+  in detach, read head link, insert order. Reject unknown guest stores,
+  calls, other roots and incomplete paths. All facts expire on exit.
+  Limit analysis to three candidates and one successful version per
+  function, 32 blocks and 128 instructions per region, and 1536 bytes
+  before final alignment and the exit jump.
+
 The direct emitter also supports the following reduction rule.
 
 - A load-only multiply reduction with an independent i32 countdown can
