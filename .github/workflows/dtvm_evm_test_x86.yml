@@ -519,19 +519,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/baseline_lib
-          key: perf-baseline-lib-${{ matrix.mode }}-${{ github.event.pull_request.base.sha }}
+          # Older entries could contain a newer branch tip under the event SHA.
+          key: perf-baseline-lib-v2-${{ matrix.mode }}-${{ github.event.pull_request.base.sha }}
 
-      - name: Build baseline library (${{ github.base_ref }})
+      - name: Build baseline library (${{ github.event.pull_request.base.sha }})
         if: steps.baseline-cache.outputs.cache-hit != 'true'
         run: |
-          echo "Building baseline library from branch: ${{ github.base_ref }}"
-
           export LLVM_SYS_150_PREFIX=/opt/llvm15
           export LLVM_DIR=$LLVM_SYS_150_PREFIX/lib/cmake/llvm
           export PATH=$LLVM_SYS_150_PREFIX/bin:$PATH
 
           git stash push -u -m "perf-check-stash"
-          git checkout ${{ github.base_ref }}
+          git checkout --detach ${{ github.event.pull_request.base.sha }}
+          git submodule update --init --checkout
 
           cmake -S . -B build \
             -G Ninja \
@@ -556,7 +556,8 @@ jobs:
           cp "$(readlink -f build/lib/libdtvmapi.so)" /tmp/baseline_lib/libdtvmapi.so
 
           rm -rf build
-          git checkout ${{ github.sha }}
+          git checkout --detach ${{ github.sha }}
+          git submodule update --init --checkout
           git stash pop || true
 
       - name: Resolve evmone benchmark commit
