@@ -1955,7 +1955,7 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
   }
 }
 
-TEST(X86CgLowering, ReuseLookupFactsOnlyUntilAWrite) {
+TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
   enum Variant {
     Inline,
     Indirect,
@@ -1971,20 +1971,37 @@ TEST(X86CgLowering, ReuseLookupFactsOnlyUntilAWrite) {
     UpdateJump,
     Writes,
     RootChange,
+    LoadedRoot,
+    LiveTag,
+    LivePending,
+    LiveCredit,
+    Adjacent,
+    OverlapKey,
+    OverlapNext,
+    Unaligned,
+    IndirectWrite,
     KeyAlias,
     LiveVector,
     WrongStep,
     NoMemory
   };
-  for (auto V : {Inline, Indirect, Indexed, IndexedIndirect, AddressAlias,
-                 WrongCursor, WrongLink, GuardedWrite, GuardedIndexed,
-                 WrongBase, ChangedCounter, UpdateJump, Writes, RootChange,
-                 KeyAlias, LiveVector, WrongStep, NoMemory}) {
+  for (auto V : {Inline,         Indirect,    Indexed,        IndexedIndirect,
+                 AddressAlias,   WrongCursor, WrongLink,      GuardedWrite,
+                 GuardedIndexed, WrongBase,   ChangedCounter, UpdateJump,
+                 Writes,         RootChange,  LoadedRoot,     LiveTag,
+                 LivePending,    LiveCredit,  Adjacent,       OverlapKey,
+                 OverlapNext,    Unaligned,   IndirectWrite,  KeyAlias,
+                 LiveVector,     WrongStep,   NoMemory}) {
     SCOPED_TRACE(V);
-    const bool Scaled = V == Indexed || V == IndexedIndirect ||
+    const bool Field = V == Adjacent || V == OverlapKey || V == OverlapNext ||
+                       V == Unaligned || V == IndirectWrite;
+    const bool Loaded =
+        V == LoadedRoot || V == LiveTag || V == LivePending || V == LiveCredit;
+    const int Offset = V == OverlapKey ? 7 : V == OverlapNext ? 13 : 8;
+    const bool Scaled = Field || V == Indexed || V == IndexedIndirect ||
                         V == AddressAlias || V == WrongCursor ||
                         V == WrongLink || V == GuardedIndexed;
-    const bool Guarded = V == GuardedWrite || V == GuardedIndexed ||
+    const bool Guarded = Field || V == GuardedWrite || V == GuardedIndexed ||
                          V == WrongBase || V == ChangedCounter ||
                          V == UpdateJump;
     CompileContext Ctx;
@@ -2015,7 +2032,12 @@ TEST(X86CgLowering, ReuseLookupFactsOnlyUntilAWrite) {
     Entry->addSuccessorWithoutProb(Pre);
     Emit(Pre, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EDX)});
     Pre->addSuccessorWithoutProb(Outer);
-    Emit(Outer, X86::MOV32rr, {Def(X86::EAX), Reg(X86::ESI)});
+    if (Loaded)
+      Emit(Outer, X86::MOV32rm,
+           {Def(X86::EAX), Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(0),
+            Reg(0)});
+    else
+      Emit(Outer, X86::MOV32rr, {Def(X86::EAX), Reg(X86::ESI)});
     Outer->addSuccessorWithoutProb(Scan);
     // A separate i32 address temporary must index both fields without
     // overwriting the logical cursor, comparison value or query.
@@ -2026,11 +2048,11 @@ TEST(X86CgLowering, ReuseLookupFactsOnlyUntilAWrite) {
     if (Scaled) {
       Emit(Scan, X86::MOV32rr,
            {Def(Addr), Reg(V == WrongCursor ? X86::ESI : X86::EAX)});
-      Emit(Scan, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(3)});
+      Emit(Scan, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(Field ? 4 : 3)});
     }
     Emit(Scan, X86::MOV32rm,
          {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(Index), Imm(4), Reg(0)});
-    if (V == Indirect || V == IndexedIndirect)
+    if (V == Indirect || V == IndexedIndirect || V == IndirectWrite)
       Emit(Scan, X86::MOVZX32rm8,
            {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDX), Imm(0),
             Reg(0)});
@@ -2049,9 +2071,11 @@ TEST(X86CgLowering, ReuseLookupFactsOnlyUntilAWrite) {
       emitCondBr(MF, *Guard, Tail,
                  V == GuardedWrite ? X86::COND_E : X86::COND_NE);
       Guard->addSuccessorWithoutProb(Update);
+      if (Field && V != Unaligned)
+        Emit(Update, X86::SHL32ri, {Def(X86::ESI), Reg(X86::ESI), Imm(4)});
       Emit(Update, X86::MOV32mr,
            {Reg(V == WrongBase ? X86::RDI : X86::RCX), Imm(1), Reg(X86::RSI),
-            Imm(4), Reg(0), Reg(X86::EDX)});
+            Imm(Field ? Offset : 4), Reg(0), Reg(X86::EDX)});
       if (V == ChangedCounter)
         Emit(Update, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EAX)});
       if (V == UpdateJump)
@@ -2073,6 +2097,12 @@ TEST(X86CgLowering, ReuseLookupFactsOnlyUntilAWrite) {
     Tail->addSuccessorWithoutProb(End);
     if (V == LiveVector)
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
+    if (Loaded && V != LoadedRoot) {
+      const unsigned X = V == LiveTag       ? X86::XMM5
+                         : V == LivePending ? X86::XMM6
+                                            : X86::XMM7;
+      Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X)});
+    }
     emitRet(MF, *End);
     auto &MC = Ctx.getMCLowering();
     MC.runOnCgFunction(MF, 1, {320u, V == NoMemory ? 0u : 1u});
@@ -2087,7 +2117,20 @@ TEST(X86CgLowering, ReuseLookupFactsOnlyUntilAWrite) {
                           std::end(Reduce)) != Finish,
               V == Inline || V == Indirect || V == Indexed ||
                   V == IndexedIndirect || V == GuardedWrite ||
-                  V == GuardedIndexed);
+                  V == GuardedIndexed || V == RootChange || V == LoadedRoot ||
+                  Field);
+    if (Field) {
+      // Store EDX at [RCX + RSI + disp8]. Only a proven separation has
+      // its own hot copy in addition to cold and unversioned copies.
+      const unsigned char Store[] = {0x89, 0x54, 0x31,
+                                     static_cast<unsigned char>(Offset)};
+      unsigned Copies = 0;
+      for (auto *It = Begin; (It = std::search(It, Finish, std::begin(Store),
+                                               std::end(Store))) != Finish;
+           ++It)
+        ++Copies;
+      EXPECT_EQ(Copies, V == Adjacent ? 3u : 2u);
+    }
     Ctx.finalize();
     finishLitmus(F);
   }
