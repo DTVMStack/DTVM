@@ -118,7 +118,7 @@ These bounds depend only on the generated instructions and block order.
 The transformation leaves dMIR and the shared machine CFG unchanged.
 
 The Linux x64 direct emitter also recognizes bounded loops after register
-allocation. The following four rules are disabled for dWasm.
+allocation. These rules are disabled for dWasm.
 
 - A leading i32 or i64 load and one matching store can carry a value
   across a self-edge. Require equal base, index, scale and offset, invariant
@@ -140,6 +140,19 @@ allocation. The following four rules are disabled for dWasm.
   2^32 iterations. Restore the zero counter and exit flags. This requires
   ordinary unshared memory. Existing runtime alias guards and fallback
   paths remain in force.
+- Fold a register add or subtract with the same unit countdown if
+  the addend is loop invariant or the current i32 counter. For an i64
+  counter contribution, require explicit zero extension into a separate
+  scratch register and restore its last value (one). The accumulator,
+  counter and scratch must not alias. Preserve modular arithmetic and
+  the flags of the final zero test. Reject an accumulator used as its own
+  contribution, sign extension and any additional instructions.
+- Rotate register roles in simple i32 link reversals. Peel the first
+  iteration to preserve the original full-width load index and the
+  zero-extended store index. Subsequent iterations use the zero-extended
+  cursor returned by each load. Keep each load, store and null test in
+  order. Restore all exit copies and flags, including on a partial group.
+  Limit three-way expansion to two reversals per function in layout order.
 - For a dependent key lookup followed by a non-null link test, emit a
   private copy of both blocks before the original header. Both copies test
   the key before loading the link and keep both exits. Other entries to

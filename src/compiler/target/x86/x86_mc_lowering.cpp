@@ -695,6 +695,119 @@ static bool tryFastEncodeInstruction(const CgInstruction &MI,
                                      llvm::SmallVectorImpl<char> &Out);
 
 #ifndef ZEN_ENABLE_DWASM
+// Rotate a link reversal (save cursor, load next, store previous, advance).
+// Peel the first iteration: its load can see a full 64-bit input index, while
+// the store uses the zero-extended saved cursor. Later cursors are i32 loads.
+static bool tryRotateLinks(const CgBasicBlock &BB,
+                           SmallVectorImpl<char> &Bytes) {
+  if (BB.empty() || BB.front().getOpcode() != X86::MOV32rr ||
+      BB.back().getOpcode() != X86::JCC_1 || !BB.back().getOperand(0).isMBB() ||
+      BB.back().getOperand(0).getMBB() != &BB ||
+      !BB.back().getOperand(1).isImm() ||
+      BB.back().getOperand(1).getImm() != X86::COND_NE)
+    return false;
+  auto It = BB.begin();
+  const auto &Save = *It++;
+  const unsigned Cursor = Save.getOperand(1).getReg();
+  const unsigned Saved = Save.getOperand(0).getReg();
+  unsigned Result = Saved;
+  if (It->getOpcode() == X86::MOV32rr) {
+    if (It->getOperand(1).getReg() != Cursor)
+      return false;
+    Result = It++->getOperand(0).getReg();
+  }
+  const auto &Load = *It++;
+  if (Load.getOpcode() != X86::MOV32rm || Load.getOperand(0).getReg() != Cursor)
+    return false;
+  const auto &Store = *It++;
+  if (Store.getOpcode() != X86::MOV32mr)
+    return false;
+  const unsigned Prev = Store.getOperand(5).getReg();
+  const auto &Move = *It++;
+  if (Move.getOpcode() != X86::MOV32rr || Move.getOperand(0).getReg() != Prev ||
+      Move.getOperand(1).getReg() != Saved)
+    return false;
+  const auto &Test = *It++;
+  if (Test.getOpcode() != X86::TEST32rr ||
+      Test.getOperand(0).getReg() != Cursor ||
+      Test.getOperand(1).getReg() != Cursor || &*It != &BB.back())
+    return false;
+
+  SmallVector<char, 96> Out;
+  if (!tryFastEncodeInstruction(Save, Out) ||
+      !tryFastEncodeInstruction(Load, Out) ||
+      !tryFastEncodeInstruction(Store, Out) ||
+      !tryFastEncodeInstruction(Test, Out))
+    return false;
+  const unsigned C = encodeGPR32(Cursor), S = encodeGPR32(Saved),
+                 P = encodeGPR32(Prev), R = encodeGPR32(Result),
+                 B = encodeGPR64(Load.getOperand(1).getReg());
+  if (C >= 16 || S >= 16 || P >= 16 || R >= 16 || B >= 16 || C == 4 || S == 4 ||
+      P == 4 || R == 4 || (B & 7) == 5 || C == S || C == R || P == C ||
+      P == S || P == R || B == C || B == S || B == R || B == P ||
+      Store.getOperand(0).getReg() != Load.getOperand(1).getReg() ||
+      encodeGPR64(Load.getOperand(3).getReg()) != C ||
+      encodeGPR64(Store.getOperand(2).getReg()) != S ||
+      Load.getOperand(2).getImm() != 1 || Store.getOperand(1).getImm() != 1 ||
+      Load.getOperand(4).getImm() || Store.getOperand(3).getImm())
+    return false;
+
+  auto Jump = [&](uint8_t Op) {
+    Out.push_back(char(Op));
+    Out.push_back(0);
+    return Out.size() - 1;
+  };
+  auto Here = [&](unsigned At) { Out[At] = char(Out.size() - At - 1); };
+  // Only [base + index] with no displacement. RBP/R13 bases require a
+  // displacement, and RSP cannot be an index. Both were excluded above.
+  auto Mem = [&](uint8_t Op, unsigned Reg, unsigned Index) {
+    const unsigned Rex = (Reg >> 3) * 4 + (Index >> 3) * 2 + (B >> 3);
+    if (Rex)
+      Out.push_back(char(0x40 | Rex));
+    Out.push_back(char(Op));
+    Out.push_back(char(((Reg & 7) << 3) | 4));
+    Out.push_back(char(((Index & 7) << 3) | (B & 7)));
+  };
+  auto Step = [&](unsigned Cur, unsigned Old, unsigned Next) {
+    Mem(0x8b, Next, Cur);
+    Mem(0x89, Old, Cur);
+    emitRR(Out, 0, 0, 0x85, Next, Next, false);
+  };
+  auto Copy = [&](unsigned From, unsigned To) {
+    if (From != To)
+      emitRR(Out, 0, 0, 0x89, From, To, false);
+  };
+  // At the group entry C is current, S is previous and P is free. Each
+  // step makes its old previous register available for the next load.
+  // Never read the next node before completing the store and null test.
+  const auto First = Jump(0x74);
+  const int Start = Out.size();
+  Step(C, S, P);
+  const auto One = Jump(0x74);
+  Step(P, C, S);
+  const auto Two = Jump(0x74);
+  Step(S, P, C);
+  Out.push_back(char(0x75));
+  Out.push_back(char(Start - int(Out.size()) - 1));
+  // The peel and the third step leave the last node in S and C zero.
+  // The other exits have the last node in C or P. Reconstruct all live
+  // copies and the flags of TEST 0,0 on each path.
+  Here(First);
+  Copy(S, P);
+  Copy(S, R);
+  const auto End = Jump(0xeb);
+  Here(One);
+  Copy(C, P);
+  Here(Two);
+  Copy(P, S);
+  if (R != S)
+    Copy(P, R);
+  emitRR(Out, 0, 0, 0x31, C, C, false);
+  Here(End);
+  Bytes.append(Out.begin(), Out.end());
+  return true;
+}
+
 // Two copies of the same input can feed a recurrence and a loop result.
 // Keep the recurrence copy and materialize the result only on fallthrough.
 // The saved register may be read but must survive the whole iteration.
@@ -735,29 +848,34 @@ static bool trySinkLoopCopy(const CgBasicBlock &BB,
   return true;
 }
 
-// A versioned loop can reduce to a register accumulator plus a single
-// invariant load. For ordinary unshared memory the first read still traps
-// at the same address, and no instruction in the loop can change its value.
-// Keep this restricted to the exact side-effect-free countdown body.
-static bool tryScaleInvariantReduction(const CgBasicBlock &BB,
-                                       SmallVectorImpl<char> &Bytes) {
-  if (BB.empty() ||
-      (BB.front().getOpcode() != X86::ADD64rm &&
-       BB.front().getOpcode() != X86::ADD32rm) ||
-      BB.back().getOpcode() != X86::JCC_1 || !BB.back().getOperand(0).isMBB() ||
+// Fold a single add/subtract followed by a unit i32 countdown. Keep the
+// exact four-instruction body, allowing only an optional zero extension
+// of the counter before a wide register update.
+static bool tryFoldCountdownReduction(const CgBasicBlock &BB,
+                                      SmallVectorImpl<char> &Bytes) {
+  if (BB.empty() || BB.back().getOpcode() != X86::JCC_1 ||
+      !BB.back().getOperand(0).isMBB() ||
       BB.back().getOperand(0).getMBB() != &BB ||
       !BB.back().getOperand(1).isImm() ||
       BB.back().getOperand(1).getImm() != X86::COND_NE)
     return false;
   auto It = BB.begin();
+  const auto *Extend = It->getOpcode() == X86::MOV32rr ? &*It++ : nullptr;
   const auto &Add = *It++;
+  const auto Op = Add.getOpcode();
+  const bool Memory = Op == X86::ADD64rm || Op == X86::ADD32rm;
+  if (!Memory && Op != X86::ADD32rr && Op != X86::SUB32rr &&
+      Op != X86::ADD64rr && Op != X86::SUB64rr)
+    return false;
   const auto &Step = *It++;
   if (Step.getOpcode() != X86::LEA64_32r)
     return false;
   const auto &Test = *It++;
   if (Test.getOpcode() != X86::TEST32rr || &*It != &BB.back())
     return false;
-  const bool Wide = Add.getOpcode() == X86::ADD64rm;
+  const bool Wide =
+      Op == X86::ADD64rm || Op == X86::ADD64rr || Op == X86::SUB64rr;
+  const uint8_t Update = Op == X86::SUB32rr || Op == X86::SUB64rr ? 0x29 : 0x01;
   unsigned Dst = Add.getOperand(0).getReg();
   unsigned A = Wide ? encodeGPR64(Dst) : encodeGPR32(Dst);
   unsigned IV = Step.getOperand(0).getReg();
@@ -769,26 +887,71 @@ static bool tryScaleInvariantReduction(const CgBasicBlock &BB,
       Step.getOperand(4).getImm() != -1 || Step.getOperand(5).getReg() ||
       Test.getOperand(0).getReg() != IV || Test.getOperand(1).getReg() != IV)
     return false;
-  for (unsigned I : {2u, 4u}) {
-    if (!Add.getOperand(I).isReg())
+  SmallVector<char, 48> Out;
+  if (Extend) {
+    // Add n, then sum 1..m for m = (n-1) mod 2^32. This handles n=0
+    // without overflowing the 64-bit product m*(m+1). Only the explicit
+    // extension register is scratch. Its last loop value is always 1.
+    unsigned S = encodeGPR32(Extend->getOperand(0).getReg());
+    if (!Wide || Memory || S >= 16 || S == 4 || S == A || S == C ||
+        Extend->getOperand(1).getReg() != IV ||
+        encodeGPR64(Add.getOperand(2).getReg()) != S)
       return false;
-    unsigned R = encodeGPR64(Add.getOperand(I).getReg());
-    if (R == A || R == C)
-      return false;
-  }
-
-  SmallVector<char, 32> Out;
-  if (Wide) {
-    // do-while: a zero input means 2^32 additions. Zero-extend (n-1)
-    // then add one in i64. In i32 the product already wraps correctly.
+    emitRR(Out, 0, 0, 0x89, C, S, false);
+    emitRR(Out, 0, 0, Update, S, A, true);
     emitRR(Out, 0, 0, 0x83, 5, C, false);
     Out.push_back(1);
-    emitRR(Out, 0, 0, 0x83, 0, C, true);
+    emitRR(Out, 0, 0, 0x89, C, S, false);
+    emitRR(Out, 0, 0, 0x83, 0, S, true);
     Out.push_back(1);
+    emitRR(Out, 0, 0x0f, 0xaf, C, S, true);
+    emitRR(Out, 0, 0, 0xd1, 5, C, true);
+    emitRR(Out, 0, 0, 0x31, S, S, false);
+    emitRR(Out, 0, 0, 0x83, 0, S, false);
+    Out.push_back(1);
+  } else if (!Wide && !Memory && Add.getOperand(2).getReg() == IV) {
+    // N = zeroExtend32(n-1)+1 is the trip count, including 2^32
+    // when n is zero. (2*N+1)^2 = 8*T(N)+1 for T(N)=N*(N+1)/2.
+    // The low 35 product bits suffice for T(N) mod 2^32. This needs
+    // no temporary register and the first addend N wraps to n.
+    emitRR(Out, 0, 0, 0x83, 5, C, false);
+    Out.push_back(1);
+    emitRR(Out, 0, 0, 0x01, C, C, true);
+    emitRR(Out, 0, 0, 0x83, 0, C, true);
+    Out.push_back(3);
+    emitRR(Out, 0, 0x0f, 0xaf, C, C, true);
+    emitRR(Out, 0, 0, 0xc1, 5, C, true);
+    Out.push_back(3);
+  } else {
+    if (Wide) {
+      // An invariant addend contributes N times. For i32 the product
+      // already wraps correctly when n is zero.
+      emitRR(Out, 0, 0, 0x83, 5, C, false);
+      Out.push_back(1);
+      emitRR(Out, 0, 0, 0x83, 0, C, true);
+      Out.push_back(1);
+    }
+    if (Memory) {
+      // Ordinary unshared memory. The first read still traps at the
+      // original address, and the loop has no stores or calls.
+      for (unsigned I : {2u, 4u}) {
+        if (!Add.getOperand(I).isReg())
+          return false;
+        unsigned R = encodeGPR64(Add.getOperand(I).getReg());
+        if (R == A || R == C)
+          return false;
+      }
+      if (!emitMemOp(Out, Add, 2, 0, 0x0f, 0xaf, C, Wide))
+        return false;
+    } else {
+      unsigned Src = Add.getOperand(2).getReg();
+      unsigned S = Wide ? encodeGPR64(Src) : encodeGPR32(Src);
+      if (S >= 16 || S == C || S == A)
+        return false;
+      emitRR(Out, 0, 0x0f, 0xaf, C, S, Wide);
+    }
   }
-  if (!emitMemOp(Out, Add, 2, 0, 0x0f, 0xaf, C, Wide))
-    return false;
-  emitRR(Out, 0, 0, 0x01, C, A, Wide);
+  emitRR(Out, 0, 0, Update, C, A, Wide);
   emitRR(Out, 0, 0, 0x31, C, C, false); // Restore zero IV and TEST flags.
   Bytes.append(Out.begin(), Out.end());
   return true;
@@ -2116,7 +2279,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
   SmallVector<TextFixup, 32> Fixups;
   SmallVector<MCFixup, 2> InstrFixups;
 #ifndef ZEN_ENABLE_DWASM
-  unsigned WalkPairs = 0;
+  unsigned WalkPairs = 0, Rotations = 0;
 #endif
   bool Expanded = false;
   constexpr unsigned TableDisplacement = 1 + X86::AddrDisp;
@@ -2138,8 +2301,11 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions) {
     // Limit extra search code to two 32-byte prefixes before relaxation.
     if (WalkPairs < 2 && tryPairPointerWalk(*BB, ValidBlock, Bytes, Fixups))
       ++WalkPairs;
-    if (tryForwardLoopStore(*BB, Bytes) || trySinkLoopCopy(*BB, Bytes) ||
-        tryScaleInvariantReduction(*BB, Bytes)) {
+    // Limit three-way expansion to two reversals in layout order.
+    const bool Rotated = Rotations < 2 && tryRotateLinks(*BB, Bytes);
+    Rotations += Rotated;
+    if (Rotated || tryForwardLoopStore(*BB, Bytes) ||
+        trySinkLoopCopy(*BB, Bytes) || tryFoldCountdownReduction(*BB, Bytes)) {
       if (Bytes.size() > MaxTextBytes)
         return false;
       continue;
