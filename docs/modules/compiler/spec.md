@@ -270,10 +270,11 @@ allocation. These rules are disabled for dWasm.
   an equality or inequality branch over straight-line code containing one
   or more 32-bit stores through the verified memory base. Preserve all reads,
   writes and exits in order. Forget the entire witness on the write edge
-  unless **every** store is disjoint from both fields. This exception is
-  limited to direct indexed loads. Require a constant displacement and
-  either no store index or an immediately preceding shift defining the
-  index at scale one. Compare four-byte footprints modulo the common
+  except for the disjoint writes and proven permutations below.
+- Retain all facts when **every** store is disjoint from both fields.
+  This exception is limited to direct indexed loads. Require a constant
+  displacement and either no store index or an immediately preceding
+  shift defining the index at scale one. Compare four-byte footprints modulo the common
   power-of-two alignment, including both wrap directions. Treat a narrower
   read as four bytes. Even a disjoint store can change the next root.
 - For an invariant root copied from an unchanged register, keep the
@@ -288,9 +289,31 @@ allocation. These rules are disabled for dWasm.
   replace the witness through normal observation. A tagged observation
   requires at least one invariant bit. Stop relearning on a complete or
   partial observation once the unit countdown has advanced by 64 since
-  entry or the last query rejected by the mask. Already valid evidence
-  has no time limit. Neither the window nor the replacement policy is
-  used as a correctness assumption.
+  entry or the last query rejected by the mask, including any short
+  observation charges below. Already valid evidence has no time limit.
+  Neither the window nor the replacement policy is used as a correctness
+  assumption.
+- For read-only tagged chains with an additional dead vector (XMM8),
+  measure the first four advances of each complete observation. Charge
+  16 extra units of the 64-query observation budget for a chain of two
+  to four nodes. A successful rejection restores the budget. Seeing a
+  complete chain of five or more nodes disables future charges for this
+  loop invocation. A hit never classifies the unseen suffix. Keep the
+  original policy when the scratch register is unavailable.
+- A direct indexed search may carry common key bits through a verified
+  move to the front. Require a single straight-line update block and
+  disjoint link and key fields. Track register values to prove the two
+  ordered link edits `P.next = D.next`, `D.next = H` and root assignment
+  `H = D`. Here H is the old head and D the match. Every other store
+  must be disjoint from both fields. Retain evidence only for a nonzero
+  head and a distinct nonzero match. At the detach store compare its
+  effective index with the address actually visited immediately before D.
+  A failed check continues at that store with no duplicated access and
+  expires the witness. A tail move replaces the saved terminal key and
+  offset with those of its predecessor. Use the old head key only as a
+  representative of invariant bits. Start inconclusive scans from the
+  actual root to preserve first-match order, and relearn immediately
+  if the observed root no longer matches the expected root.
 
 The direct emitter also supports the following reduction rule.
 

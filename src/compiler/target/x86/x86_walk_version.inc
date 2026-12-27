@@ -260,7 +260,7 @@ struct WalkVersion {
   // Prove that the base still denotes the defined memory and that the
   // temporary XMM registers used by the bounded preflight are dead.
   static bool privateBase(const Block &Outer, unsigned Base, WalkMemory Memory,
-                          bool Tagged = false) {
+                          bool Tagged = false, bool *Measure = nullptr) {
     auto &MF = *Outer.getParent();
     const auto *TRI = &MF.getRegisterInfo();
     bool Found = false;
@@ -280,6 +280,8 @@ struct WalkVersion {
         for (auto &Op : MI) {
           if (!Op.isReg() || !Op.getReg())
             continue;
+          if (Measure && *Measure && TRI->regsOverlap(Op.getReg(), X86::XMM8))
+            *Measure = false;
           if (Tagged && (TRI->regsOverlap(Op.getReg(), X86::XMM5) ||
                          TRI->regsOverlap(Op.getReg(), X86::XMM6) ||
                          TRI->regsOverlap(Op.getReg(), X86::XMM7)))
@@ -547,16 +549,28 @@ struct WalkVersion {
            Zero.getOperand(1).getReg() == P && Zero.getOperand(2).getReg() == P;
   }
 
+  struct Promotion {
+    const CgInstruction *Detach = nullptr;
+    unsigned Head = 0;
+  };
+
   // Keep the access recipe separate from the lifetime of its facts.
   // Direct pointers have an empty address prefix. Indexed pools replay
   // that prefix even on a head hit, where the key load itself is elided.
   struct LookupAccess {
+    Promotion Move;
     SmallVector<char, 16> Read, Compare, Advance;
     unsigned AddressBytes = 0;
     unsigned Address;
     bool Tagged = false;
+    bool Measure = false;
     bool DisjointWrites = false;
   };
+
+  static bool separateWords(uint32_t A, uint32_t B, unsigned Shift) {
+    const uint32_t Mask = (1u << Shift) - 1;
+    return ((A - B) & Mask) >= 4 && ((B - A) & Mask) >= 4;
+  }
 
   // For direct indexed loads, an i32 shift fixes the low address bits
   // even across wraparound. Compare byte intervals modulo that alignment,
@@ -578,20 +592,98 @@ struct WalkVersion {
     }
     if (Shift < 3 || !Store.getOperand(3).isImm())
       return false;
-    const uint32_t Mask = (1u << Shift) - 1;
     const uint32_t Offset = Store.getOperand(3).getImm();
     for (auto *Load : {&Link, &Key}) {
       if (!Load->getOperand(4).isImm())
         return false;
       const uint32_t Field = Load->getOperand(4).getImm();
-      if (((Offset - Field) & Mask) < 4 || ((Field - Offset) & Mask) < 4)
+      if (!separateWords(Offset, Field, Shift))
         return false;
     }
     return true;
   }
 
+  // Prove the forward-link data flow of a move to the front. The
+  // candidate predecessor may come from untrusted memory. Its actual
+  // address is checked against the search path at the detach store.
+  static Promotion planPromotion(const Block &Update, const Block &Join,
+                                 const Block &Latch, unsigned H, unsigned D,
+                                 unsigned Shift, const CgInstruction &Link,
+                                 const CgInstruction &Key) {
+    if (H >= 16 || H == D || Shift < 3 ||
+        std::distance(Latch.begin(), Latch.end()) != 3 ||
+        !Link.getOperand(4).isImm() || !Key.getOperand(4).isImm())
+      return {};
+    const auto *TRI = &Join.getParent()->getRegisterInfo();
+    for (auto &MI : Join)
+      if (MI.modifiesRegister(GPR[D], TRI) || MI.modifiesRegister(GPR[H], TRI))
+        return {};
+    const auto Base = Link.getOperand(1).getReg();
+    const auto Offset = Link.getOperand(4).getImm();
+    const auto Field = Key.getOperand(4).getImm();
+    if (!separateWords(Offset, Field, Shift))
+      return {};
+
+    // Track only the two required edits P.next = D.next, D.next = H,
+    // and the new root H = D. Other fields may change independently.
+    // No instruction in the update consumes incoming condition codes.
+    enum Value { Other, Head, Node, Successor, Scaled, NodeAddress };
+    Value Values[16]{};
+    Values[D] = Node;
+    Values[H] = Head;
+    const CgInstruction *Detach = nullptr;
+    bool Attached = false;
+    for (auto &MI : Update) {
+      const auto Op = MI.getOpcode();
+      auto Reg = [&](unsigned I) { return MI.getOperand(I).getReg(); };
+      auto Get = [&](unsigned I) {
+        unsigned R = encodeGPR32(Reg(I));
+        if (R >= 16)
+          R = encodeGPR64(Reg(I));
+        return R < 16 ? Values[R] : Other;
+      };
+      if (Op == X86::MOV32mr) {
+        if (MI.getOperand(1).getImm() != 1 || !MI.getOperand(3).isImm() ||
+            (Get(2) != Scaled && Get(2) != NodeAddress))
+          return {};
+        const auto Disp = MI.getOperand(3).getImm();
+        if (separateWords(Disp, Offset, Shift) &&
+            separateWords(Disp, Field, Shift))
+          continue;
+        if (Disp != Offset)
+          return {};
+        if (!Detach && Get(5) == Successor)
+          Detach = &MI;
+        else if (Detach && !Attached && Get(2) == NodeAddress && Get(5) == Head)
+          Attached = true;
+        else
+          return {};
+        continue;
+      }
+      if (Op != X86::MOV32rr && Op != X86::SHL32ri && Op != X86::MOV32rm &&
+          Op != X86::XOR32rr)
+        return {};
+      const unsigned R = encodeGPR32(Reg(0));
+      if (R >= 16 || R == D)
+        return {};
+      Value Result = Other;
+      if (Op == X86::MOV32rr)
+        Result = Get(1);
+      if (Op == X86::SHL32ri &&
+          (unsigned(MI.getOperand(2).getImm()) & 31) == Shift)
+        Result = Get(1) == Node ? NodeAddress : Scaled;
+      if (Op == X86::MOV32rm && !Detach && Reg(1) == Base &&
+          MI.getOperand(2).getImm() == 1 && Get(3) == NodeAddress &&
+          MI.getOperand(4).isImm() && MI.getOperand(4).getImm() == Offset &&
+          !Reg(5))
+        Result = Successor;
+      Values[R] = Result;
+    }
+    return Attached && Values[H] == Node ? Promotion{Detach, H} : Promotion{};
+  }
+
   // A search can use its first complete miss from this root since
-  // the last write as a witness. Until then even the second node may be
+  // the last invalidation as a witness. Until then even the second node may be
   // inaccessible or part of a cycle. Keep the original demand order.
   template <typename Encode>
   bool buildLookup(const Block &Outer, const Block &Latch, WalkMemory Memory,
@@ -614,7 +706,7 @@ struct WalkVersion {
              MI.getOperand(1).getImm() == CC;
     };
     // Hit and miss converge before an optional conditional update.
-    // Only its taken edge may preserve the witness. Fallthrough must be
+    // Its taken edge bypasses the writes. Fallthrough must be
     // straight-line guest writes followed by the ordinary countdown.
     const auto &Tail = *F.getCgBasicBlock(Join);
     if (Join != Last && !IsBranch(Tail.back(), Latch, X86::COND_NE) &&
@@ -735,10 +827,18 @@ struct WalkVersion {
           return false;
       }
     }
+    Access.Measure = Access.Tagged && !Writes;
     if (Writes != (Join != Last) ||
-        !privateBase(Outer, Base, Memory, Access.Tagged))
+        !privateBase(Outer, Base, Memory, Access.Tagged, &Access.Measure))
       return false;
 
+    if (Access.Tagged && !Access.DisjointWrites && Join + 2 == Last && H < 16 &&
+        !(Seen & (1u << H)) &&
+        llvm::none_of(Outer, [&](const CgInstruction &MI) {
+          return MI.modifiesRegister(GPR[H], TRI);
+        }))
+      Access.Move = planPromotion(*F.getCgBasicBlock(Join + 1), Tail, Latch, H,
+                                  D, Shift, Link, Key);
     return emitLookup(F, Join, Trips, D, V, K, Access, Emit);
   }
 
@@ -750,6 +850,7 @@ struct WalkVersion {
     const auto &Compare = Access.Compare;
     const auto &Advance = Access.Advance;
     const bool Mutable = Join != Last;
+
     auto Copy = [&](unsigned Number) {
       for (auto &MI : *F.getCgBasicBlock(Number))
         if (!MI.isTerminator() && !isMetaInstruction(MI) && !Emit(MI, Code))
@@ -770,9 +871,12 @@ struct WalkVersion {
       LastKey,
       Tag,
       Pending,
-      LastRejection
+      WindowOrigin,
+      ShortCost
     };
     enum {
+      Detach,
+      KeepTail,
       Cold,
       Learn,
       Other,
@@ -789,14 +893,53 @@ struct WalkVersion {
       Retry
     };
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
+    constexpr unsigned RelearnWindow = 64;
     // A unit countdown measures requests since entry or the last
-    // rejected query. Only actual avoided scans refresh this budget.
+    // rejection, plus the cost of short observations. A charge is
+    // applied only inside the window and never affects guest state.
     auto CheckWindow = [&](unsigned R) {
-      Reload(LastRejection, R);
+      Reload(WindowOrigin, R);
       emitRR(Code, 0, 0, 0x29, Trips, R, false);
       emitRR(Code, 0, 0, 0x83, 7, R, false);
-      constexpr unsigned RelearnWindow = 64;
       Code.push_back(RelearnWindow);
+    };
+    const auto &Move = Access.Move;
+    // A promotion never consumes the old successor or pending root.
+    // Use their registers for the last visited node, including when
+    // two different logical indices share a wrapping address.
+    constexpr unsigned PrevAddress = Second, PrevKey = Pending;
+    // A failed dynamic guard rejoins the original update immediately
+    // before the first link store. Never repeat even a prefix load.
+    auto CopyUpdate = [&](bool Preserve) {
+      for (unsigned I = Join + 1; I < Last; ++I) {
+        for (auto &MI : *F.getCgBasicBlock(I)) {
+          if (&MI == Move.Detach) {
+            if (!Preserve)
+              Labels[Detach] = Code.size();
+            else {
+              // Tag the new logical root. Borrow D for the address
+              // check, then restore it (including the upper bits).
+              emitRR(Code, 0x66, 0x0f, 0x6e, Tag, D, true);
+              Reload(PrevAddress, D);
+              emitRR(Code, 0, 0, 0x39, encodeGPR64(MI.getOperand(2).getReg()),
+                     D, false);
+              emitRR(Code, 0x66, 0x0f, 0x7e, Tag, D, true);
+              jump(Detach, X86::COND_NE);
+              const unsigned Succ = encodeGPR32(MI.getOperand(5).getReg());
+              emitRR(Code, 0, 0, 0x85, Succ, Succ, false);
+              jump(KeepTail, X86::COND_NE);
+              // Removing the tail makes its actual predecessor the
+              // new last node. Keep both observable miss results.
+              emitRR(Code, 0x66, 0x0f, 0x6f, Temp, PrevAddress, false);
+              emitRR(Code, 0x66, 0x0f, 0x6f, LastKey, PrevKey, false);
+              Labels[KeepTail] = Code.size();
+            }
+          }
+          if (!isMetaInstruction(MI) && !Emit(MI, Code))
+            return false;
+        }
+      }
+      return true;
     };
     auto Reject = [&] {
       emitRR(Code, 0, 0, 0x31, K, V, false);
@@ -810,14 +953,26 @@ struct WalkVersion {
     // Learn from the demanded reads themselves. A hit discards the
     // partial witness. Every miss reaches null before publishing facts.
     if (Access.Tagged)
-      Save(LastRejection, Trips);
+      Save(WindowOrigin, Trips);
+    if (Access.Measure) {
+      // Charge a quarter of the observation window for learning a tiny
+      // bucket. Initialize a packed 16 without borrowing a guest GPR.
+      emitRR(Code, 0x66, 0x0f, 0x76, ShortCost, ShortCost, false);
+      emitRR(Code, 0x66, 0x0f, 0x72, 2, ShortCost, false);
+      Code.push_back(31); // psrld 31 gives one per lane
+      emitRR(Code, 0x66, 0x0f, 0x72, 6, ShortCost, false);
+      Code.push_back(4); // pslld 4 gives 16 per lane
+    }
     Labels[Cold] = Code.size();
     if (!Copy(First))
       return false;
     Labels[Learn] = Code.size();
     if (Access.Tagged) {
       Save(Tag, D);
-      Save(Pending, D);
+      if (Access.Measure)
+        emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
+      else
+        Save(Pending, D);
     }
     Code.append(Read.begin(), Read.end());
     Code.append(Compare.begin(), Compare.end());
@@ -825,12 +980,19 @@ struct WalkVersion {
     Save(HeadKey, V);
     Code.append(Advance.begin(), Advance.end());
     jump(Next, X86::COND_E);
-    Save(Second, D);
+    if (!Move.Detach)
+      Save(Second, D);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Invariant, false);
     Labels[Probe] = Code.size();
     Code.append(Read.begin(), Read.end());
     Code.append(Compare.begin(), Compare.end());
     jump(Next, X86::COND_E);
+    if (Access.Measure) {
+      // One dword falls off for each node after the head. The low
+      // dword saturates at zero after four advances, without a GPR.
+      emitRR(Code, 0x66, 0x0f, 0x73, 3, Pending, false);
+      Code.push_back(4);
+    }
     // Varying = OR(key XOR head). Complement it only on completion.
     Save(Temp, V);
     emitRR(Code, 0x66, 0x0f, 0xef, Temp, HeadKey, false);
@@ -850,6 +1012,13 @@ struct WalkVersion {
       // observations. Restore the original null cursor and test flags.
       CheckWindow(D);
       jump(Expired, X86::COND_AE);
+      if (Access.Measure) {
+        // Keep admitting short witnesses while they avoid work. Once a
+        // longer chain is observed, stop penalizing this mixed workload.
+        emitRR(Code, 0x66, 0x0f, 0xdb, ShortCost, Pending, false);
+        emitRR(Code, 0x66, 0x0f, 0xfe, WindowOrigin, ShortCost, false);
+        emitRR(Code, 0x66, 0x0f, 0x6f, Pending, Tag, false);
+      }
       Reload(Invariant, D);
       emitRR(Code, 0, 0, 0x85, D, D, false);
       jump(Next, X86::COND_E);
@@ -879,9 +1048,8 @@ struct WalkVersion {
       // Cold updates have no evidence to preserve. A potentially
       // aliasing hot update rejoins here and forgets all saved facts.
       Labels[Update] = Code.size();
-      for (unsigned I = Join + 1; I < Last; ++I)
-        if (!Copy(I))
-          return false;
+      if (!CopyUpdate(false))
+        return false;
       Labels[Retry] = Code.size();
     }
     if (!Copy(Last))
@@ -889,8 +1057,8 @@ struct WalkVersion {
     jump(End, X86::COND_E);
     if (Access.Tagged) {
       // A root switch or write can be phase-locked to the countdown.
-      // Bound fruitless re-observation by distance from the last saved
-      // scan instead. Temp is dead on this edge. Restore the full GPR
+      // Bound re-observation by the remaining budget instead.
+      // Temp is dead on this edge. Restore the full GPR
       // before either exit, without clobbering the comparison flags.
       emitRR(Code, 0x66, 0x0f, 0x6e, Temp, V, true);
       CheckWindow(V);
@@ -910,19 +1078,23 @@ struct WalkVersion {
     if (Access.Tagged) {
       Reload(Tag, V);
       emitRR(Code, 0, 0, 0x39, V, D, false);
-      jump(Other, X86::COND_NE);
-      Save(Pending, D);
+      jump(Move.Detach ? Learn : Other, X86::COND_NE);
+      if (!Move.Detach)
+        Save(Pending, D);
     }
-    Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
+    if (!Move.Detach)
+      Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
     Reload(HeadKey, V);
-    Code.append(Compare.begin(), Compare.end());
-    jump(Done, X86::COND_E);
-    // A differing invariant bit proves absence. All other keys still
-    // require an ordered scan, starting at the proven second node.
+    if (!Move.Detach) {
+      Code.append(Compare.begin(), Compare.end());
+      jump(Done, X86::COND_E);
+    }
+    // After a permutation only the invariant bits of the original
+    // head key remain useful. Scan from the actual root on uncertainty.
     Reject();
     jump(Missing, X86::COND_NE);
-    Reload(Second, D);
-    if (Access.Tagged) {
+    Reload(Move.Detach ? Tag : Second, D);
+    if (Access.Tagged && !Move.Detach) {
       jump(ScanPair);
       // Keep the current witness across a one-off bucket switch. Admit
       // another root only after two consecutive requests. The first one
@@ -938,6 +1110,10 @@ struct WalkVersion {
       Code.append(Read.begin(), Read.end());
       Code.append(Compare.begin(), Compare.end());
       jump(Done, X86::COND_E);
+      if (Move.Detach) {
+        Save(PrevAddress, Access.Address);
+        Save(PrevKey, V);
+      }
       Code.append(Advance.begin(), Advance.end());
       if (!I)
         jump(Done, X86::COND_E);
@@ -946,7 +1122,7 @@ struct WalkVersion {
     jump(Done);
     Labels[Missing] = Code.size();
     if (Access.Tagged)
-      Save(LastRejection, Trips);
+      Save(WindowOrigin, Trips);
     if (Access.AddressBytes)
       Reload(Temp, Access.Address);
     Reload(LastKey, V);
@@ -955,13 +1131,20 @@ struct WalkVersion {
     if (Mutable) {
       if (!Copy(Join))
         return false;
-      if (Access.DisjointWrites) {
-        // Only a complete witness can return here after a disjoint
-        // update. Still run the stores, then check the next root.
+      if (Access.DisjointWrites || Move.Detach) {
         jump(Resume, Skip);
-        for (unsigned I = Join + 1; I < Last; ++I)
-          if (!Copy(I))
-            return false;
+        if (Move.Detach) {
+          // Only a non-head hit on a nonzero-root chain has a known
+          // predecessor. Do not trust the guest update predicate.
+          for (unsigned R : {D, Move.Head}) {
+            emitRR(Code, 0, 0, 0x85, R, R, false);
+            jump(Update, X86::COND_E);
+          }
+          emitRR(Code, 0, 0, 0x39, Move.Head, D, false);
+          jump(Update, X86::COND_E);
+        }
+        if (!CopyUpdate(true))
+          return false;
         Labels[Resume] = Code.size();
       } else {
         jump(Update, Skip == X86::COND_E ? X86::COND_NE : X86::COND_E);
