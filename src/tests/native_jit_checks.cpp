@@ -15,6 +15,7 @@
 #include <iostream>
 #include <iterator>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -361,7 +362,7 @@ void checkDeterminism(const std::string &Dir, RunMode Mode, bool Lazy) {
     uint64_t Expected;
     ErrorCode Trap = ErrorCode::NoError;
   };
-  // Each export is called cold once. Observe the exact bits, not isnan().
+  // Repeated inputs exercise the same published body, including after traps.
   constexpr Case Cases[] = {
       {"add32", 0xffc12345, NaN32},
       {"sub32", 0x7fa12345, NaN32},
@@ -377,9 +378,19 @@ void checkDeterminism(const std::string &Dir, RunMode Mode, bool Lazy) {
       {"loop", 0xffc12345, NaN32},
       {"store", 65535, 0, ErrorCode::OutOfBoundsMemory},
       {"read", 0, 65535},
+      {"wrap", 0xffffffff, 65535},
+      {"offset", 0xffffffff, 0, ErrorCode::OutOfBoundsMemory},
+      {"quotient", 0x8000000000000000, 0, ErrorCode::IntegerOverflow},
+      {"remainder", 0x8000000000000000, 0},
+      {"rotate", 0x8000000000000001, 3},
+      {"saturate", 0x7ff8000000000001, 0},
+      {"saturate", 0x41f0000000000000, 0xffffffff},
+      {"lookup", 42, 0x20000102},
+      {"lookup", 43, 0, ErrorCode::OutOfBoundsMemory},
+      {"lookup", 0, 129},
       {"div", 0, 0, ErrorCode::IntegerDivByZero},
   };
-  uint32_t Calls = 0;
+  std::unordered_set<uint32_t> Called;
   for (const auto &C : Cases) {
     uint32_t Index;
     require((*Mod)->getExportFunc(std::string(C.Name), Index), C.Name);
@@ -390,8 +401,8 @@ void checkDeterminism(const std::string &Dir, RunMode Mode, bool Lazy) {
     std::vector<TypedValue> Results;
     bool Success = RT->callWasmFunction(**Inst, C.Name,
                                         {std::to_string(C.Input)}, Results);
-    ++Calls;
-    require(!Lazy || Compiler->getForegroundCompileCount() == Calls,
+    Called.insert(Index);
+    require(!Lazy || Compiler->getForegroundCompileCount() == Called.size(),
             "missing on-demand compilation");
     std::cout << path(Mode, Lazy) << "\twasm\t" << C.Name
               << "\tinput=" << C.Input;

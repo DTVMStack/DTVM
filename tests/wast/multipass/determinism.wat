@@ -37,5 +37,40 @@
     (i32.load (local.get 0)))
   (func (export "read") (param i32) (result i32)
     (i32.load (local.get 0)))
+  (func (export "quotient") (param i64) (result i64)
+    (i64.div_s (local.get 0) (i64.const -1)))
+  (func (export "remainder") (param i64) (result i64)
+    (i64.rem_s (local.get 0) (i64.const -1)))
+  (func (export "rotate") (param i64) (result i64)
+    (i64.rotl (local.get 0) (i64.const 65)))
+  (func (export "saturate") (param i64) (result i32)
+    (i32.trunc_sat_f64_u (f64.reinterpret_i64 (local.get 0))))
+  ;; The i32 add wraps, but a memory instruction's static offset must not.
+  (func (export "wrap") (param i32) (result i32)
+    (i32.load (i32.add (local.get 0) (i32.const 1))))
+  (func (export "offset") (param i32) (result i32)
+    (i32.load offset=1 (local.get 0)))
+  ;; Slot 1 links to logical slot 0x20000002 (physical slot 2).
+  ;; Its invalid successor must be followed only on a miss.
+  (func (export "lookup") (param $key i32) (result i32)
+    (local $n i32) (local $node i32) (local $sum i32)
+    (i32.store (i32.const 72) (i32.const 0x20000002))
+    (i32.store (i32.const 80) (i32.const 8192))
+    (i32.store (i32.const 84) (i32.const 42))
+    (local.set $n (i32.const 129))
+    loop $outer
+      i32.const 1 local.set $node
+      block $found
+        loop $scan
+          local.get $node i32.const 3 i32.shl i32.load offset=68
+          local.get $key i32.eq br_if $found
+          local.get $node i32.const 3 i32.shl i32.load offset=64
+          local.tee $node br_if $scan
+        end
+      end
+      local.get $sum local.get $node i32.add local.set $sum
+      local.get $n i32.const 1 i32.sub local.tee $n br_if $outer
+    end
+    local.get $sum)
   (func (export "div") (param i32) (result i32)
     (i32.div_s (i32.const 42) (local.get 0))))

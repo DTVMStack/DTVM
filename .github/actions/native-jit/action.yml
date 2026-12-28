@@ -24,6 +24,14 @@ runs:
         wat2wasm tests/wast/multipass/fib_iter_onefn.wat -o build/fib.wasm
         ./build/dtvm --mode singlepass -f fib build/fib.wasm --args 10 | grep -Fx '0x37:i32'
 
+    - name: Run backend regressions with native SinglePass
+      if: inputs.profile == 'default'
+      shell: bash
+      run: |
+        cmake -S . -B build -DZEN_ENABLE_SPEC_TEST=ON
+        cmake --build build --target specUnitTests --parallel 3
+        bash .ci/run_native_wasm_specs.sh build singlepass
+
     - name: Build all MultiPass targets and checks
       if: inputs.profile != 'default'
       env:
@@ -132,7 +140,6 @@ runs:
       if: inputs.profile == 'evm-release' && runner.arch == 'ARM64'
       shell: bash
       run: |
-        git -C tests/wast/spec apply ../spec.patch
         cmake -S . -B build-spec -G Ninja \
           -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
           -DCMAKE_BUILD_TYPE=Release \
