@@ -26,7 +26,7 @@ phase changes. Retain ordinary admission when credit is insufficient.
 
 Short, changing buckets can pay for root checks without ever observing
 the same new root twice. Check the remaining budget on one-off lookups
-and emit a separate four-probe scan after the hot code for expired
+and emit a separate grouped scan after the hot code for expired
 observations. Preserve the prefix and both early exits at every probe.
 
 The scope is limited to read-only tagged walks with enough scratch
@@ -54,3 +54,21 @@ benefit on a two-bucket block trace. Omit history when it would exceed
 the code limit.
 Exercise alternating roots, duplicate keys, slot zero, wrapped indices
 and a final demand trap in the index pool tests.
+
+## Shallow hits and delayed setup
+
+The initial version slowed down repeated head hits. Compare the cold
+head before saving the logical root. A null link ends the request before
+initializing the reduction. Keep the original head in the proof on a
+deeper walk. Starting the proof three or four nodes later lost useful
+whole-chain rejections on the two-bucket block replay.
+
+After expiry, put the latch next to the head comparison and keep the
+successor loop separate. Groups of three successors keep the same
+number of static probes as the old group of four. Where the latch is
+close enough, use short backward hit and null exits to leave space for
+the optional position history. The existing code budget still applies.
+
+- [x] Compare delayed setup, head layout and tail group sizes separately.
+- [x] Check a missing successor, duplicate matches and a newly demanded
+      invalid link after a run of head hits.

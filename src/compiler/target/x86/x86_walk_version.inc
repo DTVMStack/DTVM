@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 8, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 9, Slow = Restore + 1;
   static constexpr unsigned MaxCodeBytes = 1536;
   static constexpr unsigned RelearnWindow = 64;
   unsigned Labels[Slow + 1]{};
@@ -939,10 +939,11 @@ struct WalkVersion {
       HistoryCheck,
       HistoryMiss,
       HistoryScan,
-      HistoryDone
+      HistoryDone,
+      PlainTail,
+      PlainGroup
     };
-    static_assert(HistoryDone < Restore,
-                  "lookup labels overlap reserved exits");
+    static_assert(PlainGroup < Restore, "lookup labels overlap reserved exits");
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     // A unit countdown measures requests since entry or the last
     // saved traversal, plus the cost of short observations. Charges
@@ -1108,19 +1109,33 @@ struct WalkVersion {
       jump(Again);
       return true;
     };
+    // All exits from the plain tail target an already emitted latch.
+    // Use rel8 where possible to keep room for the optional history.
+    auto ExitProbe = [&](unsigned Target) {
+      if (Target == PlainDone) {
+        const auto Delta =
+            int64_t(Labels[PlainDone]) - int64_t(Code.size()) - 2;
+        if (Delta >= -128 && Delta < 0) {
+          Code.push_back(char(0x70 + X86::COND_E));
+          Code.push_back(char(Delta));
+          return;
+        }
+      }
+      jump(Target, X86::COND_E);
+    };
     // Every probe exits on a match before reading its link. Only the
     // last probe in a group can use the loop backedge for the null test.
     auto ProbeNode = [&](unsigned Hit, unsigned Miss, bool LastInGroup) {
       Code.append(Read.begin(), Read.end());
       Code.append(Compare.begin(), Compare.end());
-      jump(Hit, X86::COND_E);
+      ExitProbe(Hit);
       if (Move.Detach) {
         Save(PrevAddress, Access.Address);
         Save(PrevKey, V);
       }
       Code.append(Advance.begin(), Advance.end());
       if (!LastInGroup)
-        jump(Miss, X86::COND_E);
+        ExitProbe(Miss);
     };
     auto EmitScan = [&] {
       // Peel four demanded probes. Shallow hits finish directly. Only
@@ -1219,7 +1234,7 @@ struct WalkVersion {
     if (!Copy(First))
       return false;
     Labels[Learn] = Code.size();
-    if (Access.Tagged) {
+    if (Access.Tagged && !Retain) {
       Save(Tag, D);
       if (Access.Measure)
         emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
@@ -1229,11 +1244,20 @@ struct WalkVersion {
     Code.append(Read.begin(), Read.end());
     Code.append(Compare.begin(), Compare.end());
     jump(Next, X86::COND_E);
-    Save(HeadKey, V);
+    // A head hit proves nothing about the suffix. Save the logical
+    // root only on a mismatch, before the link replaces D. Advance
+    // leaves V intact, so a singleton miss needs no reduction state.
     if (Retain)
-      Save(Maximum, V);
+      Save(Tag, D);
+    else
+      Save(HeadKey, V);
     Code.append(Advance.begin(), Advance.end());
     jump(Next, X86::COND_E);
+    if (Retain) {
+      Save(HeadKey, V);
+      Save(Maximum, V);
+      emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
+    }
     if (!Move.Detach)
       Save(Second, D);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Invariant, false);
@@ -1417,24 +1441,33 @@ struct WalkVersion {
       return false;
     jump(Hot, X86::COND_NE);
     if (Retain) {
-      // Keep the proof-free continuation after the hot code. Amortize
-      // the backedge for small buckets without reading any node ahead.
+      // Fall through to the latch on a head hit. The first link is
+      // demanded only on a mismatch. Subsequent groups stay in the
+      // tail, without revisiting the head check or query prefix.
       jump(End);
       Labels[Plain] = Code.size();
       if (!Copy(First))
         return false;
       Labels[PlainProbe] = Code.size();
-      constexpr unsigned Group = 4;
-      for (unsigned I = 0; I < Group; ++I)
-        ProbeNode(PlainDone, PlainDone, I + 1 == Group);
-      jump(PlainProbe, X86::COND_NE);
+      Code.append(Read.begin(), Read.end());
+      Code.append(Compare.begin(), Compare.end());
+      jump(PlainTail, X86::COND_NE);
       Labels[PlainDone] = Code.size();
       if (!Copy(Last))
         return false;
       jump(Plain, X86::COND_NE);
+      jump(End);
+      Labels[PlainTail] = Code.size();
+      Code.append(Advance.begin(), Advance.end());
+      ExitProbe(PlainDone);
+      Labels[PlainGroup] = Code.size();
+      constexpr unsigned Group = 3;
+      for (unsigned I = 0; I < Group; ++I)
+        ProbeNode(PlainDone, PlainDone, I + 1 == Group);
+      jump(PlainGroup, X86::COND_NE);
+      jump(PlainDone);
       const auto WithoutHistory = Code.size();
       const auto Fixups = Jumps.size();
-      jump(End);
       Labels[HistoryNext] = Code.size();
       if (!Copy(First))
         return false;

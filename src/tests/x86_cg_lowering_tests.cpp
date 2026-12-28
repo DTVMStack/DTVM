@@ -2192,6 +2192,17 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Bounds),
                           std::end(Bounds)) != Finish,
               V == LoadedRoot || V == RootChange);
+    // Only the retained tier initializes head key, bounds and depth
+    // together after the null-link exit (je rel32).
+    const unsigned char Start[] = {0x66, 0x0f, 0x6e, 0xc2, 0x66, 0x44, 0x0f,
+                                   0x6e, 0xfa, 0x66, 0x0f, 0x76, 0xf6};
+    auto *Init = std::search(Begin, Finish, std::begin(Start), std::end(Start));
+    EXPECT_EQ(Init != Finish, V == LoadedRoot || V == RootChange);
+    if (Init != Finish) {
+      ASSERT_GE(Init - Begin, 6);
+      EXPECT_EQ(Init[-6], 0x0f);
+      EXPECT_EQ(Init[-5], 0x84);
+    }
     // pslldq xmm4, 4 advances the exact cursor history. It must
     // never overwrite live vectors or appear on a mutating walk.
     const unsigned char History[] = {0x66, 0x0f, 0x73, 0xfc, 0x04};

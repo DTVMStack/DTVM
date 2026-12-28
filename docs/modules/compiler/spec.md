@@ -333,10 +333,17 @@ allocation. These rules are disabled for dWasm.
   The original 64-query observation limit still applies. Check it also
   before a one-off scan. Consult a matching spare first since a gap
   between rejections does not invalidate the proof. On expiry of
-  one-off observation, finish the remaining queries in groups of four
-  probes without retaining evidence. Enter at the first probe if the
-  query prefix already ran. Each probe still tests for a hit before
-  loading the link and for a null link before reading another node.
+  one-off observation, finish the remaining queries without retaining
+  evidence. Enter at the first probe if the query prefix already ran.
+- During learning in this tier, compare the head before saving the root.
+  On a mismatch save the full logical root before loading its link. Only
+  a non-null link justifies initializing the key, bounds and depth
+  counter. The observed head must participate in the complete proof.
+  On the proof-free path a head hit falls through to the original latch.
+  A mismatch demands the first link, then probes successors in groups
+  of three. Check every hit before loading its link and every null
+  link before reading the next node. A short branch may target the
+  already emitted latch only if its displacement fits a signed byte.
 - A spare stores only a logical root, invariant bits, signed bounds,
   terminal key and optional scaled terminal address. On an exact root
   match it can reconstruct a proven miss, including the original flags.

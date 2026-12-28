@@ -356,6 +356,25 @@
 (invoke "put" (i32.const 116) (i32.const 1))
 (assert_return (invoke "buckets" (i32.const 192) (i32.const 1) (i32.const 0)) (i32.const 762))
 
+;; The first 64 requests hit slot 1 without reading its invalid link.
+;; The next 63 start at 2. Test a singleton miss, a match after several
+;; links, an earlier duplicate, then a newly demanded invalid suffix.
+(invoke "reset")
+(invoke "put" (i32.const 64) (i32.const 1))
+(invoke "put" (i32.const 0) (i32.const 2))
+(invoke "put" (i32.const 72) (i32.const 8192))
+(invoke "put" (i32.const 80) (i32.const 0))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 2) (i32.const 0)) (i32.const 64))
+(invoke "put" (i32.const 80) (i32.const 3))
+(invoke "put" (i32.const 132) (i32.const 2))
+(invoke "put" (i32.const 128) (i32.const 8192))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 2) (i32.const 0)) (i32.const 568))
+(invoke "put" (i32.const 100) (i32.const 2))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 2) (i32.const 0)) (i32.const 316))
+(invoke "put" (i32.const 100) (i32.const 8))
+(invoke "put" (i32.const 132) (i32.const 16))
+(assert_trap (invoke "buckets" (i32.const 127) (i32.const 2) (i32.const 0)) "out of bounds memory access")
+
 ;; Switch after 64 queries from slots 1..2 to slots 3..8. Keys 2 and 4
 ;; share no bit that can reject 6. A run of full misses saves no work.
 ;; Key 6 then hits the last slot on all 63 remaining queries.
