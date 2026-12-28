@@ -53,6 +53,11 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
 #endif
   std::unique_ptr<Runtime> Runtime = Runtime::newRuntime(Config);
   ASSERT_NE(Runtime, nullptr);
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+  if (Config.Mode == RunMode::SinglepassMode) {
+    ASSERT_EQ(Runtime->getConfig().Mode, Config.Mode);
+  }
+#endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
   if (Config.Mode == RunMode::MultipassMode) {
     ASSERT_EQ(Runtime->getConfig().Mode, Config.Mode);
@@ -124,6 +129,13 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
       return {Results, "cannot find function " + MethodName, Inst.getGas()};
     }
 
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+    if (Config.Mode == RunMode::SinglepassMode &&
+        FuncIdx >= Inst.getModule()->getNumImportFunctions()) {
+      auto *Func = Inst.getFunctionInst(FuncIdx);
+      EXPECT_TRUE(Func && Func->JITCodePtr) << MethodName;
+    }
+#endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
     if (Config.Mode == RunMode::MultipassMode &&
         FuncIdx >= Inst.getModule()->getNumImportFunctions()) {

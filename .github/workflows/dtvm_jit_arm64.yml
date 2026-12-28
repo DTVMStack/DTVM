@@ -61,8 +61,12 @@ jobs:
           tar -xf llvm.tar.xz
           echo "LLVM_DIR=$PWD/$archive/lib/cmake/llvm" >> "$GITHUB_ENV"
 
+      - name: Prepare Wasm specs once for SinglePass and MultiPass
+        if: runner.arch == 'ARM64' && (matrix.profile == 'default' || matrix.profile == 'evm-release' || matrix.profile == 'all')
+        run: git -C tests/wast/spec apply ../spec.patch
+
       # Reuse one Apple Silicon allocation. Keep testing later profiles after
-      # a failure, and run release last because it patches the Wasm spec tree.
+      # a failure.
       - name: Check ${{ matrix.profile == 'all' && 'default' || matrix.profile }}
         uses: ./.github/actions/native-jit
         with:

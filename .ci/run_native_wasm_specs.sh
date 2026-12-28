@@ -5,7 +5,11 @@ build=${1:?expected Wasm build directory}
 
 # Check against sources, not the generated JSON tree: a missing category
 # otherwise looks like a successful (but smaller) GoogleTest run.
-for dir in tests/wast/{spec/test/core,proposals,gas,multipass,spec_extra}; do
+dirs=(tests/wast/{spec/test/core,proposals,gas,multipass,spec_extra})
+if [[ ${2:-} == singlepass ]]; then
+  dirs=(tests/wast/spec_extra)
+fi
+for dir in "${dirs[@]}"; do
   for source in "$dir"/*.wast; do
     test -f "$source"
     name=${source##*/}
@@ -22,6 +26,10 @@ run_specs() {
   diff -u "$build/expected-units" "$build/$mode.units"
 }
 
+if [[ ${2:-} == singlepass ]]; then
+  run_specs singlepass --mode singlepass --category spec_extra
+  exit 0
+fi
 run_specs interpreter --mode interpreter
 run_specs eager --mode multipass --num-multipass-threads 2
 run_specs lazy --mode multipass --enable-multipass-lazy --num-multipass-threads 2

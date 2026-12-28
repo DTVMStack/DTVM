@@ -26,6 +26,12 @@ commit, formatting and sanitizer checks. Run expensive timing experiments
 separately from correctness checks. A failed job stays failed even if a later
 diagnostic replay succeeds.
 
+### Native Wasm backend parity
+
+See the [December 2026 x86/ARM64 audit](backend-parity.md) for which
+optimizations are shared, which require separate lowering, and how to
+extend the cross-architecture regression tests.
+
 ### dWasm conformance
 
 The x86 Linux CI contract has two builds. Each runs the interpreter once.
