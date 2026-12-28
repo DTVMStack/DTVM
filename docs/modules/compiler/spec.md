@@ -302,8 +302,10 @@ allocation. These rules are disabled for dWasm.
   original policy when the scratch register is unavailable.
 - For a read-only tagged lookup with XMM8 through XMM10 unused, a deep
   hit can prove the first matching logical cursor for one exact query.
-  Peel four probes in the paired scan. Only a later hit qualifies (slot
-  five or later from a foreign head, six or later after a cached head).
+  In a warm scan, peel four probes in the single-root policy or
+  two in the two-root policy described below. Only later
+  hits qualify for reuse on the next identical request. A cached
+  head precedes these probes.
   During observation require eight failed probes past the head (slot ten
   or later) before a hit can sustain further observation. Shift out one
   16-bit word per probe. In the single-root policy shift out four extra
@@ -324,8 +326,19 @@ allocation. These rules are disabled for dWasm.
   with a nonzero invariant mask, which leaves zero as an empty mask even
   when zero is a real logical root.
 - For this two-root policy the short observation charge applies to
-  complete misses of two through eight nodes until a complete miss visits
-  nine or more. After that, fill an empty spare slot on a root switch.
+  complete misses of two through eight nodes until a cold miss
+  visits at least nine nodes or a warm scan demands a ninth probe.
+  After the two peeled probes, copy the charge (16 or zero) into
+  the dead hit cursor vector. Shift its low dword left by five after
+  each mismatch with a non-null link. Six shifts discard bit four.
+  A null link exits before the shift. A hit can still qualify for
+  an immediate same-root repeat. Clear the charge on reaching the
+  ordinary pair loop. Once cleared, the next warm scan needs only
+  one probe after the peeled probes to enter that loop. Keep depth
+  accounting out of the steady pair.
+  This evidence only affects cost decisions. Never publish a partial
+  walk as a membership proof. Once the charge clears, fill an empty
+  spare slot on a root switch.
   Replacing an occupied spare requires two actual rejections by the
   active proof, each saving at least eight probes beyond the head. Only
   then promote that proof and start observing a new root immediately.
@@ -336,14 +349,18 @@ allocation. These rules are disabled for dWasm.
   one-off observation, finish the remaining queries without retaining
   evidence. Enter at the first probe if the query prefix already ran.
 - During learning in this tier, compare the head before saving the root.
-  On a mismatch save the full logical root before loading its link. Only
-  a non-null link justifies initializing the key, bounds and depth
-  counter. The observed head must participate in the complete proof.
+  On a mismatch save the full logical root before loading its link.
+  If the link is non-null, save the head key and compare the demanded
+  second key. On a hit, enter the same latch as a head hit, preserving
+  the cursor, address, key and comparison flags. Only a second mismatch
+  initializes the bounds and depth counter. Seed the bounds with the
+  head and fold the already loaded second key exactly once. Later shallow
+  hits restore equality at the latch without repeating the load.
   On the proof-free path a head hit falls through to the original latch.
   A mismatch demands the first link, then probes successors in groups
   of three. Check every hit before loading its link and every null
-  link before reading the next node. A short branch may target the
-  already emitted latch only if its displacement fits a signed byte.
+  link before reading the next node. Use a short backward branch only
+  for an already emitted label within signed byte displacement range.
 - A spare stores only a logical root, invariant bits, signed bounds,
   terminal key and optional scaled terminal address. On an exact root
   match it can reconstruct a proven miss, including the original flags.
@@ -353,7 +370,10 @@ allocation. These rules are disabled for dWasm.
 - For the same read-only two-root tier, a deep hit followed by the
   same key at a different root can warrant tracking exact positions.
   Allow this after 32 units during learning or 64 with an established
-  proof. Until then keep the membership policy. The switch discards both
+  proof. Until then keep the membership policy. If the short charge
+  still applies at warm expiry, continue at the plain probe without
+  repeating the prefix. A cold hit qualifies by its own depth.
+  The switch to exact history discards both
   proofs and starts with empty cursor lanes. Retain the last four
   requests in parallel root, key and cursor vectors. Match both i32s
   exactly. Zero cursors always require scanning, even for a valid slot

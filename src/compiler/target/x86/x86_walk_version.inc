@@ -243,14 +243,16 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 9, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 11, Slow = Restore + 1;
   static constexpr unsigned MaxCodeBytes = 1536;
   static constexpr unsigned RelearnWindow = 64;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
 
-  void jump(unsigned Label, unsigned Cond = 16) {
-    if (Cond == 16)
+  static constexpr unsigned Unconditional = 16;
+
+  void jump(unsigned Label, unsigned Cond = Unconditional) {
+    if (Cond == Unconditional)
       Code.push_back(char(0xe9));
     else {
       Code.push_back(0x0f);
@@ -941,9 +943,11 @@ struct WalkVersion {
       HistoryScan,
       HistoryDone,
       PlainTail,
-      PlainGroup
+      PlainGroup,
+      WarmProbe,
+      Fold
     };
-    static_assert(PlainGroup < Restore, "lookup labels overlap reserved exits");
+    static_assert(Fold < Restore, "lookup labels overlap reserved exits");
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     // A unit countdown measures requests since entry or the last
     // saved traversal, plus the cost of short observations. Charges
@@ -1047,6 +1051,17 @@ struct WalkVersion {
       jump(Learn, X86::COND_E);
       Save(Pending, D);
     };
+    // The latch and loop backedges already have fixed displacements.
+    // Compress them when possible to leave space for exact history.
+    auto JumpBack = [&](unsigned Target, unsigned CC = Unconditional) {
+      const auto Delta = int64_t(Labels[Target]) - int64_t(Code.size()) - 2;
+      if (Retain && Delta >= -128 && Delta < 0) {
+        Code.push_back(char(CC == Unconditional ? 0xeb : 0x70 + CC));
+        Code.push_back(char(Delta));
+      } else {
+        jump(Target, CC);
+      }
+    };
     // A hit proves the first matching cursor for this exact query, even
     // before a full miss proves anything about the rest of the chain.
     // This fast path reuses consecutive identical requests. The cold scan
@@ -1106,28 +1121,23 @@ struct WalkVersion {
         Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
         Code.append(Compare.begin(), Compare.end());
       }
-      jump(Again);
+      JumpBack(Again);
       return true;
     };
-    // All exits from the plain tail target an already emitted latch.
-    // Use rel8 where possible to keep room for the optional history.
+    auto ReadAndCompare = [&] {
+      Code.append(Read.begin(), Read.end());
+      Code.append(Compare.begin(), Compare.end());
+    };
     auto ExitProbe = [&](unsigned Target) {
-      if (Target == PlainDone) {
-        const auto Delta =
-            int64_t(Labels[PlainDone]) - int64_t(Code.size()) - 2;
-        if (Delta >= -128 && Delta < 0) {
-          Code.push_back(char(0x70 + X86::COND_E));
-          Code.push_back(char(Delta));
-          return;
-        }
-      }
-      jump(Target, X86::COND_E);
+      if (Target == PlainDone)
+        JumpBack(Target, X86::COND_E);
+      else
+        jump(Target, X86::COND_E);
     };
     // Every probe exits on a match before reading its link. Only the
     // last probe in a group can use the loop backedge for the null test.
     auto ProbeNode = [&](unsigned Hit, unsigned Miss, bool LastInGroup) {
-      Code.append(Read.begin(), Read.end());
-      Code.append(Compare.begin(), Compare.end());
+      ReadAndCompare();
       ExitProbe(Hit);
       if (Move.Detach) {
         Save(PrevAddress, Access.Address);
@@ -1138,16 +1148,32 @@ struct WalkVersion {
         ExitProbe(Miss);
     };
     auto EmitScan = [&] {
-      // Peel four demanded probes. Shallow hits finish directly. Only
-      // a hit in the following pair can repay the repeat check.
+      // The first two probes exit directly in the retained tier.
+      // Later hits may be worth repeating at the same root even
+      // when tracking positions across roots would cost too much.
       Labels[ScanPair] = Code.size();
       if (Repeat)
-        for (unsigned I = 0; I < 4; ++I)
+        for (unsigned I = 0; I < (Retain ? 2u : 4u); ++I)
           ProbeNode(Done, Done, false);
+      if (Retain) {
+        // Borrow the dead hit cursor until WarmHit. ShortCost is
+        // either 16 or zero. Six shifts by five drop bit four after
+        // eight mismatches with non-null successors. Once depth is
+        // known, a single probe reaches the ordinary pair loop.
+        emitRR(Code, 0x66, 0x0f, 0x6f, HitCursor, ShortCost, false);
+        Labels[WarmProbe] = Code.size();
+        ProbeNode(WarmHit, Done, false);
+        emitRR(Code, 0x66, 0x0f, 0x72, 6, HitCursor, false);
+        Code.push_back(5);
+        Reload(HitCursor, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        JumpBack(WarmProbe, X86::COND_NE);
+        emitRR(Code, 0x66, 0x0f, 0xef, ShortCost, ShortCost, false);
+      }
       Labels[Deep] = Code.size();
       ProbeNode(Repeat ? WarmHit : Done, Done, false);
       ProbeNode(Repeat ? WarmHit : Done, Done, true);
-      jump(Deep, X86::COND_NE);
+      JumpBack(Deep, X86::COND_NE);
       jump(Done);
     };
     emitRR(Code, 0, 0, 0x83, 7, Trips, false);
@@ -1165,9 +1191,11 @@ struct WalkVersion {
       if (Repeat) {
         if (!EmitRepeat(false) || !EmitRepeat(true))
           return false;
-        Labels[Shallow] = Code.size();
-        Code.append(Compare.begin(), Compare.end());
-        jump(Next);
+        if (!Retain) {
+          Labels[Shallow] = Code.size();
+          Code.append(Compare.begin(), Compare.end());
+          jump(Next);
+        }
       }
       if (Retain) {
         // The last key represents the invariant bits and reconstructs
@@ -1241,8 +1269,7 @@ struct WalkVersion {
       else
         Save(Pending, D);
     }
-    Code.append(Read.begin(), Read.end());
-    Code.append(Compare.begin(), Compare.end());
+    ReadAndCompare();
     jump(Next, X86::COND_E);
     // A head hit proves nothing about the suffix. Save the logical
     // root only on a mismatch, before the link replaces D. Advance
@@ -1254,17 +1281,24 @@ struct WalkVersion {
     Code.append(Advance.begin(), Advance.end());
     jump(Next, X86::COND_E);
     if (Retain) {
+      // Preserve the head but wait for a second mismatch before
+      // seeding the reduction. MOVAPS copies all key bits unchanged.
       Save(HeadKey, V);
-      Save(Maximum, V);
+      ReadAndCompare();
+      jump(Next, X86::COND_E);
+      emitRR(Code, 0, 0x0f, 0x28, Maximum, HeadKey, false);
       emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
     }
     if (!Move.Detach)
       Save(Second, D);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Invariant, false);
+    if (Retain)
+      jump(Fold);
     Labels[Probe] = Code.size();
-    Code.append(Read.begin(), Read.end());
-    Code.append(Compare.begin(), Compare.end());
+    ReadAndCompare();
     jump(Repeat ? ColdHit : Next, X86::COND_E);
+    // The peeled mismatch already loaded V. Count and fold it once.
+    Labels[Fold] = Code.size();
     if (Access.Measure) {
       // Drop a word per failed probe when measuring a hit. Waiting
       // eight probes avoids renewing observation on short hit-only
@@ -1279,7 +1313,7 @@ struct WalkVersion {
     emitRR(Code, 0x66, 0x0f, 0xef, Temp, HeadKey, false);
     emitRR(Code, 0x66, 0x0f, 0xeb, Invariant, Temp, false);
     Code.append(Advance.begin(), Advance.end());
-    jump(Probe, X86::COND_NE);
+    JumpBack(Probe, X86::COND_NE);
     Save(LastKey, V);
     emitRR(Code, 0x66, 0x0f, 0x76, Temp, Temp, false);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Temp, false);
@@ -1322,6 +1356,14 @@ struct WalkVersion {
       jump(Done);
       Labels[Expired] = Code.size();
       emitRR(Code, 0, 0, 0x31, D, D, false);
+      if (Retain) {
+        // Expiry leaves the terminal null flags intact. A shallow hit
+        // restored V from K, so replay just the comparison and share
+        // the latch with the direct head and second-node exits.
+        jump(Next);
+        Labels[Shallow] = Code.size();
+        Code.append(Compare.begin(), Compare.end());
+      }
     } else if (Mutable) {
       // A later write can restore useful common bits even if this epoch
       // has none. Keep observing writes instead of abandoning the loop.
@@ -1449,13 +1491,12 @@ struct WalkVersion {
       if (!Copy(First))
         return false;
       Labels[PlainProbe] = Code.size();
-      Code.append(Read.begin(), Read.end());
-      Code.append(Compare.begin(), Compare.end());
+      ReadAndCompare();
       jump(PlainTail, X86::COND_NE);
       Labels[PlainDone] = Code.size();
       if (!Copy(Last))
         return false;
-      jump(Plain, X86::COND_NE);
+      JumpBack(Plain, X86::COND_NE);
       jump(End);
       Labels[PlainTail] = Code.size();
       Code.append(Advance.begin(), Advance.end());
@@ -1464,8 +1505,8 @@ struct WalkVersion {
       constexpr unsigned Group = 3;
       for (unsigned I = 0; I < Group; ++I)
         ProbeNode(PlainDone, PlainDone, I + 1 == Group);
-      jump(PlainGroup, X86::COND_NE);
-      jump(PlainDone);
+      JumpBack(PlainGroup, X86::COND_NE);
+      JumpBack(PlainDone);
       const auto WithoutHistory = Code.size();
       const auto Fixups = Jumps.size();
       Labels[HistoryNext] = Code.size();
@@ -1478,6 +1519,11 @@ struct WalkVersion {
       Labels[TryWarmHits] = Code.size();
       CheckWindow(V);
       jump(CheckRoot, X86::COND_B);
+      // A same-root repeat is cheap. Do not pay for four exact
+      // positions on a root switch until a long walk was observed.
+      Reload(ShortCost, V);
+      emitRR(Code, 0, 0, 0x85, V, V, false);
+      jump(PlainProbe, X86::COND_NE);
       Labels[TryColdHits] = Code.size();
       CheckWindow(V, RelearnWindow / 2);
       jump(Learn, X86::COND_B);
@@ -1532,7 +1578,7 @@ struct WalkVersion {
       jump(PlainProbe, X86::COND_AE);
       Labels[HistoryScan] = Code.size();
       ProbeNode(HistoryDone, HistoryDone, true);
-      jump(HistoryScan, X86::COND_NE);
+      JumpBack(HistoryScan, X86::COND_NE);
       Labels[HistoryDone] = Code.size();
       auto Push = [&](unsigned X, unsigned Y) {
         emitRR(Code, 0x66, 0x0f, 0x73, 7, X, false);
