@@ -2192,6 +2192,12 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Bounds),
                           std::end(Bounds)) != Finish,
               V == LoadedRoot || V == RootChange);
+    // pslldq xmm4, 4 advances the exact cursor history. It must
+    // never overwrite live vectors or appear on a mutating walk.
+    const unsigned char History[] = {0x66, 0x0f, 0x73, 0xfc, 0x04};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(History),
+                          std::end(History)) != Finish,
+              V == LoadedRoot || V == RootChange);
     // The two predecessor copies repair the miss result on a tail move.
     const unsigned char Repair[] = {0x66, 0x0f, 0x6f, 0xd9,
                                     0x66, 0x0f, 0x6f, 0xe6};

@@ -36,3 +36,19 @@ registers. No new ISA dependency, public API or shared state is needed.
 - [x] Exercise live scratch registers, traps and duplicate keys.
 - [x] Check parallel lowering, compile time and benchmark controls.
 - [x] Record the selected policy and limits.
+
+## Follow-up for repeated hits
+
+Alternating roots can repeatedly return the same key at different
+positions. Keeping two negative proofs cannot save those traversals.
+After a deep hit, use an equal key and a changed logical root as a
+signal to try exact positions. Delay switching until half the window
+has elapsed while learning or the full window with established evidence.
+Immediate switching lost useful rejections on mixed hit and miss streams.
+
+Reclaim the existing vectors for four recent requests. Require full
+root and key equality and a nonzero cursor. Expire unproductive history
+into the grouped scan. Check the same budget on foreign roots even if
+the spare matches. Omit history when it would exceed the code limit.
+Exercise alternating roots, duplicate keys, slot zero, wrapped indices
+and a final demand trap in the index pool tests.

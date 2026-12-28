@@ -290,7 +290,7 @@ allocation. These rules are disabled for dWasm.
   requires at least one invariant bit. Stop relearning on a complete or
   partial observation once the unit countdown has advanced by 64 since
   entry or the last saved traversal (mask rejection or exact hit reuse),
-  including any short observation charges below. Already valid evidence has no time limit.
+  including any short observation charges below. Expiry can stop reuse of valid evidence as described below.
   Neither the window nor the replacement policy is used as a correctness
   assumption.
 - For read-only tagged chains with an additional dead vector (XMM8),
@@ -331,8 +331,8 @@ allocation. These rules are disabled for dWasm.
   then promote that proof and start observing a new root immediately.
   Otherwise use the two-request gate and replace only the active proof.
   The original 64-query observation limit still applies. Check it also
-  before a one-off scan, since isolated foreign roots may never enter
-  learning. On expiry, finish the remaining queries in groups of four
+  on every foreign root, including matches in the spare. Alternating
+  hits can otherwise keep both slots occupied without avoiding work. On expiry, finish the remaining queries in groups of four
   probes without retaining evidence. Enter at the first probe if the
   query prefix already ran. Each probe still tests for a hit before
   loading the link and for a null link before reading another node.
@@ -342,6 +342,20 @@ allocation. These rules are disabled for dWasm.
   If inconclusive, scan from the actual head in demand order. A partial
   observation never replaces the spare. Never transfer hit positions or
   successors across roots. Both proofs expire on leaving the region.
+- For the same read-only two-root tier, a deep hit followed by the
+  same key at a different root can warrant tracking exact positions.
+  Allow this after 32 units during learning or 64 with an established
+  proof. Until then keep the membership policy. The switch discards both
+  proofs and starts with empty cursor lanes. Retain the last four
+  requests in parallel root, key and cursor vectors. Match both i32s
+  exactly. Zero cursors always require scanning, even for a valid slot
+  zero. Multiple matching nonzero lanes agree because memory is immutable
+  throughout the region and every scan stops at the first match.
+- On an exact match restore the cursor, loaded key, address and flags
+  and renew the 64-unit window. On a miss scan in demand order, or
+  switch permanently to the grouped scan if the window has elapsed.
+  Neither path repeats the prefix. Omit the optional history and its
+  fixups if it would exceed the 1536-byte version limit.
 - A direct indexed search may carry common key bits through a verified
   move to the front. Require a single straight-line update block and
   disjoint link and key fields. Track register values to prove the two

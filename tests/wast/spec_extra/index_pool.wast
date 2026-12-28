@@ -142,6 +142,27 @@
     end
     local.get $sum)
 
+  ;; Alternate roots at 0 and 4 on every lookup. Only the last query
+  ;; uses the root at 8. The first few queries can prime both chains.
+  (func (export "alternate") (param $count i32) (result i32)
+    (local $node i32) (local $key i32) (local $sum i32)
+    loop $outer
+      local.get $count i32.const 1 i32.and
+      local.get $count i32.const 1 i32.eq i32.add
+      i32.const 2 i32.shl i32.load local.set $node
+      local.get $count i32.const 256 i32.and i32.const 12 i32.add local.set $key
+      block $found
+        loop $scan
+          local.get $node i32.const 3 i32.shl i32.load offset=68
+          local.get $key i32.eq br_if $found
+          local.get $node i32.const 3 i32.shl i32.load offset=64 local.tee $node br_if $scan
+        end
+      end
+      local.get $sum local.get $node i32.add local.set $sum
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $outer
+    end
+    local.get $sum)
+
   ;; Change a key in the inactive bucket just before switching back.
   (func (export "rewrite") (param $count i32)
       (param $base i32) (param $mask i32) (result i32)
@@ -430,6 +451,28 @@
 ;; A can reject 11 by parity, but B must return slot 13 on 15 queries.
 (invoke "put" (i32.const 4) (i32.const 1))
 (assert_return (invoke "rotate" (i32.const 63) (i32.const 11) (i32.const 2)) (i32.const 195))
+
+;; Four misses on 268 observe the long chains. The remaining 255 queries
+;; all ask for 12. Alternate deep hits at slots 6 and 14 for 127 pairs,
+;; then hit slot zero. Each new root rules out reusing the last match.
+(invoke "put" (i32.const 8) (i32.const 0))
+(invoke "put" (i32.const 68) (i32.const 12))
+(invoke "put" (i32.const 64) (i32.const 8192))
+(assert_return (invoke "alternate" (i32.const 259)) (i32.const 2540))
+;; Add an earlier duplicate to each chain. The same 127 pairs must
+;; now return slots 3 and 10 even after the observation budget runs out.
+(invoke "put" (i32.const 92) (i32.const 12))
+(invoke "put" (i32.const 148) (i32.const 12))
+(assert_return (invoke "alternate" (i32.const 259)) (i32.const 1651))
+;; The same final load at slot zero must return its full logical index.
+(invoke "put" (i32.const 8) (i32.const 0x20000000))
+(assert_return (invoke "alternate" (i32.const 259)) (i32.const 0x20000673))
+;; Changing only that key makes the last lookup demand the invalid link.
+(invoke "put" (i32.const 68) (i32.const 11))
+(assert_trap (invoke "alternate" (i32.const 259)) "out of bounds memory access")
+(invoke "put" (i32.const 8) (i32.const 9))
+(invoke "put" (i32.const 92) (i32.const 6))
+(invoke "put" (i32.const 148) (i32.const 20))
 
 ;; Both B heads address slot 9 but have different logical results.
 ;; There are eight hits on 9 and seven on 0x20000009.
