@@ -279,6 +279,7 @@ struct WalkVersion {
     bool Measure = false;
     bool CanRepeat = false;
     bool Retain = false;
+    bool RootFromKey = false;
     bool DisjointWrites = false;
   };
 
@@ -860,6 +861,49 @@ struct WalkVersion {
         }))
       Access.Move = planPromotion(*F.getCgBasicBlock(Join + 1), Tail, Latch, H,
                                   D, Shift, Link, Key);
+    // A table indexed by a pure function of the query cannot produce
+    // different roots for the same key in this private read-only region.
+    // Trace the index back through i32 definitions only. The first
+    // definition also proves that the table index is zero-extended.
+    // This only suppresses history, never authorizes a cached result.
+    auto RootFromKey = [&] {
+      if (RootDef->getOpcode() != X86::MOV32rm ||
+          RootDef->getOperand(1).getReg() != Base ||
+          !RootDef->getOperand(4).isImm() || RootDef->getOperand(5).getReg())
+        return false;
+      unsigned Index = encodeGPR64(RootDef->getOperand(3).getReg());
+      if (Index >= 16)
+        return false;
+      bool BeforeLoad = false;
+      for (auto It = Outer.end(); It != Outer.begin();) {
+        const auto &MI = *--It;
+        if (&MI == RootDef) {
+          BeforeLoad = true;
+          continue;
+        }
+        if (MI.modifiesRegister(GPR[K], TRI))
+          return false;
+        if (!BeforeLoad || !MI.modifiesRegister(GPR[Index], TRI))
+          continue;
+        switch (MI.getOpcode()) {
+        case X86::MOV32rr:
+        case X86::AND32ri:
+        case X86::AND32ri8:
+        case X86::SHL32ri:
+        case X86::SHR32ri:
+          Index = encodeGPR32(MI.getOperand(1).getReg());
+          if (Index >= 16)
+            return false;
+          if (Index == K)
+            return true;
+          break;
+        default:
+          return false;
+        }
+      }
+      return false;
+    };
+    Access.RootFromKey = Access.Retain && RootFromKey();
     return emitLookup(F, Join, Trips, D, V, K, Access, Emit);
   }
 
@@ -1529,6 +1573,14 @@ struct WalkVersion {
           ProbeNode(PlainDone, PlainDone, I + 1 == Group);
         JumpBack(PlainBody, X86::COND_NE);
         JumpBack(PlainDone);
+        // Keep the separate plain probe when cross-root history cannot
+        // be entered. Keep both exact root checks as a defensive fallback.
+        if (Access.RootFromKey &&
+            (!SeparateHead || Code.size() <= MaxCodeBytes)) {
+          Labels[TryColdHits] = Labels[Learn];
+          Labels[TryWarmHits] = Labels[CheckRoot];
+          break;
+        }
         const auto WithoutHistory = Code.size();
         const auto Fixups = Jumps.size();
         // Protect productive membership proofs for the full window.

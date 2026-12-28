@@ -373,7 +373,13 @@ allocation. These rules are disabled for dWasm.
   successors across roots. Both proofs expire on leaving the region.
 - For the same read-only two-root tier, a deep hit followed by the
   same key at a different root can warrant tracking exact positions.
-  Allow this after 32 units during learning or 64 with an established
+  Omit this history when the root is loaded from a private read-only
+  table at an index computed solely from the current key. Trace the
+  zero-extended index back through i32 copies, immediate masks and
+  constant shifts. Reject this cost shortcut on an unknown definition
+  or an intervening key change. It must never authorize a cached value.
+  Keep the existing exact root checks and the plain head if it fits.
+  Otherwise consider history after 32 units during learning or 64 with an established
   proof. Until then keep the membership policy. If the short charge
   still applies at warm expiry, continue at the plain probe without
   repeating the prefix. A cold hit qualifies by its own depth.
