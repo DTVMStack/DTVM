@@ -1020,10 +1020,6 @@ struct WalkVersion {
       // that each avoided at least eight probes past the head.
       Labels[Other] = Code.size();
       if (Retain) {
-        // Check even when the spare matches. Two alternating roots
-        // can hit repeatedly without either proof avoiding any work.
-        CheckWindow(V);
-        jump(PlainProbe, X86::COND_AE);
         Reload(OldInvariant, V);
         emitRR(Code, 0, 0, 0x85, V, V, false);
         jump(Consider, X86::COND_E);
@@ -1039,6 +1035,12 @@ struct WalkVersion {
       // Otherwise require a second consecutive request. Learn in
       // place without losing the previously retained root.
       Labels[OneOff] = Code.size();
+      if (Retain) {
+        // One-off roots may never return to Learn. If they stopped
+        // paying for observation, continue without repeating First.
+        CheckWindow(V);
+        jump(PlainProbe, X86::COND_AE);
+      }
       Reload(Pending, V);
       emitRR(Code, 0, 0, 0x39, V, D, false);
       jump(Learn, X86::COND_E);

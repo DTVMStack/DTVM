@@ -48,7 +48,9 @@ Immediate switching lost useful rejections on mixed hit and miss streams.
 
 Reclaim the existing vectors for four recent requests. Require full
 root and key equality and a nonzero cursor. Expire unproductive history
-into the grouped scan. Check the same budget on foreign roots even if
-the spare matches. Omit history when it would exceed the code limit.
+into the grouped scan. Check a matching spare before charging one-off
+queries. Expiring the spare after an unproductive interval lost the
+benefit on a two-bucket block trace. Omit history when it would exceed
+the code limit.
 Exercise alternating roots, duplicate keys, slot zero, wrapped indices
 and a final demand trap in the index pool tests.

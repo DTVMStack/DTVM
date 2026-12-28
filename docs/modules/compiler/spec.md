@@ -290,7 +290,7 @@ allocation. These rules are disabled for dWasm.
   requires at least one invariant bit. Stop relearning on a complete or
   partial observation once the unit countdown has advanced by 64 since
   entry or the last saved traversal (mask rejection or exact hit reuse),
-  including any short observation charges below. Expiry can stop reuse of valid evidence as described below.
+  including any short observation charges below. Valid evidence can outlast this window.
   Neither the window nor the replacement policy is used as a correctness
   assumption.
 - For read-only tagged chains with an additional dead vector (XMM8),
@@ -331,8 +331,9 @@ allocation. These rules are disabled for dWasm.
   then promote that proof and start observing a new root immediately.
   Otherwise use the two-request gate and replace only the active proof.
   The original 64-query observation limit still applies. Check it also
-  on every foreign root, including matches in the spare. Alternating
-  hits can otherwise keep both slots occupied without avoiding work. On expiry, finish the remaining queries in groups of four
+  before a one-off scan. Consult a matching spare first since a gap
+  between rejections does not invalidate the proof. On expiry of
+  one-off observation, finish the remaining queries in groups of four
   probes without retaining evidence. Enter at the first probe if the
   query prefix already ran. Each probe still tests for a hit before
   loading the link and for a null link before reading another node.
