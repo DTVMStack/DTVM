@@ -255,8 +255,8 @@ allocation. These rules are disabled for dWasm.
   with a zero-extended byte, word or i32 comparison. Reject calls, live
   scratch vectors and changes to the memory base.
   For countdowns starting at 32 or more, observe in original demand order.
-  Discard partial observations on a hit. A complete miss on at least two
-  nodes proves termination and the bits shared by all visited keys.
+  Discard partial membership observations on a hit. A complete miss on
+  at least two nodes proves termination and the bits shared by all visited keys.
   Compare the head first and reject a differing invariant bit. Any
   inconclusive comparison scans from the saved successor in order.
   Reconstruct the last loaded key, null cursor and condition flags on
@@ -289,8 +289,8 @@ allocation. These rules are disabled for dWasm.
   replace the witness through normal observation. A tagged observation
   requires at least one invariant bit. Stop relearning on a complete or
   partial observation once the unit countdown has advanced by 64 since
-  entry or the last query rejected by the mask, including any short
-  observation charges below. Already valid evidence has no time limit.
+  entry or the last saved traversal (mask rejection or exact hit reuse),
+  including any short observation charges below. Already valid evidence has no time limit.
   Neither the window nor the replacement policy is used as a correctness
   assumption.
 - For read-only tagged chains with an additional dead vector (XMM8),
@@ -300,6 +300,20 @@ allocation. These rules are disabled for dWasm.
   complete chain of five or more nodes disables future charges for this
   loop invocation. A hit never classifies the unseen suffix. Keep the
   original policy when the scratch register is unavailable.
+- For a read-only tagged lookup with XMM8 through XMM10 unused, a deep
+  hit can prove the first matching logical cursor for one exact query.
+  Peel four probes in the paired scan. Only a later hit qualifies (slot
+  five or later from a foreign head, six or later after a cached head).
+  During observation use the existing saturated counter after four failed
+  probes past the head. Never read ahead to classify the hit.
+  Execute the original latch and next prefix once. Require both the same
+  logical root and the same i32 key, even if scaled addresses coincide.
+  Use the scanned root for this check, including a pending foreign root.
+  On a match restore the cursor, loaded key, address and flags, then renew
+  the observation budget. Otherwise resume normal selection after the
+  prefix. A hit supplies no membership information about the suffix.
+  Keep the paired scan before the variable-length learning code so changes
+  there do not shift the scan relative to the version entry.
 - A direct indexed search may carry common key bits through a verified
   move to the front. Require a single straight-line update block and
   disjoint link and key fields. Track register values to prove the two

@@ -257,10 +257,29 @@ struct WalkVersion {
     appendU32LE(Code, 0);
   }
 
+  struct Promotion {
+    const CgInstruction *Detach = nullptr;
+    unsigned Head = 0;
+  };
+
+  // Keep the access recipe separate from the lifetime of its facts.
+  // Direct pointers have an empty address prefix. Indexed pools replay
+  // that prefix even on a head hit, where the key load itself is elided.
+  struct LookupAccess {
+    Promotion Move;
+    SmallVector<char, 16> Read, Compare, Advance;
+    unsigned AddressBytes = 0;
+    unsigned Address;
+    bool Tagged = false;
+    bool Measure = false;
+    bool CanRepeat = false;
+    bool DisjointWrites = false;
+  };
+
   // Prove that the base still denotes the defined memory and that the
   // temporary XMM registers used by the bounded preflight are dead.
   static bool privateBase(const Block &Outer, unsigned Base, WalkMemory Memory,
-                          bool Tagged = false, bool *Measure = nullptr) {
+                          LookupAccess *Lookup = nullptr) {
     auto &MF = *Outer.getParent();
     const auto *TRI = &MF.getRegisterInfo();
     bool Found = false;
@@ -280,11 +299,17 @@ struct WalkVersion {
         for (auto &Op : MI) {
           if (!Op.isReg() || !Op.getReg())
             continue;
-          if (Measure && *Measure && TRI->regsOverlap(Op.getReg(), X86::XMM8))
-            *Measure = false;
-          if (Tagged && (TRI->regsOverlap(Op.getReg(), X86::XMM5) ||
-                         TRI->regsOverlap(Op.getReg(), X86::XMM6) ||
-                         TRI->regsOverlap(Op.getReg(), X86::XMM7)))
+          if (Lookup && Lookup->CanRepeat &&
+              (TRI->regsOverlap(Op.getReg(), X86::XMM9) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM10)))
+            Lookup->CanRepeat = false;
+          if (Lookup && Lookup->Measure &&
+              TRI->regsOverlap(Op.getReg(), X86::XMM8))
+            Lookup->Measure = false;
+          if (Lookup && Lookup->Tagged &&
+              (TRI->regsOverlap(Op.getReg(), X86::XMM5) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM6) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM7)))
             return false;
           for (unsigned X :
                {X86::XMM0, X86::XMM1, X86::XMM2, X86::XMM3, X86::XMM4})
@@ -549,24 +574,6 @@ struct WalkVersion {
            Zero.getOperand(1).getReg() == P && Zero.getOperand(2).getReg() == P;
   }
 
-  struct Promotion {
-    const CgInstruction *Detach = nullptr;
-    unsigned Head = 0;
-  };
-
-  // Keep the access recipe separate from the lifetime of its facts.
-  // Direct pointers have an empty address prefix. Indexed pools replay
-  // that prefix even on a head hit, where the key load itself is elided.
-  struct LookupAccess {
-    Promotion Move;
-    SmallVector<char, 16> Read, Compare, Advance;
-    unsigned AddressBytes = 0;
-    unsigned Address;
-    bool Tagged = false;
-    bool Measure = false;
-    bool DisjointWrites = false;
-  };
-
   static bool separateWords(uint32_t A, uint32_t B, unsigned Shift) {
     const uint32_t Mask = (1u << Shift) - 1;
     return ((A - B) & Mask) >= 4 && ((B - A) & Mask) >= 4;
@@ -828,8 +835,8 @@ struct WalkVersion {
       }
     }
     Access.Measure = Access.Tagged && !Writes;
-    if (Writes != (Join != Last) ||
-        !privateBase(Outer, Base, Memory, Access.Tagged, &Access.Measure))
+    Access.CanRepeat = Access.Measure;
+    if (Writes != (Join != Last) || !privateBase(Outer, Base, Memory, &Access))
       return false;
 
     if (Access.Tagged && !Access.DisjointWrites && Join + 2 == Last && H < 16 &&
@@ -872,11 +879,21 @@ struct WalkVersion {
       Tag,
       Pending,
       WindowOrigin,
-      ShortCost
+      ShortCost,
+      HitKey,
+      HitCursor
     };
     enum {
       Detach,
       KeepTail,
+      Init,
+      Shallow,
+      Deep,
+      ColdHit,
+      ColdRepeat,
+      WarmHit,
+      WarmRepeat,
+      CheckRoot,
       Cold,
       Learn,
       Other,
@@ -895,13 +912,20 @@ struct WalkVersion {
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     constexpr unsigned RelearnWindow = 64;
     // A unit countdown measures requests since entry or the last
-    // rejection, plus the cost of short observations. A charge is
-    // applied only inside the window and never affects guest state.
+    // saved traversal, plus the cost of short observations. Charges
+    // apply only inside the window and never affect guest state.
     auto CheckWindow = [&](unsigned R) {
       Reload(WindowOrigin, R);
       emitRR(Code, 0, 0, 0x29, Trips, R, false);
       emitRR(Code, 0, 0, 0x83, 7, R, false);
       Code.push_back(RelearnWindow);
+    };
+    // Temp is dead on both cold continuations. The latch may have
+    // changed V. Restore it in full without clobbering the flags.
+    auto CheckRemaining = [&] {
+      emitRR(Code, 0x66, 0x0f, 0x6e, Temp, V, true);
+      CheckWindow(V);
+      emitRR(Code, 0x66, 0x0f, 0x7e, Temp, V, true);
     };
     const auto &Move = Access.Move;
     // A promotion never consumes the old successor or pending root.
@@ -946,12 +970,113 @@ struct WalkVersion {
       Reload(Invariant, D);
       emitRR(Code, 0, 0, 0x85, D, V, false);
     };
+    auto EmitOther = [&] {
+      // Keep the current witness across a one-off bucket switch. Admit
+      // another root only after two consecutive requests. The first one
+      // scans from its own head, without consuming any saved fact.
+      Labels[Other] = Code.size();
+      Reload(Pending, V);
+      emitRR(Code, 0, 0, 0x39, V, D, false);
+      jump(Learn, X86::COND_E);
+      Save(Pending, D);
+    };
+    const bool Repeat = Access.CanRepeat && Access.Measure;
+    // A hit proves the first matching cursor for this exact query, even
+    // before a full miss proves anything about the rest of the chain.
+    // Keep it only for consecutive identical requests. The cold scan
+    // started at Tag. A warm scan may instead belong to the one-off root
+    // in Pending. Neither hit changes the existing membership filter.
+    auto EmitRepeat = [&](bool IsCold) {
+      const auto Again = IsCold ? ColdRepeat : WarmRepeat;
+      const auto ResumeSearch = IsCold ? Learn : CheckRoot;
+      Labels[IsCold ? ColdHit : WarmHit] = Code.size();
+      if (IsCold) {
+        // Pending saturates after four failed probes beyond the head.
+        // V equals K on this edge. Restore it and the original flags
+        // for both the shallow exit and the first repeated hit.
+        Reload(Pending, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        emitRR(Code, 0, 0, 0x89, K, V, false);
+        jump(Shallow, X86::COND_NE);
+        Code.append(Compare.begin(), Compare.end());
+      }
+      Save(HitKey, V);
+      Save(HitCursor, D);
+      Labels[Again] = Code.size();
+      if (!Copy(Last))
+        return false;
+      jump(End, X86::COND_E);
+      if (IsCold) {
+        CheckRemaining();
+        jump(Slow, X86::COND_AE);
+      }
+      // Execute the prefix once. A mismatch must resume after it, even
+      // if the new root aliases the previous scaled memory offset.
+      if (!Copy(First))
+        return false;
+      Reload(IsCold ? Tag : Pending, V);
+      emitRR(Code, 0, 0, 0x39, V, D, false);
+      jump(ResumeSearch, X86::COND_NE);
+      Reload(HitKey, V);
+      Code.append(Compare.begin(), Compare.end());
+      jump(ResumeSearch, X86::COND_NE);
+      // Credit only an actual avoided deep traversal. Reconstruct the
+      // guest-visible address and flags without any speculative load.
+      Save(WindowOrigin, Trips);
+      Reload(HitCursor, D);
+      if (Access.AddressBytes) {
+        Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
+        Code.append(Compare.begin(), Compare.end());
+      }
+      jump(Again);
+      return true;
+    };
+    auto EmitScan = [&] {
+      // Peel four demanded probes. Shallow hits finish directly. Only
+      // a hit in the following pair can repay the repeat check.
+      const unsigned Peel = Repeat ? 4 : 0;
+      Labels[ScanPair] = Code.size();
+      for (unsigned I = 0; I < Peel + 2; ++I) {
+        if (I == Peel)
+          Labels[Deep] = Code.size();
+        Code.append(Read.begin(), Read.end());
+        Code.append(Compare.begin(), Compare.end());
+        jump(Repeat && I >= Peel ? WarmHit : Done, X86::COND_E);
+        if (Move.Detach) {
+          Save(PrevAddress, Access.Address);
+          Save(PrevKey, V);
+        }
+        Code.append(Advance.begin(), Advance.end());
+        if (I != Peel + 1)
+          jump(Done, X86::COND_E);
+      }
+      jump(Deep, X86::COND_NE);
+      jump(Done);
+    };
     emitRR(Code, 0, 0, 0x83, 7, Trips, false);
     Code.push_back(32);
     jump(Slow, X86::COND_L);
 
-    // Learn from the demanded reads themselves. A hit discards the
-    // partial witness. Every miss reaches null before publishing facts.
+    // A read-only tagged query may scan from a different root without
+    // using any saved fields. Keep this shared pair before the variable
+    // length prefix and learning code so their sizes cannot move it.
+    const bool Split = Access.Tagged && !Mutable;
+    if (Split) {
+      jump(Init);
+      EmitOther();
+      EmitScan();
+      if (Repeat) {
+        if (!EmitRepeat(false) || !EmitRepeat(true))
+          return false;
+        Labels[Shallow] = Code.size();
+        Code.append(Compare.begin(), Compare.end());
+        jump(Next);
+      }
+      Labels[Init] = Code.size();
+    }
+
+    // Only a complete demand-ordered miss can publish a membership
+    // filter. A partial walk can establish only its exact hit.
     if (Access.Tagged)
       Save(WindowOrigin, Trips);
     if (Access.Measure) {
@@ -986,7 +1111,7 @@ struct WalkVersion {
     Labels[Probe] = Code.size();
     Code.append(Read.begin(), Read.end());
     Code.append(Compare.begin(), Compare.end());
-    jump(Next, X86::COND_E);
+    jump(Repeat ? ColdHit : Next, X86::COND_E);
     if (Access.Measure) {
       // One dword falls off for each node after the head. The low
       // dword saturates at zero after four advances, without a GPR.
@@ -1058,11 +1183,7 @@ struct WalkVersion {
     if (Access.Tagged) {
       // A root switch or write can be phase-locked to the countdown.
       // Bound re-observation by the remaining budget instead.
-      // Temp is dead on this edge. Restore the full GPR
-      // before either exit, without clobbering the comparison flags.
-      emitRR(Code, 0x66, 0x0f, 0x6e, Temp, V, true);
-      CheckWindow(V);
-      emitRR(Code, 0x66, 0x0f, 0x7e, Temp, V, true);
+      CheckRemaining();
       jump(Cold, X86::COND_B);
     } else {
       // Keep the original eight-query limit for invariant roots.
@@ -1075,6 +1196,7 @@ struct WalkVersion {
     Labels[Hot] = Code.size();
     if (!Copy(First))
       return false;
+    Labels[CheckRoot] = Code.size();
     if (Access.Tagged) {
       Reload(Tag, V);
       emitRR(Code, 0, 0, 0x39, V, D, false);
@@ -1096,30 +1218,11 @@ struct WalkVersion {
     Reload(Move.Detach ? Tag : Second, D);
     if (Access.Tagged && !Move.Detach) {
       jump(ScanPair);
-      // Keep the current witness across a one-off bucket switch. Admit
-      // another root only after two consecutive requests. The first one
-      // scans from its own head, without consuming any saved fact.
-      Labels[Other] = Code.size();
-      Reload(Pending, V);
-      emitRR(Code, 0, 0, 0x39, V, D, false);
-      jump(Learn, X86::COND_E);
-      Save(Pending, D);
+      if (!Split)
+        EmitOther();
     }
-    Labels[ScanPair] = Code.size();
-    for (unsigned I = 0; I < 2; ++I) {
-      Code.append(Read.begin(), Read.end());
-      Code.append(Compare.begin(), Compare.end());
-      jump(Done, X86::COND_E);
-      if (Move.Detach) {
-        Save(PrevAddress, Access.Address);
-        Save(PrevKey, V);
-      }
-      Code.append(Advance.begin(), Advance.end());
-      if (!I)
-        jump(Done, X86::COND_E);
-    }
-    jump(ScanPair, X86::COND_NE);
-    jump(Done);
+    if (!Split)
+      EmitScan();
     Labels[Missing] = Code.size();
     if (Access.Tagged)
       Save(WindowOrigin, Trips);
