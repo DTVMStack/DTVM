@@ -24,6 +24,11 @@ second proof. Charging every short miss against the whole observation
 window too aggressively hurt mixed workloads. Pinning two proofs hurt
 phase changes. Retain ordinary admission when credit is insufficient.
 
+Short, changing buckets can pay for root checks without ever observing
+the same new root twice. Check the remaining budget on one-off lookups
+and emit a separate four-probe scan after the hot code for expired
+observations. Preserve the prefix and both early exits at every probe.
+
 The scope is limited to read-only tagged walks with enough scratch
 registers. No new ISA dependency, public API or shared state is needed.
 

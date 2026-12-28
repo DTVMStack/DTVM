@@ -411,6 +411,21 @@
 (assert_return (invoke "rotate" (i32.const 63) (i32.const 10) (i32.const 3)) (i32.const 288))
 (assert_return (invoke "rotate" (i32.const 127) (i32.const 10) (i32.const 3)) (i32.const 576))
 
+;; Extend both chains with a common suffix. A and B now have 11 and
+;; 9 nodes. Two rejected queries on either may displace a retained
+;; proof. A root switch alone must not transfer any first match.
+(invoke "put" (i32.const 128) (i32.const 16))
+(invoke "put" (i32.const 176) (i32.const 16))
+(invoke "put" (i32.const 192) (i32.const 17))
+(invoke "put" (i32.const 196) (i32.const 26))
+(invoke "put" (i32.const 200) (i32.const 18))
+(invoke "put" (i32.const 204) (i32.const 28))
+(invoke "put" (i32.const 208) (i32.const 0))
+(invoke "put" (i32.const 212) (i32.const 30))
+(assert_return (invoke "rotate" (i32.const 127) (i32.const 10) (i32.const 3)) (i32.const 576))
+(assert_return (invoke "rotate" (i32.const 127) (i32.const 31) (i32.const 0)) (i32.const 0))
+(assert_return (invoke "rotate" (i32.const 127) (i32.const 30) (i32.const 1)) (i32.const 1134))
+
 ;; Alternate A and B. Each pair of misses on 13 admits the new root.
 ;; A can reject 11 by parity, but B must return slot 13 on 15 queries.
 (invoke "put" (i32.const 4) (i32.const 1))
@@ -449,6 +464,20 @@
 (invoke "put" (i32.const 64) (i32.const 8192))
 (invoke "put" (i32.const 68) (i32.const 12))
 (assert_trap (invoke "rotate" (i32.const 63) (i32.const 10) (i32.const 3)) "out of bounds memory access")
+
+;; The first 128 queries hit the head and exhaust observation. The
+;; remaining 127 hit slot 6 before its invalid link. Changing the key
+;; in that slot makes the very same link observable after expiration.
+(invoke "reset")
+(invoke "put" (i32.const 12) (i32.const 1))
+(invoke "put" (i32.const 8) (i32.const 1))
+(invoke "put" (i32.const 4) (i32.const 1))
+(invoke "put" (i32.const 0) (i32.const 1))
+(invoke "put" (i32.const 76) (i32.const 140))
+(invoke "put" (i32.const 112) (i32.const 8192))
+(assert_return (invoke "rotate" (i32.const 255) (i32.const 12) (i32.const 128)) (i32.const 890))
+(invoke "put" (i32.const 116) (i32.const 42))
+(assert_trap (invoke "rotate" (i32.const 255) (i32.const 12) (i32.const 128)) "out of bounds memory access")
 
 ;; Eight rounds of hits at 16, 15, ..., 9 interleaved with odd misses.
 ;; Final order 9..16, 1..8. Check both directions and the new tail.

@@ -330,7 +330,12 @@ allocation. These rules are disabled for dWasm.
   active proof, each saving at least eight probes beyond the head. Only
   then promote that proof and start observing a new root immediately.
   Otherwise use the two-request gate and replace only the active proof.
-  The original 64-query observation limit still applies.
+  The original 64-query observation limit still applies. Check it also
+  before a one-off scan, since isolated foreign roots may never enter
+  learning. On expiry, finish the remaining queries in groups of four
+  probes without retaining evidence. Enter at the first probe if the
+  query prefix already ran. Each probe still tests for a hit before
+  loading the link and for a null link before reading another node.
 - A spare stores only a logical root, invariant bits, signed bounds,
   terminal key and optional scaled terminal address. On an exact root
   match it can reconstruct a proven miss, including the original flags.

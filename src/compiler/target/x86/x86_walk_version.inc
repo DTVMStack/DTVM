@@ -926,9 +926,12 @@ struct WalkVersion {
       Previous,
       Consider,
       OneOff,
-      Admit
+      Admit,
+      Plain,
+      PlainProbe,
+      PlainDone
     };
-    static_assert(Admit < Restore, "lookup labels overlap reserved exits");
+    static_assert(PlainDone < Restore, "lookup labels overlap reserved exits");
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     constexpr unsigned RelearnWindow = 64;
     // A unit countdown measures requests since entry or the last
@@ -1022,6 +1025,12 @@ struct WalkVersion {
       // Otherwise require a second consecutive request. Learn in
       // place without losing the previously retained root.
       Labels[OneOff] = Code.size();
+      if (Retain) {
+        // One-off roots may never return to Learn. If they stopped
+        // paying for observation, continue without repeating First.
+        CheckWindow(V);
+        jump(PlainProbe, X86::COND_AE);
+      }
       Reload(Pending, V);
       emitRR(Code, 0, 0, 0x39, V, D, false);
       jump(Learn, X86::COND_E);
@@ -1077,25 +1086,30 @@ struct WalkVersion {
       jump(Again);
       return true;
     };
+    // Every probe exits on a match before reading its link. Only the
+    // last probe in a group can use the loop backedge for the null test.
+    auto ProbeNode = [&](unsigned Hit, unsigned Miss, bool LastInGroup) {
+      Code.append(Read.begin(), Read.end());
+      Code.append(Compare.begin(), Compare.end());
+      jump(Hit, X86::COND_E);
+      if (Move.Detach) {
+        Save(PrevAddress, Access.Address);
+        Save(PrevKey, V);
+      }
+      Code.append(Advance.begin(), Advance.end());
+      if (!LastInGroup)
+        jump(Miss, X86::COND_E);
+    };
     auto EmitScan = [&] {
       // Peel four demanded probes. Shallow hits finish directly. Only
       // a hit in the following pair can repay the repeat check.
-      const unsigned Peel = Repeat ? 4 : 0;
       Labels[ScanPair] = Code.size();
-      for (unsigned I = 0; I < Peel + 2; ++I) {
-        if (I == Peel)
-          Labels[Deep] = Code.size();
-        Code.append(Read.begin(), Read.end());
-        Code.append(Compare.begin(), Compare.end());
-        jump(Repeat && I >= Peel ? WarmHit : Done, X86::COND_E);
-        if (Move.Detach) {
-          Save(PrevAddress, Access.Address);
-          Save(PrevKey, V);
-        }
-        Code.append(Advance.begin(), Advance.end());
-        if (I != Peel + 1)
-          jump(Done, X86::COND_E);
-      }
+      if (Repeat)
+        for (unsigned I = 0; I < 4; ++I)
+          ProbeNode(Done, Done, false);
+      Labels[Deep] = Code.size();
+      ProbeNode(Repeat ? WarmHit : Done, Done, false);
+      ProbeNode(Repeat ? WarmHit : Done, Done, true);
       jump(Deep, X86::COND_NE);
       jump(Done);
     };
@@ -1302,7 +1316,10 @@ struct WalkVersion {
       appendU32LE(Code, 7);
       jump(Cold, X86::COND_NE);
     }
-    jump(Slow);
+    if (Retain)
+      jump(Plain);
+    else
+      jump(Slow);
 
     Labels[Hot] = Code.size();
     if (!Copy(First))
@@ -1377,6 +1394,23 @@ struct WalkVersion {
     if (!Copy(Last))
       return false;
     jump(Hot, X86::COND_NE);
+    if (Retain) {
+      // Keep the proof-free continuation after the hot code. Amortize
+      // the backedge for small buckets without reading any node ahead.
+      jump(End);
+      Labels[Plain] = Code.size();
+      if (!Copy(First))
+        return false;
+      Labels[PlainProbe] = Code.size();
+      constexpr unsigned Group = 4;
+      for (unsigned I = 0; I < Group; ++I)
+        ProbeNode(PlainDone, PlainDone, I + 1 == Group);
+      jump(PlainProbe, X86::COND_NE);
+      Labels[PlainDone] = Code.size();
+      if (!Copy(Last))
+        return false;
+      jump(Plain, X86::COND_NE);
+    }
     Labels[End] = Code.size();
     return finish();
   }
