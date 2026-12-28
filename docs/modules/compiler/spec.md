@@ -304,8 +304,10 @@ allocation. These rules are disabled for dWasm.
   hit can prove the first matching logical cursor for one exact query.
   Peel four probes in the paired scan. Only a later hit qualifies (slot
   five or later from a foreign head, six or later after a cached head).
-  During observation use the existing saturated counter after four failed
-  probes past the head. Never read ahead to classify the hit.
+  During observation require eight failed probes past the head (slot ten
+  or later) before a hit can sustain further observation. Shift out one
+  16-bit word per probe, then four extra words on a complete miss to
+  keep the original short-chain charge. Never read ahead to classify a hit.
   Execute the original latch and next prefix once. Require both the same
   logical root and the same i32 key, even if scaled addresses coincide.
   Use the scanned root for this check, including a pending foreign root.

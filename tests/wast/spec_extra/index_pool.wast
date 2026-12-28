@@ -350,6 +350,23 @@
 (assert_return (invoke "buckets" (i32.const 127) (i32.const 12) (i32.const 0)) (i32.const 825))
 (assert_trap (invoke "buckets" (i32.const 127) (i32.const -20) (i32.const 32)) "out of bounds memory access")
 
+;; Extend the chain to 11 slots. The first cold hit eligible for reuse
+;; is slot 10. Slot 11 has the same key, and is its own bucket head.
+(invoke "reset")
+(invoke "put" (i32.const 64) (i32.const 1))
+(invoke "put" (i32.const 0) (i32.const 11))
+(invoke "put" (i32.const 128) (i32.const 9))
+(invoke "put" (i32.const 136) (i32.const 10))
+(invoke "put" (i32.const 140) (i32.const 18))
+(invoke "put" (i32.const 144) (i32.const 11))
+(invoke "put" (i32.const 148) (i32.const 20))
+(invoke "put" (i32.const 152) (i32.const 0))
+(invoke "put" (i32.const 156) (i32.const 20))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 20) (i32.const 0)) (i32.const 1333))
+(invoke "put" (i32.const 144) (i32.const 8192))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 20) (i32.const 0)) (i32.const 1333))
+(assert_trap (invoke "buckets" (i32.const 127) (i32.const -12) (i32.const 32)) "out of bounds memory access")
+
 ;; Eight rounds of hits at 16, 15, ..., 9 interleaved with odd misses.
 ;; Final order 9..16, 1..8. Check both directions and the new tail.
 (invoke "init_lru")

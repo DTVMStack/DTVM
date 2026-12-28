@@ -2156,13 +2156,17 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                   V == GuardedIndexed || V == RootChange || V == LoadedRoot ||
                   Field || Move || V == LiveCost || V == LiveHitKey ||
                   V == LiveHitCursor);
-    // psrldq xmm6, 4 counts observed links. With XMM8 live, keep the
-    // original tagged path without the optional length charge.
-    const unsigned char Length[] = {0x66, 0x0f, 0x73, 0xde, 0x04};
-    EXPECT_EQ(std::search(Begin, Finish, std::begin(Length),
-                          std::end(Length)) != Finish,
-              V == LoadedRoot || V == RootChange || V == LiveHitKey ||
-                  V == LiveHitCursor);
+    // A word per probe allows eight failures before retaining a hit.
+    // Shift out four more words on a miss for the original short charge.
+    // Keep counting dwords if either hit register is live.
+    auto HasShift = [&](unsigned char Amount) {
+      const unsigned char Shift[] = {0x66, 0x0f, 0x73, 0xde, Amount};
+      return std::search(Begin, Finish, std::begin(Shift), std::end(Shift)) !=
+             Finish;
+    };
+    EXPECT_EQ(HasShift(2), V == LoadedRoot || V == RootChange);
+    EXPECT_EQ(HasShift(8), V == LoadedRoot || V == RootChange);
+    EXPECT_EQ(HasShift(4), V == LiveHitKey || V == LiveHitCursor);
     // movd xmm9, edx and movd xmm10, eax save the hit only if both
     // registers and the depth counter are available.
     const unsigned char Hit[] = {0x66, 0x44, 0x0f, 0x6e, 0xca,

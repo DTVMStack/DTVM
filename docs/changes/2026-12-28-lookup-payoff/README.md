@@ -23,8 +23,12 @@ the first matching logical cursor after a deep search. Require an exact
 root and key repeat after the next prefix. Renew the observation window
 only when this actually replaces a traversal or the mask rejects a query.
 The first four probes of the scan exit directly on a hit. Saving every
-hit penalized short chains. Early root replacement also hurt alternating
-roots, so the two-request admission rule stays in place.
+hit penalized short chains. In particular, repeated cold hits near the
+end of an eight-node chain could keep the observer running indefinitely.
+Require eight failed probes after the head during observation, while
+preserving the original four-probe test on complete misses. Early root
+replacement also hurt alternating roots, so the two-request admission
+rule stays in place.
 
 ## Impact
 

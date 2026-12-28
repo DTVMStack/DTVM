@@ -991,7 +991,7 @@ struct WalkVersion {
       const auto ResumeSearch = IsCold ? Learn : CheckRoot;
       Labels[IsCold ? ColdHit : WarmHit] = Code.size();
       if (IsCold) {
-        // Pending saturates after four failed probes beyond the head.
+        // Pending saturates after eight failed probes beyond the head.
         // V equals K on this edge. Restore it and the original flags
         // for both the shallow exit and the first repeated hit.
         Reload(Pending, V);
@@ -1113,10 +1113,11 @@ struct WalkVersion {
     Code.append(Compare.begin(), Compare.end());
     jump(Repeat ? ColdHit : Next, X86::COND_E);
     if (Access.Measure) {
-      // One dword falls off for each node after the head. The low
-      // dword saturates at zero after four advances, without a GPR.
+      // Drop a word per failed probe when measuring a hit. Waiting
+      // eight probes avoids renewing observation on short hit-only
+      // walks. Otherwise count only the four probes needed on a miss.
       emitRR(Code, 0x66, 0x0f, 0x73, 3, Pending, false);
-      Code.push_back(4);
+      Code.push_back(Repeat ? 2 : 4);
     }
     // Varying = OR(key XOR head). Complement it only on completion.
     Save(Temp, V);
@@ -1140,6 +1141,12 @@ struct WalkVersion {
       if (Access.Measure) {
         // Keep admitting short witnesses while they avoid work. Once a
         // longer chain is observed, stop penalizing this mixed workload.
+        if (Repeat) {
+          // Project the eight-word counter onto the original four-probe
+          // test. Bit 4 survives exactly zero to three failed probes.
+          emitRR(Code, 0x66, 0x0f, 0x73, 3, Pending, false);
+          Code.push_back(8);
+        }
         emitRR(Code, 0x66, 0x0f, 0xdb, ShortCost, Pending, false);
         emitRR(Code, 0x66, 0x0f, 0xfe, WindowOrigin, ShortCost, false);
         emitRR(Code, 0x66, 0x0f, 0x6f, Pending, Tag, false);
