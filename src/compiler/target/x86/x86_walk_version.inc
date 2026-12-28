@@ -242,9 +242,12 @@ struct WalkVersion {
   static constexpr unsigned Limit = 32;
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
-  unsigned Labels[Limit + 2]{};
+  // Internal lookup labels are independent of the maximum guest CFG span.
+  static constexpr unsigned Restore = Limit + 9, Slow = Restore + 1;
+  static constexpr unsigned MaxCodeBytes = 1536;
+  static constexpr unsigned RelearnWindow = 64;
+  unsigned Labels[Slow + 1]{};
   unsigned First, Last;
-  static constexpr unsigned Restore = Limit, Slow = Limit + 1;
 
   void jump(unsigned Label, unsigned Cond = 16) {
     if (Cond == 16)
@@ -273,6 +276,7 @@ struct WalkVersion {
     bool Tagged = false;
     bool Measure = false;
     bool CanRepeat = false;
+    bool Retain = false;
     bool DisjointWrites = false;
   };
 
@@ -299,6 +303,13 @@ struct WalkVersion {
         for (auto &Op : MI) {
           if (!Op.isReg() || !Op.getReg())
             continue;
+          if (Lookup && Lookup->Retain &&
+              (TRI->regsOverlap(Op.getReg(), X86::XMM11) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM12) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM13) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM14) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM15)))
+            Lookup->Retain = false;
           if (Lookup && Lookup->CanRepeat &&
               (TRI->regsOverlap(Op.getReg(), X86::XMM9) ||
                TRI->regsOverlap(Op.getReg(), X86::XMM10)))
@@ -836,6 +847,7 @@ struct WalkVersion {
     }
     Access.Measure = Access.Tagged && !Writes;
     Access.CanRepeat = Access.Measure;
+    Access.Retain = Access.Measure;
     if (Writes != (Join != Last) || !privateBase(Outer, Base, Memory, &Access))
       return false;
 
@@ -881,7 +893,12 @@ struct WalkVersion {
       WindowOrigin,
       ShortCost,
       HitKey,
-      HitCursor
+      HitCursor,
+      OldTag,
+      OldInvariant,
+      OldKey,
+      OldMax,
+      Maximum
     };
     enum {
       Detach,
@@ -907,18 +924,35 @@ struct WalkVersion {
       End,
       Update,
       Resume,
-      Retry
+      Retry,
+      OldMissing,
+      Previous,
+      Consider,
+      OneOff,
+      Admit,
+      Plain,
+      PlainProbe,
+      PlainDone,
+      TryColdHits,
+      TryWarmHits,
+      HistoryNext,
+      HistoryCheck,
+      HistoryMiss,
+      HistoryScan,
+      HistoryDone,
+      PlainTail,
+      PlainGroup
     };
+    static_assert(PlainGroup < Restore, "lookup labels overlap reserved exits");
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
-    constexpr unsigned RelearnWindow = 64;
     // A unit countdown measures requests since entry or the last
     // saved traversal, plus the cost of short observations. Charges
     // apply only inside the window and never affect guest state.
-    auto CheckWindow = [&](unsigned R) {
+    auto CheckWindow = [&](unsigned R, unsigned N = RelearnWindow) {
       Reload(WindowOrigin, R);
       emitRR(Code, 0, 0, 0x29, Trips, R, false);
       emitRR(Code, 0, 0, 0x83, 7, R, false);
-      Code.push_back(RelearnWindow);
+      Code.push_back(N);
     };
     // Temp is dead on both cold continuations. The latch may have
     // changed V. Restore it in full without clobbering the flags.
@@ -970,20 +1004,52 @@ struct WalkVersion {
       Reload(Invariant, D);
       emitRR(Code, 0, 0, 0x85, D, V, false);
     };
+    const bool Repeat = Access.CanRepeat && Access.Measure;
+    const bool Retain = Repeat && Access.Retain;
+    // A key is a pair of signed words. If either word exceeds its
+    // observed maximum, no visited key can equal it. The two maxima
+    // need not come from the same key. HitKey is dead between scans.
+    auto Above = [&](unsigned Max) {
+      Save(HitKey, K);
+      emitRR(Code, 0x66, 0x0f, 0x65, HitKey, Max, false);
+      Reload(HitKey, V);
+      emitRR(Code, 0, 0, 0x85, V, V, false);
+    };
     auto EmitOther = [&] {
-      // Keep the current witness across a one-off bucket switch. Admit
-      // another root only after two consecutive requests. The first one
-      // scans from its own head, without consuming any saved fact.
+      // Prefer an already proven root. When the spare slot is full,
+      // a new observation can displace it only after two rejections
+      // that each avoided at least eight probes past the head.
       Labels[Other] = Code.size();
+      if (Retain) {
+        Reload(OldInvariant, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(Consider, X86::COND_E);
+        Reload(OldTag, V);
+        emitRR(Code, 0, 0, 0x39, V, D, false);
+        jump(Previous, X86::COND_E);
+        emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Invariant, false);
+        Code.push_back(0x55);
+        Reload(HitKey, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(Admit, X86::COND_E);
+      }
+      // Otherwise require a second consecutive request. Learn in
+      // place without losing the previously retained root.
+      Labels[OneOff] = Code.size();
+      if (Retain) {
+        // One-off roots may never return to Learn. If they stopped
+        // paying for observation, continue without repeating First.
+        CheckWindow(V);
+        jump(PlainProbe, X86::COND_AE);
+      }
       Reload(Pending, V);
       emitRR(Code, 0, 0, 0x39, V, D, false);
       jump(Learn, X86::COND_E);
       Save(Pending, D);
     };
-    const bool Repeat = Access.CanRepeat && Access.Measure;
     // A hit proves the first matching cursor for this exact query, even
     // before a full miss proves anything about the rest of the chain.
-    // Keep it only for consecutive identical requests. The cold scan
+    // This fast path reuses consecutive identical requests. The cold scan
     // started at Tag. A warm scan may instead belong to the one-off root
     // in Pending. Neither hit changes the existing membership filter.
     auto EmitRepeat = [&](bool IsCold) {
@@ -1014,12 +1080,24 @@ struct WalkVersion {
       // if the new root aliases the previous scaled memory offset.
       if (!Copy(First))
         return false;
-      Reload(IsCold ? Tag : Pending, V);
-      emitRR(Code, 0, 0, 0x39, V, D, false);
-      jump(ResumeSearch, X86::COND_NE);
-      Reload(HitKey, V);
-      Code.append(Compare.begin(), Compare.end());
-      jump(ResumeSearch, X86::COND_NE);
+      if (Retain) {
+        // Equal keys with different roots suggest reusable positions,
+        // but never authorize using the previous cursor directly.
+        Reload(HitKey, V);
+        Code.append(Compare.begin(), Compare.end());
+        jump(ResumeSearch, X86::COND_NE);
+        Reload(IsCold ? Tag : Pending, V);
+        emitRR(Code, 0, 0, 0x39, V, D, false);
+        jump(IsCold ? TryColdHits : TryWarmHits, X86::COND_NE);
+        emitRR(Code, 0, 0, 0x89, K, V, false);
+      } else {
+        Reload(IsCold ? Tag : Pending, V);
+        emitRR(Code, 0, 0, 0x39, V, D, false);
+        jump(ResumeSearch, X86::COND_NE);
+        Reload(HitKey, V);
+        Code.append(Compare.begin(), Compare.end());
+        jump(ResumeSearch, X86::COND_NE);
+      }
       // Credit only an actual avoided deep traversal. Reconstruct the
       // guest-visible address and flags without any speculative load.
       Save(WindowOrigin, Trips);
@@ -1031,25 +1109,44 @@ struct WalkVersion {
       jump(Again);
       return true;
     };
+    // All exits from the plain tail target an already emitted latch.
+    // Use rel8 where possible to keep room for the optional history.
+    auto ExitProbe = [&](unsigned Target) {
+      if (Target == PlainDone) {
+        const auto Delta =
+            int64_t(Labels[PlainDone]) - int64_t(Code.size()) - 2;
+        if (Delta >= -128 && Delta < 0) {
+          Code.push_back(char(0x70 + X86::COND_E));
+          Code.push_back(char(Delta));
+          return;
+        }
+      }
+      jump(Target, X86::COND_E);
+    };
+    // Every probe exits on a match before reading its link. Only the
+    // last probe in a group can use the loop backedge for the null test.
+    auto ProbeNode = [&](unsigned Hit, unsigned Miss, bool LastInGroup) {
+      Code.append(Read.begin(), Read.end());
+      Code.append(Compare.begin(), Compare.end());
+      ExitProbe(Hit);
+      if (Move.Detach) {
+        Save(PrevAddress, Access.Address);
+        Save(PrevKey, V);
+      }
+      Code.append(Advance.begin(), Advance.end());
+      if (!LastInGroup)
+        ExitProbe(Miss);
+    };
     auto EmitScan = [&] {
       // Peel four demanded probes. Shallow hits finish directly. Only
       // a hit in the following pair can repay the repeat check.
-      const unsigned Peel = Repeat ? 4 : 0;
       Labels[ScanPair] = Code.size();
-      for (unsigned I = 0; I < Peel + 2; ++I) {
-        if (I == Peel)
-          Labels[Deep] = Code.size();
-        Code.append(Read.begin(), Read.end());
-        Code.append(Compare.begin(), Compare.end());
-        jump(Repeat && I >= Peel ? WarmHit : Done, X86::COND_E);
-        if (Move.Detach) {
-          Save(PrevAddress, Access.Address);
-          Save(PrevKey, V);
-        }
-        Code.append(Advance.begin(), Advance.end());
-        if (I != Peel + 1)
-          jump(Done, X86::COND_E);
-      }
+      if (Repeat)
+        for (unsigned I = 0; I < 4; ++I)
+          ProbeNode(Done, Done, false);
+      Labels[Deep] = Code.size();
+      ProbeNode(Repeat ? WarmHit : Done, Done, false);
+      ProbeNode(Repeat ? WarmHit : Done, Done, true);
       jump(Deep, X86::COND_NE);
       jump(Done);
     };
@@ -1072,7 +1169,52 @@ struct WalkVersion {
         Code.append(Compare.begin(), Compare.end());
         jump(Next);
       }
+      if (Retain) {
+        // The last key represents the invariant bits and reconstructs
+        // the terminal load. An inconclusive query still scans from its
+        // actual head. Never borrow the active root's head or successor.
+        Labels[Previous] = Code.size();
+        Save(Pending, D);
+        Reload(OldKey, V);
+        emitRR(Code, 0, 0, 0x31, K, V, false);
+        Reload(OldInvariant, D);
+        emitRR(Code, 0, 0, 0x85, D, V, false);
+        Reload(Pending, D);
+        jump(OldMissing, X86::COND_NE);
+        Above(OldMax);
+        jump(ScanPair, X86::COND_E);
+        Labels[OldMissing] = Code.size();
+        Save(WindowOrigin, Trips);
+        if (Access.AddressBytes) {
+          emitRR(Code, 0x66, 0x0f, 0x70, HitKey, OldKey, false);
+          Code.push_back(0x55);
+          Reload(HitKey, Access.Address);
+        }
+        Reload(OldKey, V);
+        emitRR(Code, 0, 0, 0x31, D, D, false);
+        jump(Done);
+        // Fill an empty slot on the first switch once a long walk has
+        // been observed. Short-only workloads keep the ordinary gate.
+        Labels[Consider] = Code.size();
+        Reload(ShortCost, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(OneOff, X86::COND_NE);
+        // Copy only a completed primary proof. Pack the last loaded
+        // key and scaled address together. Do not carry hit positions
+        // over to a different root, even if the addresses coincide.
+        Labels[Admit] = Code.size();
+        emitRR(Code, 0x66, 0x0f, 0x6f, OldTag, Tag, false);
+        emitRR(Code, 0x66, 0x0f, 0x6f, OldInvariant, Invariant, false);
+        emitRR(Code, 0x66, 0x0f, 0x6f, OldKey, LastKey, false);
+        if (Access.AddressBytes)
+          emitRR(Code, 0x66, 0x0f, 0x62, OldKey, Temp, false);
+        emitRR(Code, 0x66, 0x0f, 0x6f, OldMax, Maximum, false);
+        jump(Learn);
+      }
       Labels[Init] = Code.size();
+      // Published masks are nonzero. The tag itself may legally be zero.
+      if (Retain)
+        emitRR(Code, 0x66, 0x0f, 0xef, OldInvariant, OldInvariant, false);
     }
 
     // Only a complete demand-ordered miss can publish a membership
@@ -1092,7 +1234,7 @@ struct WalkVersion {
     if (!Copy(First))
       return false;
     Labels[Learn] = Code.size();
-    if (Access.Tagged) {
+    if (Access.Tagged && !Retain) {
       Save(Tag, D);
       if (Access.Measure)
         emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
@@ -1102,9 +1244,20 @@ struct WalkVersion {
     Code.append(Read.begin(), Read.end());
     Code.append(Compare.begin(), Compare.end());
     jump(Next, X86::COND_E);
-    Save(HeadKey, V);
+    // A head hit proves nothing about the suffix. Save the logical
+    // root only on a mismatch, before the link replaces D. Advance
+    // leaves V intact, so a singleton miss needs no reduction state.
+    if (Retain)
+      Save(Tag, D);
+    else
+      Save(HeadKey, V);
     Code.append(Advance.begin(), Advance.end());
     jump(Next, X86::COND_E);
+    if (Retain) {
+      Save(HeadKey, V);
+      Save(Maximum, V);
+      emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
+    }
     if (!Move.Detach)
       Save(Second, D);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Invariant, false);
@@ -1121,6 +1274,8 @@ struct WalkVersion {
     }
     // Varying = OR(key XOR head). Complement it only on completion.
     Save(Temp, V);
+    if (Retain)
+      emitRR(Code, 0x66, 0x0f, 0xee, Maximum, Temp, false);
     emitRR(Code, 0x66, 0x0f, 0xef, Temp, HeadKey, false);
     emitRR(Code, 0x66, 0x0f, 0xeb, Invariant, Temp, false);
     Code.append(Advance.begin(), Advance.end());
@@ -1139,13 +1294,22 @@ struct WalkVersion {
       CheckWindow(D);
       jump(Expired, X86::COND_AE);
       if (Access.Measure) {
-        // Keep admitting short witnesses while they avoid work. Once a
-        // longer chain is observed, stop penalizing this mixed workload.
-        if (Repeat) {
+        // The two-root policy needs eight avoided probes to justify
+        // retention. Keep the shorter observation charge until we see
+        // that depth. The single-root policy still uses four probes.
+        if (Repeat && !Retain) {
           // Project the eight-word counter onto the original four-probe
           // test. Bit 4 survives exactly zero to three failed probes.
           emitRR(Code, 0x66, 0x0f, 0x73, 3, Pending, false);
           Code.push_back(8);
+        }
+        if (Retain) {
+          // PUNPCKLDQ followed by PSHUFD builds [mask, mask, mask,
+          // short]. The last lane is zero only for nine or more nodes.
+          // Only the low lane participates in the membership test.
+          emitRR(Code, 0x66, 0x0f, 0x62, Invariant, Pending, false);
+          emitRR(Code, 0x66, 0x0f, 0x70, Invariant, Invariant, false);
+          Code.push_back(0x40);
         }
         emitRR(Code, 0x66, 0x0f, 0xdb, ShortCost, Pending, false);
         emitRR(Code, 0x66, 0x0f, 0xfe, WindowOrigin, ShortCost, false);
@@ -1198,7 +1362,10 @@ struct WalkVersion {
       appendU32LE(Code, 7);
       jump(Cold, X86::COND_NE);
     }
-    jump(Slow);
+    if (Retain)
+      jump(Plain);
+    else
+      jump(Slow);
 
     Labels[Hot] = Code.size();
     if (!Copy(First))
@@ -1222,6 +1389,10 @@ struct WalkVersion {
     // head key remain useful. Scan from the actual root on uncertainty.
     Reject();
     jump(Missing, X86::COND_NE);
+    if (Retain) {
+      Above(Maximum);
+      jump(Missing, X86::COND_NE);
+    }
     Reload(Move.Detach ? Tag : Second, D);
     if (Access.Tagged && !Move.Detach) {
       jump(ScanPair);
@@ -1231,6 +1402,12 @@ struct WalkVersion {
     if (!Split)
       EmitScan();
     Labels[Missing] = Code.size();
+    if (Retain) {
+      // [mask, a, b, short] -> [mask, b, short, short]. After two
+      // avoided walks, lane one is zero only for a long chain.
+      emitRR(Code, 0x66, 0x0f, 0x70, Invariant, Invariant, false);
+      Code.push_back(0xf8);
+    }
     if (Access.Tagged)
       Save(WindowOrigin, Trips);
     if (Access.AddressBytes)
@@ -1263,6 +1440,124 @@ struct WalkVersion {
     if (!Copy(Last))
       return false;
     jump(Hot, X86::COND_NE);
+    if (Retain) {
+      // Fall through to the latch on a head hit. The first link is
+      // demanded only on a mismatch. Subsequent groups stay in the
+      // tail, without revisiting the head check or query prefix.
+      jump(End);
+      Labels[Plain] = Code.size();
+      if (!Copy(First))
+        return false;
+      Labels[PlainProbe] = Code.size();
+      Code.append(Read.begin(), Read.end());
+      Code.append(Compare.begin(), Compare.end());
+      jump(PlainTail, X86::COND_NE);
+      Labels[PlainDone] = Code.size();
+      if (!Copy(Last))
+        return false;
+      jump(Plain, X86::COND_NE);
+      jump(End);
+      Labels[PlainTail] = Code.size();
+      Code.append(Advance.begin(), Advance.end());
+      ExitProbe(PlainDone);
+      Labels[PlainGroup] = Code.size();
+      constexpr unsigned Group = 3;
+      for (unsigned I = 0; I < Group; ++I)
+        ProbeNode(PlainDone, PlainDone, I + 1 == Group);
+      jump(PlainGroup, X86::COND_NE);
+      jump(PlainDone);
+      const auto WithoutHistory = Code.size();
+      const auto Fixups = Jumps.size();
+      Labels[HistoryNext] = Code.size();
+      if (!Copy(First))
+        return false;
+      jump(HistoryCheck);
+      // Protect productive membership proofs for the full window.
+      // During learning, try exact positions after half a window.
+      // Both entries have already executed the next query prefix.
+      Labels[TryWarmHits] = Code.size();
+      CheckWindow(V);
+      jump(CheckRoot, X86::COND_B);
+      Labels[TryColdHits] = Code.size();
+      CheckWindow(V, RelearnWindow / 2);
+      jump(Learn, X86::COND_B);
+      // Leaving membership mode frees its vectors. Each lane holds
+      // a logical root, key and first cursor in three parallel FIFOs.
+      // Clear all cursor lanes. Zero (including a real slot-zero hit)
+      // always means to scan, regardless of the root and key lanes.
+      Save(WindowOrigin, Trips);
+      emitRR(Code, 0x66, 0x0f, 0xef, LastKey, LastKey, false);
+      Labels[HistoryCheck] = Code.size();
+      enum {
+        Roots = HeadKey,
+        Keys = Second,
+        Cursors = LastKey,
+        Root = Temp,
+        Query = Pending,
+        Matches = Tag,
+        Scratch = Invariant
+      };
+      Save(Root, D);
+      // A matching lane denotes the first hit of this exact query.
+      // All matching lanes agree. Zero cursors and unmatched lanes
+      // contribute zero to the horizontal OR.
+      Save(Query, K);
+      auto MatchLane = [&](unsigned X, unsigned Q, unsigned History) {
+        emitRR(Code, 0x66, 0x0f, 0x70, X, Q, false);
+        Code.push_back(0);
+        emitRR(Code, 0x66, 0x0f, 0x76, X, History, false);
+      };
+      MatchLane(Matches, Root, Roots);
+      MatchLane(Scratch, Query, Keys);
+      emitRR(Code, 0x66, 0x0f, 0xdb, Matches, Scratch, false);
+      emitRR(Code, 0x66, 0x0f, 0xdb, Matches, Cursors, false);
+      for (unsigned Shuffle : {0x4e, 0xb1}) {
+        emitRR(Code, 0x66, 0x0f, 0x70, Scratch, Matches, false);
+        Code.push_back(Shuffle);
+        emitRR(Code, 0x66, 0x0f, 0xeb, Matches, Scratch, false);
+      }
+      Reload(Matches, V);
+      emitRR(Code, 0, 0, 0x85, V, V, false);
+      jump(HistoryMiss, X86::COND_E);
+      Save(WindowOrigin, Trips);
+      emitRR(Code, 0, 0, 0x89, V, D, false);
+      emitRR(Code, 0, 0, 0x89, K, V, false);
+      Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
+      Code.append(Compare.begin(), Compare.end());
+      jump(HistoryDone);
+      // Only an actual saved traversal replenishes the budget.
+      // On expiry, start at the current root without redoing First.
+      Labels[HistoryMiss] = Code.size();
+      CheckWindow(V);
+      jump(PlainProbe, X86::COND_AE);
+      Labels[HistoryScan] = Code.size();
+      ProbeNode(HistoryDone, HistoryDone, true);
+      jump(HistoryScan, X86::COND_NE);
+      Labels[HistoryDone] = Code.size();
+      auto Push = [&](unsigned X, unsigned Y) {
+        emitRR(Code, 0x66, 0x0f, 0x73, 7, X, false);
+        Code.push_back(4);
+        emitRR(Code, 0x66, 0x0f, 0xeb, X, Y, false);
+      };
+
+      Save(Scratch, D);
+      Push(Roots, Root);
+      Push(Keys, Query);
+      Push(Cursors, Scratch);
+      if (!Copy(Last))
+        return false;
+      jump(HistoryNext, X86::COND_NE);
+
+      // An unusually large prefix or latch can leave no room for the
+      // optional history. Keep the existing lookup instead of losing
+      // the entire specialization. Both branches still have D intact.
+      if (Code.size() > MaxCodeBytes) {
+        Code.resize(WithoutHistory);
+        Jumps.resize(Fixups);
+        Labels[TryColdHits] = Labels[Learn];
+        Labels[TryWarmHits] = Labels[CheckRoot];
+      }
+    }
     Labels[End] = Code.size();
     return finish();
   }
@@ -1475,7 +1770,7 @@ struct WalkVersion {
   }
 
   bool finish() {
-    if (Code.size() > 1536)
+    if (Code.size() > MaxCodeBytes)
       return false;
     // The final external jump to the common exit is forced to rel32.
     // Leave the original loop's alignment unchanged on rejection.
