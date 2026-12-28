@@ -572,6 +572,29 @@
 (invoke "put" (i32.const 80) (i32.const 0))
 (assert_return (invoke "buckets" (i32.const 63) (i32.const 12) (i32.const 1)) (i32.const 0xe000003e))
 
+;; Both roots first reach 12 at slot 11. Between deep phases, 256
+;; requests hit slot 2 on the first or second probe. Its successor
+;; must still be taken in the deep phases. Only request 1 uses root 0.
+(invoke "reset")
+(invoke "put" (i32.const 0) (i32.const 1))
+(invoke "put" (i32.const 4) (i32.const 2))
+(invoke "put" (i32.const 8) (i32.const 0x20000000))
+(invoke "put" (i32.const 64) (i32.const 8192))
+(invoke "put" (i32.const 68) (i32.const 12))
+(invoke "put" (i32.const 84) (i32.const 268))
+(invoke "put" (i32.const 116) (i32.const 13))
+(invoke "put" (i32.const 128) (i32.const 9))
+(invoke "put" (i32.const 136) (i32.const 10))
+(invoke "put" (i32.const 140) (i32.const 18))
+(invoke "put" (i32.const 144) (i32.const 11))
+(invoke "put" (i32.const 148) (i32.const 20))
+(invoke "put" (i32.const 152) (i32.const 8192))
+(invoke "put" (i32.const 156) (i32.const 12))
+;; 510 * 11 + 256 * 2 + the full wrapped logical cursor.
+(assert_return (invoke "alternate" (i32.const 767)) (i32.const 536877034))
+(invoke "put" (i32.const 68) (i32.const 11))
+(assert_trap (invoke "alternate" (i32.const 767)) "out of bounds memory access")
+
 ;; Eight rounds of hits at 16, 15, ..., 9 interleaved with odd misses.
 ;; Final order 9..16, 1..8. Check both directions and the new tail.
 (invoke "init_lru")

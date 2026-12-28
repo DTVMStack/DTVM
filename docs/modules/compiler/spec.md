@@ -356,9 +356,10 @@ allocation. These rules are disabled for dWasm.
   initializes the bounds and depth counter. Seed the bounds with the
   head and fold the already loaded second key exactly once. Later shallow
   hits restore equality at the latch without repeating the load.
-  On the proof-free path a head hit falls through to the original latch.
-  A mismatch demands the first link, then probes successors in groups
-  of three. Check every hit before loading its link and every null
+  On the proof-free path put the latch before the prefix. Probe in
+  groups of three starting at the current cursor. Each mismatch falls
+  through to the link. A full group continues at the first probe,
+  skipping the prefix. Check every hit before loading its link and every null
   link before reading the next node. Use a short backward branch only
   for an already emitted label within signed byte displacement range.
 - A spare stores only a logical root, invariant bits, signed bounds,
@@ -375,15 +376,28 @@ allocation. These rules are disabled for dWasm.
   repeating the prefix. A cold hit qualifies by its own depth.
   The switch to exact history discards both
   proofs and starts with empty cursor lanes. Retain the last four
-  requests in parallel root, key and cursor vectors. Match both i32s
+  requests that consult history in parallel root, key and cursor vectors. Match both i32s
   exactly. Zero cursors always require scanning, even for a valid slot
   zero. Multiple matching nonzero lanes agree because memory is immutable
   throughout the region and every scan stops at the first match.
-- On an exact match restore the cursor, loaded key, address and flags
-  and renew the 64-unit window. On a miss scan in demand order, or
-  switch permanently to the grouped scan if the window has elapsed.
-  Neither path repeats the prefix. Omit the optional history and its
-  fixups if it would exceed the 1536-byte version limit.
+- For indexed immediate repeats in this tier, carry the matching key
+  across the latch and prefix only when neither writes any register
+  alias of that key. Compare the logical root in the address temporary
+  and rebuild the address before use. Otherwise save and reload the key.
+  Before entering the cold repeat loop reserve one observation unit
+  for the next query. Every successful repeat renews the window.
+- In exact history mode save the original root and query, then probe
+  up to two nodes directly. A hit or a null link here goes straight to
+  the latch without consulting or updating history. If a third probe
+  is demanded, check history using the original root and query. An
+  exact nonzero match skips the suffix, restores the cursor, loaded
+  key, address and flags, and renews a budget of 64 failed checks.
+  Charge one bit of an all-ones qword per failed check. Continue from
+  the current cursor in demand order, switching permanently to the
+  grouped scan on the 64th failure. Never replay the prefix or a probe.
+  If the version exceeds 1536 bytes, retry without the two direct probes.
+  This compact form consults history at the head. If still too large,
+  discard the optional history and its fixups.
 - A direct indexed search may carry common key bits through a verified
   move to the front. Require a single straight-line update block and
   disjoint link and key fields. Track register values to prove the two
