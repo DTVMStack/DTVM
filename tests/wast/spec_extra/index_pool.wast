@@ -123,6 +123,25 @@
     end
     local.get $sum)
 
+  ;; Visit four roots in descending table order, four requests at a time.
+  (func (export "rotate") (param $count i32)
+      (param $base i32) (param $mask i32) (result i32)
+    (local $node i32) (local $key i32) (local $sum i32)
+    loop $outer
+      local.get $count i32.const 12 i32.and i32.load local.set $node
+      local.get $count local.get $mask i32.and local.get $base i32.add local.set $key
+      block $found
+        loop $scan
+          local.get $node i32.const 3 i32.shl i32.load offset=68
+          local.get $key i32.eq br_if $found
+          local.get $node i32.const 3 i32.shl i32.load offset=64 local.tee $node br_if $scan
+        end
+      end
+      local.get $sum local.get $node i32.add local.set $sum
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $outer
+    end
+    local.get $sum)
+
   ;; Change a key in the inactive bucket just before switching back.
   (func (export "rewrite") (param $count i32)
       (param $base i32) (param $mask i32) (result i32)
@@ -366,6 +385,70 @@
 (invoke "put" (i32.const 144) (i32.const 8192))
 (assert_return (invoke "buckets" (i32.const 127) (i32.const 20) (i32.const 0)) (i32.const 1333))
 (assert_trap (invoke "buckets" (i32.const 127) (i32.const -12) (i32.const 32)) "out of bounds memory access")
+
+;; A (1..8), B (9..14) and C (7..8) have different first matches
+;; for 12. Only A contains 10 and only B contains 11. Every complete
+;; group starts with a miss on 13 before the three other queries.
+(invoke "reset")
+(invoke "put" (i32.const 124) (i32.const 12))
+(invoke "put" (i32.const 136) (i32.const 10))
+(invoke "put" (i32.const 140) (i32.const 18))
+(invoke "put" (i32.const 144) (i32.const 11))
+(invoke "put" (i32.const 148) (i32.const 20))
+(invoke "put" (i32.const 152) (i32.const 12))
+(invoke "put" (i32.const 156) (i32.const 22))
+(invoke "put" (i32.const 160) (i32.const 13))
+(invoke "put" (i32.const 164) (i32.const 24))
+(invoke "put" (i32.const 168) (i32.const 14))
+(invoke "put" (i32.const 172) (i32.const 11))
+(invoke "put" (i32.const 176) (i32.const 0))
+(invoke "put" (i32.const 180) (i32.const 12))
+(invoke "put" (i32.const 12) (i32.const 1))
+(invoke "put" (i32.const 8) (i32.const 9))
+(invoke "put" (i32.const 4) (i32.const 7))
+(invoke "put" (i32.const 0) (i32.const 9))
+;; A, B, C, B contribute 11 + 27 + 7 + 27 per cycle.
+(assert_return (invoke "rotate" (i32.const 63) (i32.const 10) (i32.const 3)) (i32.const 288))
+(assert_return (invoke "rotate" (i32.const 127) (i32.const 10) (i32.const 3)) (i32.const 576))
+
+;; Alternate A and B. Each pair of misses on 13 admits the new root.
+;; A can reject 11 by parity, but B must return slot 13 on 15 queries.
+(invoke "put" (i32.const 4) (i32.const 1))
+(assert_return (invoke "rotate" (i32.const 63) (i32.const 11) (i32.const 2)) (i32.const 195))
+
+;; Both B heads address slot 9 but have different logical results.
+;; There are eight hits on 9 and seven on 0x20000009.
+(invoke "put" (i32.const 0) (i32.const 0x20000009))
+(assert_return (invoke "rotate" (i32.const 63) (i32.const 18) (i32.const 1)) (i32.const 0xe0000087))
+
+;; The high and low signed maxima can come from different nodes.
+;; Probe the extremes on A and B after a miss on the adjacent odd key.
+(invoke "put" (i32.const 0) (i32.const 9))
+(invoke "put" (i32.const 84) (i32.const 0x80007ffe))
+(invoke "put" (i32.const 92) (i32.const 0x7fff8000))
+(invoke "put" (i32.const 148) (i32.const 0x7fff8000))
+(invoke "put" (i32.const 156) (i32.const 0x80007ffe))
+(assert_return (invoke "rotate" (i32.const 63) (i32.const 0x80007ffe) (i32.const 1)) (i32.const 197))
+(assert_return (invoke "rotate" (i32.const 63) (i32.const 0x7fff8000) (i32.const 1)) (i32.const 198))
+(invoke "put" (i32.const 84) (i32.const 4))
+(invoke "put" (i32.const 92) (i32.const 6))
+(invoke "put" (i32.const 148) (i32.const 20))
+(invoke "put" (i32.const 156) (i32.const 22))
+
+;; The new C head matches 12. A hit must skip its invalid successor,
+;; but neither A nor B can prove a miss on 13 for this third root.
+(invoke "put" (i32.const 4) (i32.const 15))
+(invoke "put" (i32.const 184) (i32.const 8192))
+(invoke "put" (i32.const 188) (i32.const 12))
+(assert_return (invoke "rotate" (i32.const 63) (i32.const 12) (i32.const 0)) (i32.const 770))
+(assert_trap (invoke "rotate" (i32.const 63) (i32.const 10) (i32.const 3)) "out of bounds memory access")
+
+;; A zero logical root still performs a first load at slot zero.
+;; Its invalid successor must not be hidden by an empty witness tag.
+(invoke "put" (i32.const 8) (i32.const 0))
+(invoke "put" (i32.const 64) (i32.const 8192))
+(invoke "put" (i32.const 68) (i32.const 12))
+(assert_trap (invoke "rotate" (i32.const 63) (i32.const 10) (i32.const 3)) "out of bounds memory access")
 
 ;; Eight rounds of hits at 16, 15, ..., 9 interleaved with odd misses.
 ;; Final order 9..16, 1..8. Check both directions and the new tail.

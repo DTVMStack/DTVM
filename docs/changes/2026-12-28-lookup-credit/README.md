@@ -1,0 +1,33 @@
+# Change: Budget and retain read-only lookup evidence
+
+- **Status**: Implemented
+- **Date**: 2026-12-28
+- **Tier**: Light
+
+## Motivation
+
+An avoided short walk and a long one currently buy the same observation
+window. Switching between independent roots can also discard useful
+observations before the next request for either root.
+
+## Implementation
+
+Keep state in dead registers on the x86-64 Lazy direct path, within the
+existing [compiler constraints](../../modules/compiler/spec.md). Measure
+savings separately from eligibility. Preserve the exact first match and
+all guest-visible terminal values. Compare both ideas independently and
+together, including ordered requests, short chains and changing keys.
+
+Use the existing saturated probe count to measure a lower bound on
+work saved by each rejected query. Spend that credit on replacing a
+second proof. Charging every short miss against the whole observation
+window too aggressively hurt mixed workloads. Pinning two proofs hurt
+phase changes. Retain ordinary admission when credit is insufficient.
+
+The scope is limited to read-only tagged walks with enough scratch
+registers. No new ISA dependency, public API or shared state is needed.
+
+- [x] Evaluate bounded credit and root retention.
+- [x] Exercise live scratch registers, traps and duplicate keys.
+- [x] Check parallel lowering, compile time and benchmark controls.
+- [x] Record the selected policy and limits.

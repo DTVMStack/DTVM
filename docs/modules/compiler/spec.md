@@ -284,9 +284,9 @@ allocation. These rules are disabled for dWasm.
 - Otherwise require a zero-extending i32 copy, load or address calculation
   defining the cursor, and three additional unused scratch vectors. Execute
   the original prefix once and compare the resulting cursor with the saved
-  logical root. On a mismatch, scan from the actual head without using
-  cached facts. A second consecutive request for that other root may
-  replace the witness through normal observation. A tagged observation
+  logical root. Never use facts from a different logical root. Unless
+  the two-root policy below applies, a second consecutive request for
+  another root may replace the witness through normal observation. A tagged observation
   requires at least one invariant bit. Stop relearning on a complete or
   partial observation once the unit countdown has advanced by 64 since
   entry or the last saved traversal (mask rejection or exact hit reuse),
@@ -294,7 +294,7 @@ allocation. These rules are disabled for dWasm.
   Neither the window nor the replacement policy is used as a correctness
   assumption.
 - For read-only tagged chains with an additional dead vector (XMM8),
-  measure the first four advances of each complete observation. Charge
+  the single-root policy measures the first four advances. Charge
   16 extra units of the 64-query observation budget for a chain of two
   to four nodes. A successful rejection restores the budget. Seeing a
   complete chain of five or more nodes disables future charges for this
@@ -306,8 +306,8 @@ allocation. These rules are disabled for dWasm.
   five or later from a foreign head, six or later after a cached head).
   During observation require eight failed probes past the head (slot ten
   or later) before a hit can sustain further observation. Shift out one
-  16-bit word per probe, then four extra words on a complete miss to
-  keep the original short-chain charge. Never read ahead to classify a hit.
+  16-bit word per probe. In the single-root policy shift out four extra
+  words on a complete miss to keep the original short-chain charge. Never read ahead to classify a hit.
   Execute the original latch and next prefix once. Require both the same
   logical root and the same i32 key, even if scaled addresses coincide.
   Use the scanned root for this check, including a pending foreign root.
@@ -316,6 +316,27 @@ allocation. These rules are disabled for dWasm.
   prefix. A hit supplies no membership information about the suffix.
   Keep the paired scan before the variable-length learning code so changes
   there do not shift the scan relative to the version entry.
+- If XMM11 through XMM15 are also dead, a read-only tagged lookup can
+  retain one more complete miss. Collect the maximum of each signed
+  16-bit half of the i32 key independently. Either half exceeding its
+  corresponding maximum proves absence. Never infer presence, ordering
+  or a matching position from these bounds. Accept an observation only
+  with a nonzero invariant mask, which leaves zero as an empty mask even
+  when zero is a real logical root.
+- For this two-root policy the short observation charge applies to
+  complete misses of two through eight nodes until a complete miss visits
+  nine or more. After that, fill an empty spare slot on a root switch.
+  Replacing an occupied spare requires two actual rejections by the
+  active proof, each saving at least eight probes beyond the head. Only
+  then promote that proof and start observing a new root immediately.
+  Otherwise use the two-request gate and replace only the active proof.
+  The original 64-query observation limit still applies.
+- A spare stores only a logical root, invariant bits, signed bounds,
+  terminal key and optional scaled terminal address. On an exact root
+  match it can reconstruct a proven miss, including the original flags.
+  If inconclusive, scan from the actual head in demand order. A partial
+  observation never replaces the spare. Never transfer hit positions or
+  successors across roots. Both proofs expire on leaving the region.
 - A direct indexed search may carry common key bits through a verified
   move to the front. Require a single straight-line update block and
   disjoint link and key fields. Track register values to prove the two

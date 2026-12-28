@@ -1978,6 +1978,11 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     LiveCost,
     LiveHitKey,
     LiveHitCursor,
+    LiveSavedTag,
+    LiveSavedMask,
+    LiveSavedTail,
+    LiveSavedBound,
+    LiveBound,
     Promote,
     WrongSuccessor,
     WrongHead,
@@ -1993,23 +1998,25 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     WrongStep,
     NoMemory
   };
-  for (auto V : {Inline,         Indirect,    Indexed,        IndexedIndirect,
-                 AddressAlias,   WrongCursor, WrongLink,      GuardedWrite,
-                 GuardedIndexed, WrongBase,   ChangedCounter, UpdateJump,
-                 Writes,         RootChange,  LoadedRoot,     LiveTag,
-                 LivePending,    LiveCredit,  LiveCost,       LiveHitKey,
-                 LiveHitCursor,  Promote,     WrongSuccessor, WrongHead,
-                 KeyStore,       ClobberNode, Adjacent,       OverlapKey,
-                 OverlapNext,    Unaligned,   IndirectWrite,  KeyAlias,
-                 LiveVector,     WrongStep,   NoMemory}) {
+  for (auto V : {Inline,         Indirect,     Indexed,        IndexedIndirect,
+                 AddressAlias,   WrongCursor,  WrongLink,      GuardedWrite,
+                 GuardedIndexed, WrongBase,    ChangedCounter, UpdateJump,
+                 Writes,         RootChange,   LoadedRoot,     LiveTag,
+                 LivePending,    LiveCredit,   LiveCost,       LiveHitKey,
+                 LiveHitCursor,  LiveSavedTag, LiveSavedMask,  LiveSavedTail,
+                 LiveSavedBound, LiveBound,    Promote,        WrongSuccessor,
+                 WrongHead,      KeyStore,     ClobberNode,    Adjacent,
+                 OverlapKey,     OverlapNext,  Unaligned,      IndirectWrite,
+                 KeyAlias,       LiveVector,   WrongStep,      NoMemory}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
     const bool Field = V == Adjacent || V == OverlapKey || V == OverlapNext ||
                        V == Unaligned || V == IndirectWrite;
-    const bool Loaded = V == LoadedRoot || V == LiveTag || V == LivePending ||
-                        V == LiveCredit || V == LiveCost || V == LiveHitKey ||
-                        V == LiveHitCursor;
+    const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
+    const bool Loaded = LiveBackup || V == LoadedRoot || V == LiveTag ||
+                        V == LivePending || V == LiveCredit || V == LiveCost ||
+                        V == LiveHitKey || V == LiveHitCursor;
     const int Offset = V == OverlapKey ? 7 : V == OverlapNext ? 13 : 8;
     const bool Scaled = Move || Field || V == Indexed || V == IndexedIndirect ||
                         V == AddressAlias || V == WrongCursor ||
@@ -2131,12 +2138,17 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     if (V == LiveVector)
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
     if (Loaded && V != LoadedRoot) {
-      const unsigned X = V == LiveHitCursor ? X86::XMM10
-                         : V == LiveHitKey  ? X86::XMM9
-                         : V == LiveCost    ? X86::XMM8
-                         : V == LiveTag     ? X86::XMM5
-                         : V == LivePending ? X86::XMM6
-                                            : X86::XMM7;
+      const unsigned X = V == LiveSavedTag     ? X86::XMM11
+                         : V == LiveSavedMask  ? X86::XMM12
+                         : V == LiveSavedTail  ? X86::XMM13
+                         : V == LiveSavedBound ? X86::XMM14
+                         : V == LiveBound      ? X86::XMM15
+                         : V == LiveHitCursor  ? X86::XMM10
+                         : V == LiveHitKey     ? X86::XMM9
+                         : V == LiveCost       ? X86::XMM8
+                         : V == LiveTag        ? X86::XMM5
+                         : V == LivePending    ? X86::XMM6
+                                               : X86::XMM7;
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X)});
     }
     emitRet(MF, *End);
@@ -2154,18 +2166,18 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
               V == Inline || V == Indirect || V == Indexed ||
                   V == IndexedIndirect || V == GuardedWrite ||
                   V == GuardedIndexed || V == RootChange || V == LoadedRoot ||
-                  Field || Move || V == LiveCost || V == LiveHitKey ||
-                  V == LiveHitCursor);
+                  LiveBackup || Field || Move || V == LiveCost ||
+                  V == LiveHitKey || V == LiveHitCursor);
     // A word per probe allows eight failures before retaining a hit.
-    // Shift out four more words on a miss for the original short charge.
+    // Only the single-root fallback projects this to four probes.
     // Keep counting dwords if either hit register is live.
     auto HasShift = [&](unsigned char Amount) {
       const unsigned char Shift[] = {0x66, 0x0f, 0x73, 0xde, Amount};
       return std::search(Begin, Finish, std::begin(Shift), std::end(Shift)) !=
              Finish;
     };
-    EXPECT_EQ(HasShift(2), V == LoadedRoot || V == RootChange);
-    EXPECT_EQ(HasShift(8), V == LoadedRoot || V == RootChange);
+    EXPECT_EQ(HasShift(2), LiveBackup || V == LoadedRoot || V == RootChange);
+    EXPECT_EQ(HasShift(8), LiveBackup);
     EXPECT_EQ(HasShift(4), V == LiveHitKey || V == LiveHitCursor);
     // movd xmm9, edx and movd xmm10, eax save the hit only if both
     // registers and the depth counter are available.
@@ -2173,6 +2185,12 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                                  0x66, 0x44, 0x0f, 0x6e, 0xd0};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Hit), std::end(Hit)) !=
                   Finish,
+              LiveBackup || V == LoadedRoot || V == RootChange);
+    // pmaxsw xmm15, xmm3 updates both signed 16-bit bounds. A live
+    // backup register must disable this tier while retaining hit reuse.
+    const unsigned char Bounds[] = {0x66, 0x44, 0x0f, 0xee, 0xfb};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Bounds),
+                          std::end(Bounds)) != Finish,
               V == LoadedRoot || V == RootChange);
     // The two predecessor copies repair the miss result on a tail move.
     const unsigned char Repair[] = {0x66, 0x0f, 0x6f, 0xd9,

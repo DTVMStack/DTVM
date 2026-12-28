@@ -273,6 +273,7 @@ struct WalkVersion {
     bool Tagged = false;
     bool Measure = false;
     bool CanRepeat = false;
+    bool Retain = false;
     bool DisjointWrites = false;
   };
 
@@ -299,6 +300,13 @@ struct WalkVersion {
         for (auto &Op : MI) {
           if (!Op.isReg() || !Op.getReg())
             continue;
+          if (Lookup && Lookup->Retain &&
+              (TRI->regsOverlap(Op.getReg(), X86::XMM11) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM12) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM13) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM14) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM15)))
+            Lookup->Retain = false;
           if (Lookup && Lookup->CanRepeat &&
               (TRI->regsOverlap(Op.getReg(), X86::XMM9) ||
                TRI->regsOverlap(Op.getReg(), X86::XMM10)))
@@ -836,6 +844,7 @@ struct WalkVersion {
     }
     Access.Measure = Access.Tagged && !Writes;
     Access.CanRepeat = Access.Measure;
+    Access.Retain = Access.Measure;
     if (Writes != (Join != Last) || !privateBase(Outer, Base, Memory, &Access))
       return false;
 
@@ -881,7 +890,12 @@ struct WalkVersion {
       WindowOrigin,
       ShortCost,
       HitKey,
-      HitCursor
+      HitCursor,
+      OldTag,
+      OldInvariant,
+      OldKey,
+      OldMax,
+      Maximum
     };
     enum {
       Detach,
@@ -907,8 +921,14 @@ struct WalkVersion {
       End,
       Update,
       Resume,
-      Retry
+      Retry,
+      OldMissing,
+      Previous,
+      Consider,
+      OneOff,
+      Admit
     };
+    static_assert(Admit < Restore, "lookup labels overlap reserved exits");
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     constexpr unsigned RelearnWindow = 64;
     // A unit countdown measures requests since entry or the last
@@ -970,17 +990,43 @@ struct WalkVersion {
       Reload(Invariant, D);
       emitRR(Code, 0, 0, 0x85, D, V, false);
     };
+    const bool Repeat = Access.CanRepeat && Access.Measure;
+    const bool Retain = Repeat && Access.Retain;
+    // A key is a pair of signed words. If either word exceeds its
+    // observed maximum, no visited key can equal it. The two maxima
+    // need not come from the same key. HitKey is dead between scans.
+    auto Above = [&](unsigned Max) {
+      Save(HitKey, K);
+      emitRR(Code, 0x66, 0x0f, 0x65, HitKey, Max, false);
+      Reload(HitKey, V);
+      emitRR(Code, 0, 0, 0x85, V, V, false);
+    };
     auto EmitOther = [&] {
-      // Keep the current witness across a one-off bucket switch. Admit
-      // another root only after two consecutive requests. The first one
-      // scans from its own head, without consuming any saved fact.
+      // Prefer an already proven root. When the spare slot is full,
+      // a new observation can displace it only after two rejections
+      // that each avoided at least eight probes past the head.
       Labels[Other] = Code.size();
+      if (Retain) {
+        Reload(OldInvariant, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(Consider, X86::COND_E);
+        Reload(OldTag, V);
+        emitRR(Code, 0, 0, 0x39, V, D, false);
+        jump(Previous, X86::COND_E);
+        emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Invariant, false);
+        Code.push_back(0x55);
+        Reload(HitKey, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(Admit, X86::COND_E);
+      }
+      // Otherwise require a second consecutive request. Learn in
+      // place without losing the previously retained root.
+      Labels[OneOff] = Code.size();
       Reload(Pending, V);
       emitRR(Code, 0, 0, 0x39, V, D, false);
       jump(Learn, X86::COND_E);
       Save(Pending, D);
     };
-    const bool Repeat = Access.CanRepeat && Access.Measure;
     // A hit proves the first matching cursor for this exact query, even
     // before a full miss proves anything about the rest of the chain.
     // Keep it only for consecutive identical requests. The cold scan
@@ -1072,7 +1118,52 @@ struct WalkVersion {
         Code.append(Compare.begin(), Compare.end());
         jump(Next);
       }
+      if (Retain) {
+        // The last key represents the invariant bits and reconstructs
+        // the terminal load. An inconclusive query still scans from its
+        // actual head. Never borrow the active root's head or successor.
+        Labels[Previous] = Code.size();
+        Save(Pending, D);
+        Reload(OldKey, V);
+        emitRR(Code, 0, 0, 0x31, K, V, false);
+        Reload(OldInvariant, D);
+        emitRR(Code, 0, 0, 0x85, D, V, false);
+        Reload(Pending, D);
+        jump(OldMissing, X86::COND_NE);
+        Above(OldMax);
+        jump(ScanPair, X86::COND_E);
+        Labels[OldMissing] = Code.size();
+        Save(WindowOrigin, Trips);
+        if (Access.AddressBytes) {
+          emitRR(Code, 0x66, 0x0f, 0x70, HitKey, OldKey, false);
+          Code.push_back(0x55);
+          Reload(HitKey, Access.Address);
+        }
+        Reload(OldKey, V);
+        emitRR(Code, 0, 0, 0x31, D, D, false);
+        jump(Done);
+        // Fill an empty slot on the first switch once a long walk has
+        // been observed. Short-only workloads keep the ordinary gate.
+        Labels[Consider] = Code.size();
+        Reload(ShortCost, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(OneOff, X86::COND_NE);
+        // Copy only a completed primary proof. Pack the last loaded
+        // key and scaled address together. Do not carry hit positions
+        // over to a different root, even if the addresses coincide.
+        Labels[Admit] = Code.size();
+        emitRR(Code, 0x66, 0x0f, 0x6f, OldTag, Tag, false);
+        emitRR(Code, 0x66, 0x0f, 0x6f, OldInvariant, Invariant, false);
+        emitRR(Code, 0x66, 0x0f, 0x6f, OldKey, LastKey, false);
+        if (Access.AddressBytes)
+          emitRR(Code, 0x66, 0x0f, 0x62, OldKey, Temp, false);
+        emitRR(Code, 0x66, 0x0f, 0x6f, OldMax, Maximum, false);
+        jump(Learn);
+      }
       Labels[Init] = Code.size();
+      // Published masks are nonzero. The tag itself may legally be zero.
+      if (Retain)
+        emitRR(Code, 0x66, 0x0f, 0xef, OldInvariant, OldInvariant, false);
     }
 
     // Only a complete demand-ordered miss can publish a membership
@@ -1103,6 +1194,8 @@ struct WalkVersion {
     Code.append(Compare.begin(), Compare.end());
     jump(Next, X86::COND_E);
     Save(HeadKey, V);
+    if (Retain)
+      Save(Maximum, V);
     Code.append(Advance.begin(), Advance.end());
     jump(Next, X86::COND_E);
     if (!Move.Detach)
@@ -1121,6 +1214,8 @@ struct WalkVersion {
     }
     // Varying = OR(key XOR head). Complement it only on completion.
     Save(Temp, V);
+    if (Retain)
+      emitRR(Code, 0x66, 0x0f, 0xee, Maximum, Temp, false);
     emitRR(Code, 0x66, 0x0f, 0xef, Temp, HeadKey, false);
     emitRR(Code, 0x66, 0x0f, 0xeb, Invariant, Temp, false);
     Code.append(Advance.begin(), Advance.end());
@@ -1139,13 +1234,22 @@ struct WalkVersion {
       CheckWindow(D);
       jump(Expired, X86::COND_AE);
       if (Access.Measure) {
-        // Keep admitting short witnesses while they avoid work. Once a
-        // longer chain is observed, stop penalizing this mixed workload.
-        if (Repeat) {
+        // The two-root policy needs eight avoided probes to justify
+        // retention. Keep the shorter observation charge until we see
+        // that depth. The single-root policy still uses four probes.
+        if (Repeat && !Retain) {
           // Project the eight-word counter onto the original four-probe
           // test. Bit 4 survives exactly zero to three failed probes.
           emitRR(Code, 0x66, 0x0f, 0x73, 3, Pending, false);
           Code.push_back(8);
+        }
+        if (Retain) {
+          // PUNPCKLDQ followed by PSHUFD builds [mask, mask, mask,
+          // short]. The last lane is zero only for nine or more nodes.
+          // Only the low lane participates in the membership test.
+          emitRR(Code, 0x66, 0x0f, 0x62, Invariant, Pending, false);
+          emitRR(Code, 0x66, 0x0f, 0x70, Invariant, Invariant, false);
+          Code.push_back(0x40);
         }
         emitRR(Code, 0x66, 0x0f, 0xdb, ShortCost, Pending, false);
         emitRR(Code, 0x66, 0x0f, 0xfe, WindowOrigin, ShortCost, false);
@@ -1222,6 +1326,10 @@ struct WalkVersion {
     // head key remain useful. Scan from the actual root on uncertainty.
     Reject();
     jump(Missing, X86::COND_NE);
+    if (Retain) {
+      Above(Maximum);
+      jump(Missing, X86::COND_NE);
+    }
     Reload(Move.Detach ? Tag : Second, D);
     if (Access.Tagged && !Move.Detach) {
       jump(ScanPair);
@@ -1231,6 +1339,12 @@ struct WalkVersion {
     if (!Split)
       EmitScan();
     Labels[Missing] = Code.size();
+    if (Retain) {
+      // [mask, a, b, short] -> [mask, b, short, short]. After two
+      // avoided walks, lane one is zero only for a long chain.
+      emitRR(Code, 0x66, 0x0f, 0x70, Invariant, Invariant, false);
+      Code.push_back(0xf8);
+    }
     if (Access.Tagged)
       Save(WindowOrigin, Trips);
     if (Access.AddressBytes)
