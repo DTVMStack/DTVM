@@ -2242,6 +2242,12 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(History),
                           std::end(History)) != Finish,
               Retained && V != WidePrefix);
+    // XCHG EAX, EDX keeps the next logical cursor while EAX is
+    // restored. A compact or absent history has no promotion gate.
+    const unsigned char Grade[] = {0x66, 0x0f, 0x76, 0xff, 0x87, 0xd0};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Grade), std::end(Grade)) !=
+                  Finish,
+              Retained && V != CompactPrefix && V != WidePrefix);
     // Only compact history compares immediately after saving the query.
     const unsigned char Compact[] = {0x66, 0x41, 0x0f, 0x6e, 0xf1,
                                      0x66, 0x0f, 0x70, 0xeb, 0x00};
