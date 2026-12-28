@@ -541,6 +541,37 @@
 (invoke "put" (i32.const 116) (i32.const 42))
 (assert_trap (invoke "rotate" (i32.const 255) (i32.const 12) (i32.const 128)) "out of bounds memory access")
 
+;; Before and after observation expires, alternate second-node hits
+;; on key 12 at logical slots 0x20000002 and 5. Both links are invalid.
+;; Only the last request starts at 7 and can demand the link at 8.
+(invoke "reset")
+(invoke "put" (i32.const 0) (i32.const 1))
+(invoke "put" (i32.const 4) (i32.const 4))
+(invoke "put" (i32.const 8) (i32.const 7))
+(invoke "put" (i32.const 72) (i32.const 0x20000002))
+(invoke "put" (i32.const 84) (i32.const 12))
+(invoke "put" (i32.const 80) (i32.const 8192))
+(invoke "put" (i32.const 108) (i32.const 12))
+(invoke "put" (i32.const 104) (i32.const 8192))
+(invoke "put" (i32.const 128) (i32.const 8192))
+(invoke "put" (i32.const 132) (i32.const 12))
+(assert_return (invoke "alternate" (i32.const 32)) (i32.const 115))
+(assert_return (invoke "alternate" (i32.const 65)) (i32.const 232))
+(assert_return (invoke "alternate" (i32.const 255)) (i32.const 0xe0000381))
+;; A null link terminates the last miss before the bad link at slot zero.
+(invoke "put" (i32.const 64) (i32.const 8192))
+(invoke "put" (i32.const 68) (i32.const 11))
+(invoke "put" (i32.const 132) (i32.const 16))
+(invoke "put" (i32.const 128) (i32.const 0))
+(assert_return (invoke "alternate" (i32.const 255)) (i32.const 0xe0000379))
+(invoke "put" (i32.const 128) (i32.const 8192))
+(assert_trap (invoke "alternate" (i32.const 255)) "out of bounds memory access")
+
+;; A first miss on 13 must include the second key in both the common
+;; bits and the signed maxima. The 31 even requests must still hit 12.
+(invoke "put" (i32.const 80) (i32.const 0))
+(assert_return (invoke "buckets" (i32.const 63) (i32.const 12) (i32.const 1)) (i32.const 0xe000003e))
+
 ;; Eight rounds of hits at 16, 15, ..., 9 interleaved with odd misses.
 ;; Final order 9..16, 1..8. Check both directions and the new tail.
 (invoke "init_lru")

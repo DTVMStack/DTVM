@@ -2192,16 +2192,32 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Bounds),
                           std::end(Bounds)) != Finish,
               V == LoadedRoot || V == RootChange);
-    // Only the retained tier initializes head key, bounds and depth
-    // together after the null-link exit (je rel32).
-    const unsigned char Start[] = {0x66, 0x0f, 0x6e, 0xc2, 0x66, 0x44, 0x0f,
-                                   0x6e, 0xfa, 0x66, 0x0f, 0x76, 0xf6};
+    // Only the retained tier waits for the second mismatch to copy
+    // HeadKey to Maximum and initialize the depth counter. The preceding
+    // JE exits before either operation, with the hit flags intact.
+    const unsigned char Start[] = {0x44, 0x0f, 0x28, 0xf8,
+                                   0x66, 0x0f, 0x76, 0xf6};
     auto *Init = std::search(Begin, Finish, std::begin(Start), std::end(Start));
     EXPECT_EQ(Init != Finish, V == LoadedRoot || V == RootChange);
     if (Init != Finish) {
       ASSERT_GE(Init - Begin, 6);
       EXPECT_EQ(Init[-6], 0x0f);
       EXPECT_EQ(Init[-5], 0x84);
+    }
+    // Only the retained tier seeds the warm prefix from ShortCost,
+    // counts groups in the dead HitCursor and clears the charge before
+    // entering the ordinary pair. No shift belongs in that steady loop.
+    const unsigned char Seed[] = {0x66, 0x45, 0x0f, 0x6f, 0xd0};
+    const unsigned char Shift[] = {0x66, 0x41, 0x0f, 0x72, 0xf2, 0x05};
+    const unsigned char Clear[] = {0x66, 0x45, 0x0f, 0xef, 0xc0};
+    auto *Group =
+        std::search(Begin, Finish, std::begin(Shift), std::end(Shift));
+    EXPECT_EQ(Group != Finish, V == LoadedRoot || V == RootChange);
+    if (Group != Finish) {
+      EXPECT_NE(std::search(Begin, Group, std::begin(Seed), std::end(Seed)),
+                Group);
+      EXPECT_NE(std::search(Group, Finish, std::begin(Clear), std::end(Clear)),
+                Finish);
     }
     // pslldq xmm4, 4 advances the exact cursor history. It must
     // never overwrite live vectors or appear on a mutating walk.
