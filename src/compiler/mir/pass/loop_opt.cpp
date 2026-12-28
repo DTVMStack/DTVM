@@ -3033,9 +3033,13 @@ bool runScalarLICM(
 
   llvm::SmallVector<llvm::SmallVector<uint32_t, 4>, 32> TrueSuccs(NumReach);
   llvm::SmallVector<llvm::SmallVector<uint32_t, 4>, 32> TruePreds(NumReach);
+  llvm::BitVector GasChecks(GasExceedBB ? NumReach : 0);
   bool HasAnyBackedgeCand = false;
   for (uint32_t R = 0; R < NumReach; ++R) {
     for (MBasicBlock *S : RPOBlocks[R]->successors()) {
+      if (GasExceedBB && S == GasExceedBB) {
+        GasChecks.set(R);
+      }
       if (S && S->getIdx() < InitNumBBs) {
         int32_t SR = RPOIdxByBB[S->getIdx()];
         if (SR >= 0) {
@@ -3144,6 +3148,9 @@ bool runScalarLICM(
     return false;
   }
 
+  // Match x86 CgIR LICM: a gas edge anywhere in an enclosing loop
+  // protects its nested loops, even if the outer loop exceeds LICM limits.
+  llvm::BitVector MeteredBlocks(GasChecks.size());
   for (NaturalLoop &NL : Loops) {
     llvm::BitVector InLoop(NumReach, false);
     InLoop.set(NL.HeaderRPO);
@@ -3162,6 +3169,9 @@ bool runScalarLICM(
           Work.push_back(P);
         }
       }
+    }
+    if (GasExceedBB && InLoop.anyCommon(GasChecks)) {
+      MeteredBlocks |= InLoop;
     }
     for (uint32_t R = 0; R < NumReach; ++R) {
       if (InLoop[R]) {
@@ -3194,7 +3204,8 @@ bool runScalarLICM(
   for (uint32_t LIdx : LoopOrder) {
     NaturalLoop &NL = Loops[LIdx];
     MBasicBlock *HeaderBB = RPOBlocks[NL.HeaderRPO];
-    if (VersionedSlowHeaders.contains(HeaderBB) ||
+    if ((GasExceedBB && MeteredBlocks[NL.HeaderRPO]) ||
+        VersionedSlowHeaders.contains(HeaderBB) ||
         isExceptionBlock(F, HeaderBB)) {
       continue;
     }
@@ -3231,15 +3242,6 @@ bool runScalarLICM(
           if (RHS->getKind() == MInstruction::ADC ||
               RHS->getKind() == MInstruction::SBB || exprContainsCarryOp(RHS)) {
             BlockCarry[BI] = 1;
-          }
-          continue;
-        }
-        if (const auto *BrIf = llvm::dyn_cast<BrIfInstruction>(Stmt)) {
-          if (GasExceedBB && (BrIf->getTrueBlock() == GasExceedBB ||
-                              (BrIf->hasFalseBlock() &&
-                               BrIf->getFalseBlock() == GasExceedBB))) {
-            HasDisallowedEffect = true;
-            break;
           }
           continue;
         }

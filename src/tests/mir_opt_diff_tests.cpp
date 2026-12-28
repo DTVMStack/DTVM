@@ -31,6 +31,7 @@
 #include "compiler/mir/module.h"
 #include "compiler/mir/opcode.h"
 #include "compiler/mir/pass/dead_basicblock_elim.h"
+#include "compiler/mir/pass/loop_opt.h"
 #include "compiler/mir/pass/peephole.h"
 #include "compiler/mir/pass/verifier.h"
 #include "compiler/mir/pointer.h"
@@ -1181,8 +1182,8 @@ namespace {
 //   [16..23]: sentinel written only inside the conditionally taken branch
 // When GasLimitExceeded triggers, returns -0x77777777LL without modifying
 // remaining gas or subsequent state.
-void buildNestedGasNeverTakenFunc(CompileContext &Ctx, MModule &Mod,
-                                  MFunction &F, bool WithGasCheck) {
+MInstruction *buildNestedGasNeverTakenFunc(CompileContext &Ctx, MModule &Mod,
+                                           MFunction &F, bool WithGasCheck) {
   MType *I32 = &CompileContext::I32Type;
   MType *I64 = &CompileContext::I64Type;
   MPointerType *VoidPtr = MPointerType::create(Ctx, Ctx.VoidType);
@@ -1307,9 +1308,9 @@ void buildNestedGasNeverTakenFunc(CompileContext &Ctx, MModule &Mod,
   MInstruction *BaseTerm =
       bin(*InnerBody, OP_xor, I64, cInt(*InnerBody, I64, 0x2468ace13579bdf0ULL),
           dread(*InnerBody, 1));
-  dassign(*InnerBody, VAcc->getVarIdx(),
-          bin(*InnerBody, OP_add, I64, dread(*InnerBody, VAcc->getVarIdx()),
-              BaseTerm));
+  MInstruction *AccUpdate = bin(*InnerBody, OP_add, I64,
+                                dread(*InnerBody, VAcc->getVarIdx()), BaseTerm);
+  dassign(*InnerBody, VAcc->getVarIdx(), AccUpdate);
   MInstruction *TakeBranch =
       icmp(*InnerBody, CmpInstruction::ICMP_EQ,
            bin(*InnerBody, OP_and, I32, dread(*InnerBody, 2),
@@ -1365,9 +1366,29 @@ void buildNestedGasNeverTakenFunc(CompileContext &Ctx, MModule &Mod,
         true, *GasExceedBB, I64,
         cInt(*GasExceedBB, I64, static_cast<uint64_t>(-0x77777777LL)));
   }
+  return AccUpdate;
 }
 
 } // namespace
+
+TEST(MIROptDiff, ScalarLicmRespectsEnclosingGasCheck) {
+  for (bool WithGas : {true, false}) {
+    CompileContext Ctx;
+    MModule Mod(Ctx);
+    MFunction Func(Ctx, 0);
+    auto *Update = buildNestedGasNeverTakenFunc(Ctx, Mod, Func, WithGas);
+
+    // Output parity alone cannot detect speculative work on zero inner trips.
+    // Only the unmetered loop should hoist the invariant inner XOR.
+    MIRLoopOpt().runOnMFunction(Func);
+    if (WithGas) {
+      EXPECT_EQ(Update->getOperand<1>()->getOpcode(), OP_xor);
+    } else {
+      EXPECT_TRUE(llvm::isa<DreadInstruction>(Update->getOperand<1>()));
+    }
+    finishLitmus(Func);
+  }
+}
 
 TEST(MIROptDiff, NestedLoopNeverTakenBranchAndGasMeteredLicmDiff) {
   struct Variant {
