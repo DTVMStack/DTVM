@@ -316,6 +316,57 @@
 (invoke "put" (i32.const 116) (i32.const 1))
 (assert_return (invoke "buckets" (i32.const 192) (i32.const 1) (i32.const 0)) (i32.const 762))
 
+;; Switch after 64 queries from slots 1..2 to slots 3..8. Keys 2 and 4
+;; share no bit that can reject 6. A run of full misses saves no work.
+;; Key 6 then hits the last slot on all 63 remaining queries.
+(invoke "reset")
+(invoke "put" (i32.const 64) (i32.const 1))
+(invoke "put" (i32.const 0) (i32.const 3))
+(invoke "put" (i32.const 80) (i32.const 0))
+(invoke "put" (i32.const 92) (i32.const 16))
+(invoke "put" (i32.const 132) (i32.const 6))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 6) (i32.const 0)) (i32.const 504))
+;; Alternate rejects of 5 with scans for 6. Only the long bucket hits,
+;; 32 times per visit. Exercise both directions of the root switch.
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 5) (i32.const 1)) (i32.const 256))
+(assert_return (invoke "buckets" (i32.const 191) (i32.const 5) (i32.const 1)) (i32.const 512))
+;; An invalid suffix is unread on tail hits. The old bucket's rejection
+;; of 5 must not hide the trap on the second query in the new bucket.
+(invoke "put" (i32.const 128) (i32.const 8192))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 6) (i32.const 0)) (i32.const 504))
+(assert_trap (invoke "buckets" (i32.const 127) (i32.const 5) (i32.const 1)) "out of bounds memory access")
+
+;; The same repeated key has different first matches from the two roots.
+;; Slot 6 is reached after five advances, then the next root starts at 7.
+;; Test both hit-only queries and runs preceded by a complete miss on 44.
+(invoke "reset")
+(invoke "put" (i32.const 64) (i32.const 1))
+(invoke "put" (i32.const 0) (i32.const 7))
+(invoke "put" (i32.const 124) (i32.const 12))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 12) (i32.const 0)) (i32.const 825))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 12) (i32.const 32)) (i32.const 409))
+;; A newly demanded different key must visit the previously unseen link.
+(invoke "put" (i32.const 112) (i32.const 8192))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 12) (i32.const 0)) (i32.const 825))
+(assert_trap (invoke "buckets" (i32.const 127) (i32.const -20) (i32.const 32)) "out of bounds memory access")
+
+;; Extend the chain to 11 slots. The first cold hit eligible for reuse
+;; is slot 10. Slot 11 has the same key, and is its own bucket head.
+(invoke "reset")
+(invoke "put" (i32.const 64) (i32.const 1))
+(invoke "put" (i32.const 0) (i32.const 11))
+(invoke "put" (i32.const 128) (i32.const 9))
+(invoke "put" (i32.const 136) (i32.const 10))
+(invoke "put" (i32.const 140) (i32.const 18))
+(invoke "put" (i32.const 144) (i32.const 11))
+(invoke "put" (i32.const 148) (i32.const 20))
+(invoke "put" (i32.const 152) (i32.const 0))
+(invoke "put" (i32.const 156) (i32.const 20))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 20) (i32.const 0)) (i32.const 1333))
+(invoke "put" (i32.const 144) (i32.const 8192))
+(assert_return (invoke "buckets" (i32.const 127) (i32.const 20) (i32.const 0)) (i32.const 1333))
+(assert_trap (invoke "buckets" (i32.const 127) (i32.const -12) (i32.const 32)) "out of bounds memory access")
+
 ;; Eight rounds of hits at 16, 15, ..., 9 interleaved with odd misses.
 ;; Final order 9..16, 1..8. Check both directions and the new tail.
 (invoke "init_lru")
