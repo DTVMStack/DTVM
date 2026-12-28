@@ -1975,6 +1975,12 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     LiveTag,
     LivePending,
     LiveCredit,
+    LiveCost,
+    Promote,
+    WrongSuccessor,
+    WrongHead,
+    KeyStore,
+    ClobberNode,
     Adjacent,
     OverlapKey,
     OverlapNext,
@@ -1989,21 +1995,25 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                  AddressAlias,   WrongCursor, WrongLink,      GuardedWrite,
                  GuardedIndexed, WrongBase,   ChangedCounter, UpdateJump,
                  Writes,         RootChange,  LoadedRoot,     LiveTag,
-                 LivePending,    LiveCredit,  Adjacent,       OverlapKey,
-                 OverlapNext,    Unaligned,   IndirectWrite,  KeyAlias,
-                 LiveVector,     WrongStep,   NoMemory}) {
+                 LivePending,    LiveCredit,  LiveCost,       Promote,
+                 WrongSuccessor, WrongHead,   KeyStore,       ClobberNode,
+                 Adjacent,       OverlapKey,  OverlapNext,    Unaligned,
+                 IndirectWrite,  KeyAlias,    LiveVector,     WrongStep,
+                 NoMemory}) {
     SCOPED_TRACE(V);
+    const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
+                      V == KeyStore || V == ClobberNode;
     const bool Field = V == Adjacent || V == OverlapKey || V == OverlapNext ||
                        V == Unaligned || V == IndirectWrite;
-    const bool Loaded =
-        V == LoadedRoot || V == LiveTag || V == LivePending || V == LiveCredit;
+    const bool Loaded = V == LoadedRoot || V == LiveTag || V == LivePending ||
+                        V == LiveCredit || V == LiveCost;
     const int Offset = V == OverlapKey ? 7 : V == OverlapNext ? 13 : 8;
-    const bool Scaled = Field || V == Indexed || V == IndexedIndirect ||
+    const bool Scaled = Move || Field || V == Indexed || V == IndexedIndirect ||
                         V == AddressAlias || V == WrongCursor ||
                         V == WrongLink || V == GuardedIndexed;
-    const bool Guarded = Field || V == GuardedWrite || V == GuardedIndexed ||
-                         V == WrongBase || V == ChangedCounter ||
-                         V == UpdateJump;
+    const bool Guarded = Move || Field || V == GuardedWrite ||
+                         V == GuardedIndexed || V == WrongBase ||
+                         V == ChangedCounter || V == UpdateJump;
     CompileContext Ctx;
     Ctx.Lazy = true;
     Ctx.initialize();
@@ -2048,7 +2058,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     if (Scaled) {
       Emit(Scan, X86::MOV32rr,
            {Def(Addr), Reg(V == WrongCursor ? X86::ESI : X86::EAX)});
-      Emit(Scan, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(Field ? 4 : 3)});
+      Emit(Scan, X86::SHL32ri,
+           {Def(Addr), Reg(Addr), Imm(Field || Move ? 4 : 3)});
     }
     Emit(Scan, X86::MOV32rm,
          {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(Index), Imm(4), Reg(0)});
@@ -2067,15 +2078,34 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     emitCondBr(MF, *Step, Scan, X86::COND_NE);
     Step->addSuccessorWithoutProb(Join);
     if (Guarded) {
+      if (V == ClobberNode)
+        Emit(Guard, X86::MOV32rr, {Def(X86::EAX), Reg(X86::EDX)});
       Emit(Guard, X86::TEST32rr, {Reg(X86::EAX), Reg(X86::EAX)});
       emitCondBr(MF, *Guard, Tail,
-                 V == GuardedWrite ? X86::COND_E : X86::COND_NE);
+                 V == GuardedWrite || Move ? X86::COND_E : X86::COND_NE);
       Guard->addSuccessorWithoutProb(Update);
-      if (Field && V != Unaligned)
-        Emit(Update, X86::SHL32ri, {Def(X86::ESI), Reg(X86::ESI), Imm(4)});
-      Emit(Update, X86::MOV32mr,
-           {Reg(V == WrongBase ? X86::RDI : X86::RCX), Imm(1), Reg(X86::RSI),
-            Imm(Field ? Offset : 4), Reg(0), Reg(X86::EDX)});
+      if (Move) {
+        Emit(Update, X86::MOV32rr, {Def(X86::EDI), Reg(X86::EAX)});
+        Emit(Update, X86::SHL32ri, {Def(X86::EDI), Reg(X86::EDI), Imm(4)});
+        Emit(Update, X86::MOV32rm,
+             {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDI),
+              Imm(V == WrongSuccessor ? 8 : 0), Reg(0)});
+        Emit(Update, X86::SHL32ri, {Def(X86::R8D), Reg(X86::R8D), Imm(4)});
+        Emit(Update, X86::MOV32mr,
+             {Reg(X86::RCX), Imm(1), Reg(X86::R8), Imm(0), Reg(0),
+              Reg(X86::EDX)});
+        Emit(Update, X86::MOV32mr,
+             {Reg(X86::RCX), Imm(1), Reg(X86::RDI), Imm(V == KeyStore ? 4 : 0),
+              Reg(0), Reg(X86::ESI)});
+        Emit(Update, X86::MOV32rr,
+             {Def(X86::ESI), Reg(V == WrongHead ? X86::EDX : X86::EAX)});
+      } else {
+        if (Field && V != Unaligned)
+          Emit(Update, X86::SHL32ri, {Def(X86::ESI), Reg(X86::ESI), Imm(4)});
+        Emit(Update, X86::MOV32mr,
+             {Reg(V == WrongBase ? X86::RDI : X86::RCX), Imm(1), Reg(X86::RSI),
+              Imm(Field ? Offset : 4), Reg(0), Reg(X86::EDX)});
+      }
       if (V == ChangedCounter)
         Emit(Update, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EAX)});
       if (V == UpdateJump)
@@ -2098,7 +2128,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     if (V == LiveVector)
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
     if (Loaded && V != LoadedRoot) {
-      const unsigned X = V == LiveTag       ? X86::XMM5
+      const unsigned X = V == LiveCost      ? X86::XMM8
+                         : V == LiveTag     ? X86::XMM5
                          : V == LivePending ? X86::XMM6
                                             : X86::XMM7;
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X)});
@@ -2118,7 +2149,19 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
               V == Inline || V == Indirect || V == Indexed ||
                   V == IndexedIndirect || V == GuardedWrite ||
                   V == GuardedIndexed || V == RootChange || V == LoadedRoot ||
-                  Field);
+                  Field || Move || V == LiveCost);
+    // psrldq xmm6, 4 counts observed links. With XMM8 live, keep the
+    // original tagged path without the optional length charge.
+    const unsigned char Length[] = {0x66, 0x0f, 0x73, 0xde, 0x04};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Length),
+                          std::end(Length)) != Finish,
+              V == LoadedRoot || V == RootChange);
+    // The two predecessor copies repair the miss result on a tail move.
+    const unsigned char Repair[] = {0x66, 0x0f, 0x6f, 0xd9,
+                                    0x66, 0x0f, 0x6f, 0xe6};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Repair),
+                          std::end(Repair)) != Finish,
+              V == Promote);
     if (Field) {
       // Store EDX at [RCX + RSI + disp8]. Only a proven separation has
       // its own hot copy in addition to cold and unversioned copies.

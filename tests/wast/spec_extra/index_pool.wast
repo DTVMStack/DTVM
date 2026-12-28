@@ -16,6 +16,54 @@
     end
     i32.const 128 i32.const 0 i32.store)
 
+  ;; Doubly linked records at 64 + (slot << 4). The fields are next,
+  ;; key and previous. Slot zero records the tail in its previous field.
+  (func (export "init_lru")
+    (local $slot i32) (local $addr i32)
+    i32.const 1 local.set $slot
+    loop $init
+      local.get $slot i32.const 4 i32.shl local.tee $addr
+      local.get $slot i32.const 1 i32.add i32.store offset=64
+      local.get $addr local.get $slot i32.const 1 i32.shl i32.store offset=68
+      local.get $addr local.get $slot i32.const 1 i32.sub i32.store offset=72
+      local.get $slot i32.const 1 i32.add local.tee $slot i32.const 16 i32.le_u
+      br_if $init
+    end
+    i32.const 320 i32.const 0 i32.store
+    i32.const 72 i32.const 16 i32.store)
+
+  (func (export "get") (param i32) (result i32)
+    local.get 0 i32.load)
+
+  ;; Move the first matching node to the front on a non-head hit.
+  (func (export "touch") (param $head i32) (param $count i32)
+      (param $base i32) (param $mask i32) (result i32)
+    (local $node i32) (local $key i32) (local $sum i32) (local $prev i32) (local $next i32)
+    loop $outer
+      local.get $head local.set $node
+      local.get $count local.get $mask i32.and local.get $base i32.add local.set $key
+      block $found
+        loop $scan
+          local.get $node i32.const 4 i32.shl i32.load offset=68
+          local.get $key i32.eq br_if $found
+          local.get $node i32.const 4 i32.shl i32.load offset=64 local.tee $node br_if $scan
+        end
+      end
+      local.get $sum local.get $node i32.add local.set $sum
+      local.get $node local.get $head i32.ne local.get $node i32.eqz i32.eqz i32.and if
+        local.get $node i32.const 4 i32.shl i32.load offset=72 local.set $prev
+        local.get $node i32.const 4 i32.shl i32.load offset=64 local.set $next
+        local.get $prev i32.const 4 i32.shl local.get $next i32.store offset=64
+        local.get $next i32.const 4 i32.shl local.get $prev i32.store offset=72
+        local.get $head i32.const 4 i32.shl local.get $node i32.store offset=72
+        local.get $node i32.const 4 i32.shl local.get $head i32.store offset=64
+        local.get $node i32.const 4 i32.shl i32.const 0 i32.store offset=72
+        local.get $node local.set $head
+      end
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $outer
+    end
+    local.get $sum)
+
   (func (export "lookup") (param $head i32) (param $count i32)
       (param $base i32) (param $mask i32) (result i32)
     (local $node i32) (local $key i32) (local $sum i32)
@@ -257,3 +305,49 @@
 (invoke "put" (i32.const 100) (i32.const 8))
 (invoke "put" (i32.const 104) (i32.const 0))
 (assert_return (invoke "stamp" (i32.const 1) (i32.const 96) (i32.const 7) (i32.const 1)) (i32.const 97))
+
+;; Alternating runs of one- and two-node buckets. Bucket 0 is searched
+;; 64 + 63 times and always matches slot 6. The other bucket misses.
+(invoke "reset")
+(invoke "put" (i32.const 0) (i32.const 5))
+(invoke "put" (i32.const 64) (i32.const 1))
+(invoke "put" (i32.const 72) (i32.const 0))
+(invoke "put" (i32.const 112) (i32.const 0))
+(invoke "put" (i32.const 116) (i32.const 1))
+(assert_return (invoke "buckets" (i32.const 192) (i32.const 1) (i32.const 0)) (i32.const 762))
+
+;; Eight rounds of hits at 16, 15, ..., 9 interleaved with odd misses.
+;; Final order 9..16, 1..8. Check both directions and the new tail.
+(invoke "init_lru")
+(assert_return (invoke "touch" (i32.const 1) (i32.const 128) (i32.const 17) (i32.const 15)) (i32.const 800))
+(assert_return (invoke "get" (i32.const 216)) (i32.const 0))
+(assert_return (invoke "get" (i32.const 320)) (i32.const 1))
+(assert_return (invoke "get" (i32.const 88)) (i32.const 16))
+(assert_return (invoke "get" (i32.const 72)) (i32.const 8))
+
+;; Duplicate key 32 at slots 15 and 16. Always move 15, never 16.
+(invoke "init_lru")
+(invoke "put" (i32.const 308) (i32.const 32))
+(assert_return (invoke "touch" (i32.const 1) (i32.const 128) (i32.const 17) (i32.const 15)) (i32.const 672))
+(assert_return (invoke "get" (i32.const 72)) (i32.const 16))
+
+;; A stale previous pointer at slot 16 changes reachability. The first
+;; update detaches slots 9..15, leaving only eight hits at slot 16.
+(invoke "init_lru")
+(invoke "put" (i32.const 328) (i32.const 8))
+(assert_return (invoke "touch" (i32.const 1) (i32.const 128) (i32.const 17) (i32.const 15)) (i32.const 128))
+(assert_return (invoke "get" (i32.const 192)) (i32.const 0))
+
+;; The predecessor aliases slot 15 after the wrapping shift. Preserve its
+;; full logical index in the tail field when moving slot 16 to the front.
+(invoke "init_lru")
+(invoke "put" (i32.const 328) (i32.const 0x1000000f))
+(assert_return (invoke "touch" (i32.const 1) (i32.const 64) (i32.const 31) (i32.const 1)) (i32.const 512))
+(assert_return (invoke "get" (i32.const 72)) (i32.const 0x1000000f))
+
+;; The predecessor field is invalid, but the first full miss does not
+;; dereference it. Only a later non-head hit can trap on the guest store.
+(invoke "init_lru")
+(invoke "put" (i32.const 328) (i32.const 4096))
+(assert_return (invoke "touch" (i32.const 1) (i32.const 128) (i32.const 31) (i32.const 0)) (i32.const 0))
+(assert_trap (invoke "touch" (i32.const 1) (i32.const 128) (i32.const 31) (i32.const 1)) "out of bounds memory access")
