@@ -2460,7 +2460,10 @@ TEST(LazyJitGreedyOndemand,
 #endif
     Cfg.EnableMultipassLazy = true;
     Cfg.EnableLazyLoopOSR = true;
-    Cfg.LazyLoopOSRThreshold = 32;
+    // This loop tests i >= n at its head. The warm-up performs 32
+    // stores and visits the header once more to exit. Queue compilation
+    // on that last visit so a fast publisher cannot promote on warm-up.
+    Cfg.LazyLoopOSRThreshold = 33;
     Cfg.LazyLoopOSRCooldown = 1000000;
     Cfg.LazyLoopOSRPromoteThreshold = 1;
     Cfg.LazyLoopOSRPromoteMaxFunctionBytes = 768;
