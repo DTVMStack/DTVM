@@ -2276,6 +2276,21 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Charge),
                           std::end(Charge)) != Finish,
               HasHistory);
+    // Only the cross-root tier folds the validated LEA/TEST into SUB r9d,1.
+    const unsigned char Countdown[] = {0x41, 0x83, 0xe9, 0x01};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Countdown),
+                          std::end(Countdown)) != Finish,
+              Retained && V != KeyBucket);
+    // A history scan ending at null charges a byte in xmm8. The
+    // next failed check caps xmm7 before testing the remaining budget.
+    const unsigned char ChargeScan[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x08};
+    const unsigned char Cap[] = {0x66, 0x41, 0x0f, 0xdb, 0xf8};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(ChargeScan),
+                          std::end(ChargeScan)) != Finish,
+              HasHistory);
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Cap), std::end(Cap)) !=
+                  Finish,
+              HasHistory);
     // The two predecessor copies repair the miss result on a tail move.
     const unsigned char Repair[] = {0x66, 0x0f, 0x6f, 0xd9,
                                     0x66, 0x0f, 0x6f, 0xe6};
