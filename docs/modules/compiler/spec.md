@@ -228,7 +228,8 @@ allocation. These rules are disabled for dWasm.
   in detach, read head link, insert order. Reject unknown guest stores,
   calls, other roots and incomplete paths. All facts expire on exit.
   Limit analysis to three candidates and one successful version per
-  function, 32 blocks and 128 instructions per region, and 1536 bytes
+  function, 32 blocks and 128 instructions per region, and normally 1536 bytes
+  (1552 with cross-root history or 1664 with warm position reuse)
   before final alignment and the exit jump.
   In a certified version, compare a loaded key directly in memory for
   full i32 equality. For byte and word equality require an immediate mask
@@ -411,16 +412,31 @@ allocation. These rules are disabled for dWasm.
   and rebuild the address before use. Otherwise save and reload the key.
   Before entering the cold repeat loop reserve one observation unit
   for the next query. Every successful repeat renews the window.
+- Keep validity separate from profitability. The walk matcher proves
+  the read-only region and available scratch registers. Within it,
+  indexed walks with retained independent roots and a preserved key
+  may also keep one exact first position across warm queries. Omit
+  this probe if the last prefix definition of the query is anything
+  other than a direct i32 load. Counter-derived queries can change
+  on every iteration. This cost hint cannot prove equality. Pack the
+  logical cursor, key and scanned root in a private vector. Clear it
+  when publishing a new membership epoch. After the direct probes,
+  reuse only on full key and root equality with a nonzero cursor.
+  Reconstruct address, loaded key and flags for the repeat latch.
+  Renew the window only if the restored logical cursor differs from
+  the next demanded cursor, proving at least one saved link. This
+  saturating estimate needs no work on each traversed node. A budget
+  cannot establish equality or extend evidence past the region.
 - In exact history mode save the original root and query, then probe
   up to two nodes directly. A hit or a null link here goes straight to
   the latch without consulting or updating history. If a third probe
   is demanded, check history using the original root and query. An
   exact nonzero match skips the suffix, restores the cursor, loaded
-  key, address and flags, and renews a budget of 64 failed checks.
+  key, address and flags, and renews a budget of 63 failed checks.
   Charge replacement separately. Compare the full logical cursor of
   that first match with the next demanded cursor. Equality skips one
   key probe. Leave the queue intact in that case. Otherwise at least
-  one link and two key probes were avoided. Refresh the entry unless
+  one link and two key probes were avoided. Grant the 64th check and refresh the entry unless
   it is already the newest insertion. Preserve lane zero of the masked
   cursor vector before reducing the lanes. Its equality with the nonzero
   restored cursor implies both root and key matched in that lane. This
@@ -428,11 +444,13 @@ allocation. These rules are disabled for dWasm.
   can still refresh their positions. Compare logical indices even when
   shifted addresses coincide.
   A suffix scan that finds a key normally inserts the position without
-  earning reuse credit. With two matching recent keys and 48 through
-  55 check bits left, temporarily skip insertion to interrupt cyclic
-  eviction. Intersect the key mask with the remaining credit and test
-  the low byte of the byte sign mask for 0x3f. This decision never
-  authorizes a reuse. An exact hit ends the pause. A scan ending at a null link skips insertion, preserving
+  earning reuse credit. When the two newest keys both match,
+  protect the queue for one failed check after full renewal (63–64
+  credits) and pause insertion under cyclic pressure (47–54 credits).
+  Intersect the key mask with the unary credit mask, shift left one
+  bit per 64-bit lane, then test the low byte of the byte sign mask
+  for 0xff or 0x3f. Neither decision can authorize reuse.
+  A scan ending at a null link skips insertion, preserving
   all four positions and the terminal key, cursor, address and flags.
   Use two 64-bit masks, initially all ones, for failed checks and
   terminal scans. Keep a reserve in the high half of the scan vector,
@@ -449,9 +467,10 @@ allocation. These rules are disabled for dWasm.
   the current cursor. Otherwise continue the suffix scan there.
   No prefix or probe is replayed. After a productive reuse this bridges
   one additional cold interval. With no terminal misses or intervening
-  hits, the 64th failed check spends the reserve and the 128th retires
-  history. Without earned credit, the 64th retires history as before.
-  If the version exceeds 1536 bytes, first fold the separate plain
+  hits, after full renewal the 64th failed check spends the reserve
+  and the 128th retires
+  history. Without a reserve, exhaustion retires history directly.
+  If the version exceeds its byte limit, first fold the separate plain
   probe back into the three-node group. If needed, omit the two direct
   history probes as well. This compact form checks history at the head
   and refills all masks on every exact hit. It retains the original

@@ -14,6 +14,7 @@
 #include "compiler/mir/pointer.h"
 #include "compiler/mir/variable.h"
 #include "compiler/target/x86/scalar_avx_policy.h"
+#include "compiler/target/x86/walk_proof_policy.h"
 #include "compiler/target/x86/x86_cg_loop_opt.h"
 #include "compiler/target/x86/x86_cg_peephole.h"
 #include "compiler/target/x86/x86_mc_lowering.h"
@@ -1955,6 +1956,19 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
   }
 }
 
+TEST(X86CgLowering, ScopeWalkProofBudget) {
+  for (bool Retain : {false, true})
+    for (bool Derived : {false, true})
+      for (bool Carry : {false, true}) {
+        const auto Policy = WalkProofPolicy::select(Retain, Derived, Carry);
+        EXPECT_EQ(Policy.CrossRoot, Retain && !Derived);
+        EXPECT_EQ(Policy.KeepPosition, Retain && !Derived && Carry);
+        EXPECT_EQ(Policy.byteLimit(), !Retain || Derived ? 1536u
+                                      : Carry            ? 1664u
+                                                         : 1552u);
+      }
+}
+
 TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
   enum Variant {
     Inline,
@@ -1973,6 +1987,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     RootChange,
     LoadedRoot,
     IndexedRoot,
+    ComputedQuery,
+    LoadedQuery,
     TwoBuckets,
     KeyBucket,
     OtherBucket,
@@ -2005,19 +2021,19 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     WrongStep,
     NoMemory
   };
-  for (auto V :
-       {Inline,         Indirect,       Indexed,        IndexedIndirect,
-        AddressAlias,   WrongCursor,    WrongLink,      GuardedWrite,
-        GuardedIndexed, WrongBase,      ChangedCounter, UpdateJump,
-        Writes,         RootChange,     LoadedRoot,     IndexedRoot,
-        KeyBucket,      OtherBucket,    OverwriteValue, CompactPrefix,
-        WidePrefix,     LiveTag,        LivePending,    LiveCredit,
-        LiveCost,       LiveHitKey,     LiveHitCursor,  LiveSavedTag,
-        LiveSavedMask,  LiveSavedTail,  LiveSavedBound, LiveBound,
-        Promote,        WrongSuccessor, WrongHead,      KeyStore,
-        ClobberNode,    Adjacent,       OverlapKey,     OverlapNext,
-        Unaligned,      IndirectWrite,  KeyAlias,       LiveVector,
-        WrongStep,      NoMemory,       TwoBuckets}) {
+  for (auto V : {Inline,         Indirect,      Indexed,        IndexedIndirect,
+                 AddressAlias,   WrongCursor,   WrongLink,      GuardedWrite,
+                 GuardedIndexed, WrongBase,     ChangedCounter, UpdateJump,
+                 Writes,         RootChange,    LoadedRoot,     IndexedRoot,
+                 ComputedQuery,  LoadedQuery,   KeyBucket,      OtherBucket,
+                 OverwriteValue, CompactPrefix, WidePrefix,     LiveTag,
+                 LivePending,    LiveCredit,    LiveCost,       LiveHitKey,
+                 LiveHitCursor,  LiveSavedTag,  LiveSavedMask,  LiveSavedTail,
+                 LiveSavedBound, LiveBound,     Promote,        WrongSuccessor,
+                 WrongHead,      KeyStore,      ClobberNode,    Adjacent,
+                 OverlapKey,     OverlapNext,   Unaligned,      IndirectWrite,
+                 KeyAlias,       LiveVector,    WrongStep,      NoMemory,
+                 TwoBuckets}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
@@ -2026,9 +2042,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
     const bool Derived = V == KeyBucket || V == TwoBuckets;
     const bool Bucket = Derived || V == OtherBucket;
-    const bool IndexedRootCase = Bucket || V == IndexedRoot ||
-                                 V == OverwriteValue || V == CompactPrefix ||
-                                 V == WidePrefix;
+    const bool IndexedRootCase =
+        Bucket || V == IndexedRoot || V == ComputedQuery || V == LoadedQuery ||
+        V == OverwriteValue || V == CompactPrefix || V == WidePrefix;
     const bool Retained = V == LoadedRoot || V == RootChange || IndexedRootCase;
     const bool Loaded = IndexedRootCase || LiveBackup || V == LoadedRoot ||
                         V == LiveTag || V == LivePending || V == LiveCredit ||
@@ -2085,6 +2101,13 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
             Reg(0)});
     else
       Emit(Outer, X86::MOV32rr, {Def(X86::EAX), Reg(X86::ESI)});
+    if (V == ComputedQuery)
+      Emit(Outer, X86::LEA64_32r,
+           {Def(X86::R8D), Reg(X86::RSI), Imm(1), Reg(0), Imm(20), Reg(0)});
+    if (V == LoadedQuery)
+      Emit(Outer, X86::MOV32rm,
+           {Def(X86::R8D), Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(16),
+            Reg(0)});
     if (V == OverwriteValue)
       Emit(Outer, X86::MOV32rr, {Def(X86::EDX), Reg(X86::ESI)});
     // Grow the prefix until the entry can only fit compact history,
@@ -2113,7 +2136,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
            {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDX), Imm(0),
             Reg(0)});
     Emit(Scan, X86::CMP32rr,
-         {Reg(X86::EDX), Reg(V == KeyAlias ? X86::EAX : X86::R9D)});
+         {Reg(X86::EDX),
+          Reg(V == KeyAlias                            ? X86::EAX
+              : V == ComputedQuery || V == LoadedQuery ? X86::R8D
+                                                       : X86::R9D)});
     emitCondBr(MF, *Scan, Join, X86::COND_E);
     Scan->addSuccessorWithoutProb(Step);
     Emit(Step, X86::MOV32rm,
@@ -2245,11 +2271,26 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       EXPECT_EQ(Init[-6], 0x0f);
       EXPECT_EQ(Init[-5], 0x84);
     }
-    // Only the retained tier seeds the warm prefix from ShortCost,
-    // counts groups in the dead HitCursor and clears the charge before
-    // entering the ordinary pair. No shift belongs in that steady loop.
-    const unsigned char Seed[] = {0x66, 0x45, 0x0f, 0x6f, 0xd0};
-    const unsigned char Shift[] = {0x66, 0x41, 0x0f, 0x72, 0xf2, 0x05};
+    // Keep XMM10 intact across proven misses only if the full root and
+    // key can be captured and the repeat latch preserves the key.
+    const bool Keep = IndexedRootCase && !Derived && V != OverwriteValue &&
+                      V != ComputedQuery;
+    const unsigned char Remember[] = {0x66, 0x44, 0x0f, 0x6c, 0xd6};
+    const unsigned char Recall[] = {0x41, 0x0f, 0x50, 0xd1, 0x83, 0xfa, 0x0e};
+    const unsigned char Invalidate[] = {0x66, 0x45, 0x0f, 0xef, 0xd2};
+    auto Contains = [&](const auto &Pattern) {
+      return std::search(Begin, Finish, std::begin(Pattern),
+                         std::end(Pattern)) != Finish;
+    };
+    EXPECT_EQ(Contains(Remember), Keep);
+    EXPECT_EQ(Contains(Recall), Keep);
+    EXPECT_EQ(Contains(Invalidate), Keep);
+    // The warm depth counter borrows XMM9 when XMM10 holds the tuple.
+    const unsigned char Seed[] = {
+        0x66, 0x45, 0x0f, 0x6f, static_cast<unsigned char>(Keep ? 0xc8 : 0xd0)};
+    const unsigned char Shift[] = {
+        0x66, 0x41, 0x0f, 0x72, static_cast<unsigned char>(Keep ? 0xf1 : 0xf2),
+        0x05};
     const unsigned char Clear[] = {0x66, 0x45, 0x0f, 0xef, 0xc0};
     auto *Group =
         std::search(Begin, Finish, std::begin(Shift), std::end(Shift));
@@ -2269,7 +2310,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
               HasHistory);
     // XCHG EAX, EDX keeps the next logical cursor while EAX is
     // restored. A compact or absent history has no promotion gate.
-    const unsigned char Grade[] = {0x66, 0x0f, 0x76, 0xff, 0x87, 0xd0};
+    const unsigned char Grade[] = {0x66, 0x0f, 0x76, 0xff, 0x66, 0x0f,
+                                   0x73, 0xd7, 0x01, 0x87, 0xd0};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Grade), std::end(Grade)) !=
                   Finish,
               HasHistory && V != CompactPrefix);
@@ -2293,8 +2335,11 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     // PSRLDQ consumes a cold switch independently of renewals. Only
     // peeled history keeps the key mask and extracts admission bits.
     const unsigned char Switch[] = {0x66, 0x41, 0x0f, 0x73, 0xd8, 0x04};
-    const unsigned char Pressure[] = {0x66, 0x41, 0x0f, 0xd7,
-                                      0xd5, 0x80, 0xfa, 0x3f};
+    // Only the peeled history distinguishes short-lived protection
+    // after productive reuse from the later cyclic pressure interval.
+    const unsigned char Pressure[] = {0x66, 0x41, 0x0f, 0x73, 0xf5, 0x01, 0x66,
+                                      0x41, 0x0f, 0xd7, 0xd5, 0x80, 0xfa, 0xff,
+                                      0x74, 0x03, 0x80, 0xfa, 0x3f};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Switch),
                           std::end(Switch)) != Finish,
               HasHistory);

@@ -1,0 +1,37 @@
+// Copyright (C) 2026 the DTVM authors
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+namespace COMPILER {
+
+// Profitability only. The walk matcher must prove isolation and register
+// availability first. No budget or cost class can authorize a skipped load.
+struct WalkProofPolicy {
+  static constexpr unsigned Window = 64;
+  static constexpr unsigned TerminalCharge = 4;
+
+  // A comparison-only hit or immediate repeat does not demonstrate reuse
+  // across distinct positions. A hit on an older entry that actually
+  // bypasses a successor load also earns a one-check insertion pause.
+  static constexpr unsigned ReuseCredit = 1;
+  static constexpr unsigned RecentKeys = 0xff;
+  static constexpr unsigned CyclicPressure = 0x3f;
+
+  static constexpr unsigned BaseBytes = 1536;
+
+  bool CrossRoot;
+  bool KeepPosition;
+
+  static constexpr WalkProofPolicy select(bool Retained, bool RootFromKey,
+                                          bool CarryKey) {
+    const bool CrossRoot = Retained && !RootFromKey;
+    return {CrossRoot, CrossRoot && CarryKey};
+  }
+
+  // Bound the additional instructions to the versions that emit them.
+  constexpr unsigned byteLimit() const {
+    return BaseBytes + (KeepPosition ? 128 : CrossRoot ? 16 : 0);
+  }
+};
+
+} // namespace COMPILER
