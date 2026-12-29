@@ -2376,15 +2376,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     // next failed check caps xmm7 before testing the remaining budget.
     const unsigned char ChargeScan[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x04};
     const unsigned char Cap[] = {0x66, 0x41, 0x0f, 0xdb, 0xf8};
-    auto NextCharge = [&](auto *From) {
-      return std::search(From, Finish, std::begin(ChargeScan),
-                         std::end(ChargeScan));
-    };
-    auto *FirstCharge = NextCharge(Begin);
-    EXPECT_EQ(FirstCharge != Finish, HasHistory);
-    if (FirstCharge != Finish)
-      EXPECT_EQ(NextCharge(FirstCharge + 1) != Finish,
-                Keep && V != CompactPrefix);
+    const unsigned char ExtraCost[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x02};
+    EXPECT_EQ(Contains(ChargeScan), HasHistory);
+    EXPECT_EQ(Contains(ExtraCost), HasHistory && Keep && V != CompactPrefix);
     auto *Limit = std::search(Begin, Finish, std::begin(Cap), std::end(Cap));
     EXPECT_EQ(Limit != Finish, HasHistory);
     // Start without reserve (movq clears the high qword). Only the

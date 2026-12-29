@@ -1998,7 +1998,7 @@ struct WalkVersion {
           emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
           Code.push_back(WalkProofPolicy::TerminalCharge);
           // A different terminal offset proves that this scan demanded
-          // at least one more suffix node. Charge long misses twice.
+          // at least one more suffix node. Apply a partial surcharge.
           // A wrapping alias underestimates cost but cannot prove reuse.
           if (MeasureSuffix) {
             Reload(Scratch, D);
@@ -2007,7 +2007,7 @@ struct WalkVersion {
             emitRR(Code, 0, 0, 0x39, Access.Address, D, false);
             const auto One = Forward(X86::COND_E);
             emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
-            Code.push_back(WalkProofPolicy::TerminalCharge);
+            Code.push_back(WalkProofPolicy::ExtraTraversalCharge);
             if (!Bind(One))
               return false;
           }

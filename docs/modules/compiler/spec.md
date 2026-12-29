@@ -479,7 +479,7 @@ allocation. These rules are disabled for dWasm.
   right by four bits independently. With warm position reuse and two
   direct probes, save the first demanded suffix cursor. If its shifted
   address differs from the terminal address, at least one more node
-  was visited. Charge four additional bits in that case. This cost
+  was visited. Charge two additional bits in that case. This cost
   estimate has no effect on validity. When this exhausts scan credit,
   complete the guest latch exactly once. If another query is due, start
   learning membership anew with no retained evidence.
