@@ -1973,6 +1973,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     RootChange,
     LoadedRoot,
     IndexedRoot,
+    KeyBucket,
+    OtherBucket,
     OverwriteValue,
     CompactPrefix,
     WidePrefix,
@@ -2002,25 +2004,29 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     WrongStep,
     NoMemory
   };
-  for (auto V : {Inline,         Indirect,      Indexed,        IndexedIndirect,
-                 AddressAlias,   WrongCursor,   WrongLink,      GuardedWrite,
-                 GuardedIndexed, WrongBase,     ChangedCounter, UpdateJump,
-                 Writes,         RootChange,    LoadedRoot,     IndexedRoot,
-                 OverwriteValue, CompactPrefix, WidePrefix,     LiveTag,
-                 LivePending,    LiveCredit,    LiveCost,       LiveHitKey,
-                 LiveHitCursor,  LiveSavedTag,  LiveSavedMask,  LiveSavedTail,
-                 LiveSavedBound, LiveBound,     Promote,        WrongSuccessor,
-                 WrongHead,      KeyStore,      ClobberNode,    Adjacent,
-                 OverlapKey,     OverlapNext,   Unaligned,      IndirectWrite,
-                 KeyAlias,       LiveVector,    WrongStep,      NoMemory}) {
+  for (auto V :
+       {Inline,         Indirect,       Indexed,        IndexedIndirect,
+        AddressAlias,   WrongCursor,    WrongLink,      GuardedWrite,
+        GuardedIndexed, WrongBase,      ChangedCounter, UpdateJump,
+        Writes,         RootChange,     LoadedRoot,     IndexedRoot,
+        KeyBucket,      OtherBucket,    OverwriteValue, CompactPrefix,
+        WidePrefix,     LiveTag,        LivePending,    LiveCredit,
+        LiveCost,       LiveHitKey,     LiveHitCursor,  LiveSavedTag,
+        LiveSavedMask,  LiveSavedTail,  LiveSavedBound, LiveBound,
+        Promote,        WrongSuccessor, WrongHead,      KeyStore,
+        ClobberNode,    Adjacent,       OverlapKey,     OverlapNext,
+        Unaligned,      IndirectWrite,  KeyAlias,       LiveVector,
+        WrongStep,      NoMemory}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
     const bool Field = V == Adjacent || V == OverlapKey || V == OverlapNext ||
                        V == Unaligned || V == IndirectWrite;
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
-    const bool IndexedRootCase = V == IndexedRoot || V == OverwriteValue ||
-                                 V == CompactPrefix || V == WidePrefix;
+    const bool Bucket = V == KeyBucket || V == OtherBucket;
+    const bool IndexedRootCase = Bucket || V == IndexedRoot ||
+                                 V == OverwriteValue || V == CompactPrefix ||
+                                 V == WidePrefix;
     const bool Retained = V == LoadedRoot || V == RootChange || IndexedRootCase;
     const bool Loaded = IndexedRootCase || LiveBackup || V == LoadedRoot ||
                         V == LiveTag || V == LivePending || V == LiveCredit ||
@@ -2061,6 +2067,15 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     Entry->addSuccessorWithoutProb(Pre);
     Emit(Pre, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EDX)});
     Pre->addSuccessorWithoutProb(Outer);
+    // Only a table indexed entirely by the current key makes a
+    // same-key, different-root transition unreachable.
+    if (Bucket) {
+      Emit(Outer, X86::MOV32rr, {Def(X86::ESI), Reg(X86::R9D)});
+      Emit(Outer, X86::AND32ri8, {Def(X86::ESI), Reg(X86::ESI), Imm(3)});
+      if (V == OtherBucket)
+        Emit(Outer, X86::MOV32rr, {Def(X86::ESI), Reg(X86::R8D)});
+      Emit(Outer, X86::SHL32ri, {Def(X86::ESI), Reg(X86::ESI), Imm(2)});
+    }
     if (Loaded)
       Emit(Outer, X86::MOV32rm,
            {Def(X86::EAX), Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(0),
@@ -2238,10 +2253,17 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     }
     // pslldq xmm4, 4 advances the exact cursor history. It must
     // never overwrite live vectors or appear on a mutating walk.
+    const bool HasHistory = Retained && V != WidePrefix && V != KeyBucket;
     const unsigned char History[] = {0x66, 0x0f, 0x73, 0xfc, 0x04};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(History),
                           std::end(History)) != Finish,
-              Retained && V != WidePrefix);
+              HasHistory);
+    // XCHG EAX, EDX keeps the next logical cursor while EAX is
+    // restored. A compact or absent history has no promotion gate.
+    const unsigned char Grade[] = {0x66, 0x0f, 0x76, 0xff, 0x87, 0xd0};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Grade), std::end(Grade)) !=
+                  Finish,
+              HasHistory && V != CompactPrefix);
     // Only compact history compares immediately after saving the query.
     const unsigned char Compact[] = {0x66, 0x41, 0x0f, 0x6e, 0xf1,
                                      0x66, 0x0f, 0x70, 0xeb, 0x00};
@@ -2253,7 +2275,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const unsigned char Charge[] = {0x66, 0x0f, 0x73, 0xd7, 0x01};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Charge),
                           std::end(Charge)) != Finish,
-              Retained && V != WidePrefix);
+              HasHistory);
     // The two predecessor copies repair the miss result on a tail move.
     const unsigned char Repair[] = {0x66, 0x0f, 0x6f, 0xd9,
                                     0x66, 0x0f, 0x6f, 0xe6};

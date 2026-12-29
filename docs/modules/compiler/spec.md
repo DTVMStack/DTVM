@@ -356,12 +356,15 @@ allocation. These rules are disabled for dWasm.
   initializes the bounds and depth counter. Seed the bounds with the
   head and fold the already loaded second key exactly once. Later shallow
   hits restore equality at the latch without repeating the load.
-  On the proof-free path put the latch before the prefix. Probe in
-  groups of three starting at the current cursor. Each mismatch falls
-  through to the link. A full group continues at the first probe,
-  skipping the prefix. Check every hit before loading its link and every null
-  link before reading the next node. Use a short backward branch only
-  for an already emitted label within signed byte displacement range.
+  On the proof-free path put the latch before the prefix. Probe the
+  current cursor separately, then probe in groups of three. A full
+  group continues at the group entry, skipping the prefix and the
+  separate probe. A scan of d nodes takes floor(max(d - 2, 0) / 3)
+  group backedges. This removes one taken backedge at depths 4, 7,
+  10 and so on compared with grouping from the head. Each mismatch
+  falls through to the link. Check every hit before loading its link
+  and every null link before reading the next node. Use a short backward
+  branch only for an already emitted label in signed byte range.
 - A spare stores only a logical root, invariant bits, signed bounds,
   terminal key and optional scaled terminal address. On an exact root
   match it can reconstruct a proven miss, including the original flags.
@@ -370,13 +373,19 @@ allocation. These rules are disabled for dWasm.
   successors across roots. Both proofs expire on leaving the region.
 - For the same read-only two-root tier, a deep hit followed by the
   same key at a different root can warrant tracking exact positions.
-  Allow this after 32 units during learning or 64 with an established
+  Omit this history when the root is loaded from a private read-only
+  table at an index computed solely from the current key. Trace the
+  zero-extended index back through i32 copies, immediate masks and
+  constant shifts. Reject this cost shortcut on an unknown definition
+  or an intervening key change. It must never authorize a cached value.
+  Keep the existing exact root checks and the plain head if it fits.
+  Otherwise consider history after 32 units during learning or 64 with an established
   proof. Until then keep the membership policy. If the short charge
   still applies at warm expiry, continue at the plain probe without
   repeating the prefix. A cold hit qualifies by its own depth.
   The switch to exact history discards both
-  proofs and starts with empty cursor lanes. Retain the last four
-  requests that consult history in parallel root, key and cursor vectors. Match both i32s
+  proofs and starts with empty cursor lanes. Keep four entries in
+  parallel root, key and cursor vectors. Match both i32s
   exactly. Zero cursors always require scanning, even for a valid slot
   zero. Multiple matching nonzero lanes agree because memory is immutable
   throughout the region and every scan stops at the first match.
@@ -392,12 +401,20 @@ allocation. These rules are disabled for dWasm.
   is demanded, check history using the original root and query. An
   exact nonzero match skips the suffix, restores the cursor, loaded
   key, address and flags, and renews a budget of 64 failed checks.
+  Charge replacement separately. Compare the full logical cursor of
+  that first match with the next demanded cursor. Equality skips one
+  key probe. Leave the queue intact in that case. Otherwise at least
+  one link and two key probes were avoided, so push the matching entry
+  again. Compare logical indices even when shifted addresses coincide.
+  A scanned result enters the queue as before, including a terminal zero.
   Charge one bit of an all-ones qword per failed check. Continue from
   the current cursor in demand order, switching permanently to the
   grouped scan on the 64th failure. Never replay the prefix or a probe.
-  If the version exceeds 1536 bytes, retry without the two direct probes.
-  This compact form consults history at the head. If still too large,
-  discard the optional history and its fixups.
+  If the version exceeds 1536 bytes, first fold the separate plain
+  probe back into the three-node group. If needed, omit the two direct
+  history probes as well. This compact form checks history at the head
+  and pushes every result. If still too large, discard optional history
+  and its fixups. Never change the original guest loop on rejection.
 - A direct indexed search may carry common key bits through a verified
   move to the front. Require a single straight-line update block and
   disjoint link and key fields. Track register values to prove the two

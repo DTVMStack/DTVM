@@ -595,6 +595,26 @@
 (invoke "put" (i32.const 68) (i32.const 11))
 (assert_trap (invoke "alternate" (i32.const 767)) "out of bounds memory access")
 
+;; Keep the deep phases. In the middle, root 1 reaches the wrapped
+;; slot 3 on its third probe, root 12 on its fourth. Only the latter
+;; reuse skips a link. Slot 4 has a duplicate key and must never win.
+(invoke "put" (i32.const 68) (i32.const 12))
+(invoke "put" (i32.const 4) (i32.const 12))
+(invoke "put" (i32.const 160) (i32.const 1))
+(invoke "put" (i32.const 164) (i32.const 24))
+(invoke "put" (i32.const 80) (i32.const 0x20000003))
+(invoke "put" (i32.const 84) (i32.const 4))
+(invoke "put" (i32.const 92) (i32.const 268))
+(invoke "put" (i32.const 100) (i32.const 268))
+;; 510 * 11 + 256 * 0x20000003 + 0x20000000, modulo 2^32.
+(assert_return (invoke "alternate" (i32.const 767)) (i32.const 536877290))
+;; With a constant query, neither depth may demand slot 3's bad link.
+(invoke "put" (i32.const 64) (i32.const 12))
+(invoke "put" (i32.const 88) (i32.const 8192))
+(assert_return (invoke "buckets" (i32.const 513) (i32.const 268) (i32.const 0)) (i32.const 536872451))
+(invoke "put" (i32.const 92) (i32.const 6))
+(assert_trap (invoke "buckets" (i32.const 513) (i32.const 268) (i32.const 0)) "out of bounds memory access")
+
 ;; Eight rounds of hits at 16, 15, ..., 9 interleaved with odd misses.
 ;; Final order 9..16, 1..8. Check both directions and the new tail.
 (invoke "init_lru")
