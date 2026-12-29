@@ -1987,6 +1987,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     RootChange,
     LoadedRoot,
     IndexedRoot,
+    ComputedQuery,
+    LoadedQuery,
     TwoBuckets,
     KeyBucket,
     OtherBucket,
@@ -2019,19 +2021,19 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     WrongStep,
     NoMemory
   };
-  for (auto V :
-       {Inline,         Indirect,       Indexed,        IndexedIndirect,
-        AddressAlias,   WrongCursor,    WrongLink,      GuardedWrite,
-        GuardedIndexed, WrongBase,      ChangedCounter, UpdateJump,
-        Writes,         RootChange,     LoadedRoot,     IndexedRoot,
-        KeyBucket,      OtherBucket,    OverwriteValue, CompactPrefix,
-        WidePrefix,     LiveTag,        LivePending,    LiveCredit,
-        LiveCost,       LiveHitKey,     LiveHitCursor,  LiveSavedTag,
-        LiveSavedMask,  LiveSavedTail,  LiveSavedBound, LiveBound,
-        Promote,        WrongSuccessor, WrongHead,      KeyStore,
-        ClobberNode,    Adjacent,       OverlapKey,     OverlapNext,
-        Unaligned,      IndirectWrite,  KeyAlias,       LiveVector,
-        WrongStep,      NoMemory,       TwoBuckets}) {
+  for (auto V : {Inline,         Indirect,      Indexed,        IndexedIndirect,
+                 AddressAlias,   WrongCursor,   WrongLink,      GuardedWrite,
+                 GuardedIndexed, WrongBase,     ChangedCounter, UpdateJump,
+                 Writes,         RootChange,    LoadedRoot,     IndexedRoot,
+                 ComputedQuery,  LoadedQuery,   KeyBucket,      OtherBucket,
+                 OverwriteValue, CompactPrefix, WidePrefix,     LiveTag,
+                 LivePending,    LiveCredit,    LiveCost,       LiveHitKey,
+                 LiveHitCursor,  LiveSavedTag,  LiveSavedMask,  LiveSavedTail,
+                 LiveSavedBound, LiveBound,     Promote,        WrongSuccessor,
+                 WrongHead,      KeyStore,      ClobberNode,    Adjacent,
+                 OverlapKey,     OverlapNext,   Unaligned,      IndirectWrite,
+                 KeyAlias,       LiveVector,    WrongStep,      NoMemory,
+                 TwoBuckets}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
@@ -2040,9 +2042,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
     const bool Derived = V == KeyBucket || V == TwoBuckets;
     const bool Bucket = Derived || V == OtherBucket;
-    const bool IndexedRootCase = Bucket || V == IndexedRoot ||
-                                 V == OverwriteValue || V == CompactPrefix ||
-                                 V == WidePrefix;
+    const bool IndexedRootCase =
+        Bucket || V == IndexedRoot || V == ComputedQuery || V == LoadedQuery ||
+        V == OverwriteValue || V == CompactPrefix || V == WidePrefix;
     const bool Retained = V == LoadedRoot || V == RootChange || IndexedRootCase;
     const bool Loaded = IndexedRootCase || LiveBackup || V == LoadedRoot ||
                         V == LiveTag || V == LivePending || V == LiveCredit ||
@@ -2099,6 +2101,13 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
             Reg(0)});
     else
       Emit(Outer, X86::MOV32rr, {Def(X86::EAX), Reg(X86::ESI)});
+    if (V == ComputedQuery)
+      Emit(Outer, X86::LEA64_32r,
+           {Def(X86::R8D), Reg(X86::RSI), Imm(1), Reg(0), Imm(20), Reg(0)});
+    if (V == LoadedQuery)
+      Emit(Outer, X86::MOV32rm,
+           {Def(X86::R8D), Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(16),
+            Reg(0)});
     if (V == OverwriteValue)
       Emit(Outer, X86::MOV32rr, {Def(X86::EDX), Reg(X86::ESI)});
     // Grow the prefix until the entry can only fit compact history,
@@ -2127,7 +2136,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
            {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(X86::RDX), Imm(0),
             Reg(0)});
     Emit(Scan, X86::CMP32rr,
-         {Reg(X86::EDX), Reg(V == KeyAlias ? X86::EAX : X86::R9D)});
+         {Reg(X86::EDX),
+          Reg(V == KeyAlias                            ? X86::EAX
+              : V == ComputedQuery || V == LoadedQuery ? X86::R8D
+                                                       : X86::R9D)});
     emitCondBr(MF, *Scan, Join, X86::COND_E);
     Scan->addSuccessorWithoutProb(Step);
     Emit(Step, X86::MOV32rm,
@@ -2261,7 +2273,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     }
     // Keep XMM10 intact across proven misses only if the full root and
     // key can be captured and the repeat latch preserves the key.
-    const bool Keep = IndexedRootCase && !Derived && V != OverwriteValue;
+    const bool Keep = IndexedRootCase && !Derived && V != OverwriteValue &&
+                      V != ComputedQuery;
     const unsigned char Remember[] = {0x66, 0x44, 0x0f, 0x6c, 0xd6};
     const unsigned char Recall[] = {0x41, 0x0f, 0x50, 0xd1, 0x83, 0xfa, 0x0e};
     const unsigned char Invalidate[] = {0x66, 0x45, 0x0f, 0xef, 0xd2};

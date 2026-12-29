@@ -415,7 +415,10 @@ allocation. These rules are disabled for dWasm.
 - Keep validity separate from profitability. The walk matcher proves
   the read-only region and available scratch registers. Within it,
   indexed walks with retained independent roots and a preserved key
-  may also keep one exact first position across warm queries. Pack the
+  may also keep one exact first position across warm queries. Omit
+  this probe if the last prefix definition of the query is anything
+  other than a direct i32 load. Counter-derived queries can change
+  on every iteration. This cost hint cannot prove equality. Pack the
   logical cursor, key and scanned root in a private vector. Clear it
   when publishing a new membership epoch. After the direct probes,
   reuse only on full key and root equality with a nonzero cursor.

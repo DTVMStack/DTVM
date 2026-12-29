@@ -278,6 +278,7 @@ struct WalkVersion {
     bool Measure = false;
     bool CanRepeat = false;
     bool Retain = false;
+    bool ComputedKey = false;
     bool RootFromKey = false;
     bool FitsProofs = false;
     bool DisjointWrites = false;
@@ -799,6 +800,11 @@ struct WalkVersion {
       Defined |= MI.modifiesRegister(X86::EFLAGS, TRI);
       if (MI.modifiesRegister(GPR[D], TRI))
         RootDef = &MI;
+      // A key synthesized by arithmetic in the loop prefix may change
+      // at every step. Prefer the ordinary scan over a position check.
+      // This is only a cost hint and never establishes key equality.
+      if (MI.modifiesRegister(GPR[K], TRI))
+        Access.ComputedKey = MI.getOpcode() != X86::MOV32rm;
     }
     // The tag is the actual zero-extended cursor after the prefix, never
     // the scaled address or the location from which the root was read.
@@ -1155,8 +1161,8 @@ struct WalkVersion {
     };
     const bool CarryKey = Retain && Access.AddressBytes && PreservesKey(Last) &&
                           PreservesKey(First);
-    const auto Policy =
-        WalkProofPolicy::select(Retain, Access.RootFromKey, CarryKey);
+    const auto Policy = WalkProofPolicy::select(
+        Retain, Access.RootFromKey, CarryKey && !Access.ComputedKey);
     const unsigned MaxCodeBytes = Policy.byteLimit();
     // A successful warm scan proves a first position even when membership
     // evidence for this or another root remains useful. Pending is the
