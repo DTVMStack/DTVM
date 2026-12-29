@@ -30,7 +30,7 @@ struct WalkProofPolicy {
 
   // Bound the additional instructions to the versions that emit them.
   constexpr unsigned byteLimit() const {
-    return BaseBytes + (KeepPosition ? 128 : CrossRoot ? 16 : 0);
+    return BaseBytes + (KeepPosition ? 208 : CrossRoot ? 16 : 0);
   }
 };
 

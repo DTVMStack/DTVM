@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 12, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 13, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = WalkProofPolicy::Window;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -273,6 +273,7 @@ struct WalkVersion {
     Promotion Move;
     SmallVector<char, 16> Read, Compare, Advance;
     unsigned AddressBytes = 0;
+    unsigned AddressShift = 0;
     unsigned Address;
     bool Tagged = false;
     bool Measure = false;
@@ -282,6 +283,9 @@ struct WalkVersion {
     bool RootFromKey = false;
     bool FitsProofs = false;
     bool DisjointWrites = false;
+    unsigned StoreIndex = 0;
+    uint32_t StoreBit = 0;
+    bool StoreSet = false;
   };
 
   // Prove that the base still denotes the defined memory and that the
@@ -769,6 +773,7 @@ struct WalkVersion {
         return false;
       A = encodeGPR32(Copy.getOperand(0).getReg());
       Access.AddressBytes = Read.size();
+      Access.AddressShift = unsigned(Shift.getOperand(2).getImm()) & 31;
     }
     if ((Indirect && !tryFastEncodeInstruction(Key, Read)) ||
         !tryFastEncodeInstruction(Value, Read) ||
@@ -823,26 +828,40 @@ struct WalkVersion {
       Seen |= 1u << R;
     }
     unsigned Count = 0;
-    bool Writes = false;
+    bool UpdateWrites = false;
+    const CgInstruction *FinalStore = nullptr;
     Access.DisjointWrites = Indexed && !Indirect && Join != Last;
-    const unsigned Shift =
-        Access.DisjointWrites
-            ? unsigned(std::next(Scan.begin())->getOperand(2).getImm()) & 31
-            : 0;
+    const unsigned Shift = Indirect ? 0 : Access.AddressShift;
     for (unsigned I = First; I <= Last; ++I) {
       auto &B = *F.getCgBasicBlock(I);
       const bool Update = I > Join && I < Last;
       const CgInstruction *Previous = nullptr;
       for (auto &MI : B) {
         if (MI.mayStore()) {
-          if (!Update || MI.getOpcode() != X86::MOV32mr ||
+          if (MI.getOpcode() != X86::MOV32mr ||
               MI.getOperand(0).getReg() != Base || MI.getOperand(4).getReg())
             return false;
-          Writes = true;
-          Access.DisjointWrites = Access.DisjointWrites &&
-                                  separateField(MI, Previous, Shift, Link, Key);
+          // The latch is copied once on every path. Admit unconditional
+          // output stores only when they cannot touch any observed word.
+          // The prefix still loads the current root and key on each trip.
+          if (!Update) {
+            if (I != Last || Join != Last || !Shift ||
+                !separateField(MI, Previous, Shift, Link, Key))
+              return false;
+          } else {
+            UpdateWrites = true;
+            if (Access.DisjointWrites &&
+                !separateField(MI, Previous, Shift, Link, Key)) {
+              Access.DisjointWrites = false;
+              if (I + 1 == Last && &MI == &B.back())
+                FinalStore = &MI;
+            }
+          }
+        } else {
+          // Consecutive MOV stores can share a single shifted index.
+          // Any other instruction breaks the local definition chain.
+          Previous = &MI;
         }
-        Previous = &MI;
         if (!Access.Tagged && MI.modifiesRegister(GPR[H], TRI))
           Access.Tagged = true;
         if (++Count > 48 || MI.isCall() || MI.isReturn() ||
@@ -854,10 +873,11 @@ struct WalkVersion {
           return false;
       }
     }
-    Access.Measure = Access.Tagged && !Writes;
+    Access.Measure = Access.Tagged && !UpdateWrites;
     Access.CanRepeat = Access.Measure;
     Access.Retain = Access.Measure;
-    if (Writes != (Join != Last) || !privateBase(Outer, Base, Memory, &Access))
+    if (UpdateWrites != (Join != Last) ||
+        !privateBase(Outer, Base, Memory, &Access))
       return false;
 
     if (Access.Tagged && !Access.DisjointWrites && Join + 2 == Last && H < 16 &&
@@ -867,8 +887,35 @@ struct WalkVersion {
         }))
       Access.Move = planPromotion(*F.getCgBasicBlock(Join + 1), Tail, Latch, H,
                                   D, Shift, Link, Key);
-    // A table indexed by a pure function of the query cannot produce
-    // different roots for the same key in this private read-only region.
+    // A final store whose index alignment is unknown can still preserve
+    // the proof. Earlier writes, if any, have passed separateField.
+    // The post-store tests only clobber flags. Require the canonical
+    // LEA, TEST, JNE latch so nothing consumes the incoming flags.
+    if (FinalStore && !Access.Move.Detach && Shift >= 3 &&
+        std::distance(Latch.begin(), Latch.end()) == 3 &&
+        FinalStore->getOperand(2).getReg() &&
+        FinalStore->getOperand(1).getImm() == 1 &&
+        FinalStore->getOperand(3).isImm() && Link.getOperand(4).isImm() &&
+        Key.getOperand(4).isImm()) {
+      const unsigned I = encodeGPR64(FinalStore->getOperand(2).getReg());
+      const uint32_t Offset = FinalStore->getOperand(3).getImm();
+      const uint32_t LinkResidue =
+          uint32_t(Link.getOperand(4).getImm()) - Offset;
+      const uint32_t KeyResidue = uint32_t(Key.getOperand(4).getImm()) - Offset;
+      // With a word-aligned index, overlap requires exact equality
+      // modulo the common stride. Select one low bit shared by both
+      // forbidden residues. The opposite bit proves disjointness,
+      // including wrapping shifts and negative displacements.
+      const uint32_t Common =
+          ~(LinkResidue ^ KeyResidue) & ((1u << Shift) - 1) & ~3u;
+      if (I < 16 && I != 4 && ((LinkResidue | KeyResidue) & 3) == 0 && Common) {
+        Access.StoreIndex = I;
+        Access.StoreBit = Common & (0u - Common);
+        Access.StoreSet = (LinkResidue & Access.StoreBit) != 0;
+      }
+    }
+    // A key-derived table index suggests less cross-root reuse. Even
+    // disjoint outputs may change the table, so reload the root.
     // Trace the index back through i32 definitions only. The first
     // definition also proves that the table index is zero-extended.
     // This only suppresses history, never authorizes a cached result.
@@ -1013,6 +1060,7 @@ struct WalkVersion {
       TryColdHits,
       TryWarmHits,
       HistoryCheck,
+      HistoryResume,
       HistoryScan,
       HistoryDone,
       HistoryLatch,
@@ -1163,7 +1211,18 @@ struct WalkVersion {
                           PreservesKey(First);
     const auto Policy = WalkProofPolicy::select(
         Retain, Access.RootFromKey, CarryKey && !Access.ComputedKey);
+    const bool RememberMiss = Policy.KeepPosition;
     const unsigned MaxCodeBytes = Policy.byteLimit();
+    // Only a completed miss publishes the absent query. Lane
+    // zero retains both maxima. Lane one is available when the root is
+    // independent of the key, including when either value is zero.
+    auto CheckAbsent = [&](unsigned Max, unsigned Label) {
+      emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Max, false);
+      Code.push_back(0x55);
+      Reload(HitKey, V);
+      emitRR(Code, 0, 0, 0x39, K, V, false);
+      jump(Label, X86::COND_E);
+    };
     // A successful warm scan proves a first position even when membership
     // evidence for this or another root remains useful. Pending is the
     // scanned logical root, including for one-off and spare-root searches.
@@ -1348,8 +1407,8 @@ struct WalkVersion {
     Code.push_back(32);
     jump(Slow, X86::COND_L);
 
-    // A read-only tagged query may scan from a different root without
-    // using any saved fields. Keep this shared pair before the variable
+    // A tagged query without an update edge may scan from a different root
+    // without using any saved fields. Keep this shared pair before the variable
     // length prefix and learning code so their sizes cannot move it.
     const bool Split = Access.Tagged && !Mutable;
     if (Split) {
@@ -1377,6 +1436,8 @@ struct WalkVersion {
         emitRR(Code, 0, 0, 0x85, D, V, false);
         Reload(Pending, D);
         Local(OldMissing, X86::COND_NE);
+        if (RememberMiss)
+          CheckAbsent(OldMax, OldMissing);
         Above(OldMax);
         jump(ScanPair, X86::COND_E);
         Labels[OldMissing] = Code.size();
@@ -1488,6 +1549,10 @@ struct WalkVersion {
     Code.append(Advance.begin(), Advance.end());
     JumpBack(Probe, X86::COND_NE);
     Save(LastKey, V);
+    if (RememberMiss) {
+      Save(HitKey, K);
+      emitRR(Code, 0x66, 0x0f, 0x62, Maximum, HitKey, false);
+    }
     emitRR(Code, 0x66, 0x0f, 0x76, Temp, Temp, false);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Temp, false);
     // Temp is dead after reduction. The continuation may observe the
@@ -1609,6 +1674,8 @@ struct WalkVersion {
     Reject();
     Local(Missing, X86::COND_NE);
     if (Retain) {
+      if (RememberMiss)
+        CheckAbsent(Maximum, Missing);
       Above(Maximum);
       Local(Missing, X86::COND_NE);
     }
@@ -1637,7 +1704,7 @@ struct WalkVersion {
     if (Mutable) {
       if (!Copy(Join))
         return false;
-      if (Access.DisjointWrites || Move.Detach) {
+      if (Access.DisjointWrites || Move.Detach || Access.StoreBit) {
         jump(Resume, Skip);
         if (Move.Detach) {
           // Only a non-head hit on a nonzero-root chain has a known
@@ -1651,6 +1718,16 @@ struct WalkVersion {
         }
         if (!CopyUpdate(true))
           return false;
+        if (Access.StoreBit) {
+          // The final MOV does not change its index. Invalidate on the
+          // already executed update edge without replaying any store.
+          emitRR(Code, 0, 0, 0xf7, 0, Access.StoreIndex, false);
+          appendU32LE(Code, 3);
+          jump(Retry, X86::COND_NE);
+          emitRR(Code, 0, 0, 0xf7, 0, Access.StoreIndex, false);
+          appendU32LE(Code, Access.StoreBit);
+          jump(Retry, Access.StoreSet ? X86::COND_NE : X86::COND_E);
+        }
         Labels[Resume] = Code.size();
       } else {
         jump(Update, Skip == X86::COND_E ? X86::COND_NE : X86::COND_E);
@@ -1700,6 +1777,12 @@ struct WalkVersion {
         // Cold repeats renew WindowOrigin. Count deep root changes
         // independently so a stream of short runs can still qualify.
         // Both entries have already executed the next query prefix.
+        // The new checks and suffix capture add 52 bytes to the common
+        // indexed version. Fill the unreachable gap after the plain
+        // backedge to keep the history scan in its previous cache-line
+        // position. The first version retry still enforces the size cap.
+        if (RememberMiss)
+          Code.append(12, char(0x90));
         Labels[TryWarmHits] = Code.size();
         CheckWindow(V);
         jump(CheckRoot, X86::COND_B);
@@ -1902,12 +1985,33 @@ struct WalkVersion {
           Reload(Budget, V);
           emitRR(Code, 0, 0, 0x85, V, V, false);
           const auto Exhausted = Forward(X86::COND_E);
+          Labels[HistoryResume] = Code.size();
+          // Both a newly charged miss and a reserve refill start at
+          // the next demanded suffix cursor. Do not charge a retry or
+          // overwrite this observation on an inner backedge.
+          const bool MeasureSuffix = Peel && RememberMiss;
+          if (MeasureSuffix)
+            Save(Scratch, D);
           Labels[HistoryScan] = Code.size();
           ProbeNode(HistoryDone, HistoryDone, true);
           JumpBack(HistoryScan, X86::COND_NE);
           emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
           Code.push_back(WalkProofPolicy::TerminalCharge);
-          // A full miss charges four bits. D was zero. Recreate the
+          // A different terminal offset proves that this scan demanded
+          // at least one more suffix node. Charge long misses twice.
+          // A wrapping alias underestimates cost but cannot prove reuse.
+          if (MeasureSuffix) {
+            Reload(Scratch, D);
+            emitRR(Code, 0, 0, 0xc1, 4, D, false);
+            Code.push_back(Access.AddressShift);
+            emitRR(Code, 0, 0, 0x39, Access.Address, D, false);
+            const auto One = Forward(X86::COND_E);
+            emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
+            Code.push_back(WalkProofPolicy::TerminalCharge);
+            if (!Bind(One))
+              return false;
+          }
+          // The null cursor is scratch after the last load. Recreate the
           // null result and flags on both continuations without
           // disturbing the terminal key or its address.
           Reload(ScanBudget, D);
@@ -1926,7 +2030,7 @@ struct WalkVersion {
           emitRR(Code, 0x66, 0x0f, 0x6f, Budget, ScanBudget, false);
           Reload(Budget, V);
           emitRR(Code, 0, 0, 0x85, V, V, false);
-          JumpBack(HistoryScan, X86::COND_NE);
+          JumpBack(HistoryResume, X86::COND_NE);
           JumpBack(PlainProbe);
           // Relearn membership only at a query boundary. Finish the
           // current guest latch once and discard all previous proofs.
