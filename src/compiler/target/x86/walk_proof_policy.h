@@ -30,6 +30,10 @@ struct WalkProofPolicy {
   static constexpr unsigned Trial = Window / 2;
   static_assert((Window & (Window - 1)) == 0);
 
+  // Bound code size and require several saved steps for renewal.
+  static constexpr unsigned ProbeMinSteps = 3;
+  static constexpr unsigned ProbeBytes = 512;
+
   bool CrossRoot;
   bool KeepPosition;
 

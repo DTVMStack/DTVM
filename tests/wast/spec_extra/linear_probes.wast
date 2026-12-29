@@ -1,0 +1,84 @@
+;; Consecutive requests share a key and start until the last request.
+;; The start and the key are independent inputs to each proof.
+(module
+  (memory 1)
+  (func (export "init") (param $last i32) (param $key i32)
+    (local $i i32)
+    i32.const 65532 i32.const 7 i32.store
+    i32.const 128 local.set $i
+    loop $requests
+      local.get $i i32.const 3 i32.shl i32.const 65408 i32.store offset=2048
+      local.get $i i32.const 3 i32.shl i32.const 7 i32.store offset=2052
+      local.get $i i32.const 1 i32.sub local.tee $i br_if $requests
+    end
+    i32.const 2056 local.get $last i32.store
+    i32.const 2060 local.get $key i32.store)
+
+  (func (export "array") (param $n i32) (result i32)
+    (local $sum i32) (local $pos i32) (local $key i32) (local $i i32)
+    loop $batch
+      local.get $n i32.const 255 i32.and i32.const 3 i32.shl local.tee $i
+      i32.load offset=2052 local.set $key
+      local.get $i i32.load offset=2048 local.set $pos
+      block $done
+        loop $search
+          local.get $pos i32.load local.get $key i32.eq br_if $done
+          local.get $pos i32.const 4 i32.add local.tee $pos
+          i32.const 65540 i32.ne br_if $search
+        end
+      end
+      local.get $sum local.get $pos i32.add local.set $sum
+      local.get $n i32.const 1 i32.sub local.tee $n br_if $batch
+    end
+    local.get $sum))
+;; A match at the last word must not demand the next load.
+(invoke "init" (i32.const 65408) (i32.const 7))
+(assert_return (invoke "array" (i32.const 128)) (i32.const 8388096))
+(invoke "init" (i32.const 65408) (i32.const 8))
+(assert_trap (invoke "array" (i32.const 128)) "out of bounds memory access")
+(invoke "init" (i32.const 65536) (i32.const 7))
+(assert_trap (invoke "array" (i32.const 128)) "out of bounds memory access")
+
+;; A probe cluster wraps across zero. Address zero can be a hit, and
+;; an empty slot stops a miss. A new call must see changed table data.
+(module
+  (memory 1)
+  (func (export "init") (param $key i32)
+    (local $i i32)
+    i32.const 0 local.get $key i32.store
+    i32.const 960 local.set $i
+    loop $fill
+      local.get $i i32.const 3 i32.store
+      local.get $i i32.const 4 i32.add local.tee $i
+      i32.const 1024 i32.ne br_if $fill
+    end
+    i32.const 128 local.set $i
+    loop $requests
+      local.get $i i32.const 3 i32.shl i32.const 960 i32.store offset=2048
+      local.get $i i32.const 3 i32.shl i32.const 9 i32.store offset=2052
+      local.get $i i32.const 1 i32.sub local.tee $i br_if $requests
+    end)
+  (func (export "probe") (param $n i32) (result i32)
+    (local $sum i32) (local $pos i32) (local $key i32)
+    (local $i i32) (local $value i32)
+    loop $batch
+      local.get $n i32.const 255 i32.and i32.const 3 i32.shl local.tee $i
+      i32.load offset=2052 local.set $key
+      local.get $i i32.load offset=2048 local.set $pos
+      block $done
+        loop $search
+          local.get $pos i32.load local.tee $value
+          local.get $key i32.eq br_if $done
+          local.get $value i32.eqz br_if $done
+          local.get $pos i32.const 4 i32.add i32.const 1023 i32.and
+          local.tee $pos i32.const 256 i32.ne br_if $search
+        end
+      end
+      local.get $sum local.get $pos i32.add local.set $sum
+      local.get $n i32.const 1 i32.sub local.tee $n br_if $batch
+    end
+    local.get $sum))
+(invoke "init" (i32.const 9))
+(assert_return (invoke "probe" (i32.const 128)) (i32.const 0))
+(invoke "init" (i32.const 10))
+(assert_return (invoke "probe" (i32.const 128)) (i32.const 512))

@@ -211,6 +211,30 @@ allocation. These rules are disabled for dWasm.
   covered incoming paths and scratch registers proven dead by bounded
   walks of up to 16 blocks and 80 instructions per liveness query.
 
+- A private read-only linear search can retain the last completed
+  request across a unit-countdown loop. Use the existing guarded-memory
+  eligibility, fallthrough entry and function-wide scratch checks for
+  XMM0 through XMM4. Require a zero-extended i32 starting byte offset
+  defined by a load or LEA, distinct base, offset, value, key and count
+  registers, and a constant displacement on the i32 probe load.
+  Accept equality with the key, an optional zero sentinel, and exhaustion
+  at an immediate end offset. Advance by a positive immediate stride of
+  at most 32 bytes, optionally masking the offset after each step.
+  Reject stores, calls, base changes and consumers of incoming flags.
+  Limit the combined prefix and latch to 32 instructions and the version
+  to 512 bytes before final padding and exit.
+  Execute the request prefix each time. On a different start or key,
+  perform the original loads in demand order until a normal exit.
+  Publish the terminal offset and last loaded word together. Only an
+  exact match of both inputs may restore these two outputs, including
+  on exhaustion where the offset has advanced past the last load.
+  A zero offset is valid. Commit the original latch exactly once.
+  Require at least 32 requests for admission. Estimate savings by the
+  terminal displacement, applying the guest wrap mask to the difference.
+  A repeated search saving at least three strides renews the trial.
+  After 32 unproductive observations resume the original loop at the
+  next request. A cost estimate cannot authorize reuse. All state expires
+  on exit and no evidence is carried across invocations.
 - A repeated search and reversal may use a separate version entered only by
   fallthrough. Require a single defined memory with hardware bounds checks,
   a known instance base, no gas charges, growth or OSR, and no jump tables.
@@ -425,9 +449,12 @@ allocation. These rules are disabled for dWasm.
   membership vectors XMM10 through XMM12 as a second FIFO. Zero the
   second bank of cursors on every admission. Before an accepted insertion,
   shift the oldest root, key and logical cursor into the second bank
-  together. Intersect equality and nonzero cursors within each bank
-  before combining the results. Preserve the primary lane-zero match
-  before combining. A hit in the older bank cannot count as newest.
+  together. Intersect root and key equality with nonzero cursors in
+  the primary bank. Reduce this bank first. Only a zero result enters
+  the secondary comparison. Reduce that bank independently and return
+  a hit to the same restoration path. Charge a miss only after both
+  fail. Preserve the primary lane-zero match so a secondary hit cannot
+  count as newest. Compact versions retain a single bank.
 - For indexed immediate repeats in this tier, carry the matching key
   across the latch and prefix only when neither writes any register
   alias of that key. Compare the logical root in the address temporary
