@@ -229,7 +229,7 @@ allocation. These rules are disabled for dWasm.
   calls, other roots and incomplete paths. All facts expire on exit.
   Limit analysis to three candidates and one successful version per
   function, 32 blocks and 128 instructions per region, and normally 1536 bytes
-  (1552 with cross-root history or 1664 with warm position reuse)
+  (1552 with cross-root history or 1744 with warm position reuse)
   before final alignment and the exit jump.
   In a certified version, compare a loaded key directly in memory for
   full i32 equality. For byte and word equality require an immediate mask
@@ -275,9 +275,23 @@ allocation. These rules are disabled for dWasm.
 - Retain all facts when **every** store is disjoint from both fields.
   This exception is limited to direct indexed loads. Require a constant
   displacement and either no store index or an immediately preceding
-  shift defining the index at scale one. Compare four-byte footprints modulo the common
+  shift defining the index at scale one. Consecutive stores may share
+  that shift. Compare four-byte footprints modulo the common
   power-of-two alignment, including both wrap directions. Treat a narrower
   read as four bytes. Even a disjoint store can change the next root.
+- An unconditional output latch may store one or more such statically
+  disjoint words. Copy the latch on every continuation exactly once.
+  Read-only below refers to the observed link and key bytes. Reload
+  the actual query and root even if a store may have changed their table.
+- In a conditional update, one final scale-one store with an unknown
+  index may instead use a post-store guard. Require direct indexing,
+  disjoint earlier stores, no promotion and a latch that overwrites flags
+  before using them. Subtract the store displacement from both field
+  displacements. Both differences must be word aligned and agree on a
+  bit above bit 1 but below the stride shift. Retain only when the index
+  is word aligned and differs on that bit. This excludes overlap modulo
+  the stride even on wraparound. Otherwise discard all evidence on the
+  executed update edge. Never repeat or move the guest store.
 - For an invariant root copied from an unchanged register, keep the
   existing observation limit up to the next multiple of eight. A read-only
   lookup requires a mask that rejects the observed query. A mutable one
@@ -413,7 +427,7 @@ allocation. These rules are disabled for dWasm.
   Before entering the cold repeat loop reserve one observation unit
   for the next query. Every successful repeat renews the window.
 - Keep validity separate from profitability. The walk matcher proves
-  the read-only region and available scratch registers. Within it,
+  the immutable footprint and available scratch registers. Within it,
   indexed walks with retained independent roots and a preserved key
   may also keep one exact first position across warm queries. Omit
   this probe if the last prefix definition of the query is anything
@@ -427,6 +441,11 @@ allocation. These rules are disabled for dWasm.
   the next demanded cursor, proving at least one saved link. This
   saturating estimate needs no work on each traversed node. A budget
   cannot establish equality or extend evidence past the region.
+  On a completed miss also pack the exact failed query above the
+  two bounds in the low word of the maxima vector. Carry it with its
+  root into the spare slot. Only after matching the full logical root
+  can equality with this key prove absence. Use the same terminal
+  reconstruction as a failed invariant test. There is no sentinel key.
 - In exact history mode save the original root and query, then probe
   up to two nodes directly. A hit or a null link here goes straight to
   the latch without consulting or updating history. If a third probe
@@ -457,7 +476,11 @@ allocation. These rules are disabled for dWasm.
   initially zero. An exact hit restores the check mask. Only a hit
   that saves a link and refreshes an older entry also refills both
   halves of the scan vector. A suffix ending at null shifts both halves
-  right by four bits independently. When this exhausts scan credit,
+  right by four bits independently. With warm position reuse and two
+  direct probes, save the first demanded suffix cursor. If its shifted
+  address differs from the terminal address, at least one more node
+  was visited. Charge two additional bits in that case. This cost
+  estimate has no effect on validity. When this exhausts scan credit,
   complete the guest latch exactly once. If another query is due, start
   learning membership anew with no retained evidence.
   On a failed check shift the check mask right by one and cap it with

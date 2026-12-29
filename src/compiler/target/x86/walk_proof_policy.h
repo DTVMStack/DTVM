@@ -10,6 +10,10 @@ struct WalkProofPolicy {
   static constexpr unsigned Window = 64;
   static constexpr unsigned TerminalCharge = 4;
 
+  // Additional evidence of traversal shortens the window without
+  // doubling the cost of a brief burst after a productive refresh.
+  static constexpr unsigned ExtraTraversalCharge = TerminalCharge / 2;
+
   // A comparison-only hit or immediate repeat does not demonstrate reuse
   // across distinct positions. A hit on an older entry that actually
   // bypasses a successor load also earns a one-check insertion pause.
@@ -30,7 +34,7 @@ struct WalkProofPolicy {
 
   // Bound the additional instructions to the versions that emit them.
   constexpr unsigned byteLimit() const {
-    return BaseBytes + (KeepPosition ? 128 : CrossRoot ? 16 : 0);
+    return BaseBytes + (KeepPosition ? 208 : CrossRoot ? 16 : 0);
   }
 };
 

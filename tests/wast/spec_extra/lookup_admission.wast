@@ -110,6 +110,19 @@
 (invoke "put" (i32.const 44) (i32.const 0x70007000))
 ;; Each group of eight contributes 2 * (11 + 23).
 (assert_return (invoke "mixed" (i32.const 512)) (i32.const 4352))
+;; Remove key 10 from A. Its bits and magnitude still fit A, and the
+;; same query on B must find cursor 23. Key 5 hits both roots.
+(invoke "put" (i32.const 156) (i32.const 0x40004007))
+(invoke "put" (i32.const 36) (i32.const 0x40004005))
+(invoke "put" (i32.const 44) (i32.const 0x40004005))
+(assert_return (invoke "mixed" (i32.const 512)) (i32.const 6016))
+;; B now lacks key 5. Neither absent key applies to the other root.
+(invoke "put" (i32.const 212) (i32.const 0x40004007))
+(assert_return (invoke "mixed" (i32.const 512)) (i32.const 3712))
+(invoke "put" (i32.const 212) (i32.const 0x40004005))
+(invoke "put" (i32.const 156) (i32.const 0x4000400a))
+(invoke "put" (i32.const 36) (i32.const 0x70007000))
+(invoke "put" (i32.const 44) (i32.const 0x70007000))
 ;; A zero logical root is valid. Repeating the query after adding an
 ;; earlier duplicate must observe position 4, not the previous 11.
 (invoke "put" (i32.const 0) (i32.const 0))

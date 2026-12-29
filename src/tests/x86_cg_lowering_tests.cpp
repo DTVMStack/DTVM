@@ -1964,7 +1964,7 @@ TEST(X86CgLowering, ScopeWalkProofBudget) {
         EXPECT_EQ(Policy.CrossRoot, Retain && !Derived);
         EXPECT_EQ(Policy.KeepPosition, Retain && !Derived && Carry);
         EXPECT_EQ(Policy.byteLimit(), !Retain || Derived ? 1536u
-                                      : Carry            ? 1664u
+                                      : Carry            ? 1744u
                                                          : 1552u);
       }
 }
@@ -2015,6 +2015,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     OverlapKey,
     OverlapNext,
     Unaligned,
+    DynamicField,
+    TwoUnknown,
+    ScaledStore,
+    LatchFlags,
     IndirectWrite,
     KeyAlias,
     LiveVector,
@@ -2031,14 +2035,18 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                  LiveHitCursor,  LiveSavedTag,  LiveSavedMask,  LiveSavedTail,
                  LiveSavedBound, LiveBound,     Promote,        WrongSuccessor,
                  WrongHead,      KeyStore,      ClobberNode,    Adjacent,
-                 OverlapKey,     OverlapNext,   Unaligned,      IndirectWrite,
+                 OverlapKey,     OverlapNext,   Unaligned,      DynamicField,
+                 TwoUnknown,     ScaledStore,   LatchFlags,     IndirectWrite,
                  KeyAlias,       LiveVector,    WrongStep,      NoMemory,
                  TwoBuckets}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
+    const bool RuntimeIndex = V == Unaligned || V == DynamicField ||
+                              V == TwoUnknown || V == ScaledStore ||
+                              V == LatchFlags;
     const bool Field = V == Adjacent || V == OverlapKey || V == OverlapNext ||
-                       V == Unaligned || V == IndirectWrite;
+                       RuntimeIndex || V == IndirectWrite;
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
     const bool Derived = V == KeyBucket || V == TwoBuckets;
     const bool Bucket = Derived || V == OtherBucket;
@@ -2049,7 +2057,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const bool Loaded = IndexedRootCase || LiveBackup || V == LoadedRoot ||
                         V == LiveTag || V == LivePending || V == LiveCredit ||
                         V == LiveCost || V == LiveHitKey || V == LiveHitCursor;
-    const int Offset = V == OverlapKey ? 7 : V == OverlapNext ? 13 : 8;
+    const int Offset = V == OverlapKey     ? 7
+                       : V == OverlapNext  ? 13
+                       : V == DynamicField ? 16
+                                           : 8;
     const bool Scaled = IndexedRootCase || Move || Field || V == Indexed ||
                         V == IndexedIndirect || V == AddressAlias ||
                         V == WrongCursor || V == WrongLink ||
@@ -2171,10 +2182,15 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         Emit(Update, X86::MOV32rr,
              {Def(X86::ESI), Reg(V == WrongHead ? X86::EDX : X86::EAX)});
       } else {
-        if (Field && V != Unaligned)
+        if (V == TwoUnknown)
+          Emit(Update, X86::MOV32mr,
+               {Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(4), Reg(0),
+                Reg(X86::EDX)});
+        if (Field && !RuntimeIndex)
           Emit(Update, X86::SHL32ri, {Def(X86::ESI), Reg(X86::ESI), Imm(4)});
         Emit(Update, X86::MOV32mr,
-             {Reg(V == WrongBase ? X86::RDI : X86::RCX), Imm(1), Reg(X86::RSI),
+             {Reg(V == WrongBase ? X86::RDI : X86::RCX),
+              Imm(V == ScaledStore ? 2 : 1), Reg(X86::RSI),
               Imm(Field ? Offset : 4), Reg(0), Reg(X86::EDX)});
       }
       if (V == ChangedCounter)
@@ -2188,6 +2204,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       Emit(Tail, X86::MOV32mr,
            {Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(4), Reg(0),
             Reg(X86::EDX)});
+    if (V == LatchFlags)
+      Emit(Tail, X86::SETCCr, {Def(X86::AL), Imm(X86::COND_E)});
     if (V == RootChange)
       Emit(Tail, X86::MOV32rr, {Def(X86::ESI), Reg(X86::EAX)});
     Emit(Tail, X86::LEA64_32r,
@@ -2285,6 +2303,14 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(Remember), Keep);
     EXPECT_EQ(Contains(Recall), Keep);
     EXPECT_EQ(Contains(Invalidate), Keep);
+    // A completed scan publishes the exact missing key in lane one.
+    // Both resident roots must consult their own lane.
+    const unsigned char Publish[] = {0x66, 0x45, 0x0f, 0x62, 0xf9};
+    const unsigned char Active[] = {0x66, 0x45, 0x0f, 0x70, 0xcf, 0x55};
+    const unsigned char Spare[] = {0x66, 0x45, 0x0f, 0x70, 0xce, 0x55};
+    EXPECT_EQ(Contains(Publish), Keep);
+    EXPECT_EQ(Contains(Active), Keep);
+    EXPECT_EQ(Contains(Spare), Keep);
     // The warm depth counter borrows XMM9 when XMM10 holds the tuple.
     const unsigned char Seed[] = {
         0x66, 0x45, 0x0f, 0x6f, static_cast<unsigned char>(Keep ? 0xc8 : 0xd0)};
@@ -2350,9 +2376,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     // next failed check caps xmm7 before testing the remaining budget.
     const unsigned char ChargeScan[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x04};
     const unsigned char Cap[] = {0x66, 0x41, 0x0f, 0xdb, 0xf8};
-    EXPECT_EQ(std::search(Begin, Finish, std::begin(ChargeScan),
-                          std::end(ChargeScan)) != Finish,
-              HasHistory);
+    const unsigned char ExtraCost[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x02};
+    EXPECT_EQ(Contains(ChargeScan), HasHistory);
+    EXPECT_EQ(Contains(ExtraCost), HasHistory && Keep && V != CompactPrefix);
     auto *Limit = std::search(Begin, Finish, std::begin(Cap), std::end(Cap));
     EXPECT_EQ(Limit != Finish, HasHistory);
     // Start without reserve (movq clears the high qword). Only the
@@ -2389,16 +2415,43 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                           std::end(Repair)) != Finish,
               V == Promote);
     if (Field) {
-      // Store EDX at [RCX + RSI + disp8]. Only a proven separation has
-      // its own hot copy in addition to cold and unversioned copies.
-      const unsigned char Store[] = {0x89, 0x54, 0x31,
-                                     static_cast<unsigned char>(Offset)};
+      // A static or guarded separation has a hot store copy.
+      const bool GuardIndex = V == Unaligned || V == DynamicField;
+      const unsigned char Store[] = {
+          0x89, 0x54,
+          static_cast<unsigned char>(V == ScaledStore ? 0x71 : 0x31),
+          static_cast<unsigned char>(Offset)};
       unsigned Copies = 0;
       for (auto *It = Begin; (It = std::search(It, Finish, std::begin(Store),
                                                std::end(Store))) != Finish;
            ++It)
         ++Copies;
-      EXPECT_EQ(Copies, V == Adjacent ? 3u : 2u);
+      EXPECT_EQ(Copies, V == Adjacent || GuardIndex ? 3u : 2u);
+      // TEST ESI,3 then TEST ESI,8. Both failure edges must land at
+      // the same cold latch after the store. Offset 16 and offset 8
+      // require opposite values of the separating bit.
+      const unsigned char Align[] = {0xf7, 0xc6, 3, 0, 0, 0, 0x0f, 0x85};
+      const unsigned char Lane[] = {
+          0xf7, 0xc6,
+          8,    0,
+          0,    0,
+          0x0f, static_cast<unsigned char>(V == DynamicField ? 0x84 : 0x85)};
+      EXPECT_EQ(Contains(Align), GuardIndex);
+      EXPECT_EQ(Contains(Lane), GuardIndex);
+      if (GuardIndex) {
+        auto *A =
+            std::search(Begin, Finish, std::begin(Align), std::end(Align));
+        auto *B = std::search(Begin, Finish, std::begin(Lane), std::end(Lane));
+        ASSERT_NE(A, Finish);
+        ASSERT_NE(B, Finish);
+        ASSERT_GE(Finish - A, 12);
+        ASSERT_GE(Finish - B, 12);
+        int32_t Left, Right;
+        std::memcpy(&Left, A + 8, 4);
+        std::memcpy(&Right, B + 8, 4);
+        EXPECT_EQ(B - A, 12);
+        EXPECT_EQ(int64_t(Left) - Right, B - A);
+      }
     }
     Ctx.finalize();
     finishLitmus(F);
