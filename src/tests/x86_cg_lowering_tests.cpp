@@ -2291,6 +2291,26 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Cap), std::end(Cap)) !=
                   Finish,
               HasHistory);
+    // Start without reserve (movq clears the high qword). Only the
+    // exhausted path can shift a previously earned reserve into place.
+    const unsigned char StartBudget[] = {0xf3, 0x44, 0x0f, 0x7e, 0xc7};
+    const unsigned char Consume[] = {0x66, 0x41, 0x0f, 0x73, 0xd8, 0x08};
+    const unsigned char Newest[] = {0x66, 0x44, 0x0f, 0x6f, 0xcd};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(StartBudget),
+                          std::end(StartBudget)) != Finish,
+              HasHistory);
+    auto *At =
+        std::search(Begin, Finish, std::begin(Consume), std::end(Consume));
+    EXPECT_EQ(At != Finish, HasHistory);
+    if (At != Finish) {
+      ASSERT_GE(At - Begin, 2);
+      EXPECT_EQ(At[-2], 0x75);
+      // JNE skips the entire reserve path, including its exit to plain.
+      EXPECT_EQ(At[-1], sizeof(Consume) + 5 + 4 + 2 + 6);
+    }
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Newest),
+                          std::end(Newest)) != Finish,
+              HasHistory && V != CompactPrefix);
     // The two predecessor copies repair the miss result on a tail move.
     const unsigned char Repair[] = {0x66, 0x0f, 0x6f, 0xd9,
                                     0x66, 0x0f, 0x6f, 0xe6};

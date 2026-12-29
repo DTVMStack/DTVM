@@ -411,27 +411,38 @@ allocation. These rules are disabled for dWasm.
   Charge replacement separately. Compare the full logical cursor of
   that first match with the next demanded cursor. Equality skips one
   key probe. Leave the queue intact in that case. Otherwise at least
-  one link and two key probes were avoided, so push the matching entry
-  again. Compare logical indices even when shifted addresses coincide.
+  one link and two key probes were avoided. Refresh the entry unless
+  it is already the newest insertion. Preserve lane zero of the masked
+  cursor vector before reducing the lanes. Its equality with the nonzero
+  restored cursor implies both root and key matched in that lane. This
+  avoids wasting another slot on a consecutive duplicate. Older hits
+  can still refresh their positions. Compare logical indices even when
+  shifted addresses coincide.
   A suffix scan that finds a key inserts the position without earning
   reuse credit. A scan ending at a null link skips insertion, preserving
   all four positions and the terminal key, cursor, address and flags.
-  Track two low qwords, initially all ones. On a failed history check,
-  shift the check budget right by one bit and AND it with the scan
-  budget. If zero, switch permanently to grouped scanning from the
-  current cursor. Never replay the prefix or a probe. Otherwise scan
-  the suffix. A terminal miss shifts the scan budget right by one
-  bit. An exact history hit restores the check budget. Restore the
-  scan budget only when the match also skipped a link. Thus a run
-  of 64 terminal misses without a saved link forces fallback on
-  the next failed check, even if key-only hits renew the check budget.
-  Hits remain valid until that failed check.
+  Use two 64-bit masks, initially all ones, for failed checks and
+  terminal scans. Keep a reserve in the high half of the scan vector,
+  initially zero. An exact hit restores the check mask. Only a hit
+  that saves a link also refills both halves of the scan vector,
+  including on a newest-entry hit. A suffix ending at null shifts both
+  halves right by one bit independently, aging the reserve as well.
+  On a failed check shift the check mask right by one and cap it with
+  the low scan mask. If the result is zero, shift the reserve into the
+  low half, clearing the high half, and use it as the new check mask.
+  With no credit left, switch permanently to grouped scanning from
+  the current cursor. Otherwise continue the suffix scan there.
+  No prefix or probe is replayed. After a productive reuse this bridges
+  one additional cold interval. With no terminal misses or intervening
+  hits, the 64th failed check spends the reserve and the 128th retires
+  history. Without earned credit, the 64th retires history as before.
   If the version exceeds 1536 bytes, first fold the separate plain
   probe back into the three-node group. If needed, omit the two direct
   history probes as well. This compact form checks history at the head
-  and credits both budgets on every exact hit. It also skips insertion
-  on terminal misses. If still too large, discard optional history
-  and its fixups. Never change the original guest loop on rejection.
+  and refills all masks on every exact hit. It retains the original
+  hit insertion rule and skips insertion on terminal misses. If still too
+  large, discard optional history and its fixups. Never change the
+  original guest loop on rejection.
 - A direct indexed search may carry common key bits through a verified
   move to the front. Require a single straight-line update block and
   disjoint link and key fields. Track register values to prove the two

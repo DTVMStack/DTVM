@@ -998,7 +998,6 @@ struct WalkVersion {
       TryColdHits,
       TryWarmHits,
       HistoryCheck,
-      HistoryMiss,
       HistoryScan,
       HistoryDone,
       HistoryLatch,
@@ -1632,7 +1631,10 @@ struct WalkVersion {
           emitRR(Code, 0x66, 0x0f, 0x76, ScanBudget, ScanBudget, false);
         };
         Renew();
-        RefillScans();
+        // MOVQ initializes only the low scan budget. The high qword is
+        // a one-shot reserve, earned by RefillScans on useful reuse.
+        // A terminal miss ages both qwords in parallel.
+        emitRR(Code, 0xf3, 0x0f, 0x7e, ScanBudget, Budget, false);
         emitRR(Code, 0x66, 0x0f, 0xef, LastKey, LastKey, false);
         // Put the latch before the history probes. Their short backward
         // exits share it with hits that do not need FIFO promotion.
@@ -1658,6 +1660,20 @@ struct WalkVersion {
         const auto HistoryBody = Code.size();
         const auto BodyFixups = Jumps.size();
         auto EmitHistory = [&](bool Peel) {
+          // These two local edges are rebound on each size retry. Keep
+          // them short so the peeled history still fits on indexed walks.
+          auto Forward = [&](unsigned CC) {
+            Code.push_back(char(0x70 + CC));
+            Code.push_back(0);
+            return Code.size() - 1;
+          };
+          auto Bind = [&](size_t At) {
+            const auto Distance = Code.size() - At - 1;
+            if (Distance > 127)
+              return false;
+            Code[At] = char(Distance);
+            return true;
+          };
           // Pay for history only if we can skip a suffix. On a hit or
           // null in the first two probes, bypass both matching and FIFO
           // updates. Root still describes the full logical index.
@@ -1676,6 +1692,12 @@ struct WalkVersion {
           MatchLane(Scratch, Query, Keys);
           emitRR(Code, 0x66, 0x0f, 0xdb, Matches, Scratch, false);
           emitRR(Code, 0x66, 0x0f, 0xdb, Matches, Cursors, false);
+          // Lane zero is the newest insertion. Save its masked cursor
+          // before reducing the lanes. Neither the key nor the cursor
+          // alone identifies a lookup when roots share a suffix.
+          constexpr unsigned Newest = HitKey;
+          if (Peel)
+            emitRR(Code, 0x66, 0x0f, 0x6f, Newest, Matches, false);
           for (unsigned Shuffle : {0x4e, 0xb1}) {
             emitRR(Code, 0x66, 0x0f, 0x70, Scratch, Matches, false);
             Code.push_back(Shuffle);
@@ -1683,7 +1705,7 @@ struct WalkVersion {
           }
           Reload(Matches, V);
           emitRR(Code, 0, 0, 0x85, V, V, false);
-          jump(HistoryMiss, X86::COND_E);
+          const auto Miss = Forward(X86::COND_E);
           Renew();
           // A hit pays for observation. Only a skipped link also earns a
           // FIFO slot. XCHG keeps the unscaled next cursor in V while we
@@ -1698,6 +1720,15 @@ struct WalkVersion {
           if (Peel)
             JumpBack(HistoryLatch, X86::COND_E);
           RefillScans();
+          if (Peel) {
+            // A hit on the newest entry earns credit but another copy
+            // would only evict an older position. D is nonzero. Restore
+            // the key with MOV, preserving the equality flags on exit.
+            Reload(Newest, V);
+            emitRR(Code, 0, 0, 0x39, V, D, false);
+            emitRR(Code, 0, 0, 0x89, K, V, false);
+            JumpBack(HistoryLatch, X86::COND_E);
+          }
           Code.append(Compare.begin(), Compare.end());
           // A scan hit branches back here without earning reuse credit.
           Labels[HistoryDone] = Code.size();
@@ -1717,13 +1748,25 @@ struct WalkVersion {
           // bits by the scan budget. Both paths resume at D. A terminal
           // miss has no reusable position. Keep V, D and the null flags
           // intact and bypass all three FIFO writes.
-          Labels[HistoryMiss] = Code.size();
+          if (!Bind(Miss))
+            return false;
           emitRR(Code, 0x66, 0x0f, 0x73, 2, Budget, false);
           Code.push_back(1);
           emitRR(Code, 0x66, 0x0f, 0xdb, Budget, ScanBudget, false);
           Reload(Budget, V);
           emitRR(Code, 0, 0, 0x85, V, V, false);
+          const auto Funded = Forward(X86::COND_NE);
+          // Only on exhaustion, consume the reserve (if any) and clear
+          // its high qword. Both continuations use the same cursor D.
+          // A key-only hit cannot refill either half of ScanBudget.
+          emitRR(Code, 0x66, 0x0f, 0x73, 3, ScanBudget, false);
+          Code.push_back(8);
+          emitRR(Code, 0x66, 0x0f, 0x6f, Budget, ScanBudget, false);
+          Reload(Budget, V);
+          emitRR(Code, 0, 0, 0x85, V, V, false);
           jump(PlainProbe, X86::COND_E);
+          if (!Bind(Funded))
+            return false;
           Labels[HistoryScan] = Code.size();
           ProbeNode(HistoryDone, HistoryDone, true);
           JumpBack(HistoryScan, X86::COND_NE);
