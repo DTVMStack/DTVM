@@ -243,9 +243,8 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 10, Slow = Restore + 1;
-  static constexpr unsigned MaxCodeBytes = 1536;
-  static constexpr unsigned RelearnWindow = 64;
+  static constexpr unsigned Restore = Limit + 12, Slow = Restore + 1;
+  static constexpr unsigned RelearnWindow = WalkProofPolicy::Window;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
 
@@ -1011,6 +1010,8 @@ struct WalkVersion {
       HistoryScan,
       HistoryDone,
       HistoryLatch,
+      RestorePosition,
+      WarmDepth,
       WarmProbe,
       Fold
     };
@@ -1154,6 +1155,18 @@ struct WalkVersion {
     };
     const bool CarryKey = Retain && Access.AddressBytes && PreservesKey(Last) &&
                           PreservesKey(First);
+    const auto Policy =
+        WalkProofPolicy::select(Retain, Access.RootFromKey, CarryKey);
+    const unsigned MaxCodeBytes = Policy.byteLimit();
+    // A successful warm scan proves a first position even when membership
+    // evidence for this or another root remains useful. Pending is the
+    // scanned logical root, including for one-off and spare-root searches.
+    // MOVD zeroes the other lanes. Pack [cursor, key, root, 0].
+    auto RememberPosition = [&] {
+      Save(HitKey, K);
+      emitRR(Code, 0x66, 0x0f, 0x62, HitCursor, HitKey, false);
+      emitRR(Code, 0x66, 0x0f, 0x6c, HitCursor, Pending, false);
+    };
     auto EmitRepeat = [&](bool IsCold) {
       const auto Again = IsCold ? ColdRepeat : WarmRepeat;
       const auto ResumeSearch = IsCold ? Learn : CheckRoot;
@@ -1179,6 +1192,8 @@ struct WalkVersion {
       if (!CarryKey)
         Save(HitKey, V);
       Save(HitCursor, D);
+      if (Policy.KeepPosition && !IsCold)
+        RememberPosition();
       Labels[Again] = Code.size();
       if (!Copy(Last))
         return false;
@@ -1263,6 +1278,34 @@ struct WalkVersion {
       if (!LastInGroup)
         ExitProbe(Miss);
     };
+    // After two demanded probes, compare [0, key, root, 0] with the
+    // saved tuple. MOVMSKPS takes one sign bit per PCMPEQD lane. Only
+    // 1110 proves both full identities and a nonzero cursor. Rejoin the
+    // existing repeat latch with the original address, key and flags.
+    auto RecallPosition = [&] {
+      Save(HitKey, K);
+      emitRR(Code, 0x66, 0x0f, 0x62, HitKey, Pending, false);
+      emitRR(Code, 0x66, 0x0f, 0x73, 7, HitKey, false);
+      Code.push_back(4);
+      emitRR(Code, 0x66, 0x0f, 0x76, HitKey, HitCursor, false);
+      emitRR(Code, 0, 0x0f, 0x50, V, HitKey, false);
+      emitRR(Code, 0, 0, 0x83, 7, V, false);
+      Code.push_back(0x0e);
+      Local(WarmDepth, X86::COND_NE);
+      // Only renew if this hit skips at least one successor load.
+      // Compare logical indices before the wrapping address shift.
+      Reload(HitCursor, Access.Address);
+      emitRR(Code, 0, 0, 0x39, Access.Address, D, false);
+      emitRR(Code, 0, 0, 0x89, Access.Address, D, false);
+      Local(RestorePosition, X86::COND_E);
+      Save(WindowOrigin, Trips);
+      Labels[RestorePosition] = Code.size();
+      Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
+      emitRR(Code, 0, 0, 0x89, K, V, false);
+      Code.append(Compare.begin(), Compare.end());
+      jump(WarmRepeat);
+      Labels[WarmDepth] = Code.size();
+    };
     auto EmitScan = [&] {
       // The first two probes exit directly in the retained tier.
       // Later hits may be worth repeating at the same root even
@@ -1272,16 +1315,19 @@ struct WalkVersion {
         for (unsigned I = 0; I < (Retain ? 2u : 4u); ++I)
           ProbeNode(Done, Done, false);
       if (Retain) {
-        // Borrow the dead hit cursor until WarmHit. ShortCost is
+        if (Policy.KeepPosition)
+          RecallPosition();
+        const unsigned Depth = Policy.KeepPosition ? HitKey : HitCursor;
+        // Borrow only dead scratch until WarmHit. ShortCost is
         // either 16 or zero. Six shifts by five drop bit four after
         // eight mismatches with non-null successors. Once depth is
         // known, a single probe reaches the ordinary pair loop.
-        emitRR(Code, 0x66, 0x0f, 0x6f, HitCursor, ShortCost, false);
+        emitRR(Code, 0x66, 0x0f, 0x6f, Depth, ShortCost, false);
         Labels[WarmProbe] = Code.size();
         ProbeNode(WarmHit, Done, false);
-        emitRR(Code, 0x66, 0x0f, 0x72, 6, HitCursor, false);
+        emitRR(Code, 0x66, 0x0f, 0x72, 6, Depth, false);
         Code.push_back(5);
-        Reload(HitCursor, V);
+        Reload(Depth, V);
         emitRR(Code, 0, 0, 0x85, V, V, false);
         JumpBack(WarmProbe, X86::COND_NE);
         emitRR(Code, 0x66, 0x0f, 0xef, ShortCost, ShortCost, false);
@@ -1473,6 +1519,10 @@ struct WalkVersion {
       Reload(Invariant, D);
       emitRR(Code, 0, 0, 0x85, D, D, false);
       Local(Next, X86::COND_E);
+      // Begin a new membership epoch. Neither the depth scratch nor a
+      // cursor-only cold repeat is a complete position certificate.
+      if (Policy.KeepPosition)
+        emitRR(Code, 0x66, 0x0f, 0xef, HitCursor, HitCursor, false);
       emitRR(Code, 0, 0, 0x31, D, D, false);
       jump(Done);
       Labels[Expired] = Code.size();
@@ -1764,6 +1814,12 @@ struct WalkVersion {
           emitRR(Code, 0, 0, 0x85, V, V, false);
           const auto Miss = Forward(X86::COND_E);
           Renew();
+          if (Peel) {
+            // Start with comparison-only credit. Repeated hits on the
+            // newest entry also leave room for the next insertion.
+            emitRR(Code, 0x66, 0x0f, 0x73, 2, Budget, false);
+            Code.push_back(WalkProofPolicy::ReuseCredit);
+          }
           // A hit pays for observation. Only a skipped link also earns a
           // FIFO slot. XCHG keeps the unscaled next cursor in V while we
           // reconstruct the address of the proven first match in D.
@@ -1785,22 +1841,31 @@ struct WalkVersion {
             emitRR(Code, 0, 0, 0x89, K, V, false);
             JumpBack(HistoryLatch, X86::COND_E);
           }
+          // A non-newest hit that skipped a link earns full credit.
+          if (Peel)
+            Renew();
           RefillScans();
           // A scan hit enters here without earning credit.
           Labels[HistoryDone] = Code.size();
           size_t Bypass = 0;
           if (Peel) {
-            // At 48..55 remaining bits the low byte of PMOVMSKB
-            // is 0x3f iff the two most recent keys both match. Pause
-            // insertion for this band to break cyclic eviction. A hit
-            // restores all ones, ending the pause immediately.
-            emitRR(Code, 0x66, 0x0f, 0xdb, OldKey, Budget, false);
+            // Replacement only. Shift the unary mask by one so the low
+            // byte covers the two newest keys and distinguishes 63-64
+            // credits (protect a useful working set) from 47-54 credits
+            // (break cyclic eviction). No key mask can restore a cursor.
+            emitRR(Code, 0, 0x0f, 0x54, OldKey, Budget, false);
+            emitRR(Code, 0x66, 0x0f, 0x73, 6, OldKey, false);
+            Code.push_back(WalkProofPolicy::ReuseCredit);
             emitRR(Code, 0x66, 0x0f, 0xd7, V, OldKey, false);
-            // Select SPL..DIL instead of the legacy high bytes.
-            if (V >= 4 && V < 8)
-              Code.push_back(0x40);
-            emitRR(Code, 0, 0, 0x80, 7, V, false);
-            Code.push_back(0x3f);
+            auto CheckPressure = [&](unsigned Mask) {
+              emitRR(Code, 0, 0, 0x80, 7, V, false, V >= 4 && V < 8);
+              Code.push_back(char(Mask));
+            };
+            CheckPressure(WalkProofPolicy::RecentKeys);
+            const auto Reused = Forward(X86::COND_E);
+            CheckPressure(WalkProofPolicy::CyclicPressure);
+            if (!Bind(Reused))
+              return false;
             emitRR(Code, 0, 0, 0x89, K, V, false);
             Bypass = Forward(X86::COND_E);
           }
@@ -1835,7 +1900,7 @@ struct WalkVersion {
           ProbeNode(HistoryDone, HistoryDone, true);
           JumpBack(HistoryScan, X86::COND_NE);
           emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
-          Code.push_back(4);
+          Code.push_back(WalkProofPolicy::TerminalCharge);
           // A full miss charges four bits. D was zero. Recreate the
           // null result and flags on both continuations without
           // disturbing the terminal key or its address.
@@ -1898,7 +1963,7 @@ struct WalkVersion {
       Code[At] = char(Distance);
     }
     Labels[End] = Code.size();
-    return finish();
+    return finish(MaxCodeBytes);
   }
 
   template <typename Validate, typename Encode>
@@ -2108,7 +2173,7 @@ struct WalkVersion {
     return finish();
   }
 
-  bool finish() {
+  bool finish(unsigned MaxCodeBytes = WalkProofPolicy::BaseBytes) {
     if (Code.size() > MaxCodeBytes)
       return false;
     // The final external jump to the common exit is forced to rel32.

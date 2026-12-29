@@ -7,6 +7,7 @@
 #include "compiler/target/x86/x86_mc_lowering.h"
 #include "MCTargetDesc/X86BaseInfo.h"
 #include "compiler/mir/function.h"
+#include "compiler/target/x86/walk_proof_policy.h"
 #include "compiler/target/x86/x86_mc_inst_lower.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
