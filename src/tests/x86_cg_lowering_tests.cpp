@@ -2288,9 +2288,35 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(ChargeScan),
                           std::end(ChargeScan)) != Finish,
               HasHistory);
-    EXPECT_EQ(std::search(Begin, Finish, std::begin(Cap), std::end(Cap)) !=
-                  Finish,
+    auto *Limit = std::search(Begin, Finish, std::begin(Cap), std::end(Cap));
+    EXPECT_EQ(Limit != Finish, HasHistory);
+    // Start without reserve (movq clears the high qword). Only the
+    // exhausted path can shift a previously earned reserve into place.
+    const unsigned char StartBudget[] = {0xf3, 0x44, 0x0f, 0x7e, 0xc7};
+    const unsigned char Consume[] = {0x66, 0x41, 0x0f, 0x73, 0xd8, 0x08};
+    const unsigned char Newest[] = {0x66, 0x44, 0x0f, 0x6f, 0xcd};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(StartBudget),
+                          std::end(StartBudget)) != Finish,
               HasHistory);
+    auto *At =
+        std::search(Begin, Finish, std::begin(Consume), std::end(Consume));
+    EXPECT_EQ(At != Finish, HasHistory);
+    if (At != Finish) {
+      // After MOVD and TEST, JE goes out of line. The funded case
+      // falls through to the same probe that the refill JNE resumes.
+      constexpr int Gate = sizeof(Cap) + 4 + 2;
+      constexpr int Resume = sizeof(Consume) + 5 + 4 + 2;
+      ASSERT_GE(At - Limit, Gate + 2);
+      ASSERT_GE(Finish - At, Resume + 2);
+      EXPECT_EQ(Limit[Gate], 0x74);
+      EXPECT_EQ(Limit[Gate + 1], At - Limit - Gate - 2);
+      EXPECT_EQ(At[Resume], 0x75);
+      EXPECT_EQ(static_cast<int8_t>(At[Resume + 1]),
+                Limit + Gate + 2 - (At + Resume + 2));
+    }
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Newest),
+                          std::end(Newest)) != Finish,
+              HasHistory && V != CompactPrefix);
     // The two predecessor copies repair the miss result on a tail move.
     const unsigned char Repair[] = {0x66, 0x0f, 0x6f, 0xd9,
                                     0x66, 0x0f, 0x6f, 0xe6};

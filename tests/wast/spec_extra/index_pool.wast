@@ -479,6 +479,13 @@
 (assert_return (invoke "rotate" (i32.const 511) (i32.const 12) (i32.const 1)) (i32.const 2546))
 (assert_return (invoke "rotate" (i32.const 511) (i32.const 12) (i32.const 32)) (i32.const 2546))
 (assert_return (invoke "rotate" (i32.const 512) (i32.const 12) (i32.const 32)) (i32.const 2560))
+;; Alternate runs of 64 or 128 misses and repeated deep hits. Count
+;; down through 1, so the last group lacks the B hit at count zero.
+;; A and B have distinct first matches for 12 but share slot 18 for 30.
+(assert_return (invoke "rotate" (i32.const 511) (i32.const 12) (i32.const 64)) (i32.const 2546))
+(assert_return (invoke "rotate" (i32.const 511) (i32.const 12) (i32.const 128)) (i32.const 2546))
+(assert_return (invoke "rotate" (i32.const 511) (i32.const 30) (i32.const 64)) (i32.const 4590))
+(assert_return (invoke "rotate" (i32.const 511) (i32.const 30) (i32.const 128)) (i32.const 4590))
 ;; A hit must not follow the invalid link at the shared tail.
 ;; The next lookup for an absent key must demand it.
 (invoke "put" (i32.const 208) (i32.const 8192))
