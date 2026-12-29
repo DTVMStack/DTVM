@@ -211,30 +211,44 @@ allocation. These rules are disabled for dWasm.
   covered incoming paths and scratch registers proven dead by bounded
   walks of up to 16 blocks and 80 instructions per liveness query.
 
-- A private read-only linear search can retain the last completed
-  request across a unit-countdown loop. Use the existing guarded-memory
-  eligibility, fallthrough entry and function-wide scratch checks for
-  XMM0 through XMM4. Require a zero-extended i32 starting byte offset
-  defined by a load or LEA, distinct base, offset, value, key and count
-  registers, and a constant displacement on the i32 probe load.
-  Accept equality with the key, an optional zero sentinel, and exhaustion
-  at an immediate end offset. Advance by a positive immediate stride of
-  at most 32 bytes, optionally masking the offset after each step.
+- A private read-only linear search can retain completed requests
+  across a unit-countdown loop. Require guarded memory, fallthrough
+  entry, and function-wide scratch checks for XMM0 through XMM4.
+  Require a zero-extended i32 starting byte offset defined by a load
+  or LEA, distinct base, offset, value, key and count registers, and
+  a constant displacement on the i32 probe load. Accept equality
+  with the key, an optional zero sentinel, and exhaustion at an
+  immediate end offset. Advance by a positive immediate stride of at
+  most 32 bytes, optionally masking the offset after each step.
   Reject stores, calls, base changes and consumers of incoming flags.
-  Limit the combined prefix and latch to 32 instructions and the version
-  to 512 bytes before final padding and exit.
-  Execute the request prefix each time. On a different start or key,
-  perform the original loads in demand order until a normal exit.
-  Publish the terminal offset and last loaded word together. Only an
-  exact match of both inputs may restore these two outputs, including
-  on exhaustion where the offset has advanced past the last load.
-  A zero offset is valid. Commit the original latch exactly once.
-  Require at least 32 requests for admission. Estimate savings by the
-  terminal displacement, applying the guest wrap mask to the difference.
-  A repeated search saving at least three strides renews the trial.
-  After 32 unproductive observations resume the original loop at the
-  next request. A cost estimate cannot authorize reuse. All state expires
-  on exit and no evidence is carried across invocations.
+  Limit the combined prefix and latch to 32 instructions.
+  Require at least 32 requests. Execute the request prefix each time
+  and commit the latch exactly once. A completed search proves both
+  the terminal offset and the last loaded word, including on exhaustion
+  where the offset has advanced past the last load. Zero is valid.
+  Evidence expires on exit. Cost estimates cannot authorize reuse.
+  - If XMM5 through XMM8 are also dead, retain four positions in FIFO
+    order. Check the newest insertion first. Otherwise require an exact
+    match of start and full key in the same occupied lane. Insert only
+    on a miss and publish the lane only after normal completion.
+    Limit this version to 768 bytes before padding and exit. If scratch
+    or space is insufficient, try the 512-byte adjacent-only version.
+  - Renew a trial on a hit with estimated savings of at least three
+    strides, applying the wrap mask to the displacement. After 32
+    unproductive requests the compact version resumes the ordinary
+    loop at the next request. The wider version does so too if none
+    of its occupied lanes shows sufficient depth (signed comparison
+    after masking). Otherwise suspend history updates outside samples.
+    Sample when the remaining count modulo 64 is less than four.
+    A productive sampled hit reactivates the full trial.
+  - In either scan of the wider version, allow SSE2 groups only for
+    unmasked four-byte strides without a sentinel, a nonnegative
+    displacement and an end offset of at least 32 bytes. Prove that
+    the end plus displacement fits in initial memory. Require the
+    unsigned cursor to be strictly below end minus 16 before each
+    unaligned load. Use the first matching word, or advance by 16.
+    The scalar tail preserves the last loaded word and handles any
+    start outside the proved prefix in guest order.
 - A repeated search and reversal may use a separate version entered only by
   fallthrough. Require a single defined memory with hardware bounds checks,
   a known instance base, no gas charges, growth or OSR, and no jump tables.

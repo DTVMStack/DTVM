@@ -33,6 +33,11 @@ struct WalkProofPolicy {
   // Bound code size and require several saved steps for renewal.
   static constexpr unsigned ProbeMinSteps = 3;
   static constexpr unsigned ProbeBytes = 512;
+  static constexpr unsigned ProbeHistoryBytes = 768;
+  // Four consecutive requests per window can fill one SSE2 history bank.
+  static constexpr unsigned ProbeLanes = 4;
+  static constexpr unsigned ProbeSampleMask = Window - ProbeLanes;
+  static_assert(Window >= ProbeLanes && (ProbeLanes & (ProbeLanes - 1)) == 0);
 
   bool CrossRoot;
   bool KeepPosition;
