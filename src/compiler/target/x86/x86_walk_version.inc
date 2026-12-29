@@ -709,6 +709,199 @@ struct WalkVersion {
     return Attached && Values[H] == Node ? Promotion{Detach, H} : Promotion{};
   }
 
+  // A read-only linear probe has only two changing registers. For a
+  // fixed cursor and key its first exit (match, sentinel or exhaustion)
+  // fixes both of them. Observe that exit once, never read ahead.
+  template <typename Encode>
+  bool buildProbe(const Block &Outer, const Block &Latch, WalkMemory Memory,
+                  unsigned Trips, const CgInstruction *Decrement,
+                  const Encode &Emit) {
+    auto &F = *Outer.getParent();
+    auto &Scan = *F.getCgBasicBlock(First + 1);
+    auto &Next = *F.getCgBasicBlock(First + 2);
+    if (!Decrement || std::distance(Scan.begin(), Scan.end()) != 3 ||
+        Next.empty())
+      return false;
+    auto Branch = [](const Block &B, const Block &To, unsigned CC) {
+      const auto &J = B.back();
+      return J.getOpcode() == X86::JCC_1 && J.getOperand(0).getMBB() == &To &&
+             J.getOperand(1).getImm() == CC;
+    };
+    const auto &Load = Scan.front();
+    const auto &Cmp = *std::next(Scan.begin());
+    if (Load.getOpcode() != X86::MOV32rm || Load.getOperand(2).getImm() != 1 ||
+        !Load.getOperand(4).isImm() || Load.getOperand(5).getReg() ||
+        Cmp.getOpcode() != X86::CMP32rr ||
+        Cmp.getOperand(0).getReg() != Load.getOperand(0).getReg() ||
+        !Branch(Scan, Latch, X86::COND_E))
+      return false;
+    const bool Sentinel = test(Next.front(), Load.getOperand(0).getReg());
+    if (Sentinel && (std::distance(Next.begin(), Next.end()) != 2 ||
+                     !Branch(Next, Latch, X86::COND_E)))
+      return false;
+    if (First + 2 + Sentinel >= Last)
+      return false;
+    auto &Step = *F.getCgBasicBlock(First + 2 + Sentinel);
+    const auto Size = std::distance(Step.begin(), Step.end());
+    if ((Size != 3 && Size != 4) || !Branch(Step, Scan, X86::COND_NE))
+      return false;
+    for (unsigned I = Step.getNumber() + 1; I < Last; ++I)
+      if (!F.getCgBasicBlock(I)->empty())
+        return false;
+    const auto &Add = Step.front();
+    const auto &Stop = *std::prev(Step.end(), 2);
+    if (Add.getOpcode() != X86::LEA64_32r || Add.getOperand(3).getReg() ||
+        !Add.getOperand(4).isImm() || Add.getOperand(5).getReg() ||
+        Add.getOperand(4).getImm() <= 0 || Add.getOperand(4).getImm() > 32 ||
+        (Stop.getOpcode() != X86::CMP32ri &&
+         Stop.getOpcode() != X86::CMP32ri8) ||
+        !Stop.getOperand(1).isImm() ||
+        Stop.getOperand(0).getReg() != Add.getOperand(0).getReg())
+      return false;
+    uint32_t WrapMask = UINT32_MAX;
+    if (Size == 4) {
+      const auto &Mask = *std::next(Step.begin());
+      if ((Mask.getOpcode() != X86::AND32ri &&
+           Mask.getOpcode() != X86::AND32ri8) ||
+          Mask.getOperand(0).getReg() != Add.getOperand(0).getReg() ||
+          Mask.getOperand(1).getReg() != Add.getOperand(0).getReg() ||
+          !Mask.getOperand(2).isImm())
+        return false;
+      WrapMask = uint32_t(Mask.getOperand(2).getImm());
+    }
+    const unsigned Base = Load.getOperand(1).getReg();
+    const unsigned D = encodeGPR32(Add.getOperand(0).getReg());
+    const unsigned V = encodeGPR32(Load.getOperand(0).getReg());
+    const unsigned K = encodeGPR32(Cmp.getOperand(1).getReg());
+    unsigned Seen = 0;
+    for (unsigned R : {unsigned(encodeGPR64(Base)), D, V, K, Trips}) {
+      if (R >= 16 || R == 4 || (Seen & (1u << R)))
+        return false;
+      Seen |= 1u << R;
+    }
+    if (Add.getOperand(1).getReg() != GPR[D] ||
+        Load.getOperand(3).getReg() != GPR[D])
+      return false;
+
+    const auto *TRI = &F.getRegisterInfo();
+    const CgInstruction *Root = nullptr;
+    unsigned Count = 0;
+    // The prefix still executes on every request. No writes, calls or
+    // incoming flags can connect it to the outcome of an earlier scan.
+    for (auto *B : {&Outer, &Latch}) {
+      for (auto &MI : *B) {
+        if (++Count > 32 || MI.mayStore() || MI.isCall() || MI.isReturn() ||
+            (MI.isTerminator() && &MI != &Latch.back()) ||
+            MI.modifiesRegister(X86::RSP, TRI) ||
+            MI.modifiesRegister(X86::RBP, TRI) ||
+            MI.modifiesRegister(Base, TRI) ||
+            (&MI != Decrement && MI.modifiesRegister(GPR[Trips], TRI)) ||
+            (&MI != &Latch.back() && MI.readsRegister(X86::EFLAGS, TRI)))
+          return false;
+        if (B == &Outer && MI.modifiesRegister(GPR[D], TRI))
+          Root = &MI;
+      }
+    }
+    // The complete cursor, including its zero upper half, participates
+    // in the first load. A subregister write is not sufficient.
+    if (!Root ||
+        (Root->getOpcode() != X86::MOV32rm &&
+         Root->getOpcode() != X86::LEA64_32r) ||
+        Root->getOperand(0).getReg() != Add.getOperand(0).getReg() ||
+        !privateBase(Outer, Base, Memory))
+      return false;
+
+    auto Copy = [&](const Block &B) {
+      for (auto &MI : *F.getCgBasicBlock(B.getNumber()))
+        if (!MI.isTerminator() && !isMetaInstruction(MI) && !Emit(MI, Code))
+          return false;
+      return true;
+    };
+    auto Save = [&](unsigned X, unsigned R) {
+      emitRR(Code, 0x66, 0x0f, 0x6e, X, R, false);
+    };
+    auto Reload = [&](unsigned X, unsigned R) {
+      emitRR(Code, 0x66, 0x0f, 0x7e, X, R, false);
+    };
+    enum { Tag, Query, Terminal, Value, Origin };
+    static_assert(Origin < 5, "privateBase reserves XMM0..4");
+    enum { Learn, Read, Complete, Warm, Charge, Commit, Expired, End };
+
+    // Bypass the comparison on the first request. Every path to Warm
+    // must have observed and committed one complete search.
+    emitRR(Code, 0, 0, 0x83, 7, Trips, false);
+    Code.push_back(WalkProofPolicy::Trial);
+    jump(Slow, X86::COND_L);
+    Save(Origin, Trips);
+    if (!Copy(Outer))
+      return false;
+    Labels[Learn] = Code.size();
+    Save(Tag, D);
+    Save(Query, K);
+    Labels[Read] = Code.size();
+    if (!Copy(Scan))
+      return false;
+    jump(Complete, X86::COND_E);
+    if (Sentinel) {
+      if (!Copy(Next))
+        return false;
+      jump(Complete, X86::COND_E);
+    }
+    if (!Copy(Step))
+      return false;
+    jump(Read, X86::COND_NE);
+    Labels[Complete] = Code.size();
+    Save(Terminal, D);
+    Save(Value, V);
+    jump(Charge);
+    Labels[Warm] = Code.size();
+    if (!Copy(Outer))
+      return false;
+    // V is killed by the first probe on a miss. An exact hit restores
+    // every modified GPR, including the final loaded value on exhaustion.
+    Reload(Tag, V);
+    emitRR(Code, 0, 0, 0x39, D, V, false);
+    jump(Learn, X86::COND_NE);
+    Reload(Query, V);
+    emitRR(Code, 0, 0, 0x39, K, V, false);
+    jump(Learn, X86::COND_NE);
+    Reload(Terminal, V);
+    emitRR(Code, 0, 0, 0x29, D, V, false);
+    Reload(Terminal, D);
+    // A single stride across zero must not renew a trial. For arbitrary
+    // masks this is only a cost estimate and cannot authorize a hit.
+    if (WrapMask != UINT32_MAX) {
+      emitRR(Code, 0, 0, 0x81, 4, V, false);
+      appendU32LE(Code, WrapMask);
+    }
+    emitRR(Code, 0, 0, 0x83, 7, V, false);
+    Code.push_back(WalkProofPolicy::ProbeMinSteps * Add.getOperand(4).getImm());
+    jump(Charge, X86::COND_B);
+    Save(Origin, Trips);
+    jump(Commit);
+    Labels[Charge] = Code.size();
+    Reload(Origin, V);
+    emitRR(Code, 0, 0, 0x29, Trips, V, false);
+    emitRR(Code, 0, 0, 0x83, 7, V, false);
+    Code.push_back(WalkProofPolicy::Trial - 1);
+    jump(Expired, X86::COND_AE);
+    Labels[Commit] = Code.size();
+    Reload(Value, V);
+    if (!Copy(Latch))
+      return false;
+    jump(Warm, X86::COND_NE);
+    jump(End);
+    // Commit exactly once before returning to the original outer loop.
+    // Its prefix will therefore see the next request.
+    Labels[Expired] = Code.size();
+    Reload(Value, V);
+    if (!Copy(Latch))
+      return false;
+    jump(Slow, X86::COND_NE);
+    Labels[End] = Code.size();
+    return finish(WalkProofPolicy::ProbeBytes);
+  }
+
   // A search can use its first complete miss from this root since
   // the last invalidation as a witness. Until then even the second node may be
   // inaccessible or part of a cycle. Keep the original demand order.
@@ -1063,6 +1256,7 @@ struct WalkVersion {
       TryWarmHits,
       HistoryCheck,
       HistoryMiss,
+      HistoryHit,
       HistoryResume,
       HistoryScan,
       HistoryDone,
@@ -1924,28 +2118,25 @@ struct WalkVersion {
           constexpr unsigned Newest = HitKey;
           if (Peel)
             emitRR(Code, 0x66, 0x0f, 0x6f, Newest, Matches, false);
-          if (Extend) {
-            // The root and key must match the same lane. Duplicates
-            // restore the same first position in this immutable walk.
-            MatchLane(Scratch, Root, ExtraRoots);
-            MatchLane(OldMax, Query, ExtraKeys);
-            emitRR(Code, 0x66, 0x0f, 0xdb, Scratch, OldMax, false);
-            emitRR(Code, 0x66, 0x0f, 0xdb, Scratch, ExtraCursors, false);
-            emitRR(Code, 0x66, 0x0f, 0xeb, Matches, Scratch, false);
-          }
-          for (unsigned Shuffle : {0x4e, 0xb1}) {
-            emitRR(Code, 0x66, 0x0f, 0x70, Scratch, Matches, false);
-            Code.push_back(Shuffle);
-            emitRR(Code, 0x66, 0x0f, 0xeb, Matches, Scratch, false);
-          }
-          Reload(Matches, V);
-          emitRR(Code, 0, 0, 0x85, V, V, false);
+          // Reduce only one bank at a time. A nonzero primary result
+          // is already the first match, including for duplicate entries.
+          auto Reduce = [&] {
+            for (unsigned Shuffle : {0x4e, 0xb1}) {
+              emitRR(Code, 0x66, 0x0f, 0x70, Scratch, Matches, false);
+              Code.push_back(Shuffle);
+              emitRR(Code, 0x66, 0x0f, 0xeb, Matches, Scratch, false);
+            }
+            Reload(Matches, V);
+            emitRR(Code, 0, 0, 0x85, V, V, false);
+          };
+          Reduce();
           // Inserting into both banks can exceed a short branch.
           size_t Miss = 0;
           if (Extend)
             jump(HistoryMiss, X86::COND_E);
           else
             Miss = Forward(X86::COND_E);
+          Labels[HistoryHit] = Code.size();
           Renew();
           if (Peel) {
             // Start with comparison-only credit. Repeated hits on the
@@ -2030,11 +2221,21 @@ struct WalkVersion {
             return false;
           JumpBack(HistoryLatch);
 
+          // A primary miss leaves Newest zero in lane zero. Intersect
+          // both equalities and cursors within the evicted bank alone.
+          Labels[HistoryMiss] = Code.size();
+          if (Extend) {
+            MatchLane(Matches, Root, ExtraRoots);
+            MatchLane(Scratch, Query, ExtraKeys);
+            emitRR(Code, 0x66, 0x0f, 0xdb, Matches, Scratch, false);
+            emitRR(Code, 0x66, 0x0f, 0xdb, Matches, ExtraCursors, false);
+            Reduce();
+            JumpBack(HistoryHit, X86::COND_NE);
+          }
           // Charge one bit for a failed check, then cap the remaining
           // bits by the scan budget. Both paths resume at D. A terminal
           // miss has no reusable position. Restore the null result and
           // its flags and bypass all FIFO writes.
-          Labels[HistoryMiss] = Code.size();
           if (Miss && !Bind(Miss))
             return false;
           emitRR(Code, 0x66, 0x0f, 0x73, 2, Budget, false);
@@ -2174,6 +2375,11 @@ struct WalkVersion {
     } else if (CC != X86::COND_L && CC != X86::COND_B)
       return false;
 
+    if (Decrement && Last <= First + 6 && !At(First + 2)->empty()) {
+      const auto Op = At(First + 2)->front().getOpcode();
+      if (Op == X86::LEA64_32r || Op == X86::TEST32rr)
+        return buildProbe(Outer, Latch, Memory, Trips, Decrement, Emit);
+    }
     if (Last <= First + 5)
       return buildLookup(Outer, Latch, Memory, Trips, Decrement, Emit);
     if (Decrement && Last <= First + 8) {

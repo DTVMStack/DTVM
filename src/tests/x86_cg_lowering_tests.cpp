@@ -1973,6 +1973,108 @@ TEST(X86CgLowering, ScopeWalkProofBudget) {
       }
 }
 
+TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
+  enum Variant {
+    Array,
+    Wrapped,
+    AliasStore,
+    LiveVector,
+    WrongIndex,
+    ReadFlags,
+    ChangedLimit,
+    CursorAlias,
+    NoMemory
+  };
+  for (auto V : {Array, Wrapped, AliasStore, LiveVector, WrongIndex, ReadFlags,
+                 ChangedLimit, CursorAlias, NoMemory}) {
+    SCOPED_TRACE(V);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto Block = [&]() {
+      auto *B = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(B);
+      return B;
+    };
+    auto *Entry = Block(), *Outer = Block(), *Scan = Block(),
+         *Empty = V == Wrapped ? Block() : nullptr, *Step = Block(),
+         *Tail = Block(), *End = Block();
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](CgBasicBlock *B, unsigned Op,
+                    SmallVector<CgOperand, 6> Ops) {
+      MF.createCgInstruction(*B, MF.getTargetInstrInfo().get(Op), Ops);
+    };
+    Emit(Entry, X86::MOV64rm,
+         {Def(X86::RAX), Reg(X86::RDI), Imm(1), Reg(0), Imm(320), Reg(0)});
+    Entry->addSuccessorWithoutProb(Outer);
+    Emit(Outer, X86::MOV32rm,
+         {Def(X86::EDI), Reg(X86::RAX), Imm(1), Reg(X86::RSI), Imm(8), Reg(0)});
+    Emit(Outer, X86::MOV32rm,
+         {Def(X86::EDX), Reg(X86::RAX), Imm(1), Reg(X86::RSI), Imm(4), Reg(0)});
+    Outer->addSuccessorWithoutProb(Scan);
+    Emit(Scan, X86::MOV32rm,
+         {Def(X86::ECX), Reg(X86::RAX), Imm(1),
+          Reg(V == WrongIndex ? X86::R8 : X86::RDX), Imm(0), Reg(0)});
+    Emit(Scan, X86::CMP32rr,
+         {Reg(X86::ECX), Reg(V == CursorAlias ? X86::EDX : X86::EDI)});
+    emitCondBr(MF, *Scan, Tail, X86::COND_E);
+    Scan->addSuccessorWithoutProb(Empty ? Empty : Step);
+    if (Empty) {
+      Emit(Empty, X86::TEST32rr, {Reg(X86::ECX), Reg(X86::ECX)});
+      emitCondBr(MF, *Empty, Tail, X86::COND_E);
+      Empty->addSuccessorWithoutProb(Step);
+    }
+    Emit(Step, X86::LEA64_32r,
+         {Def(X86::EDX), Reg(X86::RDX), Imm(1), Reg(0), Imm(4), Reg(0)});
+    if (Empty)
+      Emit(Step, X86::AND32ri, {Def(X86::EDX), Reg(X86::EDX), Imm(1023)});
+    if (V == ChangedLimit)
+      Emit(Step, X86::CMP32rr, {Reg(X86::EDX), Reg(X86::ESI)});
+    else
+      Emit(Step, X86::CMP32ri, {Reg(X86::EDX), Imm(512)});
+    emitCondBr(MF, *Step, Scan, X86::COND_NE);
+    Step->addSuccessorWithoutProb(Tail);
+    if (V == AliasStore)
+      Emit(Tail, X86::MOV32mr,
+           {Reg(X86::RAX), Imm(1), Reg(X86::RDX), Imm(0), Reg(0),
+            Reg(X86::EDI)});
+    if (V == ReadFlags)
+      Emit(Tail, X86::SETCCr, {Def(X86::CL), Imm(X86::COND_E)});
+    Emit(Tail, X86::LEA64_32r,
+         {Def(X86::ESI), Reg(X86::RSI), Imm(1), Reg(0), Imm(-1), Reg(0)});
+    Emit(Tail, X86::TEST32rr, {Reg(X86::ESI), Reg(X86::ESI)});
+    emitCondBr(MF, *Tail, Outer, X86::COND_NE);
+    Tail->addSuccessorWithoutProb(End);
+    if (V == LiveVector)
+      Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
+    emitRet(MF, *End);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1, {320u, V == NoMemory ? 0u : 1u});
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    const auto *Begin = reinterpret_cast<const unsigned char *>(Bytes.data());
+    const auto *Finish = Begin + Bytes.size();
+    auto Contains = [&](const auto &Pattern) {
+      return std::search(Begin, Finish, std::begin(Pattern),
+                         std::end(Pattern)) != Finish;
+    };
+    // Save both inputs. Restore both the cursor and the last loaded word.
+    const unsigned char Inputs[] = {0x66, 0x0f, 0x6e, 0xc2,
+                                    0x66, 0x0f, 0x6e, 0xcf};
+    const unsigned char LastWord[] = {0x66, 0x0f, 0x7e, 0xd9};
+    const unsigned char Distance[] = {0x81, 0xe1, 0xff, 0x03, 0, 0};
+    EXPECT_EQ(Contains(Inputs), V == Array || V == Wrapped);
+    EXPECT_EQ(Contains(LastWord), V == Array || V == Wrapped);
+    EXPECT_EQ(Contains(Distance), V == Wrapped);
+  }
+}
+
 TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
   enum Variant {
     Inline,
@@ -2391,16 +2493,23 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(ChargeScan), HasHistory);
     const bool Extended = HasHistory && Keep && V != CompactPrefix;
     EXPECT_EQ(Contains(ExtraCost), Extended);
-    // Clear evicted cursors on admission. Check the older bank in
-    // parallel and spill the old high lane on an accepted insertion.
+    // Clear evicted cursors on admission. The secondary comparison
+    // belongs after the primary hit path and the insertion backedge.
     const unsigned char ResetEvicted[] = {0x66, 0x0f, 0xef, 0xe4, 0x66,
                                           0x45, 0x0f, 0xef, 0xe4};
-    const unsigned char MatchEvicted[] = {0x66, 0x41, 0x0f, 0xdb, 0xd4};
+    const unsigned char MatchEvicted[] = {0x66, 0x41, 0x0f, 0xdb, 0xec};
     const unsigned char SpillCursor[] = {0x66, 0x41, 0x0f, 0x73, 0xfc, 0x04,
                                          0x66, 0x44, 0x0f, 0xeb, 0xe5};
     EXPECT_EQ(Contains(ResetEvicted), HasHistory && Keep);
     EXPECT_EQ(Contains(MatchEvicted), Extended);
     EXPECT_EQ(Contains(SpillCursor), Extended);
+    if (Extended) {
+      const auto *Spill = std::search(Begin, Finish, std::begin(SpillCursor),
+                                      std::end(SpillCursor));
+      const auto *Retry = std::search(Begin, Finish, std::begin(MatchEvicted),
+                                      std::end(MatchEvicted));
+      EXPECT_LT(Spill, Retry);
+    }
     // A disjoint output adds the age check and periodic resampling.
     const unsigned char CheckAge[] = {0x83, 0xfa, 0x20, 0x0f, 0x83};
     const unsigned char Sample[] = {0x41, 0xf7, 0xc1, 0x3f, 0, 0, 0};
