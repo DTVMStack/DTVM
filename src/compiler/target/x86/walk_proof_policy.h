@@ -23,6 +23,13 @@ struct WalkProofPolicy {
 
   static constexpr unsigned BaseBytes = 1536;
 
+  // Evaluate the same evidence at two different costs. A retained
+  // output loop can keep trying an unproductive pair of roots forever.
+  // With no renewed credit after half a window, let the plain scan run
+  // until the next sampling boundary.
+  static constexpr unsigned Trial = Window / 2;
+  static_assert((Window & (Window - 1)) == 0);
+
   bool CrossRoot;
   bool KeepPosition;
 
@@ -30,6 +37,14 @@ struct WalkProofPolicy {
                                           bool CarryKey) {
     const bool CrossRoot = Retained && !RootFromKey;
     return {CrossRoot, CrossRoot && CarryKey};
+  }
+
+  constexpr bool sampleOutput(bool HasOutput) const {
+    return KeepPosition && HasOutput;
+  }
+
+  constexpr unsigned historyLimit() const {
+    return byteLimit() + (KeepPosition ? 112 : 0);
   }
 
   // Bound the additional instructions to the versions that emit them.
