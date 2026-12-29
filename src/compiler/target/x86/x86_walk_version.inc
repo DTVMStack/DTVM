@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 13, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 14, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = WalkProofPolicy::Window;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -283,6 +283,7 @@ struct WalkVersion {
     bool RootFromKey = false;
     bool FitsProofs = false;
     bool DisjointWrites = false;
+    bool HasOutput = false;
     unsigned StoreIndex = 0;
     uint32_t StoreBit = 0;
     bool StoreSet = false;
@@ -848,6 +849,7 @@ struct WalkVersion {
             if (I != Last || Join != Last || !Shift ||
                 !separateField(MI, Previous, Shift, Link, Key))
               return false;
+            Access.HasOutput = true;
           } else {
             UpdateWrites = true;
             if (Access.DisjointWrites &&
@@ -1060,6 +1062,7 @@ struct WalkVersion {
       TryColdHits,
       TryWarmHits,
       HistoryCheck,
+      HistoryMiss,
       HistoryResume,
       HistoryScan,
       HistoryDone,
@@ -1212,7 +1215,13 @@ struct WalkVersion {
     const auto Policy = WalkProofPolicy::select(
         Retain, Access.RootFromKey, CarryKey && !Access.ComputedKey);
     const bool RememberMiss = Policy.KeepPosition;
-    const unsigned MaxCodeBytes = Policy.byteLimit();
+    // The copied output latch can squeeze optional history out of the
+    // code budget. Bound fruitless membership checks even for just two
+    // resident roots, which never visit the one-off root expiry path.
+    const bool SampleOutput = Policy.sampleOutput(Access.HasOutput);
+    // Budget the extra tier only on peeled history. Compact forms
+    // must still fit in their previous space.
+    unsigned MaxCodeBytes = Policy.historyLimit();
     // Only a completed miss publishes the absent query. Lane
     // zero retains both maxima. Lane one is available when the root is
     // independent of the key, including when either value is zero.
@@ -1382,6 +1391,13 @@ struct WalkVersion {
       if (Retain) {
         if (Policy.KeepPosition)
           RecallPosition();
+        if (SampleOutput) {
+          // Filtering and exact reuse have already had their chance.
+          // Resume at the next demanded node without replaying either
+          // the query prefix or any successful probe.
+          CheckWindow(V, WalkProofPolicy::Trial);
+          jump(PlainProbe, X86::COND_AE);
+        }
         const unsigned Depth = Policy.KeepPosition ? HitKey : HitCursor;
         // Borrow only dead scratch until WarmHit. ShortCost is
         // either 16 or zero. Six shifts by five drop bit four after
@@ -1744,6 +1760,14 @@ struct WalkVersion {
       if (!Copy(Last))
         return false;
       jump(End, X86::COND_E);
+      if (SampleOutput) {
+        // Relearn after a bounded pause. Init clears all witnesses
+        // before executing the next prefix. The previous latch has
+        // already committed its output and checked for a zero count.
+        emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
+        appendU32LE(Code, RelearnWindow - 1);
+        JumpBack(Init, X86::COND_E);
+      }
       Labels[Plain] = Code.size();
       if (!Copy(First))
         return false;
@@ -1777,10 +1801,8 @@ struct WalkVersion {
         // Cold repeats renew WindowOrigin. Count deep root changes
         // independently so a stream of short runs can still qualify.
         // Both entries have already executed the next query prefix.
-        // The new checks and suffix capture add 52 bytes to the common
-        // indexed version. Fill the unreachable gap after the plain
-        // backedge to keep the history scan in its previous cache-line
-        // position. The first version retry still enforces the size cap.
+        // Keep the existing gap after the unconditional plain backedge.
+        // It stabilizes the entry position of the history probes.
         if (RememberMiss)
           Code.append(12, char(0x90));
         Labels[TryWarmHits] = Code.size();
@@ -1828,6 +1850,13 @@ struct WalkVersion {
         // A terminal miss ages both qwords in parallel.
         emitRR(Code, 0xf3, 0x0f, 0x7e, ScanBudget, Budget, false);
         emitRR(Code, 0x66, 0x0f, 0xef, LastKey, LastKey, false);
+        // Once membership mode ends, three more vectors are dead.
+        // Keep evicted entries as a second exact FIFO. Clear its
+        // cursors on every admission, just like the primary bank.
+        constexpr unsigned ExtraRoots = HitCursor, ExtraKeys = OldTag,
+                           ExtraCursors = OldInvariant;
+        if (RememberMiss)
+          emitRR(Code, 0x66, 0x0f, 0xef, ExtraCursors, ExtraCursors, false);
         // Put the latch before the history probes. Their short backward
         // exits share it with hits that do not need FIFO promotion.
         Local(HistoryCheck);
@@ -1852,6 +1881,7 @@ struct WalkVersion {
         const auto HistoryBody = Code.size();
         const auto BodyFixups = Jumps.size();
         auto EmitHistory = [&](bool Peel) {
+          const bool Extend = Policy.KeepPosition && Peel;
           // These local edges are rebound on each size retry. Keep
           // them short so the peeled history still fits on indexed walks.
           auto Forward = [&](unsigned CC) {
@@ -1894,6 +1924,15 @@ struct WalkVersion {
           constexpr unsigned Newest = HitKey;
           if (Peel)
             emitRR(Code, 0x66, 0x0f, 0x6f, Newest, Matches, false);
+          if (Extend) {
+            // The root and key must match the same lane. Duplicates
+            // restore the same first position in this immutable walk.
+            MatchLane(Scratch, Root, ExtraRoots);
+            MatchLane(OldMax, Query, ExtraKeys);
+            emitRR(Code, 0x66, 0x0f, 0xdb, Scratch, OldMax, false);
+            emitRR(Code, 0x66, 0x0f, 0xdb, Scratch, ExtraCursors, false);
+            emitRR(Code, 0x66, 0x0f, 0xeb, Matches, Scratch, false);
+          }
           for (unsigned Shuffle : {0x4e, 0xb1}) {
             emitRR(Code, 0x66, 0x0f, 0x70, Scratch, Matches, false);
             Code.push_back(Shuffle);
@@ -1901,7 +1940,12 @@ struct WalkVersion {
           }
           Reload(Matches, V);
           emitRR(Code, 0, 0, 0x85, V, V, false);
-          const auto Miss = Forward(X86::COND_E);
+          // Inserting into both banks can exceed a short branch.
+          size_t Miss = 0;
+          if (Extend)
+            jump(HistoryMiss, X86::COND_E);
+          else
+            Miss = Forward(X86::COND_E);
           Renew();
           if (Peel) {
             // Start with comparison-only credit. Repeated hits on the
@@ -1966,6 +2010,19 @@ struct WalkVersion {
           };
 
           Save(Scratch, D);
+          if (Extend) {
+            // Copy lane three before shifting the primary FIFO. A
+            // logical triple advances only on an admitted insertion.
+            auto Spill = [&](unsigned New, unsigned Old) {
+              emitRR(Code, 0, 0x0f, 0x28, Matches, New, false);
+              emitRR(Code, 0x66, 0x0f, 0x73, 3, Matches, false);
+              Code.push_back(12);
+              Push(Old, Matches);
+            };
+            Spill(Roots, ExtraRoots);
+            Spill(Keys, ExtraKeys);
+            Spill(Cursors, ExtraCursors);
+          }
           Push(Roots, Root);
           Push(Keys, Query);
           Push(Cursors, Scratch);
@@ -1976,8 +2033,9 @@ struct WalkVersion {
           // Charge one bit for a failed check, then cap the remaining
           // bits by the scan budget. Both paths resume at D. A terminal
           // miss has no reusable position. Restore the null result and
-          // its flags and bypass all three FIFO writes.
-          if (!Bind(Miss))
+          // its flags and bypass all FIFO writes.
+          Labels[HistoryMiss] = Code.size();
+          if (Miss && !Bind(Miss))
             return false;
           emitRR(Code, 0x66, 0x0f, 0x73, 2, Budget, false);
           Code.push_back(1);
@@ -2050,6 +2108,7 @@ struct WalkVersion {
           continue;
         }
         if (Code.size() > MaxCodeBytes) {
+          MaxCodeBytes = Policy.byteLimit();
           Code.resize(HistoryBody);
           Jumps.resize(BodyFixups);
           if (!EmitHistory(false))

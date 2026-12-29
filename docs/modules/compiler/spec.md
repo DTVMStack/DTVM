@@ -229,7 +229,8 @@ allocation. These rules are disabled for dWasm.
   calls, other roots and incomplete paths. All facts expire on exit.
   Limit analysis to three candidates and one successful version per
   function, 32 blocks and 128 instructions per region, and normally 1536 bytes
-  (1552 with cross-root history or 1744 with warm position reuse)
+  (1552 with cross-root history, 1744 with warm position reuse, or
+  1856 with two banks of exact positions)
   before final alignment and the exit jump.
   In a certified version, compare a loaded key directly in memory for
   full i32 equality. For byte and word equality require an immediate mask
@@ -415,11 +416,18 @@ allocation. These rules are disabled for dWasm.
   still applies at warm expiry, continue at the plain probe without
   repeating the prefix. A cold hit qualifies by its own depth.
   The switch to exact history discards both
-  proofs and starts with empty cursor lanes. Keep four entries in
+  proofs and starts with empty cursor lanes. Keep four entries per bank in
   parallel root, key and cursor vectors. Match both i32s
   exactly. Zero cursors always require scanning, even for a valid slot
   zero. Multiple matching nonzero lanes agree because memory is immutable
   throughout the region and every scan stops at the first match.
+  With warm position reuse and peeled probes, use the three dead
+  membership vectors XMM10 through XMM12 as a second FIFO. Zero the
+  second bank of cursors on every admission. Before an accepted insertion,
+  shift the oldest root, key and logical cursor into the second bank
+  together. Intersect equality and nonzero cursors within each bank
+  before combining the results. Preserve the primary lane-zero match
+  before combining. A hit in the older bank cannot count as newest.
 - For indexed immediate repeats in this tier, carry the matching key
   across the latch and prefix only when neither writes any register
   alias of that key. Compare the logical root in the address temporary
@@ -470,7 +478,7 @@ allocation. These rules are disabled for dWasm.
   bit per 64-bit lane, then test the low byte of the byte sign mask
   for 0xff or 0x3f. Neither decision can authorize reuse.
   A scan ending at a null link skips insertion, preserving
-  all four positions and the terminal key, cursor, address and flags.
+  all retained positions and the terminal key, cursor, address and flags.
   Use two 64-bit masks, initially all ones, for failed checks and
   terminal scans. Keep a reserve in the high half of the scan vector,
   initially zero. An exact hit restores the check mask. Only a hit
@@ -486,7 +494,7 @@ allocation. These rules are disabled for dWasm.
   On a failed check shift the check mask right by one and cap it with
   the low scan mask. If the result is zero, shift the reserve into the
   low half, clearing the high half, and use it as the new check mask.
-  With no credit left at a failed check, switch permanently to grouped scanning from
+  With no credit left at a failed check, switch to grouped scanning from
   the current cursor. Otherwise continue the suffix scan there.
   No prefix or probe is replayed. After a productive reuse this bridges
   one additional cold interval. With no terminal misses or intervening
@@ -495,11 +503,24 @@ allocation. These rules are disabled for dWasm.
   history. Without a reserve, exhaustion retires history directly.
   If the version exceeds its byte limit, first fold the separate plain
   probe back into the three-node group. If needed, omit the two direct
-  history probes as well. This compact form checks history at the head
+  history probes and the second bank as well. This compact form
+  returns to the original byte limit and checks history at the head
   and refills all masks on every exact hit. It retains the original
   hit insertion rule and skips insertion on terminal misses. If still too
   large, discard optional history and its fixups. Never change the
   original guest loop on rejection.
+- For statically disjoint output latches that qualify for warm position
+  reuse, bound unproductive membership checks even if both roots stay
+  resident. Use guest requests since the last renewal as a cost estimate.
+  A proven rejection or an exact deep reuse can renew this observation
+  window. A failed probe cannot. After the direct probes and the exact
+  position check, an age of at least 32 enters grouped scanning at the
+  next demanded cursor. Preserve the current prefix and all guest effects.
+  After a grouped scan commits its output and checks the remaining count
+  for zero, a multiple of 64 starts a new membership epoch before the next
+  prefix. Expired observations cannot re-enter as valid evidence. This is
+  a bounded sampling interval, independent of clocks or external counters.
+  Other loops stay in grouped scanning after history retirement.
 - A direct indexed search may carry common key bits through a verified
   move to the front. Require a single straight-line update block and
   disjoint link and key fields. Track register values to prove the two

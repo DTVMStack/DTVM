@@ -1963,6 +1963,10 @@ TEST(X86CgLowering, ScopeWalkProofBudget) {
         const auto Policy = WalkProofPolicy::select(Retain, Derived, Carry);
         EXPECT_EQ(Policy.CrossRoot, Retain && !Derived);
         EXPECT_EQ(Policy.KeepPosition, Retain && !Derived && Carry);
+        EXPECT_FALSE(Policy.sampleOutput(false));
+        EXPECT_EQ(Policy.sampleOutput(true), Retain && !Derived && Carry);
+        EXPECT_EQ(Policy.historyLimit(),
+                  Policy.KeepPosition ? 1856u : Policy.byteLimit());
         EXPECT_EQ(Policy.byteLimit(), !Retain || Derived ? 1536u
                                       : Carry            ? 1744u
                                                          : 1552u);
@@ -1987,6 +1991,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     RootChange,
     LoadedRoot,
     IndexedRoot,
+    OutputLatch,
     ComputedQuery,
     LoadedQuery,
     TwoBuckets,
@@ -2025,20 +2030,21 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     WrongStep,
     NoMemory
   };
-  for (auto V : {Inline,         Indirect,      Indexed,        IndexedIndirect,
-                 AddressAlias,   WrongCursor,   WrongLink,      GuardedWrite,
-                 GuardedIndexed, WrongBase,     ChangedCounter, UpdateJump,
-                 Writes,         RootChange,    LoadedRoot,     IndexedRoot,
-                 ComputedQuery,  LoadedQuery,   KeyBucket,      OtherBucket,
-                 OverwriteValue, CompactPrefix, WidePrefix,     LiveTag,
-                 LivePending,    LiveCredit,    LiveCost,       LiveHitKey,
-                 LiveHitCursor,  LiveSavedTag,  LiveSavedMask,  LiveSavedTail,
-                 LiveSavedBound, LiveBound,     Promote,        WrongSuccessor,
-                 WrongHead,      KeyStore,      ClobberNode,    Adjacent,
-                 OverlapKey,     OverlapNext,   Unaligned,      DynamicField,
-                 TwoUnknown,     ScaledStore,   LatchFlags,     IndirectWrite,
-                 KeyAlias,       LiveVector,    WrongStep,      NoMemory,
-                 TwoBuckets}) {
+  for (auto V :
+       {Inline,         Indirect,       Indexed,        IndexedIndirect,
+        AddressAlias,   WrongCursor,    WrongLink,      GuardedWrite,
+        GuardedIndexed, WrongBase,      ChangedCounter, UpdateJump,
+        Writes,         RootChange,     LoadedRoot,     IndexedRoot,
+        OutputLatch,    ComputedQuery,  LoadedQuery,    KeyBucket,
+        OtherBucket,    OverwriteValue, CompactPrefix,  WidePrefix,
+        LiveTag,        LivePending,    LiveCredit,     LiveCost,
+        LiveHitKey,     LiveHitCursor,  LiveSavedTag,   LiveSavedMask,
+        LiveSavedTail,  LiveSavedBound, LiveBound,      Promote,
+        WrongSuccessor, WrongHead,      KeyStore,       ClobberNode,
+        Adjacent,       OverlapKey,     OverlapNext,    Unaligned,
+        DynamicField,   TwoUnknown,     ScaledStore,    LatchFlags,
+        IndirectWrite,  KeyAlias,       LiveVector,     WrongStep,
+        NoMemory,       TwoBuckets,     OutputLatch}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
@@ -2050,9 +2056,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
     const bool Derived = V == KeyBucket || V == TwoBuckets;
     const bool Bucket = Derived || V == OtherBucket;
-    const bool IndexedRootCase =
-        Bucket || V == IndexedRoot || V == ComputedQuery || V == LoadedQuery ||
-        V == OverwriteValue || V == CompactPrefix || V == WidePrefix;
+    const bool IndexedRootCase = Bucket || V == IndexedRoot ||
+                                 V == OutputLatch || V == ComputedQuery ||
+                                 V == LoadedQuery || V == OverwriteValue ||
+                                 V == CompactPrefix || V == WidePrefix;
     const bool Retained = V == LoadedRoot || V == RootChange || IndexedRootCase;
     const bool Loaded = IndexedRootCase || LiveBackup || V == LoadedRoot ||
                         V == LiveTag || V == LivePending || V == LiveCredit ||
@@ -2138,7 +2145,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       Emit(Scan, X86::MOV32rr,
            {Def(Addr), Reg(V == WrongCursor ? X86::ESI : X86::EAX)});
       Emit(Scan, X86::SHL32ri,
-           {Def(Addr), Reg(Addr), Imm(Field || Move ? 4 : 3)});
+           {Def(Addr), Reg(Addr),
+            Imm(Field || Move || V == OutputLatch ? 4 : 3)});
     }
     Emit(Scan, X86::MOV32rm,
          {Def(X86::EDX), Reg(X86::RCX), Imm(1), Reg(Index), Imm(4), Reg(0)});
@@ -2204,6 +2212,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       Emit(Tail, X86::MOV32mr,
            {Reg(X86::RCX), Imm(1), Reg(X86::RSI), Imm(4), Reg(0),
             Reg(X86::EDX)});
+    if (V == OutputLatch)
+      Emit(Tail, X86::MOV32mr,
+           {Reg(X86::RCX), Imm(1), Reg(0), Imm(8), Reg(0), Reg(X86::EDX)});
     if (V == LatchFlags)
       Emit(Tail, X86::SETCCr, {Def(X86::AL), Imm(X86::COND_E)});
     if (V == RootChange)
@@ -2378,7 +2389,23 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const unsigned char Cap[] = {0x66, 0x41, 0x0f, 0xdb, 0xf8};
     const unsigned char ExtraCost[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x02};
     EXPECT_EQ(Contains(ChargeScan), HasHistory);
-    EXPECT_EQ(Contains(ExtraCost), HasHistory && Keep && V != CompactPrefix);
+    const bool Extended = HasHistory && Keep && V != CompactPrefix;
+    EXPECT_EQ(Contains(ExtraCost), Extended);
+    // Clear evicted cursors on admission. Check the older bank in
+    // parallel and spill the old high lane on an accepted insertion.
+    const unsigned char ResetEvicted[] = {0x66, 0x0f, 0xef, 0xe4, 0x66,
+                                          0x45, 0x0f, 0xef, 0xe4};
+    const unsigned char MatchEvicted[] = {0x66, 0x41, 0x0f, 0xdb, 0xd4};
+    const unsigned char SpillCursor[] = {0x66, 0x41, 0x0f, 0x73, 0xfc, 0x04,
+                                         0x66, 0x44, 0x0f, 0xeb, 0xe5};
+    EXPECT_EQ(Contains(ResetEvicted), HasHistory && Keep);
+    EXPECT_EQ(Contains(MatchEvicted), Extended);
+    EXPECT_EQ(Contains(SpillCursor), Extended);
+    // A disjoint output adds the age check and periodic resampling.
+    const unsigned char CheckAge[] = {0x83, 0xfa, 0x20, 0x0f, 0x83};
+    const unsigned char Sample[] = {0x41, 0xf7, 0xc1, 0x3f, 0, 0, 0};
+    EXPECT_EQ(Contains(CheckAge), V == OutputLatch);
+    EXPECT_EQ(Contains(Sample), V == OutputLatch);
     auto *Limit = std::search(Begin, Finish, std::begin(Cap), std::end(Cap));
     EXPECT_EQ(Limit != Finish, HasHistory);
     // Start without reserve (movq clears the high qword). Only the
