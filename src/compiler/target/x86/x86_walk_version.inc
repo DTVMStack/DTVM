@@ -1677,8 +1677,8 @@ struct WalkVersion {
         };
         // ShortCost is dead once we leave membership mode. Keep a
         // separate ceiling on failed checks after unsuccessful scans.
-        // Each terminal miss consumes one bit of the qword. A reuse
-        // must skip a link to restore this ceiling in the peeled path.
+        // Each terminal miss consumes four bits per half. Only an older
+        // hit that skips a link restores this ceiling on the peeled path.
         constexpr unsigned ScanBudget = ShortCost;
         auto RefillScans = [&] {
           emitRR(Code, 0x66, 0x0f, 0x76, ScanBudget, ScanBudget, false);
@@ -1821,8 +1821,8 @@ struct WalkVersion {
 
           // Charge one bit for a failed check, then cap the remaining
           // bits by the scan budget. Both paths resume at D. A terminal
-          // miss has no reusable position. Keep V, D and the null flags
-          // intact and bypass all three FIFO writes.
+          // miss has no reusable position. Restore the null result and
+          // its flags and bypass all three FIFO writes.
           if (!Bind(Miss))
             return false;
           emitRR(Code, 0x66, 0x0f, 0x73, 2, Budget, false);
