@@ -471,6 +471,21 @@
 (invoke "put" (i32.const 4) (i32.const 1))
 (assert_return (invoke "rotate" (i32.const 63) (i32.const 11) (i32.const 2)) (i32.const 195))
 
+;; Each group visits A and B four times each. The first 12 is in
+;; slot 6 or 14, while 13 and 44 are absent from both chains.
+;; Alternate hits with terminal misses, then switch in 32-query
+;; bursts. Dropping the last B hit subtracts 14 from the total.
+(assert_return (invoke "rotate" (i32.const 255) (i32.const 12) (i32.const 1)) (i32.const 1266))
+(assert_return (invoke "rotate" (i32.const 511) (i32.const 12) (i32.const 1)) (i32.const 2546))
+(assert_return (invoke "rotate" (i32.const 511) (i32.const 12) (i32.const 32)) (i32.const 2546))
+(assert_return (invoke "rotate" (i32.const 512) (i32.const 12) (i32.const 32)) (i32.const 2560))
+;; A hit must not follow the invalid link at the shared tail.
+;; The next lookup for an absent key must demand it.
+(invoke "put" (i32.const 208) (i32.const 8192))
+(assert_return (invoke "rotate" (i32.const 512) (i32.const 12) (i32.const 0)) (i32.const 5120))
+(assert_trap (invoke "rotate" (i32.const 512) (i32.const 12) (i32.const 1)) "out of bounds memory access")
+(invoke "put" (i32.const 208) (i32.const 0))
+
 ;; Four misses on 268 observe the long chains. The remaining 255 queries
 ;; all ask for 12. Alternate deep hits at slots 6 and 14 for 127 pairs,
 ;; then hit slot zero. Each new root rules out reusing the last match.

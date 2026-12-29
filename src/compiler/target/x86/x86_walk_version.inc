@@ -904,22 +904,37 @@ struct WalkVersion {
       return false;
     };
     Access.RootFromKey = Access.Retain && RootFromKey();
-    return emitLookup(F, Join, Trips, D, V, K, Access, Emit);
+    return emitLookup(F, Join, Trips, D, V, K, Access, Decrement, Emit);
   }
 
   template <typename Encode>
   bool emitLookup(const CgFunction &F, unsigned Join, unsigned Trips,
                   unsigned D, unsigned V, unsigned K,
-                  const LookupAccess &Access, const Encode &Emit) {
+                  const LookupAccess &Access, const CgInstruction *Decrement,
+                  const Encode &Emit) {
     const auto &Read = Access.Read;
     const auto &Compare = Access.Compare;
     const auto &Advance = Access.Advance;
     const bool Mutable = Join != Last;
+    const bool Repeat = Access.CanRepeat && Access.Measure;
+    const bool Retain = Repeat && Access.Retain;
 
     auto Copy = [&](unsigned Number) {
-      for (auto &MI : *F.getCgBasicBlock(Number))
+      for (auto &MI : *F.getCgBasicBlock(Number)) {
+        // Recover space for the history path without moving the plain
+        // scan on tables where the key already determines the root.
+        if (Retain && !Access.RootFromKey && &MI == Decrement) {
+          // build() verified LEA32 -1, TEST32 and JNE at the latch.
+          // The signed entry guard and sole unit decrement keep Trips
+          // positive until the last subtraction. SUB therefore clears
+          // CF and OF and produces the same SF, ZF and PF as TEST.
+          emitRR(Code, 0, 0, 0x83, 5, Trips, false);
+          Code.push_back(1);
+          return true;
+        }
         if (!MI.isTerminator() && !isMetaInstruction(MI) && !Emit(MI, Code))
           return false;
+      }
       return true;
     };
     auto Save = [&](unsigned X, unsigned R) {
@@ -1051,8 +1066,6 @@ struct WalkVersion {
       Reload(Invariant, D);
       emitRR(Code, 0, 0, 0x85, D, V, false);
     };
-    const bool Repeat = Access.CanRepeat && Access.Measure;
-    const bool Retain = Repeat && Access.Retain;
     // A key is a pair of signed words. If either word exceeds its
     // observed maximum, no visited key can equal it. The two maxima
     // need not come from the same key. HitKey is dead between scans.
@@ -1194,7 +1207,8 @@ struct WalkVersion {
       Code.append(Compare.begin(), Compare.end());
     };
     auto ExitProbe = [&](unsigned Target) {
-      if (Target == PlainDone || Target == HistoryLatch)
+      if (Target == PlainDone || Target == HistoryLatch ||
+          Target == HistoryDone)
         JumpBack(Target, X86::COND_E);
       else
         jump(Target, X86::COND_E);
@@ -1609,7 +1623,16 @@ struct WalkVersion {
         auto Renew = [&] {
           emitRR(Code, 0x66, 0x0f, 0x76, Budget, Budget, false);
         };
+        // ShortCost is dead once we leave membership mode. Keep a
+        // separate ceiling on failed checks after unsuccessful scans.
+        // Each terminal miss consumes one bit of the qword. A reuse
+        // must skip a link to restore this ceiling in the peeled path.
+        constexpr unsigned ScanBudget = ShortCost;
+        auto RefillScans = [&] {
+          emitRR(Code, 0x66, 0x0f, 0x76, ScanBudget, ScanBudget, false);
+        };
         Renew();
+        RefillScans();
         emitRR(Code, 0x66, 0x0f, 0xef, LastKey, LastKey, false);
         // Put the latch before the history probes. Their short backward
         // exits share it with hits that do not need FIFO promotion.
@@ -1674,19 +1697,9 @@ struct WalkVersion {
           // comparison. MOV restores V without disturbing those flags.
           if (Peel)
             JumpBack(HistoryLatch, X86::COND_E);
+          RefillScans();
           Code.append(Compare.begin(), Compare.end());
-          jump(HistoryDone);
-          // PSRLQ by one charges a single failed history lookup. Both
-          // continuations start at D without replaying earlier probes.
-          Labels[HistoryMiss] = Code.size();
-          emitRR(Code, 0x66, 0x0f, 0x73, 2, Budget, false);
-          Code.push_back(1);
-          Reload(Budget, V);
-          emitRR(Code, 0, 0, 0x85, V, V, false);
-          jump(PlainProbe, X86::COND_E);
-          Labels[HistoryScan] = Code.size();
-          ProbeNode(HistoryDone, HistoryDone, true);
-          JumpBack(HistoryScan, X86::COND_NE);
+          // A scan hit branches back here without earning reuse credit.
           Labels[HistoryDone] = Code.size();
           auto Push = [&](unsigned X, unsigned Y) {
             emitRR(Code, 0x66, 0x0f, 0x73, 7, X, false);
@@ -1700,6 +1713,23 @@ struct WalkVersion {
           Push(Cursors, Scratch);
           JumpBack(HistoryLatch);
 
+          // Charge one bit for a failed check, then cap the remaining
+          // bits by the scan budget. Both paths resume at D. A terminal
+          // miss has no reusable position. Keep V, D and the null flags
+          // intact and bypass all three FIFO writes.
+          Labels[HistoryMiss] = Code.size();
+          emitRR(Code, 0x66, 0x0f, 0x73, 2, Budget, false);
+          Code.push_back(1);
+          emitRR(Code, 0x66, 0x0f, 0xdb, Budget, ScanBudget, false);
+          Reload(Budget, V);
+          emitRR(Code, 0, 0, 0x85, V, V, false);
+          jump(PlainProbe, X86::COND_E);
+          Labels[HistoryScan] = Code.size();
+          ProbeNode(HistoryDone, HistoryDone, true);
+          JumpBack(HistoryScan, X86::COND_NE);
+          emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
+          Code.push_back(1);
+          JumpBack(HistoryLatch);
           return true;
         };
         if (!EmitHistory(true))

@@ -356,6 +356,13 @@ allocation. These rules are disabled for dWasm.
   initializes the bounds and depth counter. Seed the bounds with the
   head and fold the already loaded second key exactly once. Later shallow
   hits restore equality at the latch without repeating the load.
+  For retained walks eligible for cross-root history, combine the
+  verified final i32 decrement and zero test into one subtraction
+  in each copied latch. The signed entry guard admits at least 32
+  trips, and the latch is the only counter write. Subtracting one
+  from a positive signed count cannot borrow or overflow, so the
+  defined test flags agree. Keep the original layout on tables
+  where the key alone selects the root.
   On the proof-free path put the latch before the prefix. Probe the
   current cursor separately, then probe in groups of three. A full
   group continues at the group entry, skipping the prefix and the
@@ -406,14 +413,24 @@ allocation. These rules are disabled for dWasm.
   key probe. Leave the queue intact in that case. Otherwise at least
   one link and two key probes were avoided, so push the matching entry
   again. Compare logical indices even when shifted addresses coincide.
-  A scanned result enters the queue as before, including a terminal zero.
-  Charge one bit of an all-ones qword per failed check. Continue from
-  the current cursor in demand order, switching permanently to the
-  grouped scan on the 64th failure. Never replay the prefix or a probe.
+  A suffix scan that finds a key inserts the position without earning
+  reuse credit. A scan ending at a null link skips insertion, preserving
+  all four positions and the terminal key, cursor, address and flags.
+  Track two low qwords, initially all ones. On a failed history check,
+  shift the check budget right by one bit and AND it with the scan
+  budget. If zero, switch permanently to grouped scanning from the
+  current cursor. Never replay the prefix or a probe. Otherwise scan
+  the suffix. A terminal miss shifts the scan budget right by one
+  bit. An exact history hit restores the check budget. Restore the
+  scan budget only when the match also skipped a link. Thus a run
+  of 64 terminal misses without a saved link forces fallback on
+  the next failed check, even if key-only hits renew the check budget.
+  Hits remain valid until that failed check.
   If the version exceeds 1536 bytes, first fold the separate plain
   probe back into the three-node group. If needed, omit the two direct
   history probes as well. This compact form checks history at the head
-  and pushes every result. If still too large, discard optional history
+  and credits both budgets on every exact hit. It also skips insertion
+  on terminal misses. If still too large, discard optional history
   and its fixups. Never change the original guest loop on rejection.
 - A direct indexed search may carry common key bits through a verified
   move to the front. Require a single straight-line update block and
