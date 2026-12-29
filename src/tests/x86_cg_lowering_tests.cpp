@@ -2288,9 +2288,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(ChargeScan),
                           std::end(ChargeScan)) != Finish,
               HasHistory);
-    EXPECT_EQ(std::search(Begin, Finish, std::begin(Cap), std::end(Cap)) !=
-                  Finish,
-              HasHistory);
+    auto *Limit = std::search(Begin, Finish, std::begin(Cap), std::end(Cap));
+    EXPECT_EQ(Limit != Finish, HasHistory);
     // Start without reserve (movq clears the high qword). Only the
     // exhausted path can shift a previously earned reserve into place.
     const unsigned char StartBudget[] = {0xf3, 0x44, 0x0f, 0x7e, 0xc7};
@@ -2303,10 +2302,17 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         std::search(Begin, Finish, std::begin(Consume), std::end(Consume));
     EXPECT_EQ(At != Finish, HasHistory);
     if (At != Finish) {
-      ASSERT_GE(At - Begin, 2);
-      EXPECT_EQ(At[-2], 0x75);
-      // JNE skips the entire reserve path, including its exit to plain.
-      EXPECT_EQ(At[-1], sizeof(Consume) + 5 + 4 + 2 + 6);
+      // After MOVD and TEST, JE goes out of line. The funded case
+      // falls through to the same probe that the refill JNE resumes.
+      constexpr int Gate = sizeof(Cap) + 4 + 2;
+      constexpr int Resume = sizeof(Consume) + 5 + 4 + 2;
+      ASSERT_GE(At - Limit, Gate + 2);
+      ASSERT_GE(Finish - At, Resume + 2);
+      EXPECT_EQ(Limit[Gate], 0x74);
+      EXPECT_EQ(Limit[Gate + 1], At - Limit - Gate - 2);
+      EXPECT_EQ(At[Resume], 0x75);
+      EXPECT_EQ(static_cast<int8_t>(At[Resume + 1]),
+                Limit + Gate + 2 - (At + Resume + 2));
     }
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Newest),
                           std::end(Newest)) != Finish,

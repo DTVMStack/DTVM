@@ -1755,7 +1755,16 @@ struct WalkVersion {
           emitRR(Code, 0x66, 0x0f, 0xdb, Budget, ScanBudget, false);
           Reload(Budget, V);
           emitRR(Code, 0, 0, 0x85, V, V, false);
-          const auto Funded = Forward(X86::COND_NE);
+          const auto Exhausted = Forward(X86::COND_E);
+          Labels[HistoryScan] = Code.size();
+          ProbeNode(HistoryDone, HistoryDone, true);
+          JumpBack(HistoryScan, X86::COND_NE);
+          emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
+          Code.push_back(1);
+          JumpBack(HistoryLatch);
+
+          if (!Bind(Exhausted))
+            return false;
           // Only on exhaustion, consume the reserve (if any) and clear
           // its high qword. Both continuations use the same cursor D.
           // A key-only hit cannot refill either half of ScanBudget.
@@ -1764,15 +1773,8 @@ struct WalkVersion {
           emitRR(Code, 0x66, 0x0f, 0x6f, Budget, ScanBudget, false);
           Reload(Budget, V);
           emitRR(Code, 0, 0, 0x85, V, V, false);
-          jump(PlainProbe, X86::COND_E);
-          if (!Bind(Funded))
-            return false;
-          Labels[HistoryScan] = Code.size();
-          ProbeNode(HistoryDone, HistoryDone, true);
           JumpBack(HistoryScan, X86::COND_NE);
-          emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
-          Code.push_back(1);
-          JumpBack(HistoryLatch);
+          JumpBack(PlainProbe);
           return true;
         };
         if (!EmitHistory(true))
