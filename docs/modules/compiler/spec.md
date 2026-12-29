@@ -321,8 +321,14 @@ allocation. These rules are disabled for dWasm.
 - If XMM11 through XMM15 are also dead, a read-only tagged lookup can
   retain one more complete miss. Collect the maximum of each signed
   16-bit half of the i32 key independently. Either half exceeding its
-  corresponding maximum proves absence. Never infer presence, ordering
-  or a matching position from these bounds. Accept an observation only
+  corresponding maximum proves absence. If the table index derives
+  solely from the key and an immediate AND leaves at most one bit,
+  at most two roots are possible. In this case also track the signed
+  word maxima of the complemented key, which reject values below the
+  observed minima. Initialize both pairs from the head and fold the
+  same demanded keys into both pairs. Test all four word comparisons.
+  Never infer presence, ordering or a matching position from these
+  bounds. Accept an observation only
   with a nonzero invariant mask, which leaves zero as an empty mask even
   when zero is a real logical root.
 - For this two-root policy the short observation charge applies to
@@ -386,8 +392,11 @@ allocation. These rules are disabled for dWasm.
   constant shifts. Reject this cost shortcut on an unknown definition
   or an intervening key change. It must never authorize a cached value.
   Keep the existing exact root checks and the plain head if it fits.
-  Otherwise consider history after 32 units during learning or 64 with an established
-  proof. Until then keep the membership policy. If the short charge
+  Otherwise count deep same-key root switches independently of repeat
+  renewals. Each cold switch drops one of four short charges. Admit
+  when the low charge reaches zero, at latest on the fourth switch.
+  Previous scans may already have cleared charges. For established
+  proofs keep the 64-unit observation window. If the short charge
   still applies at warm expiry, continue at the plain probe without
   repeating the prefix. A cold hit qualifies by its own depth.
   The switch to exact history discards both
@@ -418,19 +427,25 @@ allocation. These rules are disabled for dWasm.
   avoids wasting another slot on a consecutive duplicate. Older hits
   can still refresh their positions. Compare logical indices even when
   shifted addresses coincide.
-  A suffix scan that finds a key inserts the position without earning
-  reuse credit. A scan ending at a null link skips insertion, preserving
+  A suffix scan that finds a key normally inserts the position without
+  earning reuse credit. With two matching recent keys and 48 through
+  55 check bits left, temporarily skip insertion to interrupt cyclic
+  eviction. Intersect the key mask with the remaining credit and test
+  the low byte of the byte sign mask for 0x3f. This decision never
+  authorizes a reuse. An exact hit ends the pause. A scan ending at a null link skips insertion, preserving
   all four positions and the terminal key, cursor, address and flags.
   Use two 64-bit masks, initially all ones, for failed checks and
   terminal scans. Keep a reserve in the high half of the scan vector,
   initially zero. An exact hit restores the check mask. Only a hit
-  that saves a link also refills both halves of the scan vector,
-  including on a newest-entry hit. A suffix ending at null shifts both
-  halves right by one bit independently, aging the reserve as well.
+  that saves a link and refreshes an older entry also refills both
+  halves of the scan vector. A suffix ending at null shifts both halves
+  right by four bits independently. When this exhausts scan credit,
+  complete the guest latch exactly once. If another query is due, start
+  learning membership anew with no retained evidence.
   On a failed check shift the check mask right by one and cap it with
   the low scan mask. If the result is zero, shift the reserve into the
   low half, clearing the high half, and use it as the new check mask.
-  With no credit left, switch permanently to grouped scanning from
+  With no credit left at a failed check, switch permanently to grouped scanning from
   the current cursor. Otherwise continue the suffix scan there.
   No prefix or probe is replayed. After a productive reuse this bridges
   one additional cold interval. With no terminal misses or intervening

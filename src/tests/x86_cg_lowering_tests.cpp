@@ -1973,6 +1973,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     RootChange,
     LoadedRoot,
     IndexedRoot,
+    TwoBuckets,
     KeyBucket,
     OtherBucket,
     OverwriteValue,
@@ -2016,14 +2017,15 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         Promote,        WrongSuccessor, WrongHead,      KeyStore,
         ClobberNode,    Adjacent,       OverlapKey,     OverlapNext,
         Unaligned,      IndirectWrite,  KeyAlias,       LiveVector,
-        WrongStep,      NoMemory}) {
+        WrongStep,      NoMemory,       TwoBuckets}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
     const bool Field = V == Adjacent || V == OverlapKey || V == OverlapNext ||
                        V == Unaligned || V == IndirectWrite;
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
-    const bool Bucket = V == KeyBucket || V == OtherBucket;
+    const bool Derived = V == KeyBucket || V == TwoBuckets;
+    const bool Bucket = Derived || V == OtherBucket;
     const bool IndexedRootCase = Bucket || V == IndexedRoot ||
                                  V == OverwriteValue || V == CompactPrefix ||
                                  V == WidePrefix;
@@ -2071,7 +2073,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     // same-key, different-root transition unreachable.
     if (Bucket) {
       Emit(Outer, X86::MOV32rr, {Def(X86::ESI), Reg(X86::R9D)});
-      Emit(Outer, X86::AND32ri8, {Def(X86::ESI), Reg(X86::ESI), Imm(3)});
+      Emit(Outer, X86::AND32ri8,
+           {Def(X86::ESI), Reg(X86::ESI), Imm(V == TwoBuckets ? 1 : 3)});
       if (V == OtherBucket)
         Emit(Outer, X86::MOV32rr, {Def(X86::ESI), Reg(X86::R8D)});
       Emit(Outer, X86::SHL32ri, {Def(X86::ESI), Reg(X86::ESI), Imm(2)});
@@ -2227,8 +2230,14 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     // Only the retained tier waits for the second mismatch to copy
     // HeadKey to Maximum and initialize the depth counter. The preceding
     // JE exits before either operation, with the hit flags intact.
-    const unsigned char Start[] = {0x44, 0x0f, 0x28, 0xf8,
-                                   0x66, 0x0f, 0x76, 0xf6};
+    const unsigned char Start[] = {0x44, 0x0f, 0x28, 0xf8};
+    // Only two key-derived buckets justify the extra signed lower
+    // bounds. MOVQ must inspect both pairs of PCMPGTW results.
+    const unsigned char Both[] = {0x66, 0x4c, 0x0f, 0x7e,
+                                  0xca, 0x48, 0x85, 0xd2};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Both), std::end(Both)) !=
+                  Finish,
+              V == TwoBuckets);
     auto *Init = std::search(Begin, Finish, std::begin(Start), std::end(Start));
     EXPECT_EQ(Init != Finish, Retained);
     if (Init != Finish) {
@@ -2253,7 +2262,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     }
     // pslldq xmm4, 4 advances the exact cursor history. It must
     // never overwrite live vectors or appear on a mutating walk.
-    const bool HasHistory = Retained && V != WidePrefix && V != KeyBucket;
+    const bool HasHistory = Retained && V != WidePrefix && !Derived;
     const unsigned char History[] = {0x66, 0x0f, 0x73, 0xfc, 0x04};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(History),
                           std::end(History)) != Finish,
@@ -2280,10 +2289,21 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const unsigned char Countdown[] = {0x41, 0x83, 0xe9, 0x01};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Countdown),
                           std::end(Countdown)) != Finish,
-              Retained && V != KeyBucket);
-    // A history scan ending at null charges a bit in xmm8. The
+              Retained && !Derived);
+    // PSRLDQ consumes a cold switch independently of renewals. Only
+    // peeled history keeps the key mask and extracts admission bits.
+    const unsigned char Switch[] = {0x66, 0x41, 0x0f, 0x73, 0xd8, 0x04};
+    const unsigned char Pressure[] = {0x66, 0x41, 0x0f, 0xd7,
+                                      0xd5, 0x80, 0xfa, 0x3f};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Switch),
+                          std::end(Switch)) != Finish,
+              HasHistory);
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Pressure),
+                          std::end(Pressure)) != Finish,
+              HasHistory && V != CompactPrefix);
+    // A history scan ending at null charges four bits in xmm8. The
     // next failed check caps xmm7 before testing the remaining budget.
-    const unsigned char ChargeScan[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x01};
+    const unsigned char ChargeScan[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x04};
     const unsigned char Cap[] = {0x66, 0x41, 0x0f, 0xdb, 0xf8};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(ChargeScan),
                           std::end(ChargeScan)) != Finish,
