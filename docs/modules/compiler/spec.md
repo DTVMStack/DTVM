@@ -420,10 +420,10 @@ allocation. These rules are disabled for dWasm.
   shift the check budget right by one bit and AND it with the scan
   budget. If zero, switch permanently to grouped scanning from the
   current cursor. Never replay the prefix or a probe. Otherwise scan
-  the suffix. A terminal miss shifts the scan budget right by eight
-  bits. An exact history hit restores the check budget. Restore the
+  the suffix. A terminal miss shifts the scan budget right by one
+  bit. An exact history hit restores the check budget. Restore the
   scan budget only when the match also skipped a link. Thus a run
-  of eight terminal misses without a saved link forces fallback on
+  of 64 terminal misses without a saved link forces fallback on
   the next failed check, even if key-only hits renew the check budget.
   Hits remain valid until that failed check.
   If the version exceeds 1536 bytes, first fold the separate plain

@@ -1625,7 +1625,7 @@ struct WalkVersion {
         };
         // ShortCost is dead once we leave membership mode. Keep a
         // separate ceiling on failed checks after unsuccessful scans.
-        // Each terminal miss consumes one byte of the qword. A reuse
+        // Each terminal miss consumes one bit of the qword. A reuse
         // must skip a link to restore this ceiling in the peeled path.
         constexpr unsigned ScanBudget = ShortCost;
         auto RefillScans = [&] {
@@ -1728,7 +1728,7 @@ struct WalkVersion {
           ProbeNode(HistoryDone, HistoryDone, true);
           JumpBack(HistoryScan, X86::COND_NE);
           emitRR(Code, 0x66, 0x0f, 0x73, 2, ScanBudget, false);
-          Code.push_back(8);
+          Code.push_back(1);
           JumpBack(HistoryLatch);
           return true;
         };

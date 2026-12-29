@@ -2281,9 +2281,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Countdown),
                           std::end(Countdown)) != Finish,
               Retained && V != KeyBucket);
-    // A history scan ending at null charges a byte in xmm8. The
+    // A history scan ending at null charges a bit in xmm8. The
     // next failed check caps xmm7 before testing the remaining budget.
-    const unsigned char ChargeScan[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x08};
+    const unsigned char ChargeScan[] = {0x66, 0x41, 0x0f, 0x73, 0xd0, 0x01};
     const unsigned char Cap[] = {0x66, 0x41, 0x0f, 0xdb, 0xf8};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(ChargeScan),
                           std::end(ChargeScan)) != Finish,
