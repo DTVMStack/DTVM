@@ -244,7 +244,7 @@ struct WalkVersion {
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
   static constexpr unsigned Restore = Limit + 23, Slow = Restore + 1;
-  static constexpr unsigned RelearnWindow = WalkProofPolicy::Window;
+  static constexpr unsigned RelearnWindow = LoopProofPolicy::summaries().Trial;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
 
@@ -259,6 +259,23 @@ struct WalkVersion {
     }
     Jumps.emplace_back(Code.size(), Label);
     appendU32LE(Code, 0);
+  }
+
+  // Compare the unsigned age of an observation against a request budget.
+  // Each client proves a positive unit countdown. XMM stamps are local to
+  // one execution of the region. A zero stamp is older than any trial.
+  static unsigned taken(LoopProofPolicy::Gate Gate) {
+    return Gate.Below ? X86::COND_B : X86::COND_AE;
+  }
+
+  unsigned checkProofAge(unsigned Origin, unsigned Trips, unsigned Scratch,
+                         LoopProofPolicy::Gate Gate) {
+    ZEN_ASSERT(Gate.Threshold <= 127);
+    emitRR(Code, 0x66, 0x0f, 0x7e, Origin, Scratch, false);
+    emitRR(Code, 0, 0, 0x29, Trips, Scratch, false);
+    emitRR(Code, 0, 0, 0x83, 7, Scratch, false);
+    Code.push_back(Gate.Threshold);
+    return taken(Gate);
   }
 
   struct Promotion {
@@ -872,9 +889,15 @@ struct WalkVersion {
         Upper
       };
       static_assert(Origin < 5 && Empty < 9 && Upper < 10, "see privateBase");
+      constexpr auto Plan = LoopProofPolicy::positions();
+      static_assert(!Plan.renew().Below && Plan.renew(32).Threshold <= 127,
+                    "renew on unsigned stride threshold");
+      static_assert(Plan.Capacity == 4, "one SSE2 history bank");
+      static_assert(Plan.Price.usesToRepay() == 1,
+                    "one qualifying skip renews the trial");
       const unsigned Result = History ? unsigned(HitWord) : unsigned(Value);
       const unsigned Threshold =
-          WalkProofPolicy::ProbeMinSteps * Add.getOperand(4).getImm();
+          Plan.renew(Add.getOperand(4).getImm()).Threshold;
       enum {
         Learn,
         Read,
@@ -892,6 +915,8 @@ struct WalkVersion {
         ColdDone,
         Group,
         Found,
+        Retry,
+        ShortScan,
         GiveUp
       };
       auto Op = [&](unsigned O, unsigned L, unsigned R) {
@@ -1030,10 +1055,8 @@ struct WalkVersion {
         Op(0xef, Upper, Upper);
       jump(Commit);
       Labels[Charge] = Code.size();
-      Reload(Origin, V);
-      emitRR(Code, 0, 0, 0x29, Trips, V, false);
-      emitRR(Code, 0, 0, 0x83, 7, V, false);
-      Code.push_back(WalkProofPolicy::Trial - 1);
+      // The current request has not committed its latch yet.
+      const auto Retire = checkProofAge(Origin, Trips, V, Plan.expire(true));
       if (History) {
         jump(Commit, X86::COND_B);
         jump(Expired, X86::COND_A);
@@ -1071,7 +1094,7 @@ struct WalkVersion {
         jump(GiveUp, X86::COND_E);
         jump(Expired);
       } else {
-        jump(GiveUp, X86::COND_AE);
+        jump(GiveUp, Retire);
       }
       Labels[Commit] = Code.size();
       Reload(Result, V);
@@ -1079,12 +1102,12 @@ struct WalkVersion {
         return false;
       jump(Warm, X86::COND_NE);
       jump(End);
-      // Commit exactly once before returning to the original outer loop.
-      // Its prefix will therefore see the next request.
+      // Commit once, preserving the original transition for compact scans.
       Labels[GiveUp] = Code.size();
       Reload(Result, V);
       if (!Copy(Latch))
         return false;
+      const auto RetirementEdge = Jumps.size();
       jump(Slow, X86::COND_NE);
       jump(End);
       if (History) {
@@ -1133,7 +1156,7 @@ struct WalkVersion {
         if (!Copy(Outer))
           return false;
         emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
-        appendU32LE(Code, WalkProofPolicy::ProbeSampleMask);
+        appendU32LE(Code, Plan.sampleMask());
         jump(Older, X86::COND_E);
         if (RingGroups) {
           // This cold path can borrow Upper until the next trial reset.
@@ -1186,9 +1209,58 @@ struct WalkVersion {
         if (!Search(ColdRead, ColdDone, ColdGroup, ColdFound))
           return false;
       }
+      unsigned Budget = History ? WalkProofPolicy::ProbeHistoryBytes
+                                : WalkProofPolicy::ProbeBytes;
+      if (Groups || RingGroups) {
+        // The optional restart must not displace an otherwise viable
+        // grouped version. Redirect the exit only after the suffix fits.
+        const auto OriginalSize = Code.size();
+        const auto OriginalEdges = Jumps.size();
+        emitX86NopData(Code, (32 - Code.size() % 32) % 32);
+        Labels[Retry] = Code.size();
+        if (!Copy(Latch))
+          return false;
+        jump(End, X86::COND_E);
+        Labels[ShortScan] = Code.size();
+        if (!Copy(Outer))
+          return false;
+        // Match, empty and bound all complete exactly one query.
+        // Retry points to the copied latch, never to the prefix.
+        auto CommitIfDone = [&] {
+          const auto Rel = int64_t(Labels[Retry]) - int64_t(Code.size()) - 2;
+          if (llvm::isInt<8>(Rel)) {
+            Code.push_back(char(0x74));
+            Code.push_back(char(Rel));
+          } else
+            jump(Retry, X86::COND_E);
+        };
+        // Defer all history maintenance until a search would skip
+        // more than a whole group. ColdRead continues from the first
+        // unvisited cursor and completes without publishing a suffix.
+        for (unsigned I = 0; I < Plan.resumeDepth(); ++I) {
+          if (!Copy(Scan))
+            return false;
+          CommitIfDone();
+          if (Sentinel) {
+            if (!Copy(Next))
+              return false;
+            CommitIfDone();
+          }
+          if (!Copy(Step))
+            return false;
+          CommitIfDone();
+        }
+        jump(ColdRead);
+        if (Code.size() <= Budget + WalkProofPolicy::ProbeResumeBytes) {
+          Budget += WalkProofPolicy::ProbeResumeBytes;
+          Jumps[RetirementEdge].second = ShortScan;
+        } else {
+          Code.resize(OriginalSize);
+          Jumps.resize(OriginalEdges);
+        }
+      }
       Labels[End] = Code.size();
-      return finish(History ? WalkProofPolicy::ProbeHistoryBytes
-                            : WalkProofPolicy::ProbeBytes);
+      return finish(Budget);
     };
     if (Wide && Pairs) {
       if (Build(true, true))
@@ -1586,11 +1658,10 @@ struct WalkVersion {
     // A unit countdown measures requests since entry or the last
     // saved traversal, plus the cost of short observations. Charges
     // apply only inside the window and never affect guest state.
+    constexpr auto Plan = LoopProofPolicy::summaries();
+    static_assert(!Plan.contested().Below, "SBB masks gaps below threshold");
     auto CheckWindow = [&](unsigned R, unsigned N = RelearnWindow) {
-      Reload(WindowOrigin, R);
-      emitRR(Code, 0, 0, 0x29, Trips, R, false);
-      emitRR(Code, 0, 0, 0x83, 7, R, false);
-      Code.push_back(N);
+      checkProofAge(WindowOrigin, Trips, R, {N, false});
     };
     // Temp is dead on both cold continuations. The latch may have
     // changed V. Restore it in full without clobbering the flags.
@@ -2055,6 +2126,7 @@ struct WalkVersion {
     // length prefix and learning code so their sizes cannot move it.
     const bool Split = Access.Tagged && !Mutable;
     if (Split) {
+      size_t AccountingBytes = 0;
       jump(Init);
       EmitOther(Fingerprint ? Paid : Admit);
       EmitScan();
@@ -2087,6 +2159,19 @@ struct WalkVersion {
         Above(OldMax);
         jump(ScanPair, Fingerprint ? X86::COND_B : X86::COND_E);
         Labels[OldMissing] = Code.size();
+        if (Fingerprint) {
+          // The spare just avoided a scan. Record a non-adjacent use
+          // before resetting the trial. SBB/OR selects Trips for a gap
+          // beyond the resident set, UINT32_MAX otherwise. The latter
+          // always looks old for a positive signed countdown. MOVLHPS
+          // preserves the primary terminal address in the low qword.
+          checkProofAge(WindowOrigin, Trips, V, Plan.contested());
+          emitRR(Code, 0, 0, 0x19, V, V, false);
+          emitRR(Code, 0, 0, 0x09, Trips, V, false);
+          Save(HitKey, V);
+          emitRR(Code, 0, 0x0f, 0x16, Temp, HitKey, false);
+          AccountingBytes = Code.size() - Labels[OldMissing];
+        }
         Save(WindowOrigin, Trips);
         if (Access.AddressBytes) {
           emitRR(Code, 0x66, 0x0f, 0x70, HitKey,
@@ -2159,6 +2244,12 @@ struct WalkVersion {
         // walk carry the head key and next cursor directly into Learn.
         Labels[Admit] = Code.size();
         if (Fingerprint) {
+          // Displacing a recently consumed spare can waste both builds.
+          // Require a second request for the challenger instead. OneOff
+          // retains the normal expiry check and starts at the same root.
+          emitRR(Code, 0, 0x0f, 0x12, HitKey, Temp, false);
+          jump(OneOff, checkProofAge(HitKey, Trips, V, Plan.protect()));
+          AccountingBytes += Code.size() - Labels[Admit];
           Save(Pending, D);
           ReadAndCompare();
           jump(Done, X86::COND_E);
@@ -2184,6 +2275,14 @@ struct WalkVersion {
         } else
           Local(Learn);
       }
+      // Both predecessors jump over this gap. Charge just the inserted
+      // accounting instructions, including any REX prefixes. Preserve
+      // the relative alignment of all subsequent hot loops, including
+      // the ordinary scan used by requests that never build a summary.
+      if (Fingerprint &&
+          AccountingBytes < WalkProofPolicy::FilterAccountingBytes)
+        emitX86NopData(Code, WalkProofPolicy::FilterAccountingBytes -
+                                 AccountingBytes);
       Labels[Init] = Code.size();
       if (Fingerprint)
         emitRR(Code, 0x66, 0x0f, 0xef, HeadKey, HeadKey, false);
@@ -2267,12 +2366,9 @@ struct WalkVersion {
         // of renewals and short-scan charges. On a sparse miss restore
         // D and the null flags. V and the terminal address are intact.
         Labels[ObservedMiss] = Code.size();
-        Reload(OldTag, D);
-        emitRR(Code, 0, 0, 0x29, Trips, D, false);
-        emitRR(Code, 0, 0, 0x83, 7, D, false);
-        Code.push_back(Admission.MissGapLimit);
+        const auto BuildNow = checkProofAge(OldTag, Trips, D, Plan.admit());
         Save(OldTag, Trips);
-        Local(BuildSummary, X86::COND_B);
+        Local(BuildSummary, BuildNow);
         emitRR(Code, 0, 0, 0x31, D, D, false);
         jump(Next);
 
@@ -2348,7 +2444,8 @@ struct WalkVersion {
     emitRR(Code, 0x66, 0x0f, 0x76, Temp, Temp, false);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Temp, false);
     // Temp is dead after reduction. The continuation may observe the
-    // final scaled offset even on a rejected query.
+    // final scaled offset even on a rejected query. MOVD also clears
+    // the spare consumption stamp at every new indexed publication.
     if (Access.AddressBytes)
       Save(Temp, Access.Address);
     if (Access.Tagged) {
@@ -2505,6 +2602,8 @@ struct WalkVersion {
       EmitScan();
     Labels[Missing] = Code.size();
     if (Retain) {
+      static_assert(Plan.Price.usesToRepay() == 2 && Plan.Price.Saving == 8,
+                    "packed depth and repayment encoding");
       // [mask, a, b, short] -> [mask, b, short, short]. After two
       // avoided walks, lane one is zero only for a long chain.
       emitRR(Code, 0x66, 0x0f, 0x70, Invariant, Invariant, false);

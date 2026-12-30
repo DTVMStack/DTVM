@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "compiler/loop_proof_policy.h"
+
 namespace COMPILER {
 
 // Profitability only. The walk matcher must prove isolation and register
 // availability first. No budget or cost class can authorize a skipped load.
 struct WalkProofPolicy {
-  static constexpr unsigned Window = 64;
+  static constexpr unsigned Window = LoopProofPolicy::Window;
   static constexpr unsigned TerminalCharge = 4;
 
   // Additional evidence of traversal shortens the window without
@@ -27,20 +29,23 @@ struct WalkProofPolicy {
   // output loop can keep trying an unproductive pair of roots forever.
   // With no renewed credit after half a window, let the plain scan run
   // until the next sampling boundary.
-  static constexpr unsigned Trial = Window / 2;
-  static_assert((Window & (Window - 1)) == 0);
+  static constexpr unsigned Trial = LoopProofPolicy::positions().Trial;
 
   // Bound code size and require several saved steps for renewal.
-  static constexpr unsigned ProbeMinSteps = 3;
   static constexpr unsigned ProbeBytes = 512;
   static constexpr unsigned ProbeHistoryBytes = 768;
+  static constexpr unsigned ProbeResumeBytes = 224;
   // Two indexed roots, each with 256 + 128 membership bits, plus
   // the repeated negative path. Other walk budgets are unchanged.
-  static constexpr unsigned FilterBytes = 736;
+  // Reserve one complete fetch alignment interval for the two new
+  // accounting sequences so the old scan and history offsets stay stable.
+  static constexpr unsigned FilterAccountingBytes = 64;
+  static constexpr unsigned FilterBytes = 736 + FilterAccountingBytes;
 
   // Count guest requests, not time. A completed miss within this
   // interval is evidence for building a summary, never for using one.
-  static constexpr unsigned MissInterval = Window / 8;
+  static constexpr unsigned MissInterval =
+      LoopProofPolicy::summaries().admit().Threshold;
   static_assert(MissInterval > 1 && MissInterval <= 127);
 
   // The schedule controls observation and replacement. It cannot
@@ -55,11 +60,6 @@ struct WalkProofPolicy {
       return deferred() && FullHistory;
     }
   };
-  // Four consecutive requests per window can fill one SSE2 history bank.
-  static constexpr unsigned ProbeLanes = 4;
-  static constexpr unsigned ProbeSampleMask = Window - ProbeLanes;
-  static_assert(Window >= ProbeLanes && (ProbeLanes & (ProbeLanes - 1)) == 0);
-
   bool CrossRoot;
   bool KeepPosition;
 

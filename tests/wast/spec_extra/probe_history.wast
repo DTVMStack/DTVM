@@ -33,6 +33,15 @@
     end
     i32.const 8 local.get $last i32.store)
 
+  (func (export "shallow")
+    (local $n i32)
+    ;; A run of 95 first-word hits followed by deep and repeated keys.
+    i32.const 255 local.set $n
+    loop $fill
+      local.get $n i32.const 3 i32.shl i32.const 0 i32.store offset=4
+      local.get $n i32.const 1 i32.sub local.tee $n i32.const 160 i32.gt_u
+      br_if $fill
+    end)
   (func (export "run") (param $n i32) (result i32)
     (local $sum i32) (local $pos i32) (local $key i32)
     (local $word i32) (local $i i32)
@@ -68,4 +77,13 @@
 (assert_return (invoke "run" (i32.const 255)) (i32.const 3781276182))
 ;; A new start must still trap after a successful sampled lookup.
 (invoke "init" (i32.const 65533))
+(assert_trap (invoke "run" (i32.const 255)) "out of bounds memory access")
+
+(invoke "init" (i32.const 65279))
+(invoke "shallow")
+(assert_return (invoke "run" (i32.const 192)) (i32.const 566808896))
+(assert_return (invoke "run" (i32.const 193)) (i32.const 3378735167))
+(assert_return (invoke "run" (i32.const 255)) (i32.const 1408157727))
+(invoke "init" (i32.const 65533))
+(invoke "shallow")
 (assert_trap (invoke "run" (i32.const 255)) "out of bounds memory access")

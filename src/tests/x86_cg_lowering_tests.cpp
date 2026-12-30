@@ -1956,6 +1956,33 @@ TEST(X86CgLowering, CheckpointNeedsPrivateEntryAndDeadRegisters) {
   }
 }
 
+TEST(X86CgLowering, CrossLoopProofTransitions) {
+  constexpr auto Positions = LoopProofPolicy::positions();
+  constexpr auto Summaries = LoopProofPolicy::summaries();
+  EXPECT_EQ(Positions.Price.usesToRepay(), 1u);
+  EXPECT_EQ(Summaries.Price.usesToRepay(), 2u);
+
+  // A check on the final probe includes the in-flight request.
+  EXPECT_FALSE(Positions.expire(true).accepts(30));
+  EXPECT_TRUE(Positions.expire(true).accepts(31));
+  EXPECT_FALSE(Positions.expire(false).accepts(31));
+  EXPECT_TRUE(Positions.expire(false).accepts(32));
+  EXPECT_FALSE(Positions.renew(4).accepts(11));
+  EXPECT_TRUE(Positions.renew(4).accepts(12));
+  EXPECT_EQ(Positions.resumeDepth(), 5u);
+  EXPECT_EQ(Positions.sampleMask(), 60u);
+
+  EXPECT_TRUE(Summaries.admit().accepts(7));
+  EXPECT_FALSE(Summaries.admit().accepts(8));
+  EXPECT_FALSE(Summaries.contested().accepts(2));
+  EXPECT_TRUE(Summaries.contested().accepts(3));
+  EXPECT_TRUE(Summaries.protect().accepts(7));
+  EXPECT_FALSE(Summaries.protect().accepts(8));
+  // Neither an uninitialized stamp nor a dense-use sentinel is fresh.
+  EXPECT_FALSE(Summaries.protect().accepts(0u - 1u));
+  EXPECT_FALSE(Summaries.protect().accepts(0xffffffffu - 0x7fffffffu));
+}
+
 TEST(X86CgLowering, ScopeWalkProofBudget) {
   for (bool Retain : {false, true})
     for (bool Derived : {false, true})
@@ -2496,6 +2523,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(ActiveTag), Filter);
     EXPECT_EQ(Contains(SpareTag), Filter);
     EXPECT_EQ(Contains(Multiplier), Filter);
+    // Only deferred indexed summaries stamp the spare on a delayed use.
+    const unsigned char Gap[] = {0x83, 0xfa, 0x03, 0x19, 0xd2};
+    EXPECT_EQ(Contains(Gap), Filter);
     // A transfer preserves the spare mask/address in XMM12 and the
     // head/second pair in XMM0. The second hash slice is seven bits.
     const unsigned char MoveMap[] = {0x44, 0x0f, 0x16, 0xe1, 0x44, 0x0f,
