@@ -1976,11 +1976,13 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
   EXPECT_FALSE(Summaries.admit().accepts(8));
   EXPECT_FALSE(Summaries.contested().accepts(2));
   EXPECT_TRUE(Summaries.contested().accepts(3));
-  EXPECT_TRUE(Summaries.protect().accepts(7));
-  EXPECT_FALSE(Summaries.protect().accepts(8));
-  // Neither an uninitialized stamp nor a dense-use sentinel is fresh.
+  EXPECT_TRUE(Summaries.protect(true).accepts(7));
+  EXPECT_FALSE(Summaries.protect(true).accepts(8));
+  EXPECT_TRUE(Summaries.protect().accepts(31));
+  EXPECT_FALSE(Summaries.protect().accepts(32));
+  // An uninitialized stamp is old even for the largest signed countdown.
   EXPECT_FALSE(Summaries.protect().accepts(0u - 1u));
-  EXPECT_FALSE(Summaries.protect().accepts(0xffffffffu - 0x7fffffffu));
+  EXPECT_FALSE(Summaries.protect().accepts(0u - 0x7fffffffu));
 }
 
 TEST(X86CgLowering, ScopeWalkProofBudget) {
@@ -2231,7 +2233,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         Bucket || V == IndexedRoot || V == OutputLatch || V == ComputedQuery ||
         V == LoadedQuery || V == OverwriteValue || V == FullPrefix ||
         V == CompactPrefix || V == WidePrefix;
-    const bool Retained = V == LoadedRoot || V == RootChange || IndexedRootCase;
+    const bool Retained =
+        V == LoadedRoot || V == RootChange || IndexedRootCase || V == Adjacent;
     const bool Loaded = IndexedRootCase || LiveBackup || V == LoadedRoot ||
                         V == LiveTag || V == LivePending || V == LiveCredit ||
                         V == LiveCost || V == LiveHitKey || V == LiveHitCursor;
@@ -2447,14 +2450,16 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     // prefix requires the original save alongside the hit cursor.
     const unsigned char Hit[] = {0x66, 0x44, 0x0f, 0x6e, 0xca,
                                  0x66, 0x44, 0x0f, 0x6e, 0xd0};
-    EXPECT_EQ(
-        std::search(Begin, Finish, std::begin(Hit), std::end(Hit)) != Finish,
-        LiveBackup || (Retained && (!IndexedRootCase || V == OverwriteValue)));
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(Hit), std::end(Hit)) !=
+                  Finish,
+              LiveBackup || (Retained && ((!IndexedRootCase && V != Adjacent) ||
+                                          V == OverwriteValue)));
     // Keep XMM10 intact across proven misses only if the full root and
     // key can be captured and the repeat latch preserves the key.
-    const bool Keep = IndexedRootCase && !Derived && V != OverwriteValue &&
-                      V != ComputedQuery;
-    const bool Filter = Keep && V != OutputLatch;
+    const bool Keep = (IndexedRootCase || V == Adjacent) && !Derived &&
+                      V != OverwriteValue && V != ComputedQuery;
+    const bool Output = V == OutputLatch || V == Adjacent;
+    const bool Filter = Keep && !Output;
     // The bitmap takes over XMM15 and moves PMAXSW to XMM9.
     const unsigned char Bounds[] = {
         0x66, 0x44, 0x0f, 0xee,
@@ -2481,10 +2486,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         // Pack the head and second cursor without disturbing the spare
         // bitmap. Clear only the new small map. EDX must retain the
         // second key for a sparse null exit.
-        const unsigned char SaveSecond[] = {0x66, 0x0f, 0x6e, 0xc8, 0x66, 0x0f,
-                                            0x62, 0xd9, 0xf2, 0x0f, 0x10, 0xc3,
-                                            0x66, 0x0f, 0xef, 0xc9, 0x66, 0x44,
-                                            0x0f, 0x7e, 0xe0, 0x85, 0xc0};
+        const unsigned char SaveSecond[] = {
+            0x66, 0x0f, 0x6e, 0xc8, 0x66, 0x0f, 0x62, 0xd9, 0xf2,
+            0x0f, 0x10, 0xc3, 0x66, 0x0f, 0xef, 0xc9, 0x66, 0x4c,
+            0x0f, 0x7e, 0xe0, 0x48, 0x0f, 0xba, 0xe0, 0x20};
         auto *Observe = std::search(Begin, Init, std::begin(SaveSecond),
                                     std::end(SaveSecond));
         ASSERT_NE(Observe, Init);
@@ -2524,8 +2529,14 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(SpareTag), Filter);
     EXPECT_EQ(Contains(Multiplier), Filter);
     // Only deferred indexed summaries stamp the spare on a delayed use.
-    const unsigned char Gap[] = {0x83, 0xfa, 0x03, 0x19, 0xd2};
+    const unsigned char Gap[] = {0x83, 0xfa, 0x03, 0x72};
     EXPECT_EQ(Contains(Gap), Filter);
+    const unsigned char Prior[] = {0x66, 0x0f, 0x76, 0xf5, 0x0f, 0x16, 0xfe};
+    EXPECT_EQ(Contains(Prior), Filter);
+    const unsigned char Lease[] = {0x83, 0xfa, 0x20, 0x0f, 0x82};
+    EXPECT_EQ(Contains(Lease), Filter);
+    const unsigned char Bias[] = {0x83, 0xc2, 24};
+    EXPECT_EQ(Contains(Bias), Filter);
     // A transfer preserves the spare mask/address in XMM12 and the
     // head/second pair in XMM0. The second hash slice is seven bits.
     const unsigned char MoveMap[] = {0x44, 0x0f, 0x16, 0xe1, 0x44, 0x0f,
@@ -2627,8 +2638,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     // A disjoint output adds the age check and periodic resampling.
     const unsigned char CheckAge[] = {0x83, 0xfa, 0x20, 0x0f, 0x83};
     const unsigned char Sample[] = {0x41, 0xf7, 0xc1, 0x3f, 0, 0, 0};
-    EXPECT_EQ(Contains(CheckAge), V == OutputLatch);
-    EXPECT_EQ(Contains(Sample), V == OutputLatch);
+    EXPECT_EQ(Contains(CheckAge), Output);
+    EXPECT_EQ(Contains(Sample), Output);
     auto *Limit = std::search(Begin, Finish, std::begin(Cap), std::end(Cap));
     EXPECT_EQ(Limit != Finish, HasHistory);
     // Start without reserve (movq clears the high qword). Only the
@@ -2666,7 +2677,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
               V == Promote);
     if (Field) {
       // A static or guarded separation has a hot store copy.
-      const bool GuardIndex = V == Unaligned || V == DynamicField;
+      const bool GuardIndex = V == Unaligned || V == DynamicField ||
+                              V == OverlapKey || V == OverlapNext;
       const unsigned char Store[] = {
           0x89, 0x54,
           static_cast<unsigned char>(V == ScaledStore ? 0x71 : 0x31),
@@ -2676,31 +2688,32 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                                                std::end(Store))) != Finish;
            ++It)
         ++Copies;
-      EXPECT_EQ(Copies, V == Adjacent || GuardIndex ? 3u : 2u);
-      // TEST ESI,3 then TEST ESI,8. Both failure edges must land at
-      // the same cold latch after the store. Offset 16 and offset 8
-      // require opposite values of the separating bit.
-      const unsigned char Align[] = {0xf7, 0xc6, 3, 0, 0, 0, 0x0f, 0x85};
-      const unsigned char Lane[] = {
-          0xf7, 0xc6,
-          8,    0,
-          0,    0,
-          0x0f, static_cast<unsigned char>(V == DynamicField ? 0x84 : 0x85)};
-      EXPECT_EQ(Contains(Align), GuardIndex);
-      EXPECT_EQ(Contains(Lane), GuardIndex);
+      if (V == Adjacent)
+        EXPECT_GT(Copies,
+                  3u); // Conditional outputs also execute on history hits.
+      else
+        EXPECT_EQ(Copies, GuardIndex ? 3u : 2u);
+      // MOV EAX, mask / BT EAX, ESI / MOVQ RAX, XMM8 / JNC.
+      // Verify each bit independently by enumerating the four written
+      // bytes, even when the first byte has an unaligned displacement.
+      const unsigned char Test[] = {0x0f, 0xa3, 0xf0, 0x66, 0x4c,
+                                    0x0f, 0x7e, 0xc0, 0x0f, 0x83};
+      EXPECT_EQ(Contains(Test), GuardIndex);
       if (GuardIndex) {
-        auto *A =
-            std::search(Begin, Finish, std::begin(Align), std::end(Align));
-        auto *B = std::search(Begin, Finish, std::begin(Lane), std::end(Lane));
-        ASSERT_NE(A, Finish);
-        ASSERT_NE(B, Finish);
-        ASSERT_GE(Finish - A, 12);
-        ASSERT_GE(Finish - B, 12);
-        int32_t Left, Right;
-        std::memcpy(&Left, A + 8, 4);
-        std::memcpy(&Right, B + 8, 4);
-        EXPECT_EQ(B - A, 12);
-        EXPECT_EQ(int64_t(Left) - Right, B - A);
+        const auto *At =
+            std::search(Begin, Finish, std::begin(Test), std::end(Test));
+        ASSERT_NE(At, Finish);
+        ASSERT_GE(At - Begin, 6);
+        EXPECT_EQ(At[-6], 0xc7);
+        EXPECT_EQ(At[-5], 0xc0);
+        uint32_t Mask;
+        std::memcpy(&Mask, At - 4, sizeof(Mask));
+        for (unsigned J = 0; J < 32; ++J) {
+          bool Safe = true;
+          for (unsigned Byte = 0; Byte < 4; ++Byte)
+            Safe &= ((J + Offset + Byte) % 16) >= 8;
+          EXPECT_EQ((Mask >> J) & 1, unsigned(Safe)) << J;
+        }
       }
     }
     Ctx.finalize();
