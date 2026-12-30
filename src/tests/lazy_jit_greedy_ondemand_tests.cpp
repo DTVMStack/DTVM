@@ -1521,21 +1521,25 @@ TEST(LazyJitGreedyOndemand,
   const auto Stats = Lazy->getOSRStats();
   ASSERT_GE(Stats.CompiledSites, 3u);
   EXPECT_EQ(Stats.FailedSites, 0u);
-  // All three private helpers remain on their OSR continuations without
-  // duplicate full-function background GreedyRA compilation.
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  EXPECT_EQ(Lazy->getBackgroundPublishCount(), 3u);
-  EXPECT_EQ(Lazy->getGreedyRACodePtr(1), nullptr);
-  EXPECT_EQ(Lazy->getGreedyRACodePtr(2), nullptr);
-  EXPECT_EQ(Lazy->getGreedyRACodePtr(3), nullptr);
-
-  const auto QueuedBefore = Lazy->getOSRStats().QueuedSites;
+  // Tier-0 can inline leaf_step, but the OSR continuation calls its stub.
+  // Publication may finish just after the last run_callful above. Execute
+  // that continuation once before measuring steady-state compilations.
+  EXPECT_EQ(callI32(*RT, *Inst, "run_callful", 1024), ExpectedCallful(1024));
   const auto Tier0Before = Lazy->getForegroundTier0CompileCount();
+  EXPECT_LE(Tier0Before, 4u); // Three private loops and at most one leaf.
   EXPECT_EQ(callI32(*RT, *Inst, "run_callful", 1024), ExpectedCallful(1024));
   EXPECT_EQ(callI32(*RT, *Inst, "run_callfree", 1024), ExpectedCallfree(1024));
   EXPECT_EQ(callI32(*RT, *Inst, "run_fsm", 1024), ExpectedFsm(1024));
   EXPECT_EQ(Lazy->getForegroundTier0CompileCount(), Tier0Before);
-  EXPECT_EQ(Lazy->getOSRStats().QueuedSites, QueuedBefore);
+  EXPECT_EQ(Lazy->getOSRStats().QueuedSites, Stats.QueuedSites);
+
+  // Only the three exports should have full-function background compiles.
+  EXPECT_EQ(Lazy->getOSRStats().PromotedFunctions, 0u);
+  EXPECT_EQ(Lazy->getBackgroundCompileCount(), 3u);
+  EXPECT_EQ(Lazy->getBackgroundPublishCount(), 3u);
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(1), nullptr);
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(2), nullptr);
+  EXPECT_EQ(Lazy->getGreedyRACodePtr(3), nullptr);
 }
 
 TEST(LazyJitGreedyOndemand,

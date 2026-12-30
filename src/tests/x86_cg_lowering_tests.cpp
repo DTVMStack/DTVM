@@ -1977,6 +1977,10 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
   enum Variant {
     Array,
     Wrapped,
+    FoldedStop,
+    LiveUpper,
+    RingBeyond,
+    SparseMask,
     LiveHistory,
     BeyondInitial,
     Displaced,
@@ -1989,9 +1993,10 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     CursorAlias,
     NoMemory
   };
-  for (auto V : {Array, Wrapped, LiveHistory, BeyondInitial, Displaced, NonUnit,
-                 AliasStore, LiveVector, WrongIndex, ReadFlags, ChangedLimit,
-                 CursorAlias, NoMemory}) {
+  for (auto V :
+       {Array, Wrapped, FoldedStop, LiveUpper, RingBeyond, SparseMask,
+        LiveHistory, BeyondInitial, Displaced, NonUnit, AliasStore, LiveVector,
+        WrongIndex, ReadFlags, ChangedLimit, CursorAlias, NoMemory}) {
     SCOPED_TRACE(V);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -2006,8 +2011,8 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
       return B;
     };
     auto *Entry = Block(), *Outer = Block(), *Scan = Block(),
-         *Empty = V == Wrapped ? Block() : nullptr, *Step = Block(),
-         *Tail = Block(), *End = Block();
+         *Empty = (V >= Wrapped && V <= SparseMask) ? Block() : nullptr,
+         *Step = Block(), *Tail = Block(), *End = Block();
     auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
     auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
     auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
@@ -2026,7 +2031,7 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     Emit(Scan, X86::MOV32rm,
          {Def(X86::ECX), Reg(X86::RAX), Imm(1),
           Reg(V == WrongIndex ? X86::R8 : X86::RDX),
-          Imm(V == Displaced ? 65535 : 0), Reg(0)});
+          Imm(V == Displaced || V == RingBeyond ? 65535 : 0), Reg(0)});
     Emit(Scan, X86::CMP32rr,
          {Reg(X86::ECX), Reg(V == CursorAlias ? X86::EDX : X86::EDI)});
     emitCondBr(MF, *Scan, Tail, X86::COND_E);
@@ -2040,10 +2045,11 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
          {Def(X86::EDX), Reg(X86::RDX), Imm(1), Reg(0),
           Imm(V == NonUnit ? 8 : 4), Reg(0)});
     if (Empty)
-      Emit(Step, X86::AND32ri, {Def(X86::EDX), Reg(X86::EDX), Imm(1023)});
+      Emit(Step, X86::AND32ri,
+           {Def(X86::EDX), Reg(X86::EDX), Imm(V == SparseMask ? 1015 : 1023)});
     if (V == ChangedLimit)
       Emit(Step, X86::CMP32rr, {Reg(X86::EDX), Reg(X86::ESI)});
-    else
+    else if (V != FoldedStop)
       Emit(Step, X86::CMP32ri,
            {Reg(X86::EDX), Imm(V == BeyondInitial ? 65540 : 512)});
     emitCondBr(MF, *Step, Scan, X86::COND_NE);
@@ -2061,6 +2067,8 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     Tail->addSuccessorWithoutProb(End);
     if (V == LiveVector)
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
+    if (V == LiveUpper)
+      Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM9)});
     if (V == LiveHistory)
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM8)});
     emitRet(MF, *End);
@@ -2082,7 +2090,7 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     // A busy extra register preserves the compact adjacent-only plan.
     EXPECT_EQ(Contains(Inputs), V == LiveHistory);
     EXPECT_EQ(Contains(LastWord), V == LiveHistory);
-    const bool Wide = V == Array || V == Wrapped || V == BeyondInitial ||
+    const bool Wide = V == Array || Empty || V == BeyondInitial ||
                       V == Displaced || V == NonUnit;
     const unsigned char PushTag[] = {0x66, 0x0f, 0x73, 0xf8, 0x04};
     const unsigned char Output[] = {0x66, 0x0f, 0x7e, 0xe9};
@@ -2090,13 +2098,15 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     EXPECT_EQ(Contains(PushTag), Wide);
     EXPECT_EQ(Contains(Output), Wide);
     EXPECT_EQ(Contains(Sample), Wide);
-    // Only the contiguous range known to fit the initial page may read
-    // four words at a time. Both the trial and sampled scan use it.
+    // The ring needs an extra temporary and a gap-free wrap mask.
+    const bool Ring = V == Wrapped || V == FoldedStop;
     const unsigned char Group[] = {0xf3, 0x0f, 0x6f, 0x3c, 0x10};
-    EXPECT_EQ(Contains(Group), V == Array);
+    const unsigned char Pack[] = {0x66, 0x41, 0x0f, 0x6b, 0xf9};
+    EXPECT_EQ(Contains(Group), V == Array || Ring);
+    EXPECT_EQ(Contains(Pack), Ring);
     const unsigned char FirstByte[] = {0x0f, 0xbc, 0xc9};
-    EXPECT_EQ(Contains(FirstByte), V == Array);
-    EXPECT_EQ(Contains(Distance), V == Wrapped);
+    EXPECT_EQ(Contains(FirstByte), V == Array || Ring);
+    EXPECT_EQ(Contains(Distance), Empty && V != SparseMask);
   }
 }
 
@@ -2403,16 +2413,21 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(
         std::search(Begin, Finish, std::begin(Hit), std::end(Hit)) != Finish,
         LiveBackup || (Retained && (!IndexedRootCase || V == OverwriteValue)));
-    // pmaxsw xmm15, xmm3 updates both signed 16-bit bounds. A live
-    // backup register must disable this tier while retaining hit reuse.
-    const unsigned char Bounds[] = {0x66, 0x44, 0x0f, 0xee, 0xfb};
+    // Keep XMM10 intact across proven misses only if the full root and
+    // key can be captured and the repeat latch preserves the key.
+    const bool Keep = IndexedRootCase && !Derived && V != OverwriteValue &&
+                      V != ComputedQuery;
+    const bool Filter = Keep && V != OutputLatch;
+    // The bitmap takes over XMM15 and moves PMAXSW to XMM9.
+    const unsigned char Bounds[] = {
+        0x66, 0x44, 0x0f, 0xee,
+        static_cast<unsigned char>(Filter ? 0xcb : 0xfb)};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Bounds),
                           std::end(Bounds)) != Finish,
               Retained);
-    // Only the retained tier waits for the second mismatch to copy
-    // HeadKey to Maximum and initialize the depth counter. The preceding
-    // JE exits before either operation, with the hit flags intact.
-    const unsigned char Start[] = {0x44, 0x0f, 0x28, 0xf8};
+    // The second hit must escape before any reduction state is seeded.
+    const unsigned char Start[] = {
+        0x44, 0x0f, 0x28, static_cast<unsigned char>(Filter ? 0xc8 : 0xf8)};
     // Only two key-derived buckets justify the extra signed lower
     // bounds. MOVQ must inspect both pairs of PCMPGTW results.
     const unsigned char Both[] = {0x66, 0x4c, 0x0f, 0x7e,
@@ -2423,14 +2438,13 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     auto *Init = std::search(Begin, Finish, std::begin(Start), std::end(Start));
     EXPECT_EQ(Init != Finish, Retained);
     if (Init != Finish) {
-      ASSERT_GE(Init - Begin, 6);
+      // The filter first saves the second cursor and its key.
+      ASSERT_GE(Init - Begin, Filter ? 14 : 6);
+      if (Filter)
+        Init -= 8;
       EXPECT_EQ(Init[-6], 0x0f);
       EXPECT_EQ(Init[-5], 0x84);
     }
-    // Keep XMM10 intact across proven misses only if the full root and
-    // key can be captured and the repeat latch preserves the key.
-    const bool Keep = IndexedRootCase && !Derived && V != OverwriteValue &&
-                      V != ComputedQuery;
     const unsigned char Remember[] = {0x66, 0x44, 0x0f, 0x6c, 0xd6};
     const unsigned char Recall[] = {0x41, 0x0f, 0x50, 0xd1, 0x83, 0xfa, 0x0e};
     const unsigned char Invalidate[] = {0x66, 0x45, 0x0f, 0xef, 0xd2};
@@ -2441,14 +2455,20 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(Remember), Keep);
     EXPECT_EQ(Contains(Recall), Keep);
     EXPECT_EQ(Contains(Invalidate), Keep);
-    // A completed scan publishes the exact missing key in lane one.
+    // A completed scan publishes the exact missing key in Max[1] or Tag[3].
     // Both resident roots must consult their own lane.
     const unsigned char Publish[] = {0x66, 0x45, 0x0f, 0x62, 0xf9};
     const unsigned char Active[] = {0x66, 0x45, 0x0f, 0x70, 0xcf, 0x55};
     const unsigned char Spare[] = {0x66, 0x45, 0x0f, 0x70, 0xce, 0x55};
-    EXPECT_EQ(Contains(Publish), Keep);
-    EXPECT_EQ(Contains(Active), Keep);
-    EXPECT_EQ(Contains(Spare), Keep);
+    EXPECT_EQ(Contains(Publish), Keep && !Filter);
+    EXPECT_EQ(Contains(Active), Keep && !Filter);
+    EXPECT_EQ(Contains(Spare), Keep && !Filter);
+    const unsigned char ActiveTag[] = {0x66, 0x44, 0x0f, 0x70, 0xcd, 0xff};
+    const unsigned char SpareTag[] = {0x66, 0x45, 0x0f, 0x70, 0xcb, 0xff};
+    const unsigned char Multiplier[] = {0xb9, 0x79, 0x37, 0x9e};
+    EXPECT_EQ(Contains(ActiveTag), Filter);
+    EXPECT_EQ(Contains(SpareTag), Filter);
+    EXPECT_EQ(Contains(Multiplier), Filter);
     // The warm depth counter borrows XMM9 when XMM10 holds the tuple.
     const unsigned char Seed[] = {
         0x66, 0x45, 0x0f, 0x6f, static_cast<unsigned char>(Keep ? 0xc8 : 0xd0)};

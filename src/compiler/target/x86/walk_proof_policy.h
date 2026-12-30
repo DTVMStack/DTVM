@@ -34,6 +34,8 @@ struct WalkProofPolicy {
   static constexpr unsigned ProbeMinSteps = 3;
   static constexpr unsigned ProbeBytes = 512;
   static constexpr unsigned ProbeHistoryBytes = 768;
+  // Extra packing and membership checks for two indexed roots.
+  static constexpr unsigned FilterBytes = 336;
   // Four consecutive requests per window can fill one SSE2 history bank.
   static constexpr unsigned ProbeLanes = 4;
   static constexpr unsigned ProbeSampleMask = Window - ProbeLanes;
