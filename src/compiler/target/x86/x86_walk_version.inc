@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 15, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 18, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = WalkProofPolicy::Window;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -1570,9 +1570,12 @@ struct WalkVersion {
       WarmDepth,
       WarmProbe,
       Fold,
-      KnownMember
+      KnownMember,
+      Observe,
+      ObservedMiss,
+      BuildSummary
     };
-    static_assert(KnownMember < Restore,
+    static_assert(BuildSummary < Restore,
                   "lookup labels overlap reserved exits");
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     // A unit countdown measures requests since entry or the last
@@ -1711,7 +1714,8 @@ struct WalkVersion {
     // For independent request streams retain the existing exact negative
     // and word bounds. Add two 128-bit halves per root. Only indexed walks
     // can borrow D before the link load and A before a warm scan.
-    const bool Fingerprint = RememberMiss && !Access.HasOutput;
+    const auto Admission = Policy.admission(Access.HasOutput);
+    const bool Fingerprint = Admission.deferred();
     auto Hash = [&](unsigned Src) {
       // High byte of a wrapping 32-bit multiplicative hash. Collisions
       // merely request a normal scan. No address is derived from it.
@@ -2096,6 +2100,9 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0x72, 6, ShortCost, false);
       Code.push_back(4); // pslld 4 gives 16 per lane
     }
+    // Start the first observation interval at region entry or reset.
+    if (Fingerprint)
+      Save(OldTag, Trips);
     Labels[Cold] = Code.size();
     if (!Copy(First))
       return false;
@@ -2126,13 +2133,49 @@ struct WalkVersion {
       jump(Next, X86::COND_E);
       if (Fingerprint) {
         Save(Second, D);
-        Save(Temp, V);
+        // The spare owns OldTag exactly while OldInvariant is nonzero.
+        // Otherwise its low lane records the last cold miss countdown.
+        // Pure hits never need the hash reduction. Observe the suffix
+        // in demand order, keeping the usual depth counter for ColdHit.
+        Reload(OldInvariant, V);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        Local(BuildSummary, X86::COND_NE);
+        emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
+        Labels[Observe] = Code.size();
+        emitRR(Code, 0x66, 0x0f, 0x73, 3, Pending, false);
+        Code.push_back(2);
+        Code.append(Advance.begin(), Advance.end());
+        Local(ObservedMiss, X86::COND_E);
+        ReadAndCompare();
+        JumpBack(Observe, X86::COND_NE);
+        jump(ColdHit);
+
+        // Trips decreases once per request. Test spacing independently
+        // of renewals and short-scan charges. On a sparse miss restore
+        // D and the null flags. V and the terminal address are intact.
+        Labels[ObservedMiss] = Code.size();
+        Reload(OldTag, D);
+        emitRR(Code, 0, 0, 0x29, Trips, D, false);
+        emitRR(Code, 0, 0, 0x83, 7, D, false);
+        Code.push_back(Admission.MissGapLimit);
+        Save(OldTag, Trips);
+        Local(BuildSummary, X86::COND_B);
+        emitRR(Code, 0, 0, 0x31, D, D, false);
+        jump(Next);
+
+        // Retrace only an immutable chain that just reached null,
+        // or fold directly on admission of a second root. The prefix
+        // and the guest latch still execute exactly once.
+        Labels[BuildSummary] = Code.size();
+        // Both paths enter the common fold at the head. Reconstruct
+        // the address only. The saved head still holds the loaded key.
+        Reload(Tag, D);
+        Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
+        emitRR(Code, 0, 0x0f, 0x28, Temp, HeadKey, false);
         emitRR(Code, 0, 0x0f, 0x28, HitKey, HeadKey, false);
         emitRR(Code, 0x66, 0x0f, 0xef, Maximum, Maximum, false);
         emitRR(Code, 0x66, 0x0f, 0xef, LastKey, LastKey, false);
         Reload(HeadKey, V);
-        Insert();
-        Reload(Temp, V);
       } else {
         emitRR(Code, 0, 0x0f, 0x28, Maximum, HeadKey, false);
         if (BothBounds)
@@ -2148,8 +2191,10 @@ struct WalkVersion {
     Labels[Probe] = Code.size();
     ReadAndCompare();
     jump(Repeat ? ColdHit : Next, X86::COND_E);
-    // The peeled mismatch already loaded V. Count and fold it once.
-    Labels[Fold] = Code.size();
+    // A summary starts at the saved head. Only later nodes count
+    // towards depth. Other reductions start at the second mismatch.
+    if (!Fingerprint)
+      Labels[Fold] = Code.size();
     if (Access.Measure) {
       // Drop a word per failed probe when measuring a hit. Waiting
       // eight probes avoids renewing observation on short hit-only
@@ -2161,6 +2206,7 @@ struct WalkVersion {
     Save(Temp, V);
     if (Fingerprint) {
       emitRR(Code, 0x66, 0x0f, 0xee, HitKey, Temp, false);
+      Labels[Fold] = Code.size();
       Insert();
       Reload(Temp, V);
     } else if (Retain) {
@@ -2518,6 +2564,8 @@ struct WalkVersion {
         const auto BodyFixups = Jumps.size();
         auto EmitHistory = [&](bool Peel) {
           const bool Extend = Policy.KeepPosition && Peel;
+          const bool PositionsFirst = Admission.positionsFirst(Extend);
+          const bool PeelFirst = Peel && !PositionsFirst;
           // These local edges are rebound on each size retry. Keep
           // them short so the peeled history still fits on indexed walks.
           auto Forward = [&](unsigned CC) {
@@ -2532,10 +2580,10 @@ struct WalkVersion {
             Code[At] = char(Distance);
             return true;
           };
-          // Pay for history only if we can skip a suffix. On a hit or
-          // null in the first two probes, bypass both matching and FIFO
-          // updates. Root still describes the full logical index.
-          if (Peel) {
+          // Keep the original shallow exits for output-producing walks.
+          // For immutable full history the saved tuple proves the whole
+          // prefix. Move both demanded probes behind the second bank.
+          if (PeelFirst) {
             ProbeNode(HistoryLatch, HistoryLatch, false);
             ProbeNode(HistoryLatch, HistoryLatch, false);
           }
@@ -2586,17 +2634,16 @@ struct WalkVersion {
             emitRR(Code, 0x66, 0x0f, 0x73, 2, Budget, false);
             Code.push_back(WalkProofPolicy::ReuseCredit);
           }
-          // A hit pays for observation. Only a skipped link also earns a
-          // FIFO slot. XCHG keeps the unscaled next cursor in V while we
-          // reconstruct the address of the proven first match in D.
-          emitRR(Code, 0, 0, Peel ? 0x87 : 0x89, V, D, false);
+          // For a peeled prefix compare the next cursor to grade reuse.
+          // PositionsFirst always avoids at least two link reads.
+          emitRR(Code, 0, 0, PeelFirst ? 0x87 : 0x89, V, D, false);
           Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
-          if (Peel)
+          if (PeelFirst)
             emitRR(Code, 0, 0, 0x39, V, D, false);
           emitRR(Code, 0, 0, 0x89, K, V, false);
           // Equal i32 cursors set exactly the flags of the equal key
           // comparison. MOV restores V without disturbing those flags.
-          if (Peel)
+          if (PeelFirst)
             JumpBack(HistoryLatch, X86::COND_E);
           if (Peel) {
             // A newest hit renews checks only. Repeatedly skipping the
@@ -2611,6 +2658,12 @@ struct WalkVersion {
           if (Peel)
             Renew();
           RefillScans();
+          if (PositionsFirst) {
+            // Keep both banks stable on a validated hit. Reinserting it
+            // could evict an independent tuple without adding evidence.
+            Code.append(Compare.begin(), Compare.end());
+            JumpBack(HistoryLatch);
+          }
           // A scan hit enters here without earning credit.
           Labels[HistoryDone] = Code.size();
           size_t Bypass = 0;
@@ -2673,6 +2726,10 @@ struct WalkVersion {
             emitRR(Code, 0x66, 0x0f, 0xdb, Matches, ExtraCursors, false);
             Reduce();
             JumpBack(HistoryHit, X86::COND_NE);
+          }
+          if (PositionsFirst) {
+            ProbeNode(HistoryLatch, HistoryLatch, false);
+            ProbeNode(HistoryLatch, HistoryLatch, false);
           }
           // Charge one bit for a failed check, then cap the remaining
           // bits by the scan budget. Both paths resume at D. A terminal

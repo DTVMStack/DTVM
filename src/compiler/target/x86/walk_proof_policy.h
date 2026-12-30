@@ -35,7 +35,25 @@ struct WalkProofPolicy {
   static constexpr unsigned ProbeBytes = 512;
   static constexpr unsigned ProbeHistoryBytes = 768;
   // Extra packing and membership checks for two indexed roots.
-  static constexpr unsigned FilterBytes = 336;
+  static constexpr unsigned FilterBytes = 368;
+
+  // Count guest requests, not time. A completed miss within this
+  // interval is evidence for building a summary, never for using one.
+  static constexpr unsigned MissInterval = Window / 8;
+  static_assert(MissInterval > 1 && MissInterval <= 127);
+
+  // The schedule controls observation and replacement. It cannot
+  // strengthen the proof supplied by the matched loop.
+  struct Admission {
+    unsigned MissGapLimit;
+    bool deferred() const { return MissGapLimit != 0; }
+
+    // An exact first position in a read-only region needs no prefix
+    // recheck. Only scanned hits may insert while in this mode.
+    bool positionsFirst(bool FullHistory) const {
+      return deferred() && FullHistory;
+    }
+  };
   // Four consecutive requests per window can fill one SSE2 history bank.
   static constexpr unsigned ProbeLanes = 4;
   static constexpr unsigned ProbeSampleMask = Window - ProbeLanes;
@@ -48,6 +66,10 @@ struct WalkProofPolicy {
                                           bool CarryKey) {
     const bool CrossRoot = Retained && !RootFromKey;
     return {CrossRoot, CrossRoot && CarryKey};
+  }
+
+  constexpr Admission admission(bool HasOutput) const {
+    return {KeepPosition && !HasOutput ? MissInterval : 0u};
   }
 
   constexpr bool sampleOutput(bool HasOutput) const {
