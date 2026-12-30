@@ -1961,6 +1961,8 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
   constexpr auto Summaries = LoopProofPolicy::summaries();
   EXPECT_EQ(Positions.Price.usesToRepay(), 1u);
   EXPECT_EQ(Summaries.Price.usesToRepay(), 2u);
+  EXPECT_EQ(Summaries.Price.usesToRepay(true), 1u);
+  EXPECT_EQ(Positions.Price.usesToRepay(true), 1u);
 
   // A check on the final probe includes the in-flight request.
   EXPECT_FALSE(Positions.expire(true).accepts(30));
@@ -1983,6 +1985,42 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
   // An uninitialized stamp is old even for the largest signed countdown.
   EXPECT_FALSE(Summaries.protect().accepts(0u - 1u));
   EXPECT_FALSE(Summaries.protect().accepts(0u - 0x7fffffffu));
+}
+
+TEST(X86CgLowering, ClassifyLoopProofWrites) {
+  using Effect = LoopProofFields::Effect;
+  // Exhaust all byte starts, including a wrapping record and layouts
+  // where the key overlaps the link. The oracle compares single bytes.
+  for (unsigned Shift : {3u, 4u, 5u, 6u}) {
+    const unsigned Stride = 1u << Shift;
+    for (unsigned Link : {0u, Stride - 2}) {
+      for (unsigned Key = 0; Key < Stride; ++Key) {
+        const LoopProofFields Fields{Link, Key};
+        for (unsigned I = 0; I < Stride; ++I) {
+          auto Overlaps = [&](unsigned Start) {
+            for (unsigned A = 0; A < 4; ++A)
+              for (unsigned B = 0; B < 4; ++B)
+                if ((I + A) % Stride == (Start + B) % Stride)
+                  return true;
+            return false;
+          };
+          auto Expected = Effect::Invalidate;
+          if (!Overlaps(Link))
+            Expected = I == Key        ? Effect::ReplaceKey
+                       : Overlaps(Key) ? Effect::Invalidate
+                                       : Effect::Preserve;
+          EXPECT_EQ(Fields.classify(I, Shift), Expected);
+          EXPECT_EQ(Fields.classify(I - Stride, Shift), Expected);
+          // The 32-bit BT projection may conservatively discard a proof.
+          if (Fields.classify(I, std::min(Shift, 5u)) == Effect::Preserve)
+            EXPECT_EQ(Expected, Effect::Preserve);
+        }
+      }
+    }
+  }
+  const LoopProofFields Fields{0, 4};
+  EXPECT_EQ(Fields.classify(4, 32), Effect::Invalidate);
+  EXPECT_EQ(Fields.classify(0x80000004u, 31), Effect::ReplaceKey);
 }
 
 TEST(X86CgLowering, ScopeWalkProofBudget) {
@@ -2156,6 +2194,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     WrongLink,
     GuardedWrite,
     GuardedIndexed,
+    GuardedCursor,
     WrongBase,
     ChangedCounter,
     UpdateJump,
@@ -2194,6 +2233,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     OverlapNext,
     Unaligned,
     DynamicField,
+    LiveRepairXMM9,
+    LiveRepairXMM10,
     TwoUnknown,
     ScaledStore,
     LatchFlags,
@@ -2206,24 +2247,27 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
   for (auto V :
        {Inline,         Indirect,       Indexed,        IndexedIndirect,
         AddressAlias,   WrongCursor,    WrongLink,      GuardedWrite,
-        GuardedIndexed, WrongBase,      ChangedCounter, UpdateJump,
-        Writes,         RootChange,     LoadedRoot,     IndexedRoot,
-        OutputLatch,    ComputedQuery,  LoadedQuery,    KeyBucket,
-        OtherBucket,    OverwriteValue, FullPrefix,     CompactPrefix,
-        WidePrefix,     LiveTag,        LivePending,    LiveCredit,
-        LiveCost,       LiveHitKey,     LiveHitCursor,  LiveSavedTag,
-        LiveSavedMask,  LiveSavedTail,  LiveSavedBound, LiveBound,
-        Promote,        WrongSuccessor, WrongHead,      KeyStore,
-        ClobberNode,    Adjacent,       OverlapKey,     OverlapNext,
-        Unaligned,      DynamicField,   TwoUnknown,     ScaledStore,
-        LatchFlags,     IndirectWrite,  KeyAlias,       LiveVector,
-        WrongStep,      NoMemory,       TwoBuckets,     OutputLatch}) {
+        GuardedIndexed, GuardedCursor,  WrongBase,      ChangedCounter,
+        UpdateJump,     Writes,         RootChange,     LoadedRoot,
+        IndexedRoot,    OutputLatch,    ComputedQuery,  LoadedQuery,
+        KeyBucket,      OtherBucket,    OverwriteValue, FullPrefix,
+        CompactPrefix,  WidePrefix,     LiveTag,        LivePending,
+        LiveCredit,     LiveCost,       LiveHitKey,     LiveHitCursor,
+        LiveSavedTag,   LiveSavedMask,  LiveSavedTail,  LiveSavedBound,
+        LiveBound,      Promote,        WrongSuccessor, WrongHead,
+        KeyStore,       ClobberNode,    Adjacent,       OverlapKey,
+        OverlapNext,    Unaligned,      DynamicField,   TwoUnknown,
+        ScaledStore,    LatchFlags,     IndirectWrite,  KeyAlias,
+        LiveVector,     WrongStep,      NoMemory,       TwoBuckets,
+        LiveRepairXMM9, LiveRepairXMM10}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
-    const bool RuntimeIndex = V == Unaligned || V == DynamicField ||
-                              V == TwoUnknown || V == ScaledStore ||
-                              V == LatchFlags;
+    const bool IndexedWrite = V == GuardedIndexed || V == GuardedCursor;
+    const bool ScratchCase = V == LiveRepairXMM9 || V == LiveRepairXMM10;
+    const bool RuntimeIndex = ScratchCase || V == Unaligned ||
+                              V == DynamicField || V == TwoUnknown ||
+                              V == ScaledStore || V == LatchFlags;
     const bool Field = V == Adjacent || V == OverlapKey || V == OverlapNext ||
                        RuntimeIndex || V == IndirectWrite;
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
@@ -2244,11 +2288,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                                            : 8;
     const bool Scaled = IndexedRootCase || Move || Field || V == Indexed ||
                         V == IndexedIndirect || V == AddressAlias ||
-                        V == WrongCursor || V == WrongLink ||
-                        V == GuardedIndexed;
-    const bool Guarded = Move || Field || V == GuardedWrite ||
-                         V == GuardedIndexed || V == WrongBase ||
-                         V == ChangedCounter || V == UpdateJump;
+                        V == WrongCursor || V == WrongLink || IndexedWrite;
+    const bool Guarded = Move || Field || V == GuardedWrite || IndexedWrite ||
+                         V == WrongBase || V == ChangedCounter ||
+                         V == UpdateJump;
     CompileContext Ctx;
     Ctx.Lazy = true;
     Ctx.initialize();
@@ -2375,7 +2418,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
           Emit(Update, X86::SHL32ri, {Def(X86::ESI), Reg(X86::ESI), Imm(4)});
         Emit(Update, X86::MOV32mr,
              {Reg(V == WrongBase ? X86::RDI : X86::RCX),
-              Imm(V == ScaledStore ? 2 : 1), Reg(X86::RSI),
+              Imm(V == ScaledStore ? 2 : 1),
+              Reg(V == GuardedCursor ? X86::RAX : X86::RSI),
               Imm(Field ? Offset : 4), Reg(0), Reg(X86::EDX)});
       }
       if (V == ChangedCounter)
@@ -2402,6 +2446,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     Emit(Tail, X86::TEST32rr, {Reg(X86::R9D), Reg(X86::R9D)});
     emitCondBr(MF, *Tail, Outer, X86::COND_NE);
     Tail->addSuccessorWithoutProb(End);
+    if (ScratchCase)
+      Emit(End, X86::MOVPQI2QIrr,
+           {Def(X86::RAX), Reg(V == LiveRepairXMM9 ? X86::XMM9 : X86::XMM10)});
     if (V == LiveVector)
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
     if (Loaded && V != LoadedRoot && !IndexedRootCase) {
@@ -2431,10 +2478,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Reduce),
                           std::end(Reduce)) != Finish,
               V == Inline || V == Indirect || V == Indexed ||
-                  V == IndexedIndirect || V == GuardedWrite ||
-                  V == GuardedIndexed || Retained || LiveBackup || Field ||
-                  Move || V == LiveCost || V == LiveHitKey ||
-                  V == LiveHitCursor);
+                  V == IndexedIndirect || V == GuardedWrite || IndexedWrite ||
+                  Retained || LiveBackup || Field || Move || V == LiveCost ||
+                  V == LiveHitKey || V == LiveHitCursor);
     // A word per probe allows eight failures before retaining a hit.
     // Only the single-root fallback projects this to four probes.
     // Keep counting dwords if either hit register is live.
@@ -2528,6 +2574,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(ActiveTag), Filter);
     EXPECT_EQ(Contains(SpareTag), Filter);
     EXPECT_EQ(Contains(Multiplier), Filter);
+    const unsigned char PayReduction[] = {0x66, 0x0f, 0x70, 0xd2, 0xf8,
+                                          0x66, 0x0f, 0x70, 0xd2, 0xf8};
+    EXPECT_EQ(Contains(PayReduction), Filter);
     // Only deferred indexed summaries stamp the spare on a delayed use.
     const unsigned char Gap[] = {0x83, 0xfa, 0x03, 0x72};
     EXPECT_EQ(Contains(Gap), Filter);
@@ -2675,10 +2724,33 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Repair),
                           std::end(Repair)) != Finish,
               V == Promote);
+    // Repair needs XMM9, but a live XMM10 still permits it.
+    // GuardedIndexed has no spare bytes but can replace a complete key.
+    const bool RepairKey = V == LiveRepairXMM10 || V == GuardedIndexed ||
+                           V == Unaligned || V == DynamicField ||
+                           V == OverlapKey || V == OverlapNext;
+    const unsigned char Weaken[] = {0x66, 0x44, 0x0f, 0xdf, 0xca};
+    const unsigned char Head[] = {0x0f, 0x44, 0xc2, 0x66, 0x0f, 0x6e, 0xc0};
+    const unsigned char Terminal[] = {0x0f, 0x44, 0xc2, 0x66, 0x0f, 0x6e, 0xe0};
+    // If the index and value occupy EAX and EDX, borrow the address
+    // register and restore all 64 bits on both exits.
+    const unsigned char RestoreAddress[] = {0x66, 0x4c, 0x0f, 0x7e, 0xc7};
+    if (V == GuardedCursor) {
+      EXPECT_TRUE(Contains(Weaken));
+      const auto *At = std::search(Begin, Finish, std::begin(RestoreAddress),
+                                   std::end(RestoreAddress));
+      ASSERT_NE(At, Finish);
+      EXPECT_NE(std::search(At + 1, Finish, std::begin(RestoreAddress),
+                            std::end(RestoreAddress)),
+                Finish);
+    } else {
+      EXPECT_EQ(Contains(Weaken), RepairKey);
+    }
+    EXPECT_EQ(Contains(Head), RepairKey);
+    EXPECT_EQ(Contains(Terminal), RepairKey);
     if (Field) {
       // A static or guarded separation has a hot store copy.
-      const bool GuardIndex = V == Unaligned || V == DynamicField ||
-                              V == OverlapKey || V == OverlapNext;
+      const bool GuardIndex = RepairKey || ScratchCase;
       const unsigned char Store[] = {
           0x89, 0x54,
           static_cast<unsigned char>(V == ScaledStore ? 0x71 : 0x31),
