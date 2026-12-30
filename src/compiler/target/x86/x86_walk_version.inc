@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 18, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 23, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = WalkProofPolicy::Window;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -1573,6 +1573,11 @@ struct WalkVersion {
       KnownMember,
       Observe,
       ObservedMiss,
+      Paid,
+      ExactProbe,
+      ExactLatch,
+      ExactExit,
+      AfterHead,
       BuildSummary
     };
     static_assert(BuildSummary < Restore,
@@ -1650,7 +1655,7 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0xef, HitCursor, X, false);
       emitRR(Code, 0x66, 0x0f, 0x62, X, HitCursor, false);
     };
-    auto EmitOther = [&] {
+    auto EmitOther = [&](unsigned Repaid) {
       // Prefer an already proven root. When the spare slot is full,
       // a new observation can displace it only after two rejections
       // that each avoided at least eight probes past the head.
@@ -1666,7 +1671,7 @@ struct WalkVersion {
         Code.push_back(0x55);
         Reload(HitKey, V);
         emitRR(Code, 0, 0, 0x85, V, V, false);
-        jump(Admit, X86::COND_E);
+        jump(Repaid, X86::COND_E);
       }
       // Otherwise require a second consecutive request. Learn in
       // place without losing the previously retained root.
@@ -1712,17 +1717,20 @@ struct WalkVersion {
         Retain, Access.RootFromKey, CarryKey && !Access.ComputedKey);
     const bool RememberMiss = Policy.KeepPosition;
     // For independent request streams retain the existing exact negative
-    // and word bounds. Add two 128-bit halves per root. Only indexed walks
-    // can borrow D before the link load and A before a warm scan.
+    // and word bounds. With no output stores, reuse Second for the small
+    // bitmap and pack the original successor alongside the head key.
+    // A and D are scratch only for these indexed walks.
     const auto Admission = Policy.admission(Access.HasOutput);
     const bool Fingerprint = Admission.deferred();
+    constexpr unsigned SmallMap = Second;
+    constexpr unsigned SmallBits = 7;
     auto Hash = [&](unsigned Src) {
-      // High byte of a wrapping 32-bit multiplicative hash. Collisions
-      // merely request a normal scan. No address is derived from it.
+      // Disjoint slices of one wrapping i32 product. Bits 17..23 select
+      // the small map, 24..31 the large one. Neither computes an address.
       emitRR(Code, 0, 0, 0x69, V, Src, false);
       appendU32LE(Code, 2654435769u);
       emitRR(Code, 0, 0, 0xc1, 5, V, false);
-      Code.push_back(24);
+      Code.push_back(24 - SmallBits);
     };
     auto TestBit = [&](unsigned Bit) {
       emitRR(Code, 0, 0x0f, 0xba, 4, V, false);
@@ -1739,10 +1747,13 @@ struct WalkVersion {
       ZEN_ASSERT(Distance <= 127);
       Code[At] = char(Distance);
     };
-    auto Insert = [&] {
-      // On this mismatch edge the link overwrites D using [base+A].
-      // BTS selects a bit modulo 64. Bits 6 and 7 select qword and half.
-      Hash(V);
+    auto NextSlice = [&] {
+      emitRR(Code, 0, 0, 0xc1, 5, V, false);
+      Code.push_back(SmallBits);
+    };
+    auto MakeBit = [&] {
+      // BTS selects a bit modulo 64. Move it to the high qword for
+      // bit 6. The next link overwrites D using the scaled address.
       emitRR(Code, 0, 0, 0x31, D, D, false);
       emitRR(Code, 0, 0x0f, 0xab, V, D, true);
       emitRR(Code, 0x66, 0x0f, 0x6e, HitCursor, D, true);
@@ -1751,6 +1762,13 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0x73, 7, HitCursor, false);
       Code.push_back(8);
       Patch(Low);
+    };
+    auto Insert = [&] {
+      Hash(V);
+      MakeBit();
+      emitRR(Code, 0x66, 0x0f, 0xeb, SmallMap, HitCursor, false);
+      NextSlice();
+      MakeBit();
       TestBit(7);
       auto Upper = SkipBlock(X86::COND_B);
       emitRR(Code, 0x66, 0x0f, 0xeb, Maximum, HitCursor, false);
@@ -1758,6 +1776,14 @@ struct WalkVersion {
       Patch(Upper);
       emitRR(Code, 0x66, 0x0f, 0xeb, LastKey, HitCursor, false);
       Patch(Finish);
+    };
+    // D holds the low qword and HitKey holds the high qword. BT
+    // returns the selected bit in CF. Only a clear bit proves absence.
+    auto CheckBit = [&] {
+      emitRR(Code, 0x66, 0x0f, 0x7e, HitKey, Access.Address, true);
+      TestBit(6);
+      emitRR(Code, 0, 0x0f, 0x42, D, Access.Address, true);
+      emitRR(Code, 0, 0x0f, 0xa3, V, D, true);
     };
     auto Meta = [&](unsigned Max) { return Max == Maximum ? Tag : OldTag; };
     auto ReloadLast = [&](unsigned Max) {
@@ -1780,9 +1806,21 @@ struct WalkVersion {
         emitRR(Code, 0, 0, 0xf7, 0, V, false);
         appendU32LE(Code, 0xf00);
         jump(Max == Maximum ? Missing : OldMissing, X86::COND_NE);
-        // Only a clear bit proves absence. BT leaves the answer in CF.
-        // Keep HitCursor intact for the independent exact position.
+        // Consult the small map first. The spare map is split across
+        // the high qwords of OldInvariant and HeadKey. MOVHLPS reads
+        // those without disturbing either root or the exact position.
         Hash(K);
+        if (Max == Maximum) {
+          emitRR(Code, 0x66, 0x0f, 0x7e, SmallMap, D, true);
+          emitRR(Code, 0, 0x0f, 0x12, HitKey, SmallMap, false);
+        } else {
+          emitRR(Code, 0, 0x0f, 0x12, HitKey, OldInvariant, false);
+          emitRR(Code, 0x66, 0x0f, 0x7e, HitKey, D, true);
+          emitRR(Code, 0, 0x0f, 0x12, HitKey, HeadKey, false);
+        }
+        CheckBit();
+        jump(Max == Maximum ? Missing : OldMissing, X86::COND_AE);
+        NextSlice();
         emitRR(Code, 0x66, 0x0f, 0x6f, HitKey, Max, false);
         TestBit(7);
         auto Lower = SkipBlock(X86::COND_AE);
@@ -1792,10 +1830,7 @@ struct WalkVersion {
         emitRR(Code, 0x66, 0x0f, 0x7e, HitKey, D, true);
         emitRR(Code, 0x66, 0x0f, 0x70, HitKey, HitKey, false);
         Code.push_back(0xee);
-        emitRR(Code, 0x66, 0x0f, 0x7e, HitKey, Access.Address, true);
-        TestBit(6);
-        emitRR(Code, 0, 0x0f, 0x42, D, Access.Address, true);
-        emitRR(Code, 0, 0x0f, 0xa3, V, D, true);
+        CheckBit();
         if (Max == OldMax)
           Reload(Pending, D);
         return;
@@ -2021,7 +2056,7 @@ struct WalkVersion {
     const bool Split = Access.Tagged && !Mutable;
     if (Split) {
       jump(Init);
-      EmitOther();
+      EmitOther(Fingerprint ? Paid : Admit);
       EmitScan();
       if (Repeat) {
         if (!EmitRepeat(false) || !EmitRepeat(true))
@@ -2062,6 +2097,54 @@ struct WalkVersion {
         ReloadLast(OldMax);
         emitRR(Code, 0, 0, 0x31, D, D, false);
         jump(Done);
+        // After two rejections saved at least eight links each, the
+        // primary has earned another build. If the same missing key
+        // moves to a third root, try a cheaper, single-query witness
+        // first. The old negative cannot answer for this new root.
+        if (Fingerprint) {
+          Labels[Paid] = Code.size();
+          emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Tag, false);
+          Code.push_back(0xff);
+          Reload(HitKey, V);
+          emitRR(Code, 0, 0, 0x39, K, V, false);
+          jump(Admit, X86::COND_NE);
+          // A rotating stream can exhaust this trial without ever
+          // repeating a witness. Resume at the already loaded root.
+          CheckWindow(V);
+          jump(PlainProbe, X86::COND_AE);
+          Save(Pending, D);
+          Labels[ExactProbe] = Code.size();
+          ReadAndCompare();
+          jump(Done, X86::COND_E);
+          Code.append(Advance.begin(), Advance.end());
+          JumpBack(ExactProbe, X86::COND_NE);
+          // Only null proves absence. CarryKey guarantees that the
+          // terminal word in V survives the latch and the next prefix.
+          // Borrow the position register for the terminal address.
+          Save(HitKey, K);
+          Save(HitCursor, Access.Address);
+          Labels[ExactLatch] = Code.size();
+          if (!Copy(Last))
+            return false;
+          jump(End, X86::COND_E);
+          if (!Copy(First))
+            return false;
+          Reload(Pending, Access.Address);
+          emitRR(Code, 0, 0, 0x39, Access.Address, D, false);
+          Local(ExactExit, X86::COND_NE);
+          Reload(HitKey, Access.Address);
+          emitRR(Code, 0, 0, 0x39, Access.Address, K, false);
+          Local(ExactExit, X86::COND_NE);
+          Save(WindowOrigin, Trips);
+          Reload(HitCursor, Access.Address);
+          emitRR(Code, 0, 0, 0x31, D, D, false);
+          JumpBack(ExactLatch);
+          // The prefix has run once. Invalidate the borrowed position
+          // before looking up the current request in either real bank.
+          Labels[ExactExit] = Code.size();
+          emitRR(Code, 0x66, 0x0f, 0xef, HitCursor, HitCursor, false);
+          jump(CheckRoot);
+        }
         // Fill an empty slot on the first switch once a long walk has
         // been observed. Short-only workloads keep the ordinary gate.
         Labels[Consider] = Code.size();
@@ -2071,17 +2154,39 @@ struct WalkVersion {
         // Copy only a completed primary proof. Pack the last loaded
         // key and scaled address together. Do not carry hit positions
         // over to a different root, even if the addresses coincide.
+        // A head hit or singleton miss would pay no successor cost.
+        // Resolve it without evicting a working root. On a deeper
+        // walk carry the head key and next cursor directly into Learn.
         Labels[Admit] = Code.size();
+        if (Fingerprint) {
+          Save(Pending, D);
+          ReadAndCompare();
+          jump(Done, X86::COND_E);
+          Code.append(Advance.begin(), Advance.end());
+          jump(Done, X86::COND_E);
+        }
         emitRR(Code, 0x66, 0x0f, 0x6f, OldTag, Tag, false);
         emitRR(Code, 0x66, 0x0f, 0x6f, OldInvariant, Invariant, false);
         emitRR(Code, 0x66, 0x0f, 0x6f, OldKey, LastKey, false);
         if (Access.AddressBytes)
           emitRR(Code, 0x66, 0x0f, 0x62, Fingerprint ? OldInvariant : OldKey,
                  Temp, false);
+        if (Fingerprint) {
+          // MOVLHPS preserves the spare mask and terminal address.
+          emitRR(Code, 0, 0x0f, 0x16, OldInvariant, SmallMap, false);
+          emitRR(Code, 0, 0x0f, 0x12, HitKey, SmallMap, false);
+          emitRR(Code, 0, 0x0f, 0x16, HeadKey, HitKey, false);
+        }
         emitRR(Code, 0x66, 0x0f, 0x6f, OldMax, Maximum, false);
-        Local(Learn);
+        if (Fingerprint) {
+          emitRR(Code, 0, 0x0f, 0x28, Tag, Pending, false);
+          jump(AfterHead);
+        } else
+          Local(Learn);
       }
       Labels[Init] = Code.size();
+      if (Fingerprint)
+        emitRR(Code, 0x66, 0x0f, 0xef, HeadKey, HeadKey, false);
       // Published masks are nonzero. The tag itself may legally be zero.
       if (Retain)
         emitRR(Code, 0x66, 0x0f, 0xef, OldInvariant, OldInvariant, false);
@@ -2127,12 +2232,18 @@ struct WalkVersion {
     jump(Next, X86::COND_E);
     if (Retain) {
       // Preserve the head but wait for a second mismatch before
-      // seeding the reduction. MOVAPS copies all key bits unchanged.
-      Save(HeadKey, V);
+      // seeding the reduction. The spare may own HeadKey's high half.
+      Labels[AfterHead] = Code.size();
+      Save(Fingerprint ? Temp : HeadKey, V);
       ReadAndCompare();
       jump(Next, X86::COND_E);
       if (Fingerprint) {
+        // MOVSD between registers replaces only the low qword.
+        // HeadKey = [head, successor, high half of spare small map].
         Save(Second, D);
+        emitRR(Code, 0x66, 0x0f, 0x62, Temp, Second, false);
+        emitRR(Code, 0xf2, 0x0f, 0x10, HeadKey, Temp, false);
+        emitRR(Code, 0x66, 0x0f, 0xef, SmallMap, SmallMap, false);
         // The spare owns OldTag exactly while OldInvariant is nonzero.
         // Otherwise its low lane records the last cold miss countdown.
         // Pure hits never need the hash reduction. Observe the suffix
@@ -2362,7 +2473,7 @@ struct WalkVersion {
       // can be equal. Skip rejection tests, never the ordered scan.
       ReloadLast(Maximum);
       emitRR(Code, 0, 0, 0x31, K, V, false);
-      Local(KnownMember, X86::COND_E);
+      jump(KnownMember, X86::COND_E);
       Reload(Invariant, D);
       emitRR(Code, 0, 0, 0x85, D, V, false);
       jump(Missing, X86::COND_NE);
@@ -2379,11 +2490,16 @@ struct WalkVersion {
       Local(Missing, Fingerprint ? X86::COND_AE : X86::COND_NE);
     }
     Labels[KnownMember] = Code.size();
-    Reload(Move.Detach ? Tag : Second, D);
+    if (Fingerprint) {
+      emitRR(Code, 0x66, 0x0f, 0x70, HitKey, HeadKey, false);
+      Code.push_back(0x55);
+      Reload(HitKey, D);
+    } else
+      Reload(Move.Detach ? Tag : Second, D);
     if (Access.Tagged && !Move.Detach) {
       jump(ScanPair);
       if (!Split)
-        EmitOther();
+        EmitOther(Fingerprint ? Paid : Admit);
     }
     if (!Split)
       EmitScan();

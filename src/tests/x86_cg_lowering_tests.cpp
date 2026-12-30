@@ -2141,6 +2141,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     KeyBucket,
     OtherBucket,
     OverwriteValue,
+    FullPrefix,
     CompactPrefix,
     WidePrefix,
     LiveTag,
@@ -2179,15 +2180,15 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         GuardedIndexed, WrongBase,      ChangedCounter, UpdateJump,
         Writes,         RootChange,     LoadedRoot,     IndexedRoot,
         OutputLatch,    ComputedQuery,  LoadedQuery,    KeyBucket,
-        OtherBucket,    OverwriteValue, CompactPrefix,  WidePrefix,
-        LiveTag,        LivePending,    LiveCredit,     LiveCost,
-        LiveHitKey,     LiveHitCursor,  LiveSavedTag,   LiveSavedMask,
-        LiveSavedTail,  LiveSavedBound, LiveBound,      Promote,
-        WrongSuccessor, WrongHead,      KeyStore,       ClobberNode,
-        Adjacent,       OverlapKey,     OverlapNext,    Unaligned,
-        DynamicField,   TwoUnknown,     ScaledStore,    LatchFlags,
-        IndirectWrite,  KeyAlias,       LiveVector,     WrongStep,
-        NoMemory,       TwoBuckets,     OutputLatch}) {
+        OtherBucket,    OverwriteValue, FullPrefix,     CompactPrefix,
+        WidePrefix,     LiveTag,        LivePending,    LiveCredit,
+        LiveCost,       LiveHitKey,     LiveHitCursor,  LiveSavedTag,
+        LiveSavedMask,  LiveSavedTail,  LiveSavedBound, LiveBound,
+        Promote,        WrongSuccessor, WrongHead,      KeyStore,
+        ClobberNode,    Adjacent,       OverlapKey,     OverlapNext,
+        Unaligned,      DynamicField,   TwoUnknown,     ScaledStore,
+        LatchFlags,     IndirectWrite,  KeyAlias,       LiveVector,
+        WrongStep,      NoMemory,       TwoBuckets,     OutputLatch}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
@@ -2199,10 +2200,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
     const bool Derived = V == KeyBucket || V == TwoBuckets;
     const bool Bucket = Derived || V == OtherBucket;
-    const bool IndexedRootCase = Bucket || V == IndexedRoot ||
-                                 V == OutputLatch || V == ComputedQuery ||
-                                 V == LoadedQuery || V == OverwriteValue ||
-                                 V == CompactPrefix || V == WidePrefix;
+    const bool IndexedRootCase =
+        Bucket || V == IndexedRoot || V == OutputLatch || V == ComputedQuery ||
+        V == LoadedQuery || V == OverwriteValue || V == FullPrefix ||
+        V == CompactPrefix || V == WidePrefix;
     const bool Retained = V == LoadedRoot || V == RootChange || IndexedRootCase;
     const bool Loaded = IndexedRootCase || LiveBackup || V == LoadedRoot ||
                         V == LiveTag || V == LivePending || V == LiveCredit ||
@@ -2273,8 +2274,11 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       Emit(Outer, X86::MOV32rr, {Def(X86::EDX), Reg(X86::ESI)});
     // Grow the prefix until the entry can only fit compact history,
     // then until it must fall back to the proof without history.
-    if (V == WidePrefix || V == CompactPrefix)
-      for (unsigned I = 0; I < (V == WidePrefix ? 11u : 6u); ++I)
+    if (V == FullPrefix || V == WidePrefix || V == CompactPrefix)
+      for (unsigned I = 0; I < (V == WidePrefix      ? 11u
+                                : V == CompactPrefix ? 6u
+                                                     : 4u);
+           ++I)
         Emit(Outer, X86::LEA64_32r,
              {Def(X86::R8D), Reg(X86::RSI), Imm(1), Reg(0), Imm(1024), Reg(0)});
     Outer->addSuccessorWithoutProb(Scan);
@@ -2447,9 +2451,12 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       // On a filtered walk the second mismatch starts observation.
       // The spare tag holds the countdown until we own a spare.
       if (Filter) {
-        // Save the second cursor, then test the spare mask in EAX.
-        // EDX must keep the second key if this is a sparse null exit.
-        const unsigned char SaveSecond[] = {0x66, 0x0f, 0x6e, 0xc8, 0x66, 0x44,
+        // Pack the head and second cursor without disturbing the spare
+        // bitmap. Clear only the new small map. EDX must retain the
+        // second key for a sparse null exit.
+        const unsigned char SaveSecond[] = {0x66, 0x0f, 0x6e, 0xc8, 0x66, 0x0f,
+                                            0x62, 0xd9, 0xf2, 0x0f, 0x10, 0xc3,
+                                            0x66, 0x0f, 0xef, 0xc9, 0x66, 0x44,
                                             0x0f, 0x7e, 0xe0, 0x85, 0xc0};
         auto *Observe = std::search(Begin, Init, std::begin(SaveSecond),
                                     std::end(SaveSecond));
@@ -2489,6 +2496,14 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(ActiveTag), Filter);
     EXPECT_EQ(Contains(SpareTag), Filter);
     EXPECT_EQ(Contains(Multiplier), Filter);
+    // A transfer preserves the spare mask/address in XMM12 and the
+    // head/second pair in XMM0. The second hash slice is seven bits.
+    const unsigned char MoveMap[] = {0x44, 0x0f, 0x16, 0xe1, 0x44, 0x0f,
+                                     0x12, 0xc9, 0x41, 0x0f, 0x16, 0xc1};
+    const unsigned char InsertSmall[] = {0x66, 0x41, 0x0f, 0xeb,
+                                         0xca, 0xc1, 0xea, 0x07};
+    EXPECT_EQ(Contains(MoveMap), Filter);
+    EXPECT_EQ(Contains(InsertSmall), Filter);
     // The warm depth counter borrows XMM9 when XMM10 holds the tuple.
     const unsigned char Seed[] = {
         0x66, 0x45, 0x0f, 0x6f, static_cast<unsigned char>(Keep ? 0xc8 : 0xd0)};

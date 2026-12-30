@@ -283,7 +283,7 @@ allocation. These rules are disabled for dWasm.
   Limit analysis to three candidates and one successful version per
   function, 32 blocks and 128 instructions per region, and normally 1536 bytes
   (1552 with cross-root history, 1744 with warm position reuse, or
-  1856 with two banks of exact positions, plus at most 368 for the
+  1856 with two banks of exact positions, plus at most 736 for the
   optional two-root membership filters)
   before final alignment and the exit jump.
   In a certified version, compare a loaded key directly in memory for
@@ -469,17 +469,35 @@ allocation. These rules are disabled for dWasm.
   publish. A nonzero spare mask owns its tag, so never use that tag as
   a timestamp. Fold directly when learning with an occupied spare.
 - In indexed walks that retain an exact missing key and have no output
-  stores, form a 256-bit negative filter alongside the common bits and
-  signed bounds. Use the top byte of each loaded key times 2654435769
-  modulo 2^32. Include the head and terminal key. Publish only on full
-  exhaustion under the existing nonzero invariant and observation gates.
-  For the same logical root, a clear bit excludes the entire corresponding
-  range of products. A set bit is inconclusive. Keep the original exact
-  miss and bounds checks. A partial hit cannot publish the filter.
+  stores, form two negative maps per retained root. Use bits 17..23
+  and 24..31 of each key times 2654435769 modulo 2^32 for the 128-
+  and 256-bit maps respectively. Include the head and terminal key.
+  Publish only on full exhaustion under the existing nonzero invariant
+  and observation gates. A clear bit in either map excludes the key at
+  this root. Two set bits may still collide. Fall back to demand order.
+  Keep the exact miss, invariant and signed bounds checks.
+  Pack the first successor beside the head key. Its former register
+  holds the small map. On a root transfer split that map across the
+  spare mask and head registers' high qwords. A cold head update must
+  preserve the spare bits even if the new walk exits early.
   After checking the active root, test for the exact known miss before
   checking its head. If the query equals the saved terminal word, skip
   negative checks and scan in order after the head comparison. An earlier
   occurrence can have the same key.
+- For filtered walks check the actual first key and then its link
+  before displacing either proof on admission. A hit or single-node
+  miss keeps both. Otherwise hand the demanded successor, head word
+  and logical root to learning without replaying the prefix.
+- Use the two paid rejections (at least 16 avoided probes beyond the
+  head in total) as a lower bound on work saved, not as evidence for
+  a third root. If the incoming key equals the active negative, try
+  a single exact miss before rebuilding. Honor the observation limit.
+  Scan the new root from its own head and stop at the first match.
+  Only after null may consecutive identical root/key requests reuse
+  that miss. Preserve the last word across both copied blocks and
+  restore the scaled address, zero cursor and null flags. Invalidate
+  the borrowed position before resuming after an identity change.
+  These decisions use no profile outside this loop invocation.
 - A spare stores the logical root, invariant bits, signed bounds, terminal
   key, optional scaled terminal address and any complete negative proofs. On an exact root
   match it can reconstruct a proven miss, including the original flags.

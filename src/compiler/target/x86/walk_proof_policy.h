@@ -34,8 +34,9 @@ struct WalkProofPolicy {
   static constexpr unsigned ProbeMinSteps = 3;
   static constexpr unsigned ProbeBytes = 512;
   static constexpr unsigned ProbeHistoryBytes = 768;
-  // Extra packing and membership checks for two indexed roots.
-  static constexpr unsigned FilterBytes = 368;
+  // Two indexed roots, each with 256 + 128 membership bits, plus
+  // the repeated negative path. Other walk budgets are unchanged.
+  static constexpr unsigned FilterBytes = 736;
 
   // Count guest requests, not time. A completed miss within this
   // interval is evidence for building a summary, never for using one.
