@@ -45,6 +45,16 @@ struct WalkProofPolicy {
   static constexpr unsigned FilterAccountingBytes = 96;
   static constexpr unsigned FilterBytes = 736 + FilterAccountingBytes;
 
+  // Optional cold tier for competing, deep read-only chains.
+  static constexpr unsigned SharedFilterBytes = 1024;
+
+  // A shared filter amortizes a full walk over more than one pair of
+  // roots. Allow two observation windows between successful skips.
+  // Include the in-flight request and keep the signed imm8 encoding.
+  static constexpr LoopProofPolicy::Gate sharedExpiry() {
+    return {2 * LoopProofPolicy::summaries().Trial - 1, false};
+  }
+
   // Count guest requests, not time. A completed miss within this
   // interval is evidence for building a summary, never for using one.
   static constexpr unsigned MissInterval =

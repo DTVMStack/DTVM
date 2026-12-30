@@ -118,13 +118,14 @@ struct LoopProofPolicy {
     return {Trial * Stride, false};
   }
 
-  // A full traversal saving less than the total replacement price needs
-  // one more independent credit. Don't reward any number of shallow
-  // rejections. The reduction itself earns the displacement credit.
-  constexpr bool repaid(unsigned Saved, unsigned Credits) const {
-    return renew().accepts(Saved) &&
-           Credits >= Price.usesToRepay() +
-                          unsigned(Saved < Price.debit(Action::Replace));
+  // Bound the remaining useful lifetime by zero at a root switch. Each
+  // independent reuse has already saved at least Saving links. Two uses
+  // can therefore cover both prices without assuming a third. A single
+  // full-reduction use can qualify only if it saved both prices itself.
+  constexpr bool repaid(unsigned Saved, unsigned Uses, bool Reduced) const {
+    return renew().accepts(Saved) && Uses >= Price.usesToRepay(Reduced) &&
+           (Uses >= Price.usesToRepay() ||
+            Saved >= Price.debit(Action::Replace));
   }
 
   constexpr Gate admit() const {

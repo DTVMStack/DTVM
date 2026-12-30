@@ -526,11 +526,12 @@ allocation. These rules are disabled for dWasm.
   full reduction (signed bounds or either bitmap) also earns the
   displacement credit. This remains a single saved walk.
   A completed N-node walk can skip N-1 successor loads beyond the
-  head. Fewer than eight do not qualify. At sixteen or more, require
-  two credits. With an aligned indexed summary, require a third credit
-  at eight through fifteen because one walk cannot cover the combined
-  price. Other encodings retain the original eight-link cutoff and
-  two-credit requirement.
+  head. For aligned indexed summaries, price the remaining lifetime
+  conservatively at a switch. Assume no future use. Two independent
+  rejections saving at least eight each cover the combined price of
+  sixteen. One rejection only qualifies if it used the full reduction
+  and saved at least sixteen. Other encodings retain the eight-link
+  cutoff and two-credit requirement.
   A spare rejection never pays the primary's debt. Short walks retain
   their nonzero depth lane regardless of the number of rejections.
   In the primary bitmap
@@ -552,6 +553,38 @@ allocation. These rules are disabled for dWasm.
   During this interval a paid primary scans a contender at its own
   root instead of displacing the spare. The primary cannot renew the
   interval. The same-key exact miss trial still runs first.
+  For an aligned, read-only indexed lookup with independent roots,
+  consider sharing a single negative filter when a paid primary
+  encounters a challenger during spare protection. Require the key
+  load result and scaled address to be disposable across the latch,
+  next prefix and all exits. Retain the original private-memory,
+  countdown, register and control-flow proofs. The shared tier may
+  add at most 1024 bytes after the existing version fits. Otherwise
+  leave the original challenger edge intact.
+  Sample at countdowns congruent to zero or one modulo 64, with
+  more than 64 requests left. Follow the guest order until a hit,
+  null or 64 non-null advances. Only in the last case, with a nonzero
+  root, reuse the dead XMM registers and replay the immutable prefix.
+  Keep up to eight full nonzero root indices and the union of their
+  key fingerprints in 1536 bits. Insert with the same hash used to
+  query. Never clear a bit while the tier is active. Probe an
+  unregistered chain before folding it. Only a complete miss warrants
+  replay of the immutable chain and only a null successor publishes
+  a tag. A negative shortcut requires both a full root match and a
+  clear bit.
+  A possible hit, zero root or overflow of the tag set still scans
+  in guest order. A skipped walk renews the trial. Allow two observation
+  windows including the renewal and current request to tolerate
+  bursts of collisions or hits. At a countdown difference of 127,
+  enter plain scanning after the current prefix.
+  On a hit while probing a new root, remember its first cursor for
+  consecutive identical requests. Keep the full logical root in
+  the high half of the age register. Require both the original key
+  and the root to match after the next prefix. Reuse renews only
+  the countdown, preserving the root. On either mismatch, resume
+  after the already executed prefix. This does not publish a tag.
+  Never consume overwritten evidence. All state is invocation local
+  and has no effect on dMIR.
   If the active proof has not repaid its cost, the consecutive-request
   gate can still replace just the active proof. For deferred
   summaries give each of the two residents a chance per required
@@ -560,8 +593,10 @@ allocation. These rules are disabled for dWasm.
   For aligned summaries shift a saturating depth marker by one byte
   per failed non-head probe. At publication, pack the upper words as
   two unpaid markers followed by the deficits for sixteen and eight
-  links. Each credit shifts those four words by one, replicating the
-  last. Check word four for repayment. Duplicate the upper four depth
+  links. On a reduction, first shift one word and replicate the last.
+  On either path take words [1,3,3,3] of this group, preserving the
+  eight-link deficit on every subsequent use. Check word four for
+  repayment. Duplicate the upper four depth
   words when projecting onto the short-walk charge so that subsequent
   history checks keep the eight, six, four and two link thresholds.
   Use register-only MOVLHPS to pack the warm position and completed
