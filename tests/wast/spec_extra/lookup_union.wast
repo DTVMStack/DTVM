@@ -87,3 +87,9 @@
 (invoke "request" (i32.const 3) (i32.const 577) (i32.const 777))
 (invoke "request" (i32.const 1) (i32.const 97) (i32.const 190))
 (assert_return (invoke "run" (i32.const 199)) (i32.const 1920))
+
+;; Keep the same key across a root switch. Even when the scaled
+;; addresses wrap to the same node, the returned logical roots differ.
+(invoke "request" (i32.const 2) (i32.const 0x20000241) (i32.const 777))
+(invoke "request" (i32.const 1) (i32.const 1) (i32.const 777))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 0x20000722))

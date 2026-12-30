@@ -567,18 +567,22 @@ allocation. These rules are disabled for dWasm.
   root, reuse the dead XMM registers and replay the immutable prefix.
   Keep up to eight full nonzero root indices and the union of their
   key fingerprints in 1536 bits. Insert with the same hash used to
-  query. Never clear a bit while the tier is active. A partial walk
-  may set bits but only a null successor publishes a tag. Skip a walk
-  exactly when the root is present and the requested bit is clear.
+  query. Never clear a bit while the tier is active. Probe an
+  unregistered chain before folding it. Only a complete miss warrants
+  replay of the immutable chain and only a null successor publishes
+  a tag. A negative shortcut requires both a full root match and a
+  clear bit.
   A possible hit, zero root or overflow of the tag set still scans
   in guest order. A skipped walk renews the trial. Allow two observation
   windows including the renewal and current request to tolerate
   bursts of collisions or hits. At a countdown difference of 127,
   enter plain scanning after the current prefix.
-  On a hit while building a new shared tag, finish the latch once
-  and restart the original tier with empty evidence on the next
-  request. This avoids repeatedly folding a prefix that never reaches
-  null. Hits on published roots still scan without rebuilding.
+  On a hit while probing a new root, remember its first cursor for
+  consecutive identical requests. Keep the full logical root in
+  the high half of the age register. Require both the original key
+  and the root to match after the next prefix. Reuse renews only
+  the countdown, preserving the root. On either mismatch, resume
+  after the already executed prefix. This does not publish a tag.
   Never consume overwritten evidence. All state is invocation local
   and has no effect on dMIR.
   If the active proof has not repaid its cost, the consecutive-request

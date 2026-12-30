@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 34, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 36, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = LoopProofPolicy::summaries().Trial;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -1811,7 +1811,9 @@ struct WalkVersion {
       BankStart,
       BankDepth,
       BankLearn,
+      BankProbe,
       BankHit,
+      BankReady,
       BankFold,
       BankTest,
       BankDone,
@@ -3512,8 +3514,9 @@ struct WalkVersion {
       return WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg);
     };
     const bool SharedFilter =
-        AlignedSpare && Challenger && Join == Last && Last + 1 < F.size() &&
-        DeadAfterProbe(Access.Address) && DeadAfterProbe(V);
+        AlignedSpare && CarryKey && !Access.HasOutput && Challenger &&
+        Join == Last && Last + 1 < F.size() && DeadAfterProbe(Access.Address) &&
+        DeadAfterProbe(V);
     if (SharedFilter && Code.size() <= MaxCodeBytes) {
       const size_t Start = Code.size();
       const auto Fixups = Jumps.size();
@@ -3599,6 +3602,7 @@ struct WalkVersion {
       jump(End, X86::COND_E);
       if (!Copy(First))
         return false;
+      Labels[BankReady] = Code.size();
       jump(PlainProbe,
            checkProofAge(Age, Trips, V, WalkProofPolicy::sharedExpiry()));
       emitRR(Code, 0, 0, 0x85, D, D, false);
@@ -3619,14 +3623,20 @@ struct WalkVersion {
       Reload(Scratch, V);
       emitRR(Code, 0, 0, 0x85, V, V, false);
       jump(BankScan, X86::COND_NE);
-      // Remember the candidate in the upper qword. Partial walks may
-      // add false positives, but never publish their root.
+      // Probe an unregistered root before paying to fold it. Preserve
+      // its full identity above the age. Only reaching null justifies
+      // replaying the immutable chain to build the shared filter.
       Labels[BankLearn] = Code.size();
       Save(Scratch, D);
       emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
+      Labels[BankProbe] = Code.size();
+      ProbeNode(BankHit, BankDone, true);
+      JumpBack(BankProbe, X86::COND_NE);
+      emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+      Reload(Scratch, D);
       Labels[BankFold] = Code.size();
       ReadAndCompare();
-      jump(BankHit, X86::COND_E);
+      jump(BankDone, X86::COND_E);
       HashBank(V);
       MakeBit();
       Select(true);
@@ -3668,14 +3678,31 @@ struct WalkVersion {
       ProbeNode(BankDone, BankDone, true);
       JumpBack(BankScan, X86::COND_NE);
       jump(BankDone);
-      // A hit while learning a new root leaves no negative proof.
-      // Repeated hits would pay to fold the same prefix on every query.
-      // Finish the current latch once, then reinitialize the original
-      // tier before the next prefix so it can remember exact hits.
+      // A first hit on an unregistered root can answer consecutive
+      // identical requests. CarryKey preserves V across the latch and
+      // prefix. Scratch holds the first cursor and Age.high the root.
+      // Both mismatch exits have already executed the next prefix.
       Labels[BankHit] = Code.size();
+      Save(Scratch, D);
       if (!Copy(Last))
         return false;
-      jump(Init, X86::COND_NE);
+      jump(End, X86::COND_E);
+      if (!Copy(First))
+        return false;
+      emitRR(Code, 0, 0, 0x39, K, V, false);
+      jump(BankReady, X86::COND_NE);
+      Reload(Scratch, A);
+      emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+      Reload(Scratch, V);
+      emitRR(Code, 0, 0, 0x39, V, D, false);
+      jump(BankReady, X86::COND_NE);
+      emitRR(Code, 0, 0, 0x89, A, D, false);
+      emitRR(Code, 0, 0, 0x89, K, V, false);
+      // Renew only after actual reuse. Register MOVSS replaces just
+      // the countdown, leaving the root intact for the next comparison.
+      Save(Scratch, Trips);
+      emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false);
+      JumpBack(BankHit);
       if (Code.size() - Start <= WalkProofPolicy::SharedFilterBytes) {
         Jumps[Challenger].second = BankStart;
         MaxCodeBytes += WalkProofPolicy::SharedFilterBytes;
