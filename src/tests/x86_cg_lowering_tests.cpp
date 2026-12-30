@@ -2447,7 +2447,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       // On a filtered walk the second mismatch starts observation.
       // The spare tag holds the countdown until we own a spare.
       if (Filter) {
-        const unsigned char SaveSecond[] = {0x66, 0x0f, 0x6e, 0xc8};
+        // Save the second cursor, then test the spare mask in EAX.
+        // EDX must keep the second key if this is a sparse null exit.
+        const unsigned char SaveSecond[] = {0x66, 0x0f, 0x6e, 0xc8, 0x66, 0x44,
+                                            0x0f, 0x7e, 0xe0, 0x85, 0xc0};
         auto *Observe = std::search(Begin, Init, std::begin(SaveSecond),
                                     std::end(SaveSecond));
         ASSERT_NE(Observe, Init);
@@ -2511,30 +2514,18 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
               HasHistory);
     // A whole-position hit uses MOV. Only the peeled-first tier needs
     // XCHG to preserve the next logical cursor for grading.
-    const unsigned char Grade[] = {
-        0x66, 0x0f,
-        0x76, 0xff,
-        0x66, 0x0f,
-        0x73, 0xd7,
-        0x01, static_cast<unsigned char>(Filter ? 0x89 : 0x87),
-        0xd0};
+    const unsigned char Transfer = Filter ? 0x89 : 0x87;
+    const unsigned char Grade[] = {0x66, 0x0f, 0x76, 0xff,     0x66, 0x0f,
+                                   0x73, 0xd7, 0x01, Transfer, 0xd0};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Grade), std::end(Grade)) !=
                   Finish,
               HasHistory && V != CompactPrefix);
     // An immutable position is checked immediately, even for a full
     // bank. The loaded-query case carries R8D rather than R9D.
-    const unsigned char EarlyMatch[] = {
-        0x66,
-        0x41,
-        0x0f,
-        0x6e,
-        static_cast<unsigned char>(
-            V == LoadedQuery || V == ComputedQuery ? 0xf0 : 0xf1),
-        0x66,
-        0x0f,
-        0x70,
-        0xeb,
-        0x00};
+    const unsigned char QueryReg =
+        V == LoadedQuery || V == ComputedQuery ? 0xf0 : 0xf1;
+    const unsigned char EarlyMatch[] = {0x66, 0x41, 0x0f, 0x6e, QueryReg,
+                                        0x66, 0x0f, 0x70, 0xeb, 0x00};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(EarlyMatch),
                           std::end(EarlyMatch)) != Finish,
               V == CompactPrefix || (Filter && HasHistory));

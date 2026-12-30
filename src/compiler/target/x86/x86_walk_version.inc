@@ -2137,8 +2137,10 @@ struct WalkVersion {
         // Otherwise its low lane records the last cold miss countdown.
         // Pure hits never need the hash reduction. Observe the suffix
         // in demand order, keeping the usual depth counter for ColdHit.
-        Reload(OldInvariant, V);
-        emitRR(Code, 0, 0, 0x85, V, V, false);
+        // Advance reads via the scaled address and overwrites D. Keep V
+        // intact for a sparse miss terminating at the second node.
+        Reload(OldInvariant, D);
+        emitRR(Code, 0, 0, 0x85, D, D, false);
         Local(BuildSummary, X86::COND_NE);
         emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
         Labels[Observe] = Code.size();
