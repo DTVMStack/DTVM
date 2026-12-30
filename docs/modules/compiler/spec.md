@@ -478,6 +478,10 @@ allocation. These rules are disabled for dWasm.
   premium and settle both credits. This remains a single saved walk.
   A spare rejection never pays the primary's debt. Short walks retain
   their nonzero depth lane regardless of the number of rejections.
+  Keep the ordinary scan at its prior offset. In the primary bitmap
+  probe a checked short branch and a register-only MOVAPS recover the
+  five bytes used by the additional credit shuffle. The usual branch
+  range and size limits still apply.
   For deferred indexed summaries, distinguish a rotating set from
   a handoff between two busy roots. At a spare rejection, first check
   whether the preceding root was the primary. If it was not and the

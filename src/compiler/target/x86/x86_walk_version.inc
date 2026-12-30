@@ -1958,6 +1958,18 @@ struct WalkVersion {
       Code.push_back(0x55);
       Reload(HitKey, V);
     };
+    // Only shorten local edges on the cross-root path. Rebind after
+    // the size retries below and reject the version on a range miss.
+    SmallVector<std::pair<size_t, unsigned>, 16> ShortBranches;
+    auto Local = [&](unsigned Label, unsigned CC = Unconditional) {
+      if (!Retain || Access.RootFromKey) {
+        jump(Label, CC);
+        return;
+      }
+      Code.push_back(char(CC == Unconditional ? 0xeb : 0x70 + CC));
+      ShortBranches.emplace_back(Code.size(), Label);
+      Code.push_back(0);
+    };
     auto Above = [&](unsigned Max) {
       if (Fingerprint) {
         // Check the two signed word maxima in dword 2 first.
@@ -1982,9 +1994,19 @@ struct WalkVersion {
           emitRR(Code, 0, 0x0f, 0x12, HitKey, HeadKey, false);
         }
         CheckBit();
-        jump(Max == Maximum ? ReducedMiss : OldMissing, X86::COND_AE);
+        // Pay for the extra five-byte credit without moving the ordinary
+        // scan. The primary exits over the last bitmap test. A short JAE
+        // saves four bytes and MOVAPS copies the same bits as MOVDQA
+        // without the operand-size prefix. Both operands are registers.
+        if (Max == Maximum)
+          Local(ReducedMiss, X86::COND_AE);
+        else
+          jump(OldMissing, X86::COND_AE);
         NextSlice();
-        emitRR(Code, 0x66, 0x0f, 0x6f, HitKey, Max, false);
+        if (Max == Maximum)
+          emitRR(Code, 0, 0x0f, 0x28, HitKey, Max, false);
+        else
+          emitRR(Code, 0x66, 0x0f, 0x6f, HitKey, Max, false);
         TestBit(7);
         auto Lower = SkipBlock(X86::COND_AE);
         emitRR(Code, 0x66, 0x0f, 0x6f, HitKey,
@@ -2110,18 +2132,6 @@ struct WalkVersion {
     auto ReadAndCompare = [&] {
       Code.append(Read.begin(), Read.end());
       Code.append(Compare.begin(), Compare.end());
-    };
-    // Only shorten local edges on the cross-root path. Rebind after
-    // the size retries below and reject the version on a range miss.
-    SmallVector<std::pair<size_t, unsigned>, 16> ShortBranches;
-    auto Local = [&](unsigned Label, unsigned CC = Unconditional) {
-      if (!Retain || Access.RootFromKey) {
-        jump(Label, CC);
-        return;
-      }
-      Code.push_back(char(CC == Unconditional ? 0xeb : 0x70 + CC));
-      ShortBranches.emplace_back(Code.size(), Label);
-      Code.push_back(0);
     };
     auto ExitProbe = [&](unsigned Target) {
       if (Target == WarmHit) {
