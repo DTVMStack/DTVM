@@ -211,6 +211,14 @@ allocation. These rules are disabled for dWasm.
   covered incoming paths and scratch registers proven dead by bounded
   walks of up to 16 blocks and 80 instructions per liveness query.
 
+- For eligible nested searches, separate proof validity from profitability.
+  The matcher owns identity, immutability, exit reconstruction and scope.
+  The shared loop proof policy prices construction and displacement in
+  estimated probe steps. One exact reuse worth three steps repays a
+  position. Two rejections worth eight steps each repay a summary and
+  an occupied victim. These are lower-bound estimates. No cost decision
+  can certify a load, change invalidation or suppress a trap. The unit
+  countdown supplies a local clock. No evidence escapes the activation.
 - A private read-only linear search can retain completed requests
   across a unit-countdown loop. Require guarded memory, fallthrough
   entry, and function-wide scratch checks for XMM0 through XMM4.
@@ -231,15 +239,16 @@ allocation. These rules are disabled for dWasm.
     order. Check the newest insertion first. Otherwise require an exact
     match of start and full key in the same occupied lane. Insert only
     on a miss and publish the lane only after normal completion.
-    Limit this version to 768 bytes before padding and exit. If scratch
+    Limit the base version to 768 bytes before padding and exit. If scratch
     or space is insufficient, try the 512-byte adjacent-only version.
   - Renew a trial on a hit with estimated savings of at least three
     strides, applying the wrap mask to the displacement. After 32
     unproductive requests the compact version resumes the ordinary
-    loop at the next request. Except for the ring case below, the wider
-    version does so too if none
-    of its occupied lanes shows sufficient depth (signed comparison
-    after masking). Otherwise suspend history updates outside samples.
+    loop at the next request. When no occupied lane shows sufficient
+    depth (signed comparison after masking or the ring test below),
+    the wider version retires to the shallow path if available,
+    otherwise to the ordinary loop. When depth is sufficient, suspend
+    history updates outside samples.
     Sample when the remaining count modulo 64 is less than four.
     A productive sampled hit reactivates the full trial.
   - In both scans of the wider version, allow four-word SSE2 groups for
@@ -264,6 +273,13 @@ allocation. These rules are disabled for dWasm.
     Only an all-clear result proves eight occupied nonmatches. On any
     match restore the earliest cursor and its actual word. Consume the
     latch exactly once. Do not retain occupancy across requests.
+  - For grouped searches only, allow up to 224 additional bytes for a
+    shallow path. Copy the prefix once per request and perform up to
+    five ordinary probes with all exits in order. Shallow requests run
+    no sampling checks. On continuation, resume the cold scan at the
+    first unvisited word. Never publish the suffix as a complete search.
+    Sample again from the next request. If this extension exceeds the
+    budget, keep the original grouped plan and retirement edge.
 - A repeated search and reversal may use a separate version entered only by
   fallthrough. Require a single defined memory with hardware bounds checks,
   a known instance base, no gas charges, growth or OSR, and no jump tables.
@@ -283,7 +299,7 @@ allocation. These rules are disabled for dWasm.
   Limit analysis to three candidates and one successful version per
   function, 32 blocks and 128 instructions per region, and normally 1536 bytes
   (1552 with cross-root history, 1744 with warm position reuse, or
-  1856 with two banks of exact positions, plus at most 736 for the
+  1856 with two banks of exact positions, plus at most 768 for the
   optional two-root membership filters)
   before final alignment and the exit jump.
   In a certified version, compare a loaded key directly in memory for
@@ -417,7 +433,14 @@ allocation. These rules are disabled for dWasm.
   spare slot on a root switch.
   Replacing an occupied spare requires two actual rejections by the
   active proof, each saving at least eight probes beyond the head. Only
-  then promote that proof and start observing a new root immediately.
+  then consider promoting that proof and observing a new root immediately.
+  For deferred indexed summaries, also check for recent consumption of
+  the spare. On a rejection by the spare, measure the charged age before
+  resetting the trial. For an age of at least three, protect it for
+  eight requests including this one. A denser rejection clears protection.
+  Store the stamp above the saved terminal address and clear it on
+  publication. While protected, route a new contender through the
+  existing two-request gate. Preserve the original expiry check.
   Otherwise use the two-request gate and replace only the active proof.
   The original 64-query observation limit still applies. Check it also
   before a one-off scan. Consult a matching spare first since a gap

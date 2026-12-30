@@ -98,6 +98,9 @@
   (func (export "set") (param i32 i32)
     i32.const 8312 local.get 0 i32.store
     i32.const 8316 local.get 1 i32.store)
+  (func (export "request") (param i32 i32 i32)
+    local.get 0 i32.const 3 i32.shl local.get 1 i32.store offset=8192
+    local.get 0 i32.const 3 i32.shl local.get 2 i32.store offset=8196)
   ;; Request order is descending. Root 33 has a matching head with
   ;; an invalid successor. A negative from another root must not win.
   (func (export "contenders")
@@ -243,3 +246,20 @@
 (assert_return (invoke "run" (i32.const 128)) (i32.const 86))
 (invoke "set" (i32.const 33) (i32.const 42))
 (assert_trap (invoke "run" (i32.const 128)) "out of bounds memory access")
+
+;; Delay a rejection on root 17 with two head hits, then issue competing
+;; requests seven and eight queries later. Neither must inherit a miss.
+(invoke "init")
+(invoke "request" (i32.const 120) (i32.const 1) (i32.const 22))
+(invoke "request" (i32.const 119) (i32.const 1) (i32.const 22))
+(invoke "request" (i32.const 117) (i32.const 1) (i32.const 22))
+(invoke "request" (i32.const 116) (i32.const 1) (i32.const 22))
+(invoke "request" (i32.const 115) (i32.const 1) (i32.const 22))
+(invoke "request" (i32.const 114) (i32.const 1) (i32.const 22))
+(invoke "request" (i32.const 113) (i32.const 1) (i32.const 22))
+(invoke "request" (i32.const 112) (i32.const 1) (i32.const 22))
+(invoke "request" (i32.const 111) (i32.const 3) (i32.const 110))
+(invoke "request" (i32.const 110) (i32.const 3) (i32.const 132))
+(assert_return (invoke "run" (i32.const 128)) (i32.const 19))
+(invoke "request" (i32.const 111) (i32.const 3) (i32.const 20))
+(assert_return (invoke "run" (i32.const 128)) (i32.const 14))

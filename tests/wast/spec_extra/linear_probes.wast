@@ -58,6 +58,15 @@
       local.get $i i32.const 3 i32.shl i32.const 9 i32.store offset=2052
       local.get $i i32.const 1 i32.sub local.tee $i br_if $requests
     end)
+  (func (export "shallow")
+    (local $n i32)
+    ;; First 64 requests hit the first word. The rest cross zero.
+    i32.const 128 local.set $n
+    loop $fill
+      local.get $n i32.const 3 i32.shl i32.const 3 i32.store offset=2052
+      local.get $n i32.const 1 i32.sub local.tee $n i32.const 64 i32.gt_u
+      br_if $fill
+    end)
   (func (export "probe") (param $n i32) (result i32)
     (local $sum i32) (local $pos i32) (local $key i32)
     (local $i i32) (local $value i32)
@@ -82,3 +91,8 @@
 (assert_return (invoke "probe" (i32.const 128)) (i32.const 0))
 (invoke "init" (i32.const 10))
 (assert_return (invoke "probe" (i32.const 128)) (i32.const 512))
+(invoke "shallow")
+(assert_return (invoke "probe" (i32.const 128)) (i32.const 61696))
+(invoke "init" (i32.const 9))
+(invoke "shallow")
+(assert_return (invoke "probe" (i32.const 128)) (i32.const 61440))
