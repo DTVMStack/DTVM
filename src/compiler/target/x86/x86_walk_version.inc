@@ -2150,7 +2150,12 @@ struct WalkVersion {
     auto RememberPosition = [&] {
       Save(HitKey, K);
       emitRR(Code, 0x66, 0x0f, 0x62, HitCursor, HitKey, false);
-      emitRR(Code, 0x66, 0x0f, 0x6c, HitCursor, Pending, false);
+      // A register MOVLHPS has the same two low-qword inputs as
+      // PUNPCKLQDQ. Its shorter encoding pays for PEXTRW on ColdHit.
+      if (AlignedSpare)
+        emitRR(Code, 0, 0x0f, 0x16, HitCursor, Pending, false);
+      else
+        emitRR(Code, 0x66, 0x0f, 0x6c, HitCursor, Pending, false);
     };
     auto EmitRepeat = [&](bool IsCold) {
       const auto Again = IsCold ? ColdRepeat : WarmRepeat;
@@ -2681,7 +2686,12 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0x62, Tag, HitCursor, false);
       Save(HitCursor, K);
       emitRR(Code, 0x66, 0x0f, 0x62, HitKey, HitCursor, false);
-      emitRR(Code, 0x66, 0x0f, 0x6c, Tag, HitKey, false);
+      // Use the shorter register copies here and when restoring Pending
+      // to keep the lookup and ordinary scan offsets stable.
+      if (AlignedSpare)
+        emitRR(Code, 0, 0x0f, 0x16, Tag, HitKey, false);
+      else
+        emitRR(Code, 0x66, 0x0f, 0x6c, Tag, HitKey, false);
     } else
       Save(LastKey, V);
     // Only a full demand-ordered miss proves absence. This exact
@@ -2746,7 +2756,10 @@ struct WalkVersion {
         }
         emitRR(Code, 0x66, 0x0f, 0xdb, ShortCost, Pending, false);
         emitRR(Code, 0x66, 0x0f, 0xfe, WindowOrigin, ShortCost, false);
-        emitRR(Code, 0x66, 0x0f, 0x6f, Pending, Tag, false);
+        if (AlignedSpare)
+          emitRR(Code, 0, 0x0f, 0x28, Pending, Tag, false);
+        else
+          emitRR(Code, 0x66, 0x0f, 0x6f, Pending, Tag, false);
       }
       if (!AlignedSpare && !RepairMiss) {
         Reload(Invariant, D);

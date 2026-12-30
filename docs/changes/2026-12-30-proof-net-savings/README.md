@@ -40,6 +40,14 @@ Preserve dMIR, gas, memory bounds and fault ordering.
   insertion or an unproved update. After a failed common-bit test, check
   this witness only past the second node. Shorter walks still exit directly.
 
+## Layout follow-up
+
+The initial counter encoding moved hot exits by three bytes in a
+representative indexed lookup. A one-node absent query regressed by
+18% in a three-build comparison. Recover those bytes using register-only
+copies of identical bit ranges. The same comparison then put the median
+within 2% of the baseline. Keep the existing byte limit.
+
 ## Risks
 
 Check net benefit against instruction overhead and altered layout. Retain

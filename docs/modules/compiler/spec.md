@@ -560,7 +560,10 @@ allocation. These rules are disabled for dWasm.
   last. Check word four for repayment. Duplicate the upper four depth
   words when projecting onto the short-walk charge so that subsequent
   history checks keep the eight, six, four and two link thresholds.
-  Never treat an arbitrary invariant mask as a 16-bit marker.
+  Use register-only MOVLHPS to pack the warm position and completed
+  tag, and MOVAPS to restore the tag. These recover three prefix bytes
+  to preserve ordinary scan and rejection offsets. All operands are
+  registers. Never treat an arbitrary invariant mask as a 16-bit marker.
   The original 64-query observation limit still applies. Check it also
   before a one-off scan. Consult a matching spare first since a gap
   between rejections does not invalidate the proof. On expiry of

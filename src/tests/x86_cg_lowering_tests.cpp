@@ -2608,7 +2608,17 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       return std::search(Begin, Finish, std::begin(Pattern),
                          std::end(Pattern)) != Finish;
     };
-    EXPECT_EQ(Contains(Remember), Keep);
+    // The aligned path saves three prefix bytes to keep the steady
+    // scan and miss exits in place with the new depth encoding.
+    const unsigned char RememberPair[] = {0x44, 0x0f, 0x16, 0xd6};
+    const unsigned char PublishPair[] = {0x66, 0x45, 0x0f, 0x62, 0xca,
+                                         0x41, 0x0f, 0x16, 0xe9};
+    const unsigned char RestoreTag[] = {0x0f, 0x28, 0xf5};
+    const bool Tiered = Filter && Scaled;
+    EXPECT_EQ(Contains(Remember), Keep && !Tiered);
+    EXPECT_EQ(Contains(RememberPair), Tiered);
+    EXPECT_EQ(Contains(PublishPair), Tiered);
+    EXPECT_EQ(Contains(RestoreTag), Tiered);
     EXPECT_EQ(Contains(Recall), Keep);
     EXPECT_EQ(Contains(Invalidate), Keep);
     // A completed scan publishes the exact missing key in Max[1] or Tag[3].
