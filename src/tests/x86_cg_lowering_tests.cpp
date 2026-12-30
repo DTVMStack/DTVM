@@ -1976,15 +1976,39 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
 
   EXPECT_TRUE(Summaries.admit().accepts(7));
   EXPECT_FALSE(Summaries.admit().accepts(8));
-  EXPECT_FALSE(Summaries.contested().accepts(2));
-  EXPECT_TRUE(Summaries.contested().accepts(3));
+  EXPECT_FALSE(Summaries.relearnForeign().accepts(2));
+  EXPECT_TRUE(Summaries.relearnForeign().accepts(3));
   EXPECT_TRUE(Summaries.protect(true).accepts(7));
   EXPECT_FALSE(Summaries.protect(true).accepts(8));
-  EXPECT_TRUE(Summaries.protect().accepts(31));
-  EXPECT_FALSE(Summaries.protect().accepts(32));
+  EXPECT_TRUE(Summaries.protect().accepts(47));
+  EXPECT_FALSE(Summaries.protect().accepts(48));
   // An uninitialized stamp is old even for the largest signed countdown.
   EXPECT_FALSE(Summaries.protect().accepts(0u - 1u));
   EXPECT_FALSE(Summaries.protect().accepts(0u - 0x7fffffffu));
+}
+
+TEST(X86CgLowering, LoopProofMaintenancePrices) {
+  using Action = LoopProofPolicy::Action;
+  constexpr auto S = LoopProofPolicy::summaries();
+  constexpr auto P = LoopProofPolicy::positions();
+  EXPECT_EQ(S.Price.debit(Action::Retain), 0u);
+  EXPECT_EQ(S.Price.debit(Action::Replace), 16u);
+  EXPECT_EQ(P.Price.debit(Action::Replace), 3u);
+  EXPECT_FALSE(P.protect().accepts(0));
+  EXPECT_FALSE(S.stampSpare().accepts(1));
+  EXPECT_TRUE(S.stampSpare().accepts(2));
+  EXPECT_FALSE(S.reconsider().accepts(3));
+  EXPECT_TRUE(S.reconsider().accepts(4));
+  EXPECT_TRUE(S.reconsider().accepts(0u - 1u));
+  for (auto A : {Action::Repair, Action::Invalidate}) {
+    EXPECT_FALSE(S.maintain(A, true).accepts(30));
+    EXPECT_TRUE(S.maintain(A, true).accepts(31));
+    EXPECT_FALSE(S.maintain(A, false).accepts(31));
+    EXPECT_TRUE(S.maintain(A, false).accepts(32));
+  }
+  EXPECT_EQ(S.maintain(Action::Retain, false).Threshold, S.Trial);
+  EXPECT_EQ(P.maintain(Action::Retain, false).Threshold, P.Trial);
+  EXPECT_EQ(S.maintain(Action::Replace, false).Threshold, 21u);
 }
 
 TEST(X86CgLowering, ClassifyLoopProofWrites) {
@@ -2233,6 +2257,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     OverlapNext,
     Unaligned,
     DynamicField,
+    LiveRepairXMM7,
     LiveRepairXMM9,
     LiveRepairXMM10,
     TwoUnknown,
@@ -2259,12 +2284,13 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         OverlapNext,    Unaligned,      DynamicField,   TwoUnknown,
         ScaledStore,    LatchFlags,     IndirectWrite,  KeyAlias,
         LiveVector,     WrongStep,      NoMemory,       TwoBuckets,
-        LiveRepairXMM9, LiveRepairXMM10}) {
+        LiveRepairXMM7, LiveRepairXMM9, LiveRepairXMM10}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
     const bool IndexedWrite = V == GuardedIndexed || V == GuardedCursor;
-    const bool ScratchCase = V == LiveRepairXMM9 || V == LiveRepairXMM10;
+    const bool ScratchCase =
+        V == LiveRepairXMM7 || V == LiveRepairXMM9 || V == LiveRepairXMM10;
     const bool RuntimeIndex = ScratchCase || V == Unaligned ||
                               V == DynamicField || V == TwoUnknown ||
                               V == ScaledStore || V == LatchFlags;
@@ -2448,7 +2474,9 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     Tail->addSuccessorWithoutProb(End);
     if (ScratchCase)
       Emit(End, X86::MOVPQI2QIrr,
-           {Def(X86::RAX), Reg(V == LiveRepairXMM9 ? X86::XMM9 : X86::XMM10)});
+           {Def(X86::RAX), Reg(V == LiveRepairXMM7   ? X86::XMM7
+                               : V == LiveRepairXMM9 ? X86::XMM9
+                                                     : X86::XMM10)});
     if (V == LiveVector)
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
     if (Loaded && V != LoadedRoot && !IndexedRootCase) {
@@ -2578,13 +2606,18 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                                           0x66, 0x0f, 0x70, 0xd2, 0xf8};
     EXPECT_EQ(Contains(PayReduction), Filter);
     // Only deferred indexed summaries stamp the spare on a delayed use.
-    const unsigned char Gap[] = {0x83, 0xfa, 0x03, 0x72};
+    const unsigned char Gap[] = {0x83, 0xfa, 0x02, 0x72};
     EXPECT_EQ(Contains(Gap), Filter);
+    const unsigned char Defer[] = {0x83, 0xfa, 4, 0x72};
+    EXPECT_EQ(Contains(Defer), Filter);
+    // Only the aligned encoding uses all-ones credits and word shifts.
+    const unsigned char Debt[] = {0x66, 0x0f, 0xc5, 0xd2, 2};
+    EXPECT_EQ(Contains(Debt), Filter && Scaled);
     const unsigned char Prior[] = {0x66, 0x0f, 0x76, 0xf5, 0x0f, 0x16, 0xfe};
     EXPECT_EQ(Contains(Prior), Filter);
-    const unsigned char Lease[] = {0x83, 0xfa, 0x20, 0x0f, 0x82};
+    const unsigned char Lease[] = {0x83, 0xfa, 48, 0x0f, 0x82};
     EXPECT_EQ(Contains(Lease), Filter);
-    const unsigned char Bias[] = {0x83, 0xc2, 24};
+    const unsigned char Bias[] = {0x83, 0xc2, 40};
     EXPECT_EQ(Contains(Bias), Filter);
     // A transfer preserves the spare mask/address in XMM12 and the
     // head/second pair in XMM0. The second hash slice is seven bits.
@@ -2726,9 +2759,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
               V == Promote);
     // Repair needs XMM9, but a live XMM10 still permits it.
     // GuardedIndexed has no spare bytes but can replace a complete key.
-    const bool RepairKey = V == LiveRepairXMM10 || V == GuardedIndexed ||
-                           V == Unaligned || V == DynamicField ||
-                           V == OverlapKey || V == OverlapNext;
+    const bool RepairKey = V == LiveRepairXMM7 || V == LiveRepairXMM10 ||
+                           V == GuardedIndexed || V == Unaligned ||
+                           V == DynamicField || V == OverlapKey ||
+                           V == OverlapNext;
     const unsigned char Weaken[] = {0x66, 0x44, 0x0f, 0xdf, 0xca};
     const unsigned char Head[] = {0x0f, 0x44, 0xc2, 0x66, 0x0f, 0x6e, 0xc0};
     const unsigned char Terminal[] = {0x0f, 0x44, 0xc2, 0x66, 0x0f, 0x6e, 0xe0};
@@ -2736,6 +2770,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     // register and restore all 64 bits on both exits.
     const unsigned char RestoreAddress[] = {0x66, 0x4c, 0x0f, 0x7e, 0xc7};
     if (V == GuardedCursor) {
+      const unsigned char StopOnAddress[] = {0x83, 0xff, 31, 0x0f, 0x83};
+      EXPECT_TRUE(Contains(StopOnAddress));
       EXPECT_TRUE(Contains(Weaken));
       const auto *At = std::search(Begin, Finish, std::begin(RestoreAddress),
                                    std::end(RestoreAddress));
@@ -2746,6 +2782,11 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     } else {
       EXPECT_EQ(Contains(Weaken), RepairKey);
     }
+    // Only metered repairs have an early exit after the committed store.
+    // An unavailable XMM7 keeps the existing unmetered repair.
+    const bool Capped = RepairKey && V != LiveRepairXMM7;
+    const unsigned char StopRepair[] = {0x83, 0xf8, 31, 0x0f, 0x83};
+    EXPECT_EQ(Contains(StopRepair), Capped);
     EXPECT_EQ(Contains(Head), RepairKey);
     EXPECT_EQ(Contains(Terminal), RepairKey);
     if (Field) {
@@ -2764,7 +2805,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         EXPECT_GT(Copies,
                   3u); // Conditional outputs also execute on history hits.
       else
-        EXPECT_EQ(Copies, GuardIndex ? 3u : 2u);
+        EXPECT_EQ(Copies, Capped ? 4u : GuardIndex ? 3u : 2u);
       // MOV EAX, mask / BT EAX, ESI / MOVQ RAX, XMM8 / JNC.
       // Verify each bit independently by enumerating the four written
       // bytes, even when the first byte has an unaligned displacement.
