@@ -98,6 +98,31 @@
   (func (export "set") (param i32 i32)
     i32.const 8312 local.get 0 i32.store
     i32.const 8316 local.get 1 i32.store)
+  ;; Request order is descending. Root 33 has a matching head with
+  ;; an invalid successor. A negative from another root must not win.
+  (func (export "contenders")
+    (local $i i32)
+    i32.const 264 i32.const 8192 i32.store
+    i32.const 268 i32.const 20 i32.store
+    i32.const 120 local.set $i
+    loop $repeat
+      local.get $i i32.const 3 i32.shl i32.const 3 i32.store offset=8192
+      local.get $i i32.const 1 i32.sub local.tee $i
+      i32.const 113 i32.gt_u br_if $repeat
+    end
+    ;; Same root, different key. Then the same missing key on another
+    ;; chain, a singleton miss and hits on both original roots.
+    i32.const 9096 i32.const 3 i32.store
+    i32.const 9100 i32.const 110 i32.store
+    i32.const 9088 i32.const 3 i32.store
+    i32.const 9080 i32.const 3 i32.store
+    i32.const 9072 i32.const 33 i32.store
+    i32.const 9064 i32.const 16 i32.store
+    i32.const 9068 i32.const 42 i32.store
+    i32.const 9056 i32.const 17 i32.store
+    i32.const 9060 i32.const 354 i32.store
+    i32.const 9048 i32.const 1 i32.store
+    i32.const 9052 i32.const 352 i32.store)
   ;; Process 128 requests in descending order, alternating roots.
   ;; Hits first, then collision misses, then the same keys as the first
   ;; phase, then terminal keys. The first chain may contain a duplicate.
@@ -210,3 +235,11 @@
 (assert_return (invoke "run" (i32.const 128)) (i32.const 3072))
 (invoke "duplicate")
 (assert_return (invoke "run" (i32.const 128)) (i32.const 2448))
+
+;; The first eight misses pay for the incumbent proofs. Exact misses
+;; at root 3 must never hide the subsequent hits at 5, 33, 32 and 16.
+(invoke "init")
+(invoke "contenders")
+(assert_return (invoke "run" (i32.const 128)) (i32.const 86))
+(invoke "set" (i32.const 33) (i32.const 42))
+(assert_trap (invoke "run" (i32.const 128)) "out of bounds memory access")

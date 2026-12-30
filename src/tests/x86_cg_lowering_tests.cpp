@@ -2447,9 +2447,12 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       // On a filtered walk the second mismatch starts observation.
       // The spare tag holds the countdown until we own a spare.
       if (Filter) {
-        // Save the second cursor, then test the spare mask in EAX.
-        // EDX must keep the second key if this is a sparse null exit.
-        const unsigned char SaveSecond[] = {0x66, 0x0f, 0x6e, 0xc8, 0x66, 0x44,
+        // Pack the head and second cursor without disturbing the spare
+        // bitmap. Clear only the new small map. EDX must retain the
+        // second key for a sparse null exit.
+        const unsigned char SaveSecond[] = {0x66, 0x0f, 0x6e, 0xc8, 0x66, 0x0f,
+                                            0x62, 0xd9, 0xf2, 0x0f, 0x10, 0xc3,
+                                            0x66, 0x0f, 0xef, 0xc9, 0x66, 0x44,
                                             0x0f, 0x7e, 0xe0, 0x85, 0xc0};
         auto *Observe = std::search(Begin, Init, std::begin(SaveSecond),
                                     std::end(SaveSecond));
@@ -2489,6 +2492,14 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(ActiveTag), Filter);
     EXPECT_EQ(Contains(SpareTag), Filter);
     EXPECT_EQ(Contains(Multiplier), Filter);
+    // A transfer preserves the spare mask/address in XMM12 and the
+    // head/second pair in XMM0. The second hash slice is seven bits.
+    const unsigned char MoveMap[] = {0x44, 0x0f, 0x16, 0xe1, 0x44, 0x0f,
+                                     0x12, 0xc9, 0x41, 0x0f, 0x16, 0xc1};
+    const unsigned char InsertSmall[] = {0x66, 0x41, 0x0f, 0xeb,
+                                         0xca, 0xc1, 0xea, 0x07};
+    EXPECT_EQ(Contains(MoveMap), Filter);
+    EXPECT_EQ(Contains(InsertSmall), Filter);
     // The warm depth counter borrows XMM9 when XMM10 holds the tuple.
     const unsigned char Seed[] = {
         0x66, 0x45, 0x0f, 0x6f, static_cast<unsigned char>(Keep ? 0xc8 : 0xd0)};
