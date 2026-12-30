@@ -299,8 +299,9 @@ allocation. These rules are disabled for dWasm.
   Limit analysis to three candidates and one successful version per
   function, 32 blocks and 128 instructions per region, and normally 1536 bytes
   (1552 with cross-root history, 1744 with warm position reuse, or
-  1856 with two banks of exact positions, plus at most 768 for the
-  optional two-root membership filters)
+  1856 with two banks of exact positions, plus at most 800 for the
+  optional two-root membership filters, including 64 for the consumption
+  gates and skipped padding before the existing initialization label)
   before final alignment and the exit jump.
   In a certified version, compare a loaded key directly in memory for
   full i32 equality. For byte and word equality require an immediate mask

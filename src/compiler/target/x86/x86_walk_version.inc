@@ -2126,6 +2126,7 @@ struct WalkVersion {
     // length prefix and learning code so their sizes cannot move it.
     const bool Split = Access.Tagged && !Mutable;
     if (Split) {
+      size_t AccountingBytes = 0;
       jump(Init);
       EmitOther(Fingerprint ? Paid : Admit);
       EmitScan();
@@ -2169,6 +2170,7 @@ struct WalkVersion {
           emitRR(Code, 0, 0, 0x09, Trips, V, false);
           Save(HitKey, V);
           emitRR(Code, 0, 0x0f, 0x16, Temp, HitKey, false);
+          AccountingBytes = Code.size() - Labels[OldMissing];
         }
         Save(WindowOrigin, Trips);
         if (Access.AddressBytes) {
@@ -2247,6 +2249,7 @@ struct WalkVersion {
           // retains the normal expiry check and starts at the same root.
           emitRR(Code, 0, 0x0f, 0x12, HitKey, Temp, false);
           jump(OneOff, checkProofAge(HitKey, Trips, V, Plan.protect()));
+          AccountingBytes += Code.size() - Labels[Admit];
           Save(Pending, D);
           ReadAndCompare();
           jump(Done, X86::COND_E);
@@ -2272,6 +2275,14 @@ struct WalkVersion {
         } else
           Local(Learn);
       }
+      // Both predecessors jump over this gap. Charge just the inserted
+      // accounting instructions, including any REX prefixes. Preserve
+      // the relative alignment of all subsequent hot loops, including
+      // the ordinary scan used by requests that never build a summary.
+      if (Fingerprint &&
+          AccountingBytes < WalkProofPolicy::FilterAccountingBytes)
+        emitX86NopData(Code, WalkProofPolicy::FilterAccountingBytes -
+                                 AccountingBytes);
       Labels[Init] = Code.size();
       if (Fingerprint)
         emitRR(Code, 0x66, 0x0f, 0xef, HeadKey, HeadKey, false);
@@ -2692,7 +2703,7 @@ struct WalkVersion {
         // Keep the existing gap after the unconditional plain backedge.
         // It stabilizes the entry position of the history probes.
         if (RememberMiss)
-          Code.append(Fingerprint ? 4 : 12, char(0x90));
+          Code.append(12, char(0x90));
         Labels[TryWarmHits] = Code.size();
         CheckWindow(V);
         jump(CheckRoot, X86::COND_B);

@@ -37,7 +37,10 @@ struct WalkProofPolicy {
   static constexpr unsigned ProbeResumeBytes = 224;
   // Two indexed roots, each with 256 + 128 membership bits, plus
   // the repeated negative path. Other walk budgets are unchanged.
-  static constexpr unsigned FilterBytes = 768;
+  // Reserve one complete fetch alignment interval for the two new
+  // accounting sequences so the old scan and history offsets stay stable.
+  static constexpr unsigned FilterAccountingBytes = 64;
+  static constexpr unsigned FilterBytes = 736 + FilterAccountingBytes;
 
   // Count guest requests, not time. A completed miss within this
   // interval is evidence for building a summary, never for using one.
