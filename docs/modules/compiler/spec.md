@@ -283,7 +283,7 @@ allocation. These rules are disabled for dWasm.
   Limit analysis to three candidates and one successful version per
   function, 32 blocks and 128 instructions per region, and normally 1536 bytes
   (1552 with cross-root history, 1744 with warm position reuse, or
-  1856 with two banks of exact positions, plus at most 336 for the
+  1856 with two banks of exact positions, plus at most 368 for the
   optional two-root membership filters)
   before final alignment and the exit jump.
   In a certified version, compare a loaded key directly in memory for
@@ -448,6 +448,26 @@ allocation. These rules are disabled for dWasm.
   falls through to the link. Check every hit before loading its link
   and every null link before reading the next node. Use a short backward
   branch only for an already emitted label in signed byte range.
+- Separate proof admission, validity and reuse. The private walk
+  matcher establishes the immutable footprint, live registers and
+  exact exit recipe. Admission uses the remaining guest count alone.
+  A change in miss spacing never authorizes a cached result. No clock,
+  pointer identity on the host or shared profile affects this decision.
+- In the indexed read-only tier observe a cold traversal after the
+  second mismatch. With no spare, the spare tag is free to hold the
+  countdown at entry or at the previous observed null. At a null,
+  compare the unsigned difference to eight and advance that timestamp.
+  A gap below eight admits a reduction. This is a local estimate of
+  miss frequency, including the initial interval from entry. Sparse
+  observations exit directly with null flags, terminal address and key.
+  Hits stop before reading their link and need no hash. The existing
+  depth counter still governs repeat and multi-root admission.
+- On an admitted miss, reconstruct the saved head address and fold
+  the immutable chain in the same order. Do not replay the prefix or
+  latch. The reduction shares one insertion site for head and suffix,
+  and measures depth past the head. Only a completed reduction may
+  publish. A nonzero spare mask owns its tag, so never use that tag as
+  a timestamp. Fold directly when learning with an occupied spare.
 - In indexed walks that retain an exact missing key and have no output
   stores, form a 256-bit negative filter alongside the common bits and
   signed bounds. Use the top byte of each loaded key times 2654435769
@@ -523,22 +543,22 @@ allocation. These rules are disabled for dWasm.
   root into the spare slot. Only after matching the full logical root
   can equality with this key prove absence. Use the same terminal
   reconstruction as a failed invariant test. There is no sentinel key.
-- In exact history mode save the original root and query, then probe
-  up to two nodes directly. A hit or a null link here goes straight to
-  the latch without consulting or updating history. If a third probe
-  is demanded, check history using the original root and query. An
-  exact nonzero match skips the suffix, restores the cursor, loaded
-  key, address and flags, and renews a budget of 63 failed checks.
-  Charge replacement separately. Compare the full logical cursor of
-  that first match with the next demanded cursor. Equality skips one
-  key probe. Leave the queue intact in that case. Otherwise at least
-  one link and two key probes were avoided. Grant the 64th check and refresh the entry unless
-  it is already the newest insertion. Preserve lane zero of the masked
-  cursor vector before reducing the lanes. Its equality with the nonzero
-  restored cursor implies both root and key matched in that lane. This
-  avoids wasting another slot on a consecutive duplicate. Older hits
-  can still refresh their positions. Compare logical indices even when
-  shifted addresses coincide.
+- In exact history mode retain the original logical root and query.
+  For full, read-only indexed history, check both banks on demand
+  before any prefix loads from the chain. A nonzero exact tuple
+  certifies the first match, including both skipped links. Restore
+  the scaled address, cursor, key and flags. Keep both banks in place
+  on hits. A newest hit renews 63 checks. An older hit also renews
+  the last credit and the terminal scan reserve. Only a new scan hit
+  can insert. If both banks miss, probe the first two nodes before
+  charging, returning immediately on a match or null. Changing the
+  miss interval changes only the immediate in the countdown compare.
+- Other peeled walks retain the two direct probes before checking
+  history. Compare the full cursor of a restored hit with the next
+  demanded cursor. Equality saves one key probe and renews 63 checks.
+  An older hit that skips a link earns full renewal and can refresh
+  its position. Preserve the masked primary lane zero to identify a
+  newest hit in either schedule. Compact history has no peeled probes.
   A suffix scan that finds a key normally inserts the position without
   earning reuse credit. When the two newest keys both match,
   protect the queue for one failed check after full renewal (63–64

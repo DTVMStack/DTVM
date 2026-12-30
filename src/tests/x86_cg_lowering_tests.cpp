@@ -1963,6 +1963,12 @@ TEST(X86CgLowering, ScopeWalkProofBudget) {
         const auto Policy = WalkProofPolicy::select(Retain, Derived, Carry);
         EXPECT_EQ(Policy.CrossRoot, Retain && !Derived);
         EXPECT_EQ(Policy.KeepPosition, Retain && !Derived && Carry);
+        const auto ReadOnly = Policy.admission(false);
+        EXPECT_EQ(ReadOnly.deferred(), Policy.KeepPosition);
+        EXPECT_EQ(ReadOnly.positionsFirst(true), Policy.KeepPosition);
+        EXPECT_FALSE(ReadOnly.positionsFirst(false));
+        EXPECT_FALSE(Policy.admission(true).deferred());
+        EXPECT_FALSE(Policy.admission(true).positionsFirst(true));
         EXPECT_FALSE(Policy.sampleOutput(false));
         EXPECT_EQ(Policy.sampleOutput(true), Retain && !Derived && Carry);
         EXPECT_EQ(Policy.historyLimit(),
@@ -2438,10 +2444,24 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     auto *Init = std::search(Begin, Finish, std::begin(Start), std::end(Start));
     EXPECT_EQ(Init != Finish, Retained);
     if (Init != Finish) {
-      // The filter first saves the second cursor and its key.
-      ASSERT_GE(Init - Begin, Filter ? 14 : 6);
-      if (Filter)
-        Init -= 8;
+      // On a filtered walk the second mismatch starts observation.
+      // The spare tag holds the countdown until we own a spare.
+      if (Filter) {
+        // Save the second cursor, then test the spare mask in EAX.
+        // EDX must keep the second key if this is a sparse null exit.
+        const unsigned char SaveSecond[] = {0x66, 0x0f, 0x6e, 0xc8, 0x66, 0x44,
+                                            0x0f, 0x7e, 0xe0, 0x85, 0xc0};
+        auto *Observe = std::search(Begin, Init, std::begin(SaveSecond),
+                                    std::end(SaveSecond));
+        ASSERT_NE(Observe, Init);
+        const unsigned char Interval[] = {0x83, 0xf8,
+                                          WalkProofPolicy::MissInterval};
+        EXPECT_NE(std::search(Observe, Init, std::begin(Interval),
+                              std::end(Interval)),
+                  Init);
+        Init = Observe;
+      }
+      ASSERT_GE(Init - Begin, 6);
       EXPECT_EQ(Init[-6], 0x0f);
       EXPECT_EQ(Init[-5], 0x84);
     }
@@ -2492,19 +2512,23 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(std::search(Begin, Finish, std::begin(History),
                           std::end(History)) != Finish,
               HasHistory);
-    // XCHG EAX, EDX keeps the next logical cursor while EAX is
-    // restored. A compact or absent history has no promotion gate.
-    const unsigned char Grade[] = {0x66, 0x0f, 0x76, 0xff, 0x66, 0x0f,
-                                   0x73, 0xd7, 0x01, 0x87, 0xd0};
+    // A whole-position hit uses MOV. Only the peeled-first tier needs
+    // XCHG to preserve the next logical cursor for grading.
+    const unsigned char Transfer = Filter ? 0x89 : 0x87;
+    const unsigned char Grade[] = {0x66, 0x0f, 0x76, 0xff,     0x66, 0x0f,
+                                   0x73, 0xd7, 0x01, Transfer, 0xd0};
     EXPECT_EQ(std::search(Begin, Finish, std::begin(Grade), std::end(Grade)) !=
                   Finish,
               HasHistory && V != CompactPrefix);
-    // Only compact history compares immediately after saving the query.
-    const unsigned char Compact[] = {0x66, 0x41, 0x0f, 0x6e, 0xf1,
-                                     0x66, 0x0f, 0x70, 0xeb, 0x00};
-    EXPECT_EQ(std::search(Begin, Finish, std::begin(Compact),
-                          std::end(Compact)) != Finish,
-              V == CompactPrefix);
+    // An immutable position is checked immediately, even for a full
+    // bank. The loaded-query case carries R8D rather than R9D.
+    const unsigned char QueryReg =
+        V == LoadedQuery || V == ComputedQuery ? 0xf0 : 0xf1;
+    const unsigned char EarlyMatch[] = {0x66, 0x41, 0x0f, 0x6e, QueryReg,
+                                        0x66, 0x0f, 0x70, 0xeb, 0x00};
+    EXPECT_EQ(std::search(Begin, Finish, std::begin(EarlyMatch),
+                          std::end(EarlyMatch)) != Finish,
+              V == CompactPrefix || (Filter && HasHistory));
     // PSRLQ xmm7, 1 charges a failed history check, never a guest
     // iteration. Short direct exits must skip this shift and the FIFO.
     const unsigned char Charge[] = {0x66, 0x0f, 0x73, 0xd7, 0x01};

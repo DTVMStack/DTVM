@@ -98,6 +98,48 @@
   (func (export "set") (param i32 i32)
     i32.const 8312 local.get 0 i32.store
     i32.const 8316 local.get 1 i32.store)
+  ;; Process 128 requests in descending order, alternating roots.
+  ;; Hits first, then collision misses, then the same keys as the first
+  ;; phase, then terminal keys. The first chain may contain a duplicate.
+  (func (export "phases")
+    (local $i i32) (local $p i32) (local $base i32)
+    i32.const 128 local.set $i
+    loop $requests
+      i32.const 110 i32.const 254 i32.const 110 i32.const 352
+      local.get $i i32.const 32 i32.gt_u select
+      local.get $i i32.const 64 i32.gt_u select
+      local.get $i i32.const 96 i32.gt_u select local.set $base
+      local.get $i i32.const 3 i32.shl local.tee $p
+      i32.const 1 i32.const 17 local.get $i i32.const 1 i32.and select
+      i32.store offset=8192
+      local.get $p local.get $base
+      i32.const 0 i32.const 2 local.get $i i32.const 1 i32.and select
+      i32.add i32.store offset=8196
+      local.get $i i32.const 1 i32.sub local.tee $i br_if $requests
+    end)
+  ;; Four overlapping suffixes per chain. All eight roots search for
+  ;; the same key. The first matching node depends on the logical root.
+  (func (export "rotate")
+    (local $i i32) (local $p i32)
+    i32.const 260 i32.const 352 i32.store
+    i32.const 128 local.set $i
+    loop $requests
+      local.get $i i32.const 3 i32.shl local.tee $p
+      i32.const 17 i32.const 1 local.get $i i32.const 4 i32.and select
+      local.get $i i32.const 3 i32.and i32.add i32.store offset=8192
+      local.get $p i32.const 352 i32.store offset=8196
+      local.get $i i32.const 1 i32.sub local.tee $i br_if $requests
+    end)
+  ;; Odd requests hit node 5. Its next index cannot be dereferenced.
+  ;; Even requests miss on the other root and reach a real terminator.
+  (func (export "poison")
+    (local $i i32)
+    i32.const 40 i32.const 8192 i32.store
+    i32.const 127 local.set $i
+    loop $hits
+      local.get $i i32.const 3 i32.shl i32.const 110 i32.store offset=8196
+      local.get $i i32.const 2 i32.sub local.tee $i i32.const 0 i32.gt_s br_if $hits
+    end)
   (func (export "duplicate")
     i32.const 28 i32.const 352 i32.store)
   (func (export "run") (param $count i32) (result i32)
@@ -146,3 +188,25 @@
 (invoke "duplicate")
 (invoke "set" (i32.const 1) (i32.const 352))
 (assert_return (invoke "run" (i32.const 128)) (i32.const 3))
+;; 32 * (5 + 21) + 16 * (16 + 32). A collision cannot prove presence.
+(invoke "init")
+(invoke "phases")
+(assert_return (invoke "run" (i32.const 128)) (i32.const 1600))
+;; The first terminal key now matches node 3, not node 16.
+(invoke "duplicate")
+(assert_return (invoke "run" (i32.const 128)) (i32.const 1392))
+;; Even after a full miss on root 17, never inspect the suffix of a hit.
+(invoke "init")
+(invoke "poison")
+(assert_return (invoke "run" (i32.const 128)) (i32.const 320))
+;; The colliding key really does follow the invalid successor.
+(invoke "set" (i32.const 1) (i32.const 254))
+(assert_trap (invoke "run" (i32.const 128)) "out of bounds memory access")
+
+;; Each group visits roots 1..4 and 17..20 once. A duplicate at node
+;; three changes only the first three results of the next invocation.
+(invoke "init")
+(invoke "rotate")
+(assert_return (invoke "run" (i32.const 128)) (i32.const 3072))
+(invoke "duplicate")
+(assert_return (invoke "run" (i32.const 128)) (i32.const 2448))
