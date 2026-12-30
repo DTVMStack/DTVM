@@ -292,7 +292,8 @@ struct WalkVersion {
   // Prove that the base still denotes the defined memory and that the
   // temporary XMM registers used by the bounded preflight are dead.
   static bool privateBase(const Block &Outer, unsigned Base, WalkMemory Memory,
-                          LookupAccess *Lookup = nullptr) {
+                          LookupAccess *Lookup = nullptr,
+                          bool *ProbeHistory = nullptr) {
     auto &MF = *Outer.getParent();
     const auto *TRI = &MF.getRegisterInfo();
     bool Found = false;
@@ -312,6 +313,12 @@ struct WalkVersion {
         for (auto &Op : MI) {
           if (!Op.isReg() || !Op.getReg())
             continue;
+          if (ProbeHistory && *ProbeHistory &&
+              (TRI->regsOverlap(Op.getReg(), X86::XMM5) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM6) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM7) ||
+               TRI->regsOverlap(Op.getReg(), X86::XMM8)))
+            *ProbeHistory = false;
           if (Lookup && Lookup->Retain &&
               (TRI->regsOverlap(Op.getReg(), X86::XMM11) ||
                TRI->regsOverlap(Op.getReg(), X86::XMM12) ||
@@ -804,11 +811,12 @@ struct WalkVersion {
     }
     // The complete cursor, including its zero upper half, participates
     // in the first load. A subregister write is not sufficient.
+    bool Wide = true;
     if (!Root ||
         (Root->getOpcode() != X86::MOV32rm &&
          Root->getOpcode() != X86::LEA64_32r) ||
         Root->getOperand(0).getReg() != Add.getOperand(0).getReg() ||
-        !privateBase(Outer, Base, Memory))
+        !privateBase(Outer, Base, Memory, nullptr, &Wide))
       return false;
 
     auto Copy = [&](const Block &B) {
@@ -823,83 +831,271 @@ struct WalkVersion {
     auto Reload = [&](unsigned X, unsigned R) {
       emitRR(Code, 0x66, 0x0f, 0x7e, X, R, false);
     };
-    enum { Tag, Query, Terminal, Value, Origin };
-    static_assert(Origin < 5, "privateBase reserves XMM0..4");
-    enum { Learn, Read, Complete, Warm, Charge, Commit, Expired, End };
+    // The low lane always carries the newest complete result. Keep the
+    // adjacent-only version when scratch is live or the wider clone grows
+    // past its budget. Neither version borrows stack or guest storage.
+    auto Build = [&](bool History) {
+      enum { Tag, Query, Terminal, Value, Origin, HitWord, Tmp, Mask, Empty };
+      static_assert(Origin < 5 && Empty < 9, "see privateBase");
+      const unsigned Result = History ? unsigned(HitWord) : unsigned(Value);
+      const unsigned Threshold =
+          WalkProofPolicy::ProbeMinSteps * Add.getOperand(4).getImm();
+      enum {
+        Learn,
+        Read,
+        Complete,
+        Warm,
+        Charge,
+        Commit,
+        Expired,
+        End,
+        Older,
+        Grade,
+        ColdGroup,
+        ColdFound,
+        ColdRead,
+        ColdDone,
+        Group,
+        Found,
+        GiveUp
+      };
+      auto Op = [&](unsigned O, unsigned L, unsigned R) {
+        emitRR(Code, 0x66, 0x0f, O, L, R, false);
+      };
+      auto Slide = [&](unsigned X) {
+        Op(0x73, 7, X);
+        Code.push_back(4);
+      };
+      auto Push = [&](unsigned X, unsigned R) {
+        if (!History) {
+          Save(X, R);
+          return;
+        }
+        Slide(X);
+        Save(Tmp, R);
+        Op(0xeb, X, Tmp);
+      };
 
-    // Bypass the comparison on the first request. Every path to Warm
-    // must have observed and committed one complete search.
-    emitRR(Code, 0, 0, 0x83, 7, Trips, false);
-    Code.push_back(WalkProofPolicy::Trial);
-    jump(Slow, X86::COND_L);
-    Save(Origin, Trips);
-    if (!Copy(Outer))
-      return false;
-    Labels[Learn] = Code.size();
-    Save(Tag, D);
-    Save(Query, K);
-    Labels[Read] = Code.size();
-    if (!Copy(Scan))
-      return false;
-    jump(Complete, X86::COND_E);
-    if (Sentinel) {
-      if (!Copy(Next))
+      // Only an unmasked four-byte stride can span four consecutive words.
+      // The entire prefix through Bound must fit in the initial memory. A
+      // changed or unaligned start needs no assumption about the last scan.
+      const uint32_t Bound = Stop.getOperand(1).getImm();
+      const int64_t Offset = Load.getOperand(4).getImm();
+      const bool Groups =
+          History && !Sentinel && Size == 3 &&
+          Add.getOperand(4).getImm() == 4 && Bound >= 32 &&
+          (Stop.getOpcode() == X86::CMP32ri ||
+           llvm::isInt<8>(Stop.getOperand(1).getImm())) &&
+          Offset >= 0 && Offset <= INT32_MAX &&
+          uint64_t(Bound) + Offset <= (uint64_t(Memory.InitialPages) << 16);
+      auto Search = [&](unsigned Scalar, unsigned Done, unsigned Group,
+                        unsigned Found) {
+        if (Groups) {
+          Save(Tmp, K);
+          Op(0x70, Tmp, Tmp);
+          Code.push_back(0);
+          // Strict D + 16 < Bound leaves exhaustion and its final loaded
+          // word to the scalar tail. Test before adding, including at wrap.
+          Labels[Group] = Code.size();
+          emitRR(Code, 0, 0, 0x81, 7, D, false);
+          appendU32LE(Code, Bound - 16);
+          jump(Scalar, X86::COND_AE);
+          if (!emitMemOp(Code, Load, 1, 0xf3, 0x0f, 0x6f, Mask, false))
+            return false;
+          // MOVDQU permits unaligned starts. PCMPEQD and PMOVMSKB set four
+          // bits per equal word, so BSF gives the first matching byte offset.
+          Op(0x76, Mask, Tmp);
+          Op(0xd7, V, Mask);
+          emitRR(Code, 0, 0, 0x85, V, V, false);
+          jump(Found, X86::COND_NE);
+          emitRR(Code, 0, 0, 0x83, 0, D, false);
+          Code.push_back(16);
+          jump(Group);
+          Labels[Found] = Code.size();
+          emitRR(Code, 0, 0x0f, 0xbc, V, V, false);
+          emitRR(Code, 0, 0, 0x01, V, D, false);
+          emitRR(Code, 0, 0, 0x89, K, V, false);
+          jump(Done);
+        }
+        Labels[Scalar] = Code.size();
+        if (!Copy(Scan))
+          return false;
+        jump(Done, X86::COND_E);
+        if (Sentinel) {
+          if (!Copy(Next))
+            return false;
+          jump(Done, X86::COND_E);
+        }
+        if (!Copy(Step))
+          return false;
+        jump(Scalar, X86::COND_NE);
+        if (Done != Complete)
+          jump(Done);
+        return true;
+      };
+      // Bypass the comparison on the first request. Every path to Warm
+      // must have observed and committed one complete search.
+      emitRR(Code, 0, 0, 0x83, 7, Trips, false);
+      Code.push_back(WalkProofPolicy::Trial);
+      jump(Slow, X86::COND_L);
+      // Zero offset and zero word are valid. Mark all lanes empty.
+      if (History)
+        Op(0x76, Empty, Empty);
+      Save(Origin, Trips);
+      if (!Copy(Outer))
         return false;
-      jump(Complete, X86::COND_E);
+      Labels[Learn] = Code.size();
+      Push(Tag, D);
+      Push(Query, K);
+      if (!Search(Read, Complete, Group, Found))
+        return false;
+      Labels[Complete] = Code.size();
+      Push(Terminal, D);
+      Push(Value, V);
+      if (History) {
+        Slide(Empty);
+        Op(0x6f, HitWord, Value);
+      }
+      jump(Charge);
+      Labels[Warm] = Code.size();
+      if (!Copy(Outer))
+        return false;
+      // V is killed by the first probe on a miss. An exact hit restores
+      // every modified GPR, including the final loaded value on exhaustion.
+      Reload(Tag, V);
+      emitRR(Code, 0, 0, 0x39, D, V, false);
+      jump(History ? Older : Learn, X86::COND_NE);
+      Reload(Query, V);
+      emitRR(Code, 0, 0, 0x39, K, V, false);
+      jump(History ? Older : Learn, X86::COND_NE);
+      if (History)
+        Op(0x6f, HitWord, Value);
+      Reload(Terminal, V);
+      emitRR(Code, 0, 0, 0x29, D, V, false);
+      Reload(Terminal, D);
+      Labels[Grade] = Code.size();
+      // A single stride across zero must not renew a trial. For arbitrary
+      // masks this is only a cost estimate and cannot authorize a hit.
+      if (WrapMask != UINT32_MAX) {
+        emitRR(Code, 0, 0, 0x81, 4, V, false);
+        appendU32LE(Code, WrapMask);
+      }
+      emitRR(Code, 0, 0, 0x83, 7, V, false);
+      Code.push_back(Threshold);
+      jump(Charge, X86::COND_B);
+      Save(Origin, Trips);
+      jump(Commit);
+      Labels[Charge] = Code.size();
+      Reload(Origin, V);
+      emitRR(Code, 0, 0, 0x29, Trips, V, false);
+      emitRR(Code, 0, 0, 0x83, 7, V, false);
+      Code.push_back(WalkProofPolicy::Trial - 1);
+      if (History) {
+        jump(Commit, X86::COND_B);
+        jump(Expired, X86::COND_A);
+        // On the first expiry only, estimate depth over all valid positions.
+        // PSUBD pairs each terminal with its own start. Signed PCMPGTD
+        // conservatively ignores distances >= 2 GiB. This is only a cost test.
+        auto Splat = [&](unsigned X, uint32_t Bits) {
+          emitRR(Code, 0, 0, 0xc7, 0, V, false);
+          appendU32LE(Code, Bits);
+          Save(X, V);
+          Op(0x70, X, X);
+          Code.push_back(0);
+        };
+        Op(0x6f, Mask, Terminal);
+        Op(0xfa, Mask, Tag);
+        if (WrapMask != UINT32_MAX) {
+          Splat(Tmp, WrapMask);
+          Op(0xdb, Mask, Tmp);
+        }
+        Splat(Tmp, Threshold - 1);
+        Op(0x66, Mask, Tmp);
+        Op(0x6f, Tmp, Empty);
+        Op(0xdf, Tmp, Mask);
+        emitRR(Code, 0, 0x0f, 0x50, V, Tmp, false);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(GiveUp, X86::COND_E);
+        jump(Expired);
+      } else {
+        jump(GiveUp, X86::COND_AE);
+      }
+      Labels[Commit] = Code.size();
+      Reload(Result, V);
+      if (!Copy(Latch))
+        return false;
+      jump(Warm, X86::COND_NE);
+      jump(End);
+      // Commit exactly once before returning to the original outer loop.
+      // Its prefix will therefore see the next request.
+      Labels[GiveUp] = Code.size();
+      Reload(Result, V);
+      if (!Copy(Latch))
+        return false;
+      jump(Slow, X86::COND_NE);
+      jump(End);
+      if (History) {
+        Labels[Older] = Code.size();
+        auto Compare = [&](unsigned X, unsigned Y, unsigned R) {
+          Save(X, R);
+          Op(0x70, X, X);
+          Code.push_back(0);
+          Op(0x76, X, Y);
+        };
+        // The input pair and membership must match within the same lane.
+        Compare(Tmp, Tag, D);
+        Compare(HitWord, Query, K);
+        Op(0xdb, Tmp, HitWord);
+        Op(0x6f, Mask, Empty);
+        Op(0xdf, Mask, Tmp);
+        emitRR(Code, 0, 0x0f, 0x50, V, Mask, false);
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(Learn, X86::COND_E);
+        // Insert on misses only. At most one valid slot can contribute.
+        auto Reduce = [&](unsigned X) {
+          for (unsigned Sh : {0x4e, 0xb1}) {
+            Op(0x70, Tmp, X);
+            Code.push_back(Sh);
+            Op(0xeb, X, Tmp);
+          }
+        };
+        Op(0x6f, HitWord, Value);
+        Op(0xdb, HitWord, Mask);
+        Op(0xdb, Mask, Terminal);
+        Reduce(HitWord);
+        Reduce(Mask);
+        Reload(Mask, V);
+        emitRR(Code, 0, 0, 0x29, D, V, false);
+        Reload(Mask, D);
+        jump(Grade);
+        // A deep but unproductive trial switches to a scan without history
+        // maintenance. Sample a contiguous burst so a non-adjacent reuse
+        // can renew the trial. A sample always executes its prefix once.
+        Labels[Expired] = Code.size();
+        Reload(Result, V);
+        Labels[ColdDone] = Code.size();
+        if (!Copy(Latch))
+          return false;
+        jump(End, X86::COND_E);
+        if (!Copy(Outer))
+          return false;
+        emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
+        appendU32LE(Code, WalkProofPolicy::ProbeSampleMask);
+        jump(Older, X86::COND_E);
+        if (!Search(ColdRead, ColdDone, ColdGroup, ColdFound))
+          return false;
+      }
+      Labels[End] = Code.size();
+      return finish(History ? WalkProofPolicy::ProbeHistoryBytes
+                            : WalkProofPolicy::ProbeBytes);
+    };
+    if (Wide) {
+      if (Build(true))
+        return true;
+      Code.clear();
+      Jumps.clear();
     }
-    if (!Copy(Step))
-      return false;
-    jump(Read, X86::COND_NE);
-    Labels[Complete] = Code.size();
-    Save(Terminal, D);
-    Save(Value, V);
-    jump(Charge);
-    Labels[Warm] = Code.size();
-    if (!Copy(Outer))
-      return false;
-    // V is killed by the first probe on a miss. An exact hit restores
-    // every modified GPR, including the final loaded value on exhaustion.
-    Reload(Tag, V);
-    emitRR(Code, 0, 0, 0x39, D, V, false);
-    jump(Learn, X86::COND_NE);
-    Reload(Query, V);
-    emitRR(Code, 0, 0, 0x39, K, V, false);
-    jump(Learn, X86::COND_NE);
-    Reload(Terminal, V);
-    emitRR(Code, 0, 0, 0x29, D, V, false);
-    Reload(Terminal, D);
-    // A single stride across zero must not renew a trial. For arbitrary
-    // masks this is only a cost estimate and cannot authorize a hit.
-    if (WrapMask != UINT32_MAX) {
-      emitRR(Code, 0, 0, 0x81, 4, V, false);
-      appendU32LE(Code, WrapMask);
-    }
-    emitRR(Code, 0, 0, 0x83, 7, V, false);
-    Code.push_back(WalkProofPolicy::ProbeMinSteps * Add.getOperand(4).getImm());
-    jump(Charge, X86::COND_B);
-    Save(Origin, Trips);
-    jump(Commit);
-    Labels[Charge] = Code.size();
-    Reload(Origin, V);
-    emitRR(Code, 0, 0, 0x29, Trips, V, false);
-    emitRR(Code, 0, 0, 0x83, 7, V, false);
-    Code.push_back(WalkProofPolicy::Trial - 1);
-    jump(Expired, X86::COND_AE);
-    Labels[Commit] = Code.size();
-    Reload(Value, V);
-    if (!Copy(Latch))
-      return false;
-    jump(Warm, X86::COND_NE);
-    jump(End);
-    // Commit exactly once before returning to the original outer loop.
-    // Its prefix will therefore see the next request.
-    Labels[Expired] = Code.size();
-    Reload(Value, V);
-    if (!Copy(Latch))
-      return false;
-    jump(Slow, X86::COND_NE);
-    Labels[End] = Code.size();
-    return finish(WalkProofPolicy::ProbeBytes);
+    return Build(false);
   }
 
   // A search can use its first complete miss from this root since

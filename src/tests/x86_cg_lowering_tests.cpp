@@ -1977,6 +1977,10 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
   enum Variant {
     Array,
     Wrapped,
+    LiveHistory,
+    BeyondInitial,
+    Displaced,
+    NonUnit,
     AliasStore,
     LiveVector,
     WrongIndex,
@@ -1985,8 +1989,9 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     CursorAlias,
     NoMemory
   };
-  for (auto V : {Array, Wrapped, AliasStore, LiveVector, WrongIndex, ReadFlags,
-                 ChangedLimit, CursorAlias, NoMemory}) {
+  for (auto V : {Array, Wrapped, LiveHistory, BeyondInitial, Displaced, NonUnit,
+                 AliasStore, LiveVector, WrongIndex, ReadFlags, ChangedLimit,
+                 CursorAlias, NoMemory}) {
     SCOPED_TRACE(V);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -2020,7 +2025,8 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     Outer->addSuccessorWithoutProb(Scan);
     Emit(Scan, X86::MOV32rm,
          {Def(X86::ECX), Reg(X86::RAX), Imm(1),
-          Reg(V == WrongIndex ? X86::R8 : X86::RDX), Imm(0), Reg(0)});
+          Reg(V == WrongIndex ? X86::R8 : X86::RDX),
+          Imm(V == Displaced ? 65535 : 0), Reg(0)});
     Emit(Scan, X86::CMP32rr,
          {Reg(X86::ECX), Reg(V == CursorAlias ? X86::EDX : X86::EDI)});
     emitCondBr(MF, *Scan, Tail, X86::COND_E);
@@ -2031,13 +2037,15 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
       Empty->addSuccessorWithoutProb(Step);
     }
     Emit(Step, X86::LEA64_32r,
-         {Def(X86::EDX), Reg(X86::RDX), Imm(1), Reg(0), Imm(4), Reg(0)});
+         {Def(X86::EDX), Reg(X86::RDX), Imm(1), Reg(0),
+          Imm(V == NonUnit ? 8 : 4), Reg(0)});
     if (Empty)
       Emit(Step, X86::AND32ri, {Def(X86::EDX), Reg(X86::EDX), Imm(1023)});
     if (V == ChangedLimit)
       Emit(Step, X86::CMP32rr, {Reg(X86::EDX), Reg(X86::ESI)});
     else
-      Emit(Step, X86::CMP32ri, {Reg(X86::EDX), Imm(512)});
+      Emit(Step, X86::CMP32ri,
+           {Reg(X86::EDX), Imm(V == BeyondInitial ? 65540 : 512)});
     emitCondBr(MF, *Step, Scan, X86::COND_NE);
     Step->addSuccessorWithoutProb(Tail);
     if (V == AliasStore)
@@ -2053,6 +2061,8 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     Tail->addSuccessorWithoutProb(End);
     if (V == LiveVector)
       Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM4)});
+    if (V == LiveHistory)
+      Emit(End, X86::MOVPQI2QIrr, {Def(X86::RAX), Reg(X86::XMM8)});
     emitRet(MF, *End);
     auto &MC = Ctx.getMCLowering();
     MC.runOnCgFunction(MF, 1, {320u, V == NoMemory ? 0u : 1u});
@@ -2069,8 +2079,23 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
                                     0x66, 0x0f, 0x6e, 0xcf};
     const unsigned char LastWord[] = {0x66, 0x0f, 0x7e, 0xd9};
     const unsigned char Distance[] = {0x81, 0xe1, 0xff, 0x03, 0, 0};
-    EXPECT_EQ(Contains(Inputs), V == Array || V == Wrapped);
-    EXPECT_EQ(Contains(LastWord), V == Array || V == Wrapped);
+    // A busy extra register preserves the compact adjacent-only plan.
+    EXPECT_EQ(Contains(Inputs), V == LiveHistory);
+    EXPECT_EQ(Contains(LastWord), V == LiveHistory);
+    const bool Wide = V == Array || V == Wrapped || V == BeyondInitial ||
+                      V == Displaced || V == NonUnit;
+    const unsigned char PushTag[] = {0x66, 0x0f, 0x73, 0xf8, 0x04};
+    const unsigned char Output[] = {0x66, 0x0f, 0x7e, 0xe9};
+    const unsigned char Sample[] = {0xf7, 0xc6, 0x3c, 0, 0, 0};
+    EXPECT_EQ(Contains(PushTag), Wide);
+    EXPECT_EQ(Contains(Output), Wide);
+    EXPECT_EQ(Contains(Sample), Wide);
+    // Only the contiguous range known to fit the initial page may read
+    // four words at a time. Both the trial and sampled scan use it.
+    const unsigned char Group[] = {0xf3, 0x0f, 0x6f, 0x3c, 0x10};
+    EXPECT_EQ(Contains(Group), V == Array);
+    const unsigned char FirstByte[] = {0x0f, 0xbc, 0xc9};
+    EXPECT_EQ(Contains(FirstByte), V == Array);
     EXPECT_EQ(Contains(Distance), V == Wrapped);
   }
 }
