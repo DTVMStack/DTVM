@@ -46,6 +46,19 @@ EVMBytecodeCache buildNoSPPCache(const std::vector<uint8_t> &Code) {
   return Cache;
 }
 
+TEST(EVMCache, StaticJumpRequiresAdjacentPushAndRealDestination) {
+  for (auto Build : {buildSPPCache, buildNoSPPCache}) {
+    const auto Cache = Build({OP_JUMPDEST, OP_PUSH1, 0, OP_JUMPI, OP_PUSH1, 5,
+                              OP_JUMP, OP_PUSH1, 0, 0x80, OP_JUMP});
+    EXPECT_EQ(Cache.GasChunkEnd[0], 4u);
+    EXPECT_EQ(Cache.GasChunkCost[0], 14u);
+    EXPECT_EQ(Cache.GasChunkEnd[2], 0u);
+    EXPECT_EQ(Cache.GasChunkCost[2], 1u); // Valid destination PC 0.
+    EXPECT_EQ(Cache.GasChunkCost[5], 0u); // Immediate, not JUMPDEST.
+    EXPECT_EQ(Cache.GasChunkCost[8], 0u); // DUP1 intervenes.
+  }
+}
+
 // Smoke: no dynamic jumps + a statically-dead JUMPDEST must not crash;
 // SPP must leave the dead block's cost unchanged (empty Succs, nothing
 // to shift out).

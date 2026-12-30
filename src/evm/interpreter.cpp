@@ -685,18 +685,31 @@ void BaseInterpreter::interpret() {
         ++Pc;
         DISPATCH_NEXT;
       }
-      // PUSHX stays on the helper: inlining its immediate decode + Pc math
-      // grows interpret() enough to regress jump-heavy code (PUSH->JUMP loops)
-      // via worse code layout, with no offsetting gain measured.
       TARGET_PUSHX : {
-        Frame->Sp = sp;
-        Frame->Pc = Pc;
-        const uint8_t OpcodeU8 = static_cast<uint8_t>(Code[Pc]);
-        executePushNOpcodeNoGas(Frame, Context, OpcodeU8, PushValueMap);
-        sp = Frame->Sp;
-        if (INTX_UNLIKELY(Context.getStatus() != EVMC_SUCCESS))
+        if (INTX_UNLIKELY(sp >= MAXSTACK)) {
+          Context.setStatus(EVMC_STACK_OVERFLOW);
           goto cgoto_error;
-        Pc = Frame->Pc + 1;
+        }
+        const uint64_t NextPc =
+            Pc + 2 + (static_cast<uint8_t>(Code[Pc]) - OP_PUSH1);
+        // Only a branch ending this prepaid chunk can be fused. A truncated
+        // PUSH ends the chunk itself, so we never probe beyond the code.
+        if (NextPc + 1 == ChunkEnd) {
+          const uint64_t Target = GasChunkCost[Pc + 1];
+          if (Target) {
+            if (Code[NextPc] == static_cast<Byte>(OP_JUMP)) {
+              Pc = Target - 1;
+              goto cgoto_chunk_done;
+            }
+            // Let ordinary JUMPI report underflow at its own PC.
+            if (sp != 0) {
+              Pc = Frame->Stack[--sp] ? Target - 1 : ChunkEnd;
+              goto cgoto_chunk_done;
+            }
+          }
+        }
+        Frame->Stack[sp++] = PushValueMap[Pc];
+        Pc = NextPc;
         DISPATCH_NEXT;
       }
       TARGET_DUPX : {

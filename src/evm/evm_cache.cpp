@@ -1516,17 +1516,21 @@ static bool buildGasChunksSPP(
     return true;
   }
 
-  if (!EnableSPP) {
-    // Interpreter-only fast path: emit unshifted per-block costs and skip
-    // the expensive CFG / call-site / metering pipeline. The JIT consumer
-    // path (which would read GasChunkCostSPP) is never wired up for this
-    // module, so no SPP-shifted values are needed.
-    for (const auto &Block : Blocks) {
-      if (Block.Start < CodeSize) {
-        GasChunkEnd[Block.Start] = Block.End;
-        GasChunkCost[Block.Start] = Block.Cost;
-      }
+  // Emit the interpreter metadata before SPP adds synthetic blocks.
+  for (const auto &Block : Blocks) {
+    GasChunkEnd[Block.Start] = Block.End;
+    GasChunkCost[Block.Start] = Block.Cost;
+
+    // A PUSH immediate can never start a chunk. Bias the validated target
+    // in its first cost slot so PC zero is distinguishable from no target.
+    uint32_t Dest;
+    if (resolveConstantJumpTarget(JumpDestMap, PushValueMap, CodeSize, Block,
+                                  Dest)) {
+      GasChunkCost[Block.PrevPc + 1] = uint64_t{Dest} + 1;
     }
+  }
+
+  if (!EnableSPP) {
     return true;
   }
 
@@ -1770,8 +1774,6 @@ static bool buildGasChunksSPP(
     if (Blocks[Id].Start == Blocks[Id].End) {
       continue;
     }
-    GasChunkEnd[Blocks[Id].Start] = Blocks[Id].End;
-    GasChunkCost[Blocks[Id].Start] = Blocks[Id].Cost;
     // Export SPP-shifted cost on a separate output array so the JIT can read
     // it without perturbing the interpreter fast path, which continues to see
     // the unshifted per-block cost above.
