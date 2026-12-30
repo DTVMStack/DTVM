@@ -236,12 +236,13 @@ allocation. These rules are disabled for dWasm.
   - Renew a trial on a hit with estimated savings of at least three
     strides, applying the wrap mask to the displacement. After 32
     unproductive requests the compact version resumes the ordinary
-    loop at the next request. The wider version does so too if none
+    loop at the next request. Except for the ring case below, the wider
+    version does so too if none
     of its occupied lanes shows sufficient depth (signed comparison
     after masking). Otherwise suspend history updates outside samples.
     Sample when the remaining count modulo 64 is less than four.
     A productive sampled hit reactivates the full trial.
-  - In either scan of the wider version, allow SSE2 groups only for
+  - In both scans of the wider version, allow four-word SSE2 groups for
     unmasked four-byte strides without a sentinel, a nonnegative
     displacement and an end offset of at least 32 bytes. Prove that
     the end plus displacement fits in initial memory. Require the
@@ -249,6 +250,20 @@ allocation. These rules are disabled for dWasm.
     unaligned load. Use the first matching word, or advance by 16.
     The scalar tail preserves the last loaded word and handles any
     start outside the proved prefix in guest order.
+  - With a zero sentinel and a four-byte stride around a low-bit ring,
+    the cold scan can test eight words at once. Require free XMM9, a
+    mask of at least 63, an in-ring stop, a nonnegative displacement
+    and the entire ring plus the last word in initial memory. Recognize
+    an AND that also tests for a zero stop only for this version.
+    During the trial OR newly observed terminal displacements together.
+    After masking, a bit above the low nibble indicates at least one
+    advance of four strides. This cost hint permits continued sampling.
+    It never certifies occupancy. Below the stop or within 32 bytes of
+    wrap, scan in guest order. At the stop itself a first load is due.
+    Otherwise compare two unaligned groups against both key and zero.
+    Only an all-clear result proves eight occupied nonmatches. On any
+    match restore the earliest cursor and its actual word. Consume the
+    latch exactly once. Do not retain occupancy across requests.
 - A repeated search and reversal may use a separate version entered only by
   fallthrough. Require a single defined memory with hardware bounds checks,
   a known instance base, no gas charges, growth or OSR, and no jump tables.
@@ -268,7 +283,8 @@ allocation. These rules are disabled for dWasm.
   Limit analysis to three candidates and one successful version per
   function, 32 blocks and 128 instructions per region, and normally 1536 bytes
   (1552 with cross-root history, 1744 with warm position reuse, or
-  1856 with two banks of exact positions)
+  1856 with two banks of exact positions, plus at most 336 for the
+  optional two-root membership filters)
   before final alignment and the exit jump.
   In a certified version, compare a loaded key directly in memory for
   full i32 equality. For byte and word equality require an immediate mask
@@ -432,8 +448,20 @@ allocation. These rules are disabled for dWasm.
   falls through to the link. Check every hit before loading its link
   and every null link before reading the next node. Use a short backward
   branch only for an already emitted label in signed byte range.
-- A spare stores only a logical root, invariant bits, signed bounds,
-  terminal key and optional scaled terminal address. On an exact root
+- In indexed walks that retain an exact missing key and have no output
+  stores, form a 256-bit negative filter alongside the common bits and
+  signed bounds. Use the top byte of each loaded key times 2654435769
+  modulo 2^32. Include the head and terminal key. Publish only on full
+  exhaustion under the existing nonzero invariant and observation gates.
+  For the same logical root, a clear bit excludes the entire corresponding
+  range of products. A set bit is inconclusive. Keep the original exact
+  miss and bounds checks. A partial hit cannot publish the filter.
+  After checking the active root, test for the exact known miss before
+  checking its head. If the query equals the saved terminal word, skip
+  negative checks and scan in order after the head comparison. An earlier
+  occurrence can have the same key.
+- A spare stores the logical root, invariant bits, signed bounds, terminal
+  key, optional scaled terminal address and any complete negative proofs. On an exact root
   match it can reconstruct a proven miss, including the original flags.
   If inconclusive, scan from the actual head in demand order. A partial
   observation never replaces the spare. Never transfer hit positions or

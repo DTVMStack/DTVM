@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 14, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 15, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = WalkProofPolicy::Window;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -293,7 +293,8 @@ struct WalkVersion {
   // temporary XMM registers used by the bounded preflight are dead.
   static bool privateBase(const Block &Outer, unsigned Base, WalkMemory Memory,
                           LookupAccess *Lookup = nullptr,
-                          bool *ProbeHistory = nullptr) {
+                          bool *ProbeHistory = nullptr,
+                          bool *ProbePairs = nullptr) {
     auto &MF = *Outer.getParent();
     const auto *TRI = &MF.getRegisterInfo();
     bool Found = false;
@@ -319,6 +320,9 @@ struct WalkVersion {
                TRI->regsOverlap(Op.getReg(), X86::XMM7) ||
                TRI->regsOverlap(Op.getReg(), X86::XMM8)))
             *ProbeHistory = false;
+          if (ProbePairs && *ProbePairs &&
+              TRI->regsOverlap(Op.getReg(), X86::XMM9))
+            *ProbePairs = false;
           if (Lookup && Lookup->Retain &&
               (TRI->regsOverlap(Op.getReg(), X86::XMM11) ||
                TRI->regsOverlap(Op.getReg(), X86::XMM12) ||
@@ -757,16 +761,20 @@ struct WalkVersion {
         return false;
     const auto &Add = Step.front();
     const auto &Stop = *std::prev(Step.end(), 2);
+    // AND sets ZF directly when the masked cursor stops at zero.
+    const bool MaskTestsZero =
+        Sentinel && Size == 3 &&
+        (Stop.getOpcode() == X86::AND32ri || Stop.getOpcode() == X86::AND32ri8);
     if (Add.getOpcode() != X86::LEA64_32r || Add.getOperand(3).getReg() ||
         !Add.getOperand(4).isImm() || Add.getOperand(5).getReg() ||
         Add.getOperand(4).getImm() <= 0 || Add.getOperand(4).getImm() > 32 ||
-        (Stop.getOpcode() != X86::CMP32ri &&
-         Stop.getOpcode() != X86::CMP32ri8) ||
-        !Stop.getOperand(1).isImm() ||
+        (!MaskTestsZero && ((Stop.getOpcode() != X86::CMP32ri &&
+                             Stop.getOpcode() != X86::CMP32ri8) ||
+                            !Stop.getOperand(1).isImm())) ||
         Stop.getOperand(0).getReg() != Add.getOperand(0).getReg())
       return false;
     uint32_t WrapMask = UINT32_MAX;
-    if (Size == 4) {
+    if (Size == 4 || MaskTestsZero) {
       const auto &Mask = *std::next(Step.begin());
       if ((Mask.getOpcode() != X86::AND32ri &&
            Mask.getOpcode() != X86::AND32ri8) ||
@@ -809,6 +817,22 @@ struct WalkVersion {
           Root = &MI;
       }
     }
+    const uint32_t Bound = MaskTestsZero ? 0 : Stop.getOperand(1).getImm();
+    const int64_t Offset = Load.getOperand(4).getImm();
+    // Only low-bit ring masks preserve every four-byte successor until wrap.
+    // No speculative load may extend past the initial private memory.
+    bool Pairs =
+        Sentinel && (Size == 4 || MaskTestsZero) &&
+        Add.getOperand(4).getImm() == 4 &&
+        (MaskTestsZero || Stop.getOpcode() == X86::CMP32ri ||
+         llvm::isInt<8>(Stop.getOperand(1).getImm())) &&
+        (std::next(Step.begin())->getOpcode() == X86::AND32ri ||
+         llvm::isInt<8>(std::next(Step.begin())->getOperand(2).getImm())) &&
+        Bound <= WrapMask && WrapMask >= 63 &&
+        (WrapMask & (WrapMask + 1)) == 0 && WrapMask < INT32_MAX &&
+        Offset >= 0 && Offset <= INT32_MAX &&
+        uint64_t(WrapMask) + Offset + 4 <=
+            (uint64_t(Memory.InitialPages) << 16);
     // The complete cursor, including its zero upper half, participates
     // in the first load. A subregister write is not sufficient.
     bool Wide = true;
@@ -816,7 +840,7 @@ struct WalkVersion {
         (Root->getOpcode() != X86::MOV32rm &&
          Root->getOpcode() != X86::LEA64_32r) ||
         Root->getOperand(0).getReg() != Add.getOperand(0).getReg() ||
-        !privateBase(Outer, Base, Memory, nullptr, &Wide))
+        !privateBase(Outer, Base, Memory, nullptr, &Wide, &Pairs))
       return false;
 
     auto Copy = [&](const Block &B) {
@@ -834,9 +858,20 @@ struct WalkVersion {
     // The low lane always carries the newest complete result. Keep the
     // adjacent-only version when scratch is live or the wider clone grows
     // past its budget. Neither version borrows stack or guest storage.
-    auto Build = [&](bool History) {
-      enum { Tag, Query, Terminal, Value, Origin, HitWord, Tmp, Mask, Empty };
-      static_assert(Origin < 5 && Empty < 9, "see privateBase");
+    auto Build = [&](bool History, bool RingGroups) {
+      enum {
+        Tag,
+        Query,
+        Terminal,
+        Value,
+        Origin,
+        HitWord,
+        Tmp,
+        Mask,
+        Empty,
+        Upper
+      };
+      static_assert(Origin < 5 && Empty < 9 && Upper < 10, "see privateBase");
       const unsigned Result = History ? unsigned(HitWord) : unsigned(Value);
       const unsigned Threshold =
           WalkProofPolicy::ProbeMinSteps * Add.getOperand(4).getImm();
@@ -879,8 +914,6 @@ struct WalkVersion {
       // Only an unmasked four-byte stride can span four consecutive words.
       // The entire prefix through Bound must fit in the initial memory. A
       // changed or unaligned start needs no assumption about the last scan.
-      const uint32_t Bound = Stop.getOperand(1).getImm();
-      const int64_t Offset = Load.getOperand(4).getImm();
       const bool Groups =
           History && !Sentinel && Size == 3 &&
           Add.getOperand(4).getImm() == 4 && Bound >= 32 &&
@@ -942,6 +975,8 @@ struct WalkVersion {
       if (History)
         Op(0x76, Empty, Empty);
       Save(Origin, Trips);
+      if (RingGroups)
+        Op(0xef, Upper, Upper);
       if (!Copy(Outer))
         return false;
       Labels[Learn] = Code.size();
@@ -952,6 +987,13 @@ struct WalkVersion {
       Labels[Complete] = Code.size();
       Push(Terminal, D);
       Push(Value, V);
+      // The low lane records the OR of all new distances in this trial.
+      // Testing only the four most recent queries misses sporadic deep runs.
+      if (RingGroups) {
+        Op(0x6f, Tmp, Terminal);
+        Op(0xfa, Tmp, Tag);
+        Op(0xeb, Upper, Tmp);
+      }
       if (History) {
         Slide(Empty);
         Op(0x6f, HitWord, Value);
@@ -984,6 +1026,8 @@ struct WalkVersion {
       Code.push_back(Threshold);
       jump(Charge, X86::COND_B);
       Save(Origin, Trips);
+      if (RingGroups)
+        Op(0xef, Upper, Upper);
       jump(Commit);
       Labels[Charge] = Code.size();
       Reload(Origin, V);
@@ -993,28 +1037,37 @@ struct WalkVersion {
       if (History) {
         jump(Commit, X86::COND_B);
         jump(Expired, X86::COND_A);
-        // On the first expiry only, estimate depth over all valid positions.
-        // PSUBD pairs each terminal with its own start. Signed PCMPGTD
-        // conservatively ignores distances >= 2 GiB. This is only a cost test.
-        auto Splat = [&](unsigned X, uint32_t Bits) {
-          emitRR(Code, 0, 0, 0xc7, 0, V, false);
-          appendU32LE(Code, Bits);
-          Save(X, V);
-          Op(0x70, X, X);
-          Code.push_back(0);
-        };
-        Op(0x6f, Mask, Terminal);
-        Op(0xfa, Mask, Tag);
-        if (WrapMask != UINT32_MAX) {
-          Splat(Tmp, WrapMask);
-          Op(0xdb, Mask, Tmp);
+        if (RingGroups) {
+          // A bit above the low nibble means at least one cursor
+          // advanced four strides, counting wrap. Cost estimate only.
+          Reload(Upper, V);
+          emitRR(Code, 0, 0, 0xf7, 0, V, false);
+          appendU32LE(Code, WrapMask & ~15u);
+        } else {
+          // On the first expiry only, estimate depth over all valid positions.
+          // PSUBD pairs each terminal with its own start. Signed PCMPGTD
+          // conservatively ignores distances >= 2 GiB. This is only a cost
+          // test.
+          auto Splat = [&](unsigned X, uint32_t Bits) {
+            emitRR(Code, 0, 0, 0xc7, 0, V, false);
+            appendU32LE(Code, Bits);
+            Save(X, V);
+            Op(0x70, X, X);
+            Code.push_back(0);
+          };
+          Op(0x6f, Mask, Terminal);
+          Op(0xfa, Mask, Tag);
+          if (WrapMask != UINT32_MAX) {
+            Splat(Tmp, WrapMask);
+            Op(0xdb, Mask, Tmp);
+          }
+          Splat(Tmp, Threshold - 1);
+          Op(0x66, Mask, Tmp);
+          Op(0x6f, Tmp, Empty);
+          Op(0xdf, Tmp, Mask);
+          emitRR(Code, 0, 0x0f, 0x50, V, Tmp, false);
+          emitRR(Code, 0, 0, 0x85, V, V, false);
         }
-        Splat(Tmp, Threshold - 1);
-        Op(0x66, Mask, Tmp);
-        Op(0x6f, Tmp, Empty);
-        Op(0xdf, Tmp, Mask);
-        emitRR(Code, 0, 0x0f, 0x50, V, Tmp, false);
-        emitRR(Code, 0, 0, 0x85, V, V, false);
         jump(GiveUp, X86::COND_E);
         jump(Expired);
       } else {
@@ -1082,6 +1135,54 @@ struct WalkVersion {
         emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
         appendU32LE(Code, WalkProofPolicy::ProbeSampleMask);
         jump(Older, X86::COND_E);
+        if (RingGroups) {
+          // This cold path can borrow Upper until the next trial reset.
+          // The first cursor can equal Bound: the stop test is post-step.
+          // From D >= Bound no increasing group reaches that stop before
+          // wrap. Leave the wrapping step and its last value to scalar code.
+          if (Bound) {
+            emitRR(Code, 0, 0, 0x81, 7, D, false);
+            appendU32LE(Code, Bound);
+            jump(ColdRead, X86::COND_B);
+          }
+          Save(Tmp, K);
+          Op(0x70, Tmp, Tmp);
+          Code.push_back(0);
+          Labels[ColdGroup] = Code.size();
+          emitRR(Code, 0, 0, 0x81, 7, D, false);
+          appendU32LE(Code, WrapMask - 31);
+          jump(ColdRead, X86::COND_AE);
+          for (unsigned X : {Mask, Upper}) {
+            if (!emitMemOp(Code, Load, 1, 0xf3, 0x0f, 0x6f, X, false))
+              return false;
+            Op(0xef, HitWord, HitWord);
+            Op(0x76, HitWord, X);
+            Op(0x76, X, Tmp);
+            Op(0xeb, X, HitWord);
+            if (X == Mask) {
+              emitRR(Code, 0, 0, 0x83, 0, D, false);
+              Code.push_back(16);
+            }
+          }
+          // PACKSSDW preserves 0 and -1. PMOVMSKB thus gives two bits per
+          // lane. The lowest set bit identifies the first key or zero.
+          Op(0x6b, Mask, Upper);
+          Op(0xd7, V, Mask);
+          emitRR(Code, 0, 0, 0x85, V, V, false);
+          jump(ColdFound, X86::COND_NE);
+          emitRR(Code, 0, 0, 0x83, 0, D, false);
+          Code.push_back(16);
+          jump(ColdGroup);
+          Labels[ColdFound] = Code.size();
+          emitRR(Code, 0, 0x0f, 0xbc, V, V, false);
+          emitRR(Code, 0, 0, 0x83, 5, D, false);
+          Code.push_back(16);
+          emitRR(Code, 0, 0, 0x01, V, D, false);
+          emitRR(Code, 0, 0, 0x01, V, D, false);
+          if (!Emit(Scan.front(), Code))
+            return false;
+          jump(ColdDone);
+        }
         if (!Search(ColdRead, ColdDone, ColdGroup, ColdFound))
           return false;
       }
@@ -1089,13 +1190,21 @@ struct WalkVersion {
       return finish(History ? WalkProofPolicy::ProbeHistoryBytes
                             : WalkProofPolicy::ProbeBytes);
     };
-    if (Wide) {
-      if (Build(true))
+    if (Wide && Pairs) {
+      if (Build(true, true))
         return true;
       Code.clear();
       Jumps.clear();
     }
-    return Build(false);
+    if (MaskTestsZero)
+      return false;
+    if (Wide) {
+      if (Build(true, false))
+        return true;
+      Code.clear();
+      Jumps.clear();
+    }
+    return Build(false, false);
   }
 
   // A search can use its first complete miss from this root since
@@ -1460,9 +1569,11 @@ struct WalkVersion {
       RestorePosition,
       WarmDepth,
       WarmProbe,
-      Fold
+      Fold,
+      KnownMember
     };
-    static_assert(Fold < Restore, "lookup labels overlap reserved exits");
+    static_assert(KnownMember < Restore,
+                  "lookup labels overlap reserved exits");
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     // A unit countdown measures requests since entry or the last
     // saved traversal, plus the cost of short observations. Charges
@@ -1536,14 +1647,6 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0xef, HitCursor, X, false);
       emitRR(Code, 0x66, 0x0f, 0x62, X, HitCursor, false);
     };
-    auto Above = [&](unsigned Max) {
-      Save(HitKey, K);
-      if (BothBounds)
-        PairBounds(HitKey);
-      emitRR(Code, 0x66, 0x0f, 0x65, HitKey, Max, false);
-      emitRR(Code, 0x66, 0x0f, 0x7e, HitKey, V, BothBounds);
-      emitRR(Code, 0, 0, 0x85, V, V, BothBounds);
-    };
     auto EmitOther = [&] {
       // Prefer an already proven root. When the spare slot is full,
       // a new observation can displace it only after two rejections
@@ -1605,19 +1708,114 @@ struct WalkVersion {
     const auto Policy = WalkProofPolicy::select(
         Retain, Access.RootFromKey, CarryKey && !Access.ComputedKey);
     const bool RememberMiss = Policy.KeepPosition;
+    // For independent request streams retain the existing exact negative
+    // and word bounds. Add two 128-bit halves per root. Only indexed walks
+    // can borrow D before the link load and A before a warm scan.
+    const bool Fingerprint = RememberMiss && !Access.HasOutput;
+    auto Hash = [&](unsigned Src) {
+      // High byte of a wrapping 32-bit multiplicative hash. Collisions
+      // merely request a normal scan. No address is derived from it.
+      emitRR(Code, 0, 0, 0x69, V, Src, false);
+      appendU32LE(Code, 2654435769u);
+      emitRR(Code, 0, 0, 0xc1, 5, V, false);
+      Code.push_back(24);
+    };
+    auto TestBit = [&](unsigned Bit) {
+      emitRR(Code, 0, 0x0f, 0xba, 4, V, false);
+      Code.push_back(Bit);
+    };
+    // Local forward branches over one or two register instructions.
+    auto SkipBlock = [&](unsigned CC = Unconditional) {
+      Code.push_back(char(CC == Unconditional ? 0xeb : 0x70 + CC));
+      Code.push_back(0);
+      return Code.size() - 1;
+    };
+    auto Patch = [&](size_t At) {
+      const size_t Distance = Code.size() - At - 1;
+      ZEN_ASSERT(Distance <= 127);
+      Code[At] = char(Distance);
+    };
+    auto Insert = [&] {
+      // On this mismatch edge the link overwrites D using [base+A].
+      // BTS selects a bit modulo 64. Bits 6 and 7 select qword and half.
+      Hash(V);
+      emitRR(Code, 0, 0, 0x31, D, D, false);
+      emitRR(Code, 0, 0x0f, 0xab, V, D, true);
+      emitRR(Code, 0x66, 0x0f, 0x6e, HitCursor, D, true);
+      TestBit(6);
+      auto Low = SkipBlock(X86::COND_AE);
+      emitRR(Code, 0x66, 0x0f, 0x73, 7, HitCursor, false);
+      Code.push_back(8);
+      Patch(Low);
+      TestBit(7);
+      auto Upper = SkipBlock(X86::COND_B);
+      emitRR(Code, 0x66, 0x0f, 0xeb, Maximum, HitCursor, false);
+      auto Finish = SkipBlock();
+      Patch(Upper);
+      emitRR(Code, 0x66, 0x0f, 0xeb, LastKey, HitCursor, false);
+      Patch(Finish);
+    };
+    auto Meta = [&](unsigned Max) { return Max == Maximum ? Tag : OldTag; };
+    auto ReloadLast = [&](unsigned Max) {
+      if (!Fingerprint) {
+        Reload(Max == Maximum ? LastKey : OldKey, V);
+        return;
+      }
+      emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Meta(Max), false);
+      Code.push_back(0x55);
+      Reload(HitKey, V);
+    };
+    auto Above = [&](unsigned Max) {
+      if (Fingerprint) {
+        // Check the two signed word maxima in dword 2 first.
+        Save(HitKey, K);
+        emitRR(Code, 0x66, 0x0f, 0x70, HitKey, HitKey, false);
+        Code.push_back(0);
+        emitRR(Code, 0x66, 0x0f, 0x65, HitKey, Meta(Max), false);
+        emitRR(Code, 0x66, 0x0f, 0xd7, V, HitKey, false);
+        emitRR(Code, 0, 0, 0xf7, 0, V, false);
+        appendU32LE(Code, 0xf00);
+        jump(Max == Maximum ? Missing : OldMissing, X86::COND_NE);
+        // Only a clear bit proves absence. BT leaves the answer in CF.
+        // Keep HitCursor intact for the independent exact position.
+        Hash(K);
+        emitRR(Code, 0x66, 0x0f, 0x6f, HitKey, Max, false);
+        TestBit(7);
+        auto Lower = SkipBlock(X86::COND_AE);
+        emitRR(Code, 0x66, 0x0f, 0x6f, HitKey,
+               Max == Maximum ? LastKey : OldKey, false);
+        Patch(Lower);
+        emitRR(Code, 0x66, 0x0f, 0x7e, HitKey, D, true);
+        emitRR(Code, 0x66, 0x0f, 0x70, HitKey, HitKey, false);
+        Code.push_back(0xee);
+        emitRR(Code, 0x66, 0x0f, 0x7e, HitKey, Access.Address, true);
+        TestBit(6);
+        emitRR(Code, 0, 0x0f, 0x42, D, Access.Address, true);
+        emitRR(Code, 0, 0x0f, 0xa3, V, D, true);
+        if (Max == OldMax)
+          Reload(Pending, D);
+        return;
+      }
+      Save(HitKey, K);
+      if (BothBounds)
+        PairBounds(HitKey);
+      emitRR(Code, 0x66, 0x0f, 0x65, HitKey, Max, false);
+      emitRR(Code, 0x66, 0x0f, 0x7e, HitKey, V, BothBounds);
+      emitRR(Code, 0, 0, 0x85, V, V, BothBounds);
+    };
     // The copied output latch can squeeze optional history out of the
     // code budget. Bound fruitless membership checks even for just two
     // resident roots, which never visit the one-off root expiry path.
     const bool SampleOutput = Policy.sampleOutput(Access.HasOutput);
     // Budget the extra tier only on peeled history. Compact forms
     // must still fit in their previous space.
-    unsigned MaxCodeBytes = Policy.historyLimit();
-    // Only a completed miss publishes the absent query. Lane
-    // zero retains both maxima. Lane one is available when the root is
-    // independent of the key, including when either value is zero.
+    const unsigned FilterBytes = Fingerprint ? WalkProofPolicy::FilterBytes : 0;
+    unsigned MaxCodeBytes = Policy.historyLimit() + FilterBytes;
+    // Completed misses store the absent key in Max[1] or Tag[3].
     auto CheckAbsent = [&](unsigned Max, unsigned Label) {
-      emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Max, false);
-      Code.push_back(0x55);
+      emitRR(Code, 0x66, 0x0f, 0x70, HitKey,
+             Fingerprint ? unsigned(Meta(Max)) : Max, false);
+      Code.push_back(Fingerprint ? 0xff : 0x55);
       Reload(HitKey, V);
       emitRR(Code, 0, 0, 0x39, K, V, false);
       jump(Label, X86::COND_E);
@@ -1836,24 +2034,28 @@ struct WalkVersion {
         // actual head. Never borrow the active root's head or successor.
         Labels[Previous] = Code.size();
         Save(Pending, D);
-        Reload(OldKey, V);
+        ReloadLast(OldMax);
         emitRR(Code, 0, 0, 0x31, K, V, false);
         Reload(OldInvariant, D);
         emitRR(Code, 0, 0, 0x85, D, V, false);
         Reload(Pending, D);
-        Local(OldMissing, X86::COND_NE);
+        if (Fingerprint)
+          jump(OldMissing, X86::COND_NE);
+        else
+          Local(OldMissing, X86::COND_NE);
         if (RememberMiss)
           CheckAbsent(OldMax, OldMissing);
         Above(OldMax);
-        jump(ScanPair, X86::COND_E);
+        jump(ScanPair, Fingerprint ? X86::COND_B : X86::COND_E);
         Labels[OldMissing] = Code.size();
         Save(WindowOrigin, Trips);
         if (Access.AddressBytes) {
-          emitRR(Code, 0x66, 0x0f, 0x70, HitKey, OldKey, false);
+          emitRR(Code, 0x66, 0x0f, 0x70, HitKey,
+                 Fingerprint ? OldInvariant : OldKey, false);
           Code.push_back(0x55);
           Reload(HitKey, Access.Address);
         }
-        Reload(OldKey, V);
+        ReloadLast(OldMax);
         emitRR(Code, 0, 0, 0x31, D, D, false);
         jump(Done);
         // Fill an empty slot on the first switch once a long walk has
@@ -1870,7 +2072,8 @@ struct WalkVersion {
         emitRR(Code, 0x66, 0x0f, 0x6f, OldInvariant, Invariant, false);
         emitRR(Code, 0x66, 0x0f, 0x6f, OldKey, LastKey, false);
         if (Access.AddressBytes)
-          emitRR(Code, 0x66, 0x0f, 0x62, OldKey, Temp, false);
+          emitRR(Code, 0x66, 0x0f, 0x62, Fingerprint ? OldInvariant : OldKey,
+                 Temp, false);
         emitRR(Code, 0x66, 0x0f, 0x6f, OldMax, Maximum, false);
         Local(Learn);
       }
@@ -1921,12 +2124,23 @@ struct WalkVersion {
       Save(HeadKey, V);
       ReadAndCompare();
       jump(Next, X86::COND_E);
-      emitRR(Code, 0, 0x0f, 0x28, Maximum, HeadKey, false);
-      if (BothBounds)
-        PairBounds(Maximum);
+      if (Fingerprint) {
+        Save(Second, D);
+        Save(Temp, V);
+        emitRR(Code, 0, 0x0f, 0x28, HitKey, HeadKey, false);
+        emitRR(Code, 0x66, 0x0f, 0xef, Maximum, Maximum, false);
+        emitRR(Code, 0x66, 0x0f, 0xef, LastKey, LastKey, false);
+        Reload(HeadKey, V);
+        Insert();
+        Reload(Temp, V);
+      } else {
+        emitRR(Code, 0, 0x0f, 0x28, Maximum, HeadKey, false);
+        if (BothBounds)
+          PairBounds(Maximum);
+      }
       emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
     }
-    if (!Move.Detach)
+    if (!Move.Detach && !Fingerprint)
       Save(Second, D);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Invariant, false);
     if (Retain)
@@ -1945,7 +2159,11 @@ struct WalkVersion {
     }
     // Varying = OR(key XOR head). Complement it only on completion.
     Save(Temp, V);
-    if (Retain) {
+    if (Fingerprint) {
+      emitRR(Code, 0x66, 0x0f, 0xee, HitKey, Temp, false);
+      Insert();
+      Reload(Temp, V);
+    } else if (Retain) {
       if (BothBounds)
         PairBounds(Temp);
       emitRR(Code, 0x66, 0x0f, 0xee, Maximum, Temp, false);
@@ -1954,8 +2172,17 @@ struct WalkVersion {
     emitRR(Code, 0x66, 0x0f, 0xeb, Invariant, Temp, false);
     Code.append(Advance.begin(), Advance.end());
     JumpBack(Probe, X86::COND_NE);
-    Save(LastKey, V);
-    if (RememberMiss) {
+    if (Fingerprint) {
+      // Only a complete walk publishes [root,last,max,absent].
+      // The spare stores its scaled terminal in OldInvariant[1].
+      Save(HitCursor, V);
+      emitRR(Code, 0x66, 0x0f, 0x62, Tag, HitCursor, false);
+      Save(HitCursor, K);
+      emitRR(Code, 0x66, 0x0f, 0x62, HitKey, HitCursor, false);
+      emitRR(Code, 0x66, 0x0f, 0x6c, Tag, HitKey, false);
+    } else
+      Save(LastKey, V);
+    if (RememberMiss && !Fingerprint) {
       Save(HitKey, K);
       emitRR(Code, 0x66, 0x0f, 0x62, Maximum, HitKey, false);
     }
@@ -2068,23 +2295,42 @@ struct WalkVersion {
       if (!Move.Detach)
         Save(Pending, D);
     }
+    // An exact miss at this logical root needs neither the head
+    // address nor a membership check. Pending still records the root.
+    if (Fingerprint)
+      CheckAbsent(Maximum, Missing);
     if (!Move.Detach)
       Code.append(Read.begin(), Read.begin() + Access.AddressBytes);
     Reload(HeadKey, V);
     if (!Move.Detach) {
       Code.append(Compare.begin(), Compare.end());
-      Local(Done, X86::COND_E);
+      if (Fingerprint)
+        jump(Done, X86::COND_E);
+      else
+        Local(Done, X86::COND_E);
     }
-    // After a permutation only the invariant bits of the original
-    // head key remain useful. Scan from the actual root on uncertainty.
-    Reject();
-    Local(Missing, X86::COND_NE);
-    if (Retain) {
-      if (RememberMiss)
-        CheckAbsent(Maximum, Missing);
-      Above(Maximum);
+    if (Fingerprint) {
+      // The last loaded key proves membership, but an earlier key
+      // can be equal. Skip rejection tests, never the ordered scan.
+      ReloadLast(Maximum);
+      emitRR(Code, 0, 0, 0x31, K, V, false);
+      Local(KnownMember, X86::COND_E);
+      Reload(Invariant, D);
+      emitRR(Code, 0, 0, 0x85, D, V, false);
+      jump(Missing, X86::COND_NE);
+    } else {
+      // After a permutation only the invariant bits of the original
+      // head key remain useful. Scan from the actual root on uncertainty.
+      Reject();
       Local(Missing, X86::COND_NE);
     }
+    if (Retain) {
+      if (RememberMiss && !Fingerprint)
+        CheckAbsent(Maximum, Missing);
+      Above(Maximum);
+      Local(Missing, Fingerprint ? X86::COND_AE : X86::COND_NE);
+    }
+    Labels[KnownMember] = Code.size();
     Reload(Move.Detach ? Tag : Second, D);
     if (Access.Tagged && !Move.Detach) {
       jump(ScanPair);
@@ -2104,7 +2350,7 @@ struct WalkVersion {
       Save(WindowOrigin, Trips);
     if (Access.AddressBytes)
       Reload(Temp, Access.Address);
-    Reload(LastKey, V);
+    ReloadLast(Maximum);
     emitRR(Code, 0, 0, 0x31, D, D, false);
     Labels[Done] = Code.size();
     if (Mutable) {
@@ -2505,7 +2751,7 @@ struct WalkVersion {
           continue;
         }
         if (Code.size() > MaxCodeBytes) {
-          MaxCodeBytes = Policy.byteLimit();
+          MaxCodeBytes = Policy.byteLimit() + FilterBytes;
           Code.resize(HistoryBody);
           Jumps.resize(BodyFixups);
           if (!EmitHistory(false))
