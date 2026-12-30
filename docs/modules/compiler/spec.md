@@ -559,29 +559,36 @@ allocation. These rules are disabled for dWasm.
   load result and scaled address to be disposable across the latch,
   next prefix and all exits. Retain the original private-memory,
   countdown, register and control-flow proofs. The shared tier may
-  add at most 1024 bytes after the existing version fits. Otherwise
+  add at most 1152 bytes after the existing version fits. Otherwise
   leave the original challenger edge intact.
   Sample at countdowns congruent to zero or one modulo 64, with
   more than 64 requests left. Follow the guest order until a hit,
   null or 64 non-null advances. Only in the last case, with a nonzero
   root, reuse the dead XMM registers and replay the immutable prefix.
   Keep up to eight full nonzero root indices and the union of their
-  key fingerprints in 1536 bits. Insert with the same hash used to
+  key fingerprints in 1536 bits. In the second dword of the age
+  register, keep a second union of key bits 16 through 20, using
+  their value as the index into a 32-bit set. A saturated set simply
+  cannot exclude any keys. Insert with the same mapping used to
   query. Never clear a bit while the tier is active. Probe an
   unregistered chain before folding it. Only a complete miss warrants
   replay of the immutable chain and only a null successor publishes
   a tag. A negative shortcut requires both a full root match and a
-  clear bit.
+  clear bit in either set. With the same dead-register proof, omit
+  restoration of the terminal key and scaled address on a primary
+  or spare rejection. Keep the existing spare protection interval.
   A possible hit, zero root or overflow of the tag set still scans
   in guest order. A skipped walk renews the trial. Allow two observation
   windows including the renewal and current request to tolerate
   bursts of collisions or hits. At a countdown difference of 127,
   enter plain scanning after the current prefix.
-  On a hit while probing a new root, remember its first cursor for
-  consecutive identical requests. Keep the full logical root in
+  On a hit remember the first cursor. After scanning on a collision,
+  a zero root or a full tag set, an observed miss can also occupy
+  this one exact slot. Use the requested key with a zero cursor,
+  never the terminal key. Keep the full logical root in
   the high half of the age register. Require both the original key
   and the root to match after the next prefix. Reuse renews only
-  the countdown, preserving the root. On either mismatch, resume
+  the countdown, preserving the root and prefix set. On either mismatch, resume
   after the already executed prefix. This does not publish a tag.
   Never consume overwritten evidence. All state is invocation local
   and has no effect on dMIR.
