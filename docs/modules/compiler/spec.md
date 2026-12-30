@@ -343,7 +343,7 @@ allocation. These rules are disabled for dWasm.
   an equality or inequality branch over straight-line code containing one
   or more 32-bit stores through the verified memory base. Preserve all reads,
   writes and exits in order. Forget the entire witness on the write edge
-  except for the disjoint writes and proven permutations below.
+  except for the disjoint writes, key repairs and proven permutations below.
 - Retain all facts when **every** store is disjoint from both fields.
   This exception is limited to direct indexed loads. Require a constant
   displacement and either no store index or an immediately preceding
@@ -372,8 +372,29 @@ allocation. These rules are disabled for dWasm.
   modulo the smaller of the stride and 32. Projecting a larger stride
   is conservative. A register BT tests the actual index without any
   extra access to linear memory. Restore the full scratch register.
-  On possible overlap retire the proof after the executed update.
   Never repeat or reorder a guest store.
+- A possible overlap normally retires the proof after the update. A
+  single-root walk with unused XMM9 may instead repair a full 32-bit key
+  replacement. Require a 32-bit key load, separate key and link words,
+  a representable signed displacement difference and the actual stride
+  for the key alignment test. A partial key, a possible link write or
+  an unsupported address form still invalidates the proof.
+  Preserve the successor and terminal address. Weaken the invariant mask
+  to `mask & ~(head ^ stored)`, even when the write might belong to
+  another chain. Every retained bit agrees with both the old keys and
+  the replacement. Compare each endpoint with the full store address
+  and update only matching cached keys. Scale the original logical root
+  as a wrapping i32 before applying the displacement difference in i64.
+  Use the saved root or the unchanged source register, even when another
+  root issued the write. Preserve the entire borrowed register. This
+  path has no cached exact hits, negative keys, bounds or bitmaps.
+- On a tagged repairable walk, a different root may start observation
+  after three requests since the current observation began or last
+  rejected a query. Check this on the foreign request after the
+  consecutive-root test. Store its local timestamp above the root tag.
+  A new observation does not replenish the global 64-request budget.
+  Only a completed proof can reach reuse. Updating evidence does not
+  establish validity or depend on host time.
 - For an invariant root copied from an unchanged register, keep the
   existing observation limit up to the next multiple of eight. A read-only
   lookup requires a mask that rejects the observed query. A mutable one
@@ -448,9 +469,19 @@ allocation. These rules are disabled for dWasm.
   This evidence only affects cost decisions. Never publish a partial
   walk as a membership proof. Once the charge clears, fill an empty
   spare slot on a root switch.
-  Replacing an occupied spare requires two actual rejections by the
-  active proof, each saving at least eight probes beyond the head. Only
-  then consider promoting that proof and observing a new root immediately.
+  To displace an occupied spare the active root must pay for its
+  build and normally also pay a displacement premium. Only a rejection
+  saving at least eight probes beyond the head earns credit. A direct
+  rejection by exact key or common bits earns one of two credits.
+  In a deferred summary a rejection requiring the signed bounds or
+  either bitmap demonstrates use of the full reduction, so waive the
+  premium and settle both credits. This remains a single saved walk.
+  A spare rejection never pays the primary's debt. Short walks retain
+  their nonzero depth lane regardless of the number of rejections.
+  Keep the ordinary scan at its prior offset. In the primary bitmap
+  probe a checked short branch and a register-only MOVAPS recover the
+  five bytes used by the additional credit shuffle. The usual branch
+  range and size limits still apply.
   For deferred indexed summaries, distinguish a rotating set from
   a handoff between two busy roots. At a spare rejection, first check
   whether the preceding root was the primary. If it was not and the
@@ -536,9 +567,8 @@ allocation. These rules are disabled for dWasm.
   before displacing either proof on admission. A hit or single-node
   miss keeps both. Otherwise hand the demanded successor, head word
   and logical root to learning without replaying the prefix.
-- Use the two paid rejections (at least 16 avoided probes beyond the
-  head in total) as a lower bound on work saved, not as evidence for
-  a third root. If the incoming key equals the active negative, try
+- Repayment affects replacement only. It supplies no evidence for a
+  third root. If the incoming key equals the active negative, try
   a single exact miss before rebuilding. Honor the observation limit.
   Scan the new root from its own head and stop at the first match.
   Only after null may consecutive identical root/key requests reuse

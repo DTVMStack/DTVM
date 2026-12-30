@@ -2,7 +2,36 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstdint>
+
 namespace COMPILER {
+
+// A proof over repeated records can depend on both the traversal order and
+// the values examined in that order. Offsets are relative to the store
+// displacement. Classify four-byte footprints modulo the record stride,
+// including straddling and wrapping offsets. A client must separately prove
+// the width, base, address calculation and reconstruction of live outputs.
+struct LoopProofFields {
+  enum class Effect { Preserve, ReplaceKey, Invalidate };
+  uint32_t Link;
+  uint32_t Key;
+
+  static constexpr bool separate(uint32_t A, uint32_t B, unsigned Shift) {
+    if (Shift >= 32)
+      return false;
+    const uint32_t Mask = (1u << Shift) - 1;
+    return ((A - B) & Mask) >= 4 && ((B - A) & Mask) >= 4;
+  }
+
+  constexpr Effect classify(uint32_t Offset, unsigned Shift) const {
+    if (!separate(Offset, Link, Shift))
+      return Effect::Invalidate;
+    if (separate(Offset, Key, Shift))
+      return Effect::Preserve;
+    return ((Offset - Key) & ((1u << Shift) - 1)) == 0 ? Effect::ReplaceKey
+                                                       : Effect::Invalidate;
+  }
+};
 
 // A completed inner loop may supply a fact to a later request of an
 // enclosing countdown loop. The matcher owns identity, effects, lifetime
@@ -16,8 +45,12 @@ struct LoopProofPolicy {
     unsigned Displace;
     unsigned Saving;
 
-    constexpr unsigned usesToRepay() const {
-      return (Build + Displace + Saving - 1) / Saving;
+    // A rejection that needed the full reduction demonstrates demand
+    // for another summary. Waive only the displacement premium. A hit
+    // in a simpler filter still has to repay both costs.
+    constexpr unsigned usesToRepay(bool UsedReduction = false) const {
+      const unsigned Premium = UsedReduction ? 0 : Displace;
+      return (Build + Premium + Saving - 1) / Saving;
     }
   };
 
@@ -63,9 +96,9 @@ struct LoopProofPolicy {
   static constexpr unsigned Window = 64;
   static_assert((Window & (Window - 1)) == 0);
 
-  // Model a carried result as one qualifying use. A full reduction and
-  // displacement need two deep rejections. These are lower-bound work
-  // estimates, not cycle counts.
+  // A carried result needs one qualifying use. A summary needs one
+  // use of the reduction or two simpler deep rejections. The prices
+  // are work estimates in probes.
   static constexpr LoopProofPolicy positions() {
     return {{3, 0, 3}, 4, Window / 2};
   }
