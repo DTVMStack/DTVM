@@ -112,6 +112,21 @@ struct LoopProofPolicy {
   constexpr Gate renew(unsigned Stride = 1) const {
     return {Price.Saving * Stride, false};
   }
+  // Reusing a suffix needs an extra interval proof. Charge a probe
+  // per request of the new trial, even on a miss in the history bank.
+  constexpr Gate suffix(unsigned Stride) const {
+    return {Trial * Stride, false};
+  }
+
+  // A full traversal saving less than the total replacement price needs
+  // one more independent credit. Don't reward any number of shallow
+  // rejections. The reduction itself earns the displacement credit.
+  constexpr bool repaid(unsigned Saved, unsigned Credits) const {
+    return renew().accepts(Saved) &&
+           Credits >= Price.usesToRepay() +
+                          unsigned(Saved < Price.debit(Action::Replace));
+  }
+
   constexpr Gate admit() const {
     return {Window / Price.debit(Action::Build), true};
   }
@@ -138,9 +153,9 @@ struct LoopProofPolicy {
   static constexpr unsigned Window = 64;
   static_assert((Window & (Window - 1)) == 0);
 
-  // A carried result needs one qualifying use. A summary needs one
-  // use of the reduction or two simpler deep rejections. The prices
-  // are work estimates in probes.
+  // A carried result needs one qualifying use. Summary prices are
+  // in saved links. A client with only one depth bit uses the base
+  // price for all qualifying walks.
   static constexpr LoopProofPolicy positions() {
     return {{3, 0, 3, 3}, 4, Window / 2};
   }

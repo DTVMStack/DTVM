@@ -298,6 +298,9 @@ struct WalkVersion {
     // Optional clock for post-store maintenance. A fixed root otherwise
     // needs no XMM7, so keep its original repair path under pressure.
     bool RepairWindow = true;
+    // An optional exact negative for mutable lookups. A live XMM10
+    // still allows the ordinary key repair in XMM9.
+    bool MissingScratch = true;
     bool Measure = false;
     bool CanRepeat = false;
     bool Retain = false;
@@ -358,6 +361,9 @@ struct WalkVersion {
               (TRI->regsOverlap(Op.getReg(), X86::XMM9) ||
                TRI->regsOverlap(Op.getReg(), X86::XMM10)))
             Lookup->CanRepeat = false;
+          if (Lookup && Lookup->RepairScratch &&
+              TRI->regsOverlap(Op.getReg(), X86::XMM10))
+            Lookup->MissingScratch = false;
           if (Lookup && Lookup->RepairScratch &&
               TRI->regsOverlap(Op.getReg(), X86::XMM7))
             Lookup->RepairWindow = false;
@@ -927,7 +933,9 @@ struct WalkVersion {
         Found,
         Retry,
         ShortScan,
-        GiveUp
+        GiveUp,
+        Suffix,
+        RestoreProbe
       };
       auto Op = [&](unsigned O, unsigned L, unsigned R) {
         emitRR(Code, 0x66, 0x0f, O, L, R, false);
@@ -956,6 +964,7 @@ struct WalkVersion {
            llvm::isInt<8>(Stop.getOperand(1).getImm())) &&
           Offset >= 0 && Offset <= INT32_MAX &&
           uint64_t(Bound) + Offset <= (uint64_t(Memory.InitialPages) << 16);
+      const bool ReuseSuffix = Groups || RingGroups;
       auto Search = [&](unsigned Scalar, unsigned Done, unsigned Group,
                         unsigned Found) {
         if (Groups) {
@@ -1045,6 +1054,7 @@ struct WalkVersion {
       Reload(Query, V);
       emitRR(Code, 0, 0, 0x39, K, V, false);
       jump(History ? Older : Learn, X86::COND_NE);
+      Labels[RestoreProbe] = Code.size();
       if (History)
         Op(0x6f, HitWord, Value);
       Reload(Terminal, V);
@@ -1136,7 +1146,7 @@ struct WalkVersion {
         Op(0xdf, Mask, Tmp);
         emitRR(Code, 0, 0x0f, 0x50, V, Mask, false);
         emitRR(Code, 0, 0, 0x85, V, V, false);
-        jump(Learn, X86::COND_E);
+        jump(ReuseSuffix ? Suffix : Learn, X86::COND_E);
         // Insert on misses only. At most one valid slot can contribute.
         auto Reduce = [&](unsigned X) {
           for (unsigned Sh : {0x4e, 0xb1}) {
@@ -1268,6 +1278,74 @@ struct WalkVersion {
           Code.resize(OriginalSize);
           Jumps.resize(OriginalEdges);
         }
+      }
+      // Keep the extra check off the exact-hit paths. Appending it here
+      // also keeps the grouped scan and shallow restart in their budgets.
+      if (ReuseSuffix) {
+        if (Code.size() > Budget)
+          return false;
+        Labels[Suffix] = Code.size();
+        // Warm and sampled probes both have a complete low lane here.
+        // Check its full key before looking at its observed interval.
+        Reload(Query, V);
+        emitRR(Code, 0, 0, 0x39, K, V, false);
+        jump(Learn, X86::COND_NE);
+        // The initial cursor has not gone through the guest mask yet.
+        if (RingGroups) {
+          emitRR(Code, 0, 0, 0x81, 7, D, false);
+          appendU32LE(Code, WrapMask);
+          jump(Learn, X86::COND_A);
+        }
+        // Let S and T be the newest completed start and terminal.
+        // For stride four, a nonzero aligned distance T-D strictly
+        // smaller than T-S puts D on the actual path after S and
+        // before T. This holds modulo the ring or i32, including
+        // starts S outside the ring. A full cycle has zero span.
+        // Exclude T itself: on exhaustion T was never loaded.
+        auto Distance = [&](unsigned R) {
+          if (RingGroups) {
+            emitRR(Code, 0, 0, 0x81, 4, R, false);
+            appendU32LE(Code, WrapMask);
+          }
+        };
+        Reload(Terminal, V);
+        emitRR(Code, 0, 0, 0x29, D, V, false);
+        Distance(V);
+        emitRR(Code, 0, 0, 0xf7, 0, V, false);
+        appendU32LE(Code, 3);
+        jump(Learn, X86::COND_NE);
+        emitRR(Code, 0, 0, 0x83, 7, V, false);
+        // Save at least one load per request in a renewed trial.
+        // The terminal word (if any) is not included in this credit.
+        constexpr unsigned MinBytes = Plan.suffix(4).Threshold;
+        static_assert(!Plan.suffix(4).Below && MinBytes > 0 && MinBytes <= 128);
+        Code.push_back(MinBytes - 1);
+        jump(Learn, X86::COND_BE);
+        // Save the actual start. MOVD restores it without changing
+        // comparison flags. Both continuations overwrite HitWord.
+        Save(HitWord, D);
+        Op(0x6f, Tmp, Terminal);
+        Op(0xfa, Tmp, Tag);
+        Reload(Tmp, D);
+        Distance(D);
+        emitRR(Code, 0, 0, 0x39, D, V, false);
+        Reload(HitWord, D);
+        jump(Learn, X86::COND_AE);
+        // Keep the original start in lane zero. A derived suffix
+        // must not shrink the interval for subsequent starts. Give
+        // this proven pair a regular history slot so short rotations
+        // need the interval check only once. The older exact lookup
+        // proved it absent from every other occupied lane.
+        Push(Tag, D);
+        Op(0x70, Tag, Tag);
+        Code.push_back(0xe1); // [S, D, old1, old2]
+        for (unsigned X : {Query, Terminal, Value}) {
+          Op(0x70, X, X);
+          Code.push_back(0x90); // [old0, old0, old1, old2]
+        }
+        Slide(Empty);
+        jump(RestoreProbe);
+        Budget += WalkProofPolicy::ProbeSuffixBytes;
       }
       Labels[End] = Code.size();
       return finish(Budget);
@@ -1607,6 +1685,9 @@ struct WalkVersion {
     const bool Mutable = Join != Last && !ConditionalOutput;
     const bool RepairKey = Access.StoreValue < 16;
     const bool LimitRepair = RepairKey && Access.RepairWindow;
+    // Retain and RepairKey are mutually exclusive. A repairable lookup
+    // has no position history and may reuse its cursor register.
+    const bool RepairMiss = LimitRepair && Access.MissingScratch;
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     auto CopyBlock = [&](unsigned Number) {
       for (auto &MI : *F.getCgBasicBlock(Number)) {
@@ -1869,11 +1950,10 @@ struct WalkVersion {
         emitRR(Code, 0, 0, 0x39, V, D, false);
         jump(Previous, X86::COND_E);
         if (AlignedSpare) {
-          // Unpaid lanes start at all ones. The depth sentinel is shifted
-          // by whole words, so its low word is nonzero iff the lane is.
-          // PEXTRW leaves room for the challenger check before the scan.
+          // The first high word is zero exactly when this primary
+          // has covered its own replacement cost.
           emitRR(Code, 0x66, 0x0f, 0xc5, V, Invariant, false);
-          Code.push_back(2);
+          Code.push_back(4);
         } else {
           // Generic masks can have nonzero bits only in the high word.
           emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Invariant, false);
@@ -2083,17 +2163,28 @@ struct WalkVersion {
     auto RememberPosition = [&] {
       Save(HitKey, K);
       emitRR(Code, 0x66, 0x0f, 0x62, HitCursor, HitKey, false);
-      emitRR(Code, 0x66, 0x0f, 0x6c, HitCursor, Pending, false);
+      // A register MOVLHPS has the same two low-qword inputs as
+      // PUNPCKLQDQ. Its shorter encoding pays for PEXTRW on ColdHit.
+      if (AlignedSpare)
+        emitRR(Code, 0, 0x0f, 0x16, HitCursor, Pending, false);
+      else
+        emitRR(Code, 0x66, 0x0f, 0x6c, HitCursor, Pending, false);
     };
     auto EmitRepeat = [&](bool IsCold) {
       const auto Again = IsCold ? ColdRepeat : WarmRepeat;
       const auto ResumeSearch = IsCold ? Learn : CheckRoot;
       Labels[IsCold ? ColdHit : WarmHit] = Code.size();
       if (IsCold) {
-        // Pending saturates after eight failed probes beyond the head.
+        // Check byte eight of the byte counter or the low dword of
+        // the word counter. Both expire at eight failed probes.
         // V equals K on this edge. Restore it and the original flags
         // for both the shallow exit and the first repeated hit.
-        Reload(Pending, V);
+        if (AlignedSpare) {
+          emitRR(Code, 0x66, 0x0f, 0xc5, V, Pending, false);
+          Code.push_back(4);
+        } else {
+          Reload(Pending, V);
+        }
         emitRR(Code, 0, 0, 0x85, V, V, false);
         emitRR(Code, 0, 0, 0x89, K, V, false);
         jump(Shallow, X86::COND_NE);
@@ -2530,7 +2621,7 @@ struct WalkVersion {
         emitRR(Code, 0x66, 0x0f, 0x76, Pending, Pending, false);
         Labels[Observe] = Code.size();
         emitRR(Code, 0x66, 0x0f, 0x73, 3, Pending, false);
-        Code.push_back(2);
+        Code.push_back(AlignedSpare ? 1 : 2);
         Code.append(Advance.begin(), Advance.end());
         Local(ObservedMiss, X86::COND_E);
         ReadAndCompare();
@@ -2580,11 +2671,10 @@ struct WalkVersion {
     if (!Fingerprint)
       Labels[Fold] = Code.size();
     if (Access.Measure) {
-      // Drop a word per failed probe when measuring a hit. Waiting
-      // eight probes avoids renewing observation on short hit-only
-      // walks. Otherwise count only the four probes needed on a miss.
+      // Aligned indexed summaries distinguish eight and sixteen
+      // skipped links. Other paths only need eight or four.
       emitRR(Code, 0x66, 0x0f, 0x73, 3, Pending, false);
-      Code.push_back(Repeat ? 2 : 4);
+      Code.push_back(AlignedSpare ? 1 : Repeat ? 2 : 4);
     }
     // Varying = OR(key XOR head). Complement it only on completion.
     Save(Temp, V);
@@ -2609,15 +2699,40 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0x62, Tag, HitCursor, false);
       Save(HitCursor, K);
       emitRR(Code, 0x66, 0x0f, 0x62, HitKey, HitCursor, false);
-      emitRR(Code, 0x66, 0x0f, 0x6c, Tag, HitKey, false);
+      // Use the shorter register copies here and when restoring Pending
+      // to keep the lookup and ordinary scan offsets stable.
+      if (AlignedSpare)
+        emitRR(Code, 0, 0x0f, 0x16, Tag, HitKey, false);
+      else
+        emitRR(Code, 0x66, 0x0f, 0x6c, Tag, HitKey, false);
     } else
       Save(LastKey, V);
+    // Only a full demand-ordered miss proves absence. This exact
+    // negative remains useful even after the invariant mask reaches zero.
+    if (RepairMiss)
+      Save(HitCursor, K);
     if (RememberMiss && !Fingerprint) {
       Save(HitKey, K);
       emitRR(Code, 0x66, 0x0f, 0x62, Maximum, HitKey, false);
     }
     emitRR(Code, 0x66, 0x0f, 0x76, Temp, Temp, false);
     emitRR(Code, 0x66, 0x0f, 0xef, Invariant, Temp, false);
+    if (AlignedSpare) {
+      // For N nodes, a rejection skips N-1 successor loads after the
+      // head. Pending dropped one byte per failed non-head probe.
+      // Its dwords 0 and 2 are nonzero below 16 and 8 respectively.
+      // PACKSSDW preserves zero vs nonzero even for a partial dword.
+      // Publish high words [unpaid, unpaid, saved<16, saved<8].
+      // Neither the low mask nor its spare validity encoding is debt.
+      static_assert(!Plan.repaid(7, 4) && !Plan.repaid(8, 2) &&
+                    Plan.repaid(8, 3) && !Plan.repaid(15, 2) &&
+                    Plan.repaid(16, 2) && !Plan.repaid(16, 1));
+      emitRR(Code, 0x66, 0x0f, 0x70, HitCursor, Pending, false);
+      Code.push_back(0x08);
+      emitRR(Code, 0x66, 0x0f, 0x6b, HitCursor, HitCursor, false);
+      emitRR(Code, 0x66, 0x0f, 0x62, Temp, HitCursor, false);
+      emitRR(Code, 0, 0x0f, 0x16, Invariant, Temp, false);
+    }
     // Temp is dead after reduction. The continuation may observe the
     // final scaled offset even on a rejected query. MOVD also clears
     // the spare consumption stamp at every new indexed publication.
@@ -2640,14 +2755,10 @@ struct WalkVersion {
           Code.push_back(8);
         }
         if (AlignedSpare) {
-          // Keep the two unpaid credits independent of the mask. MOVSS
-          // retains three all-ones lanes, then interleave and shuffle to
-          // produce [mask, -1, -1, short]. The hit cursor is dead here.
-          emitRR(Code, 0x66, 0x0f, 0x76, HitCursor, HitCursor, false);
-          emitRR(Code, 0xf3, 0x0f, 0x10, HitCursor, Invariant, false);
-          emitRR(Code, 0x66, 0x0f, 0x62, HitCursor, Pending, false);
-          emitRR(Code, 0x66, 0x0f, 0x70, Invariant, HitCursor, false);
-          Code.push_back(0x68);
+          // Duplicate words 4..7. The four ShortCost lanes test bit 4
+          // of bytes 8,10,12,14, preserving the 8,6,4,2 cutoffs for
+          // both the current charge and later cold history decisions.
+          emitRR(Code, 0x66, 0x0f, 0x69, Pending, Pending, false);
         } else if (Retain) {
           // PUNPCKLDQ followed by PSHUFD builds [mask, mask, mask,
           // short]. The last lane is zero only for nine or more nodes.
@@ -2658,9 +2769,12 @@ struct WalkVersion {
         }
         emitRR(Code, 0x66, 0x0f, 0xdb, ShortCost, Pending, false);
         emitRR(Code, 0x66, 0x0f, 0xfe, WindowOrigin, ShortCost, false);
-        emitRR(Code, 0x66, 0x0f, 0x6f, Pending, Tag, false);
+        if (AlignedSpare)
+          emitRR(Code, 0, 0x0f, 0x28, Pending, Tag, false);
+        else
+          emitRR(Code, 0x66, 0x0f, 0x6f, Pending, Tag, false);
       }
-      if (!AlignedSpare) {
+      if (!AlignedSpare && !RepairMiss) {
         Reload(Invariant, D);
         emitRR(Code, 0, 0, 0x85, D, D, false);
         Local(Next, X86::COND_E);
@@ -2782,6 +2896,15 @@ struct WalkVersion {
       Reload(HitKey, D);
     } else
       Reload(Move.Detach ? Tag : Second, D);
+    if (RepairMiss) {
+      // Only the active root reaches this point. Demand the second
+      // node first, avoiding a comparison when a short chain ends
+      // here. A reused negative now saves at least one link load.
+      ProbeNode(Done, Done, false);
+      Reload(HitCursor, V);
+      emitRR(Code, 0, 0, 0x39, K, V, false);
+      jump(Missing, X86::COND_E);
+    }
     if (Access.Tagged && !Move.Detach) {
       jump(ScanPair);
       if (!Split)
@@ -2792,11 +2915,13 @@ struct WalkVersion {
     // Charge each primary only for work that it actually avoided.
     // The exact key and invariant bits bypass the reduction. A rejection
     // from the bounds or a bitmap also pays the displacement premium.
-    // The spare never pays the primary's debt. The replicated short
-    // lane keeps both paths unpaid on a walk of at most eight nodes.
+    // An aligned summary advances one high word per credit. Other
+    // encodings advance one dword, preserving the mask in lane zero.
+    // Both replicate the shallow sentinel. The spare never pays.
     auto Credit = [&] {
-      emitRR(Code, 0x66, 0x0f, 0x70, Invariant, Invariant, false);
-      Code.push_back(0xf8);
+      emitRR(Code, AlignedSpare ? 0xf3 : 0x66, 0x0f, 0x70, Invariant, Invariant,
+             false);
+      Code.push_back(AlignedSpare ? 0xf9 : 0xf8);
     };
     if (Fingerprint) {
       Labels[ReducedMiss] = Code.size();
@@ -2808,7 +2933,6 @@ struct WalkVersion {
     if (Retain) {
       static_assert(Plan.Price.usesToRepay() == 2 && Plan.Price.Saving == 8,
                     "packed depth and repayment encoding");
-      // [mask, a, b, short] -> [mask, b, short, short].
       Credit();
     }
     if (Access.Tagged || LimitRepair)
@@ -2875,6 +2999,14 @@ struct WalkVersion {
         // witness. Only actual avoided traversals reset the trial.
         jump(StopRepair, checkProofAge(WindowOrigin, Trips, R,
                                        Plan.maintain(Action::Repair, true)));
+      }
+      if (RepairMiss) {
+        // A possible insertion retires the negative even on a foreign
+        // root. Otherwise the stride check below must still prove a
+        // complete key write. Partial and link writes retire all facts.
+        Reload(HitCursor, R);
+        emitRR(Code, 0, 0, 0x39, S, R, false);
+        jump(StopRepair, X86::COND_E);
       }
       // Test the actual stride, including strides larger than the
       // BT period. Partial keys and possible link writes retire all
