@@ -273,6 +273,17 @@ allocation. These rules are disabled for dWasm.
     Only an all-clear result proves eight occupied nonmatches. On any
     match restore the earliest cursor and its actual word. Consume the
     latch exactly once. Do not retain occupancy across requests.
+  - After an exact history miss in either grouped search, allow up to
+    112 additional bytes to check a suffix of the newest completed
+    search for the same full key. Let S and T be its start and terminal.
+    For the new start D, require 0 < T-D < T-S using unsigned wrapping
+    distances, with the ring mask applied to both differences for a
+    ring. Require D itself in the ring before masking, and T-D divisible
+    by four. This places D strictly after the first load and before T,
+    including when S entered from outside the ring. A zero span proves
+    nothing. Exhaustion did not load T. Require at least 32 avoided
+    strides to pay for the renewed trial. Restore both the terminal and
+    the last word through the exact path. A failed check learns from D.
   - For grouped searches only, allow up to 224 additional bytes for a
     shallow path. Copy the prefix once per request and perform up to
     five ordinary probes with all exits in order. Shallow requests run
@@ -387,7 +398,18 @@ allocation. These rules are disabled for dWasm.
   as a wrapping i32 before applying the displacement difference in i64.
   Use the saved root or the unchanged source register, even when another
   root issued the write. Preserve the entire borrowed register. This
-  path has no cached exact hits, negative keys, bounds or bitmaps.
+  path has no cached exact hits, bounds or bitmaps.
+- With metered key repair and a free XMM10, retain one exact absent key
+  from a full miss even if writes clear every invariant bit. Only the
+  active root can use it. After the ordinary rejection test fails, demand
+  the second node and its link before consulting this key. A hit or null
+  at this node exits directly. Otherwise exact reuse saves at least one
+  link load. Restore the actual terminal address, last key, null cursor
+  and flags. Retire on a possible insertion of the absent key even from
+  a foreign request. Other possibly aliasing stores must still pass
+  whole-key repair or retire the proof. Statically or dynamically
+  disjoint metadata writes do not invalidate it. If XMM10 is live, keep
+  the original repair without an exact negative.
 - A proof only affects execution after the matcher independently proves
   identity, effects, bounds and reconstruction of the live outputs.
   Share a cost policy across carried positions and summaries. Prices
@@ -494,13 +516,17 @@ allocation. These rules are disabled for dWasm.
   This evidence only affects cost decisions. Never publish a partial
   walk as a membership proof. Once the charge clears, fill an empty
   spare slot on a root switch.
-  To displace an occupied spare the active root must pay for its
-  build and normally also pay a displacement premium. Only a rejection
-  saving at least eight probes beyond the head earns credit. A direct
-  rejection by exact key or common bits earns one of two credits.
-  In a deferred summary a rejection requiring the signed bounds or
-  either bitmap demonstrates use of the full reduction, so waive the
-  premium and settle both credits. This remains a single saved walk.
+  An active root must pay for construction and displacement before
+  replacing an occupied spare. Count only actual rejections. A missing
+  key or a common-bit rejection earns one credit. Rejection using the
+  full reduction (signed bounds or either bitmap) also earns the
+  displacement credit. This remains a single saved walk.
+  A completed N-node walk can skip N-1 successor loads beyond the
+  head. Fewer than eight do not qualify. At sixteen or more, require
+  two credits. With an aligned indexed summary, require a third credit
+  at eight through fifteen because one walk cannot cover the combined
+  price. Other encodings retain the original eight-link cutoff and
+  two-credit requirement.
   A spare rejection never pays the primary's debt. Short walks retain
   their nonzero depth lane regardless of the number of rejections.
   In the primary bitmap
@@ -527,11 +553,14 @@ allocation. These rules are disabled for dWasm.
   summaries give each of the two residents a chance per required
   credit first. Below a charged age of four, still save the actual
   challenger and scan its root but defer the consecutive-root test.
-  For the aligned encoding, unpaid lanes begin at all ones and the
-  depth marker shifts in whole words. Extract word two of the packed
-  vector to test the low word of the first credit. This leaves space
-  for the delay check. An arbitrary invariant mask requires a full
-  dword test.
+  For aligned summaries shift a saturating depth marker by one byte
+  per failed non-head probe. At publication, pack the upper words as
+  two unpaid markers followed by the deficits for sixteen and eight
+  links. Each credit shifts those four words by one, replicating the
+  last. Check word four for repayment. Duplicate the upper four depth
+  words when projecting onto the short-walk charge so that subsequent
+  history checks keep the eight, six, four and two link thresholds.
+  Never treat an arbitrary invariant mask as a 16-bit marker.
   The original 64-query observation limit still applies. Check it also
   before a one-off scan. Consult a matching spare first since a gap
   between rejections does not invalidate the proof. On expiry of

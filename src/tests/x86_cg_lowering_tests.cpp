@@ -1971,6 +1971,8 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
   EXPECT_TRUE(Positions.expire(false).accepts(32));
   EXPECT_FALSE(Positions.renew(4).accepts(11));
   EXPECT_TRUE(Positions.renew(4).accepts(12));
+  EXPECT_FALSE(Positions.suffix(4).accepts(127));
+  EXPECT_TRUE(Positions.suffix(4).accepts(128));
   EXPECT_EQ(Positions.resumeDepth(), 5u);
   EXPECT_EQ(Positions.sampleMask(), 60u);
 
@@ -1985,6 +1987,19 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
   // An uninitialized stamp is old even for the largest signed countdown.
   EXPECT_FALSE(Summaries.protect().accepts(0u - 1u));
   EXPECT_FALSE(Summaries.protect().accepts(0u - 0x7fffffffu));
+}
+
+TEST(X86CgLowering, CrossLoopProofSavedLinks) {
+  constexpr auto Plan = LoopProofPolicy::summaries();
+  for (unsigned Saved = 0; Saved <= 40; ++Saved) {
+    for (unsigned Credits = 0; Credits <= 6; ++Credits) {
+      EXPECT_EQ(Plan.repaid(Saved, Credits),
+                Saved >= 8 && Credits >= (Saved < 16 ? 3u : 2u));
+    }
+  }
+  EXPECT_FALSE(Plan.repaid(0, UINT32_MAX));
+  EXPECT_FALSE(Plan.repaid(UINT32_MAX, 1));
+  EXPECT_TRUE(Plan.repaid(UINT32_MAX, 2));
 }
 
 TEST(X86CgLowering, LoopProofMaintenancePrices) {
@@ -2201,6 +2216,12 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     const unsigned char Pack[] = {0x66, 0x41, 0x0f, 0x6b, 0xf9};
     EXPECT_EQ(Contains(Group), V == Array || Ring);
     EXPECT_EQ(Contains(Pack), Ring);
+    const unsigned char Aligned[] = {0xf7, 0xc1, 3, 0, 0, 0, 0x0f, 0x85};
+    const unsigned char Pay[] = {0x83, 0xf9, 127, 0x0f, 0x86};
+    const unsigned char InRing[] = {0x81, 0xfa, 0xff, 3, 0, 0, 0x0f, 0x87};
+    EXPECT_EQ(Contains(Aligned), V == Array || Ring);
+    EXPECT_EQ(Contains(Pay), V == Array || Ring);
+    EXPECT_EQ(Contains(InRing), Ring);
     const unsigned char FirstByte[] = {0x0f, 0xbc, 0xc9};
     EXPECT_EQ(Contains(FirstByte), V == Array || Ring);
     EXPECT_EQ(Contains(Distance), Empty && V != SparseMask);
@@ -2509,7 +2530,14 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                   V == IndexedIndirect || V == GuardedWrite || IndexedWrite ||
                   Retained || LiveBackup || Field || Move || V == LiveCost ||
                   V == LiveHitKey || V == LiveHitCursor);
-    // A word per probe allows eight failures before retaining a hit.
+    // Keep XMM10 intact across proven misses only if the full root and
+    // key can be captured and the repeat latch preserves the key.
+    const bool Keep = (IndexedRootCase || V == Adjacent) && !Derived &&
+                      V != OverwriteValue && V != ComputedQuery;
+    const bool Output = V == OutputLatch || V == Adjacent;
+    const bool Filter = Keep && !Output;
+    // Only aligned summaries use a byte per probe to measure sixteen
+    // saved links. A word suffices for other eight-probe paths.
     // Only the single-root fallback projects this to four probes.
     // Keep counting dwords if either hit register is live.
     auto HasShift = [&](unsigned char Amount) {
@@ -2517,7 +2545,8 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       return std::search(Begin, Finish, std::begin(Shift), std::end(Shift)) !=
              Finish;
     };
-    EXPECT_EQ(HasShift(2), LiveBackup || Retained);
+    EXPECT_EQ(HasShift(1), Filter && Scaled);
+    EXPECT_EQ(HasShift(2), LiveBackup || (Retained && !(Filter && Scaled)));
     EXPECT_EQ(HasShift(8), LiveBackup);
     EXPECT_EQ(HasShift(4), V == LiveHitKey || V == LiveHitCursor);
     // A preserved indexed key stays in EDX. Clobbering EDX in the
@@ -2528,12 +2557,6 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                   Finish,
               LiveBackup || (Retained && ((!IndexedRootCase && V != Adjacent) ||
                                           V == OverwriteValue)));
-    // Keep XMM10 intact across proven misses only if the full root and
-    // key can be captured and the repeat latch preserves the key.
-    const bool Keep = (IndexedRootCase || V == Adjacent) && !Derived &&
-                      V != OverwriteValue && V != ComputedQuery;
-    const bool Output = V == OutputLatch || V == Adjacent;
-    const bool Filter = Keep && !Output;
     // The bitmap takes over XMM15 and moves PMAXSW to XMM9.
     const unsigned char Bounds[] = {
         0x66, 0x44, 0x0f, 0xee,
@@ -2604,14 +2627,19 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     EXPECT_EQ(Contains(Multiplier), Filter);
     const unsigned char PayReduction[] = {0x66, 0x0f, 0x70, 0xd2, 0xf8,
                                           0x66, 0x0f, 0x70, 0xd2, 0xf8};
-    EXPECT_EQ(Contains(PayReduction), Filter);
+    EXPECT_EQ(Contains(PayReduction), Filter && !Scaled);
+    const unsigned char PayWords[] = {0xf3, 0x0f, 0x70, 0xd2, 0xf9,
+                                      0xf3, 0x0f, 0x70, 0xd2, 0xf9};
+    const unsigned char Project[] = {0x66, 0x0f, 0x69, 0xf6};
+    EXPECT_EQ(Contains(PayWords), Filter && Scaled);
+    EXPECT_EQ(Contains(Project), Filter && Scaled);
     // Only deferred indexed summaries stamp the spare on a delayed use.
     const unsigned char Gap[] = {0x83, 0xfa, 0x02, 0x72};
     EXPECT_EQ(Contains(Gap), Filter);
     const unsigned char Defer[] = {0x83, 0xfa, 4, 0x72};
     EXPECT_EQ(Contains(Defer), Filter);
-    // Only the aligned encoding uses all-ones credits and word shifts.
-    const unsigned char Debt[] = {0x66, 0x0f, 0xc5, 0xd2, 2};
+    // Only the aligned encoding tests the first high word.
+    const unsigned char Debt[] = {0x66, 0x0f, 0xc5, 0xd2, 4};
     EXPECT_EQ(Contains(Debt), Filter && Scaled);
     const unsigned char Prior[] = {0x66, 0x0f, 0x76, 0xf5, 0x0f, 0x16, 0xfe};
     EXPECT_EQ(Contains(Prior), Filter);
@@ -2787,6 +2815,19 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const bool Capped = RepairKey && V != LiveRepairXMM7;
     const unsigned char StopRepair[] = {0x83, 0xf8, 31, 0x0f, 0x83};
     EXPECT_EQ(Contains(StopRepair), Capped);
+    // A mutable exact negative uses the query in R9D and the value
+    // stored from EDX. XMM10 pressure suppresses only this extra proof.
+    const unsigned char SaveAbsent[] = {0x66, 0x45, 0x0f, 0x6e, 0xd1};
+    const unsigned char ProbeAbsent[] = {0x66, 0x44, 0x0f, 0x7e, 0xd2,
+                                         0x44, 0x39, 0xca, 0x0f, 0x84};
+    const unsigned char MayInsert[] = {0x66, 0x44, 0x0f, 0x7e, 0xd0,
+                                       0x39, 0xd0, 0x0f, 0x84};
+    if (RepairKey) {
+      const bool Extra = Capped && V != LiveRepairXMM10;
+      EXPECT_EQ(Contains(SaveAbsent), Extra);
+      EXPECT_EQ(Contains(ProbeAbsent), Extra);
+      EXPECT_EQ(Contains(MayInsert), Extra);
+    }
     EXPECT_EQ(Contains(Head), RepairKey);
     EXPECT_EQ(Contains(Terminal), RepairKey);
     if (Field) {

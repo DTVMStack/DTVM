@@ -79,6 +79,28 @@
       local.get $count i32.const 1 i32.sub local.tee $count br_if $outer
     end
     local.get $sum local.get $addr i32.add)
+  ;; An exact miss survives an unrelated key replacement. Introducing
+  ;; the missing value must invalidate that fact before the next query.
+  (func (export "replace") (param $count i32) (param $slot i32)
+      (param $query i32) (param $base i32) (result i32)
+    (local $node i32) (local $addr i32) (local $sum i32)
+    loop $outer
+      i32.const 80 i32.load local.set $node
+      block $found
+        loop $scan
+          local.get $node i32.const 5 i32.shl local.tee $addr i32.load offset=68
+          local.get $query i32.eq br_if $found
+          local.get $addr i32.load offset=64 local.tee $node br_if $scan
+        end
+      end
+      local.get $sum local.get $node i32.add local.set $sum
+      local.get $count i32.const 31 i32.and i32.eqz if
+        local.get $slot local.get $base local.get $count i32.const 64 i32.eq
+        i32.const 1 i32.shl i32.add i32.store offset=64
+      end
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $outer
+    end
+    local.get $sum local.get $addr i32.add)
   (func (export "scan") (param $count i32) (param $at i32)
       (param $step i32) (param $value i32) (param $key i32) (result i32)
     (local $node i32) (local $sum i32)
@@ -152,3 +174,23 @@
 (assert_return (invoke "pairs" (i32.const 95) (i32.const 292) (i32.const 1) (i32.const 1)) (i32.const 198))
 (invoke "setup")
 (assert_return (invoke "pairs" (i32.const 95) (i32.const 224) (i32.const 13) (i32.const 1)) (i32.const 286))
+
+;; At 96 install 1 and lose the low invariant bit. Key 3 still misses.
+;; At 64 install 3, producing 32 hits. At 32 remove it. The last
+;; negative must restore the terminal address, even after those writes.
+(invoke "reset")
+(assert_return (invoke "replace" (i32.const 127) (i32.const 68) (i32.const 3) (i32.const 1)) (i32.const 160))
+(assert_return (invoke "get" (i32.const 132)) (i32.const 1))
+;; Repeat with a high-bit value, changing the terminal key this time.
+(invoke "reset")
+(assert_return (invoke "replace" (i32.const 127) (i32.const 100) (i32.const 0x80000003) (i32.const 0x80000001)) (i32.const 192))
+;; A misaligned write starts one byte before the key. Its value is
+;; different from the query but the partial overwrite still installs 3.
+(invoke "reset")
+(assert_return (invoke "replace" (i32.const 127) (i32.const 67) (i32.const 3) (i32.const 768)) (i32.const 254))
+;; Complementary keys 0 and -1 leave no common bits. A full miss can
+;; still prove absence, until a later write installs the queried key.
+(invoke "reset")
+(assert_return (invoke "scan" (i32.const 32) (i32.const 36) (i32.const 0) (i32.const 0) (i32.const 3)) (i32.const 0))
+(assert_return (invoke "scan" (i32.const 32) (i32.const 68) (i32.const 0) (i32.const -1) (i32.const 3)) (i32.const 0))
+(assert_return (invoke "replace" (i32.const 127) (i32.const 100) (i32.const 3) (i32.const 1)) (i32.const 192))
