@@ -1992,14 +1992,19 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
 TEST(X86CgLowering, CrossLoopProofSavedLinks) {
   constexpr auto Plan = LoopProofPolicy::summaries();
   for (unsigned Saved = 0; Saved <= 40; ++Saved) {
-    for (unsigned Credits = 0; Credits <= 6; ++Credits) {
-      EXPECT_EQ(Plan.repaid(Saved, Credits),
-                Saved >= 8 && Credits >= (Saved < 16 ? 3u : 2u));
+    for (unsigned Uses = 0; Uses <= 6; ++Uses) {
+      for (bool Reduced : {false, true}) {
+        EXPECT_EQ(Plan.repaid(Saved, Uses, Reduced),
+                  Saved >= 8 &&
+                      (Uses >= 2 || (Uses == 1 && Reduced && Saved >= 16)));
+      }
     }
   }
-  EXPECT_FALSE(Plan.repaid(0, UINT32_MAX));
-  EXPECT_FALSE(Plan.repaid(UINT32_MAX, 1));
-  EXPECT_TRUE(Plan.repaid(UINT32_MAX, 2));
+  EXPECT_FALSE(WalkProofPolicy::sharedExpiry().accepts(126));
+  EXPECT_TRUE(WalkProofPolicy::sharedExpiry().accepts(127));
+  EXPECT_FALSE(Plan.repaid(0, UINT32_MAX, true));
+  EXPECT_FALSE(Plan.repaid(UINT32_MAX, 1, false));
+  EXPECT_TRUE(Plan.repaid(UINT32_MAX, 2, false));
 }
 
 TEST(X86CgLowering, LoopProofMaintenancePrices) {
@@ -2228,6 +2233,108 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     const unsigned char FirstByte[] = {0x0f, 0xbc, 0xc9};
     EXPECT_EQ(Contains(FirstByte), V == Array || Ring);
     EXPECT_EQ(Contains(Distance), Empty && V != SparseMask);
+  }
+}
+
+TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
+  enum Variant {
+    Eligible,
+    RedefineAddress,
+    LatchAddress,
+    LatchValue,
+    PrefixAddress,
+    PrefixValue,
+    ExitAddress,
+    ExitValue,
+    PreservedAddress
+  };
+  for (auto V :
+       {Eligible, RedefineAddress, LatchAddress, LatchValue, PrefixAddress,
+        PrefixValue, ExitAddress, ExitValue, PreservedAddress}) {
+    SCOPED_TRACE(V);
+    CompileContext Ctx;
+    Ctx.Lazy = true;
+    Ctx.initialize();
+    MFunction F(Ctx, 0);
+    F.setFunctionType(MFunctionType::create(Ctx, Ctx.VoidType, {}));
+    F.appendBlock(F.createBasicBlock());
+    CgFunction MF(Ctx, F);
+    auto Block = [&]() {
+      auto *B = MF.createCgBasicBlock();
+      MF.appendCgBasicBlock(B);
+      return B;
+    };
+    auto *Entry = Block(), *Pre = Block(), *Outer = Block(), *Scan = Block(),
+         *Step = Block(), *Latch = Block(), *Exit = Block();
+    auto Reg = [](unsigned R) { return CgOperand::createRegOperand(R, false); };
+    auto Def = [](unsigned R) { return CgOperand::createRegOperand(R, true); };
+    auto Imm = [](int I) { return CgOperand::createImmOperand(I); };
+    auto Emit = [&](CgBasicBlock *B, unsigned Op,
+                    SmallVector<CgOperand, 6> Ops) {
+      MF.createCgInstruction(*B, MF.getTargetInstrInfo().get(Op), Ops);
+    };
+    Emit(Entry, X86::MOV64rm,
+         {Def(X86::RAX), Reg(X86::RDI), Imm(1), Reg(0), Imm(320), Reg(0)});
+    Entry->addSuccessorWithoutProb(Pre);
+    Emit(Pre, X86::MOV32rr, {Def(X86::R9D), Reg(X86::EDX)});
+    Pre->addSuccessorWithoutProb(Outer);
+    // Load an independent root and key. A full-width definition before
+    // the first prefix read kills the previous scan's address.
+    if (V == RedefineAddress)
+      Emit(Outer, X86::MOV32rr, {Def(X86::ECX), Reg(X86::R10D)});
+    const unsigned Index = V == PrefixValue ? X86::RSI
+                           : (V == PrefixAddress || V == RedefineAddress)
+                               ? X86::RCX
+                               : X86::R10;
+    Emit(Outer, X86::MOV32rm,
+         {Def(X86::EDI), Reg(X86::RAX), Imm(1), Reg(Index), Imm(0), Reg(0)});
+    Emit(Outer, X86::MOV32rm,
+         {Def(X86::EDX), Reg(X86::RAX), Imm(1), Reg(Index), Imm(4), Reg(0)});
+    Outer->addSuccessorWithoutProb(Scan);
+    const unsigned Addr = V == PreservedAddress ? X86::EBX : X86::ECX;
+    const unsigned Scaled = V == PreservedAddress ? X86::RBX : X86::RCX;
+    Emit(Scan, X86::MOV32rr, {Def(Addr), Reg(X86::EDI)});
+    Emit(Scan, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(3)});
+    Emit(Scan, X86::MOV32rm,
+         {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(Scaled), Imm(4), Reg(0)});
+    Emit(Scan, X86::CMP32rr, {Reg(X86::ESI), Reg(X86::EDX)});
+    emitCondBr(MF, *Scan, Latch, X86::COND_E);
+    Scan->addSuccessorWithoutProb(Step);
+    Emit(Step, X86::MOV32rm,
+         {Def(X86::EDI), Reg(X86::RAX), Imm(1), Reg(Scaled), Imm(0), Reg(0)});
+    Emit(Step, X86::TEST32rr, {Reg(X86::EDI), Reg(X86::EDI)});
+    emitCondBr(MF, *Step, Scan, X86::COND_NE);
+    Step->addSuccessorWithoutProb(Latch);
+    if (V == LatchAddress || V == LatchValue)
+      Emit(Latch, X86::MOV32rr,
+           {Def(X86::R8D), Reg(V == LatchAddress ? X86::ECX : X86::ESI)});
+    Emit(Latch, X86::LEA64_32r,
+         {Def(X86::R9D), Reg(X86::R9), Imm(1), Reg(0), Imm(-1), Reg(0)});
+    Emit(Latch, X86::TEST32rr, {Reg(X86::R9D), Reg(X86::R9D)});
+    emitCondBr(MF, *Latch, Outer, X86::COND_NE);
+    Latch->addSuccessorWithoutProb(Exit);
+    if (V == ExitAddress || V == ExitValue)
+      Emit(Exit, X86::MOV32rr,
+           {Def(X86::R8D), Reg(V == ExitAddress ? X86::ECX : X86::ESI)});
+    emitRet(MF, *Exit);
+    auto &MC = Ctx.getMCLowering();
+    MC.runOnCgFunction(MF, 1, {320u, 1u});
+    ASSERT_TRUE(MC.hasDirectText());
+    const auto &Bytes = Ctx.getObjBuffer();
+    const auto *Begin = reinterpret_cast<const unsigned char *>(Bytes.data());
+    const auto *Finish = Begin + Bytes.size();
+    auto Contains = [&](const auto &Pattern) {
+      return std::search(Begin, Finish, std::begin(Pattern),
+                         std::end(Pattern)) != Finish;
+    };
+    // All variants must retain the baseline multiplicative filter.
+    // Only the shared tier scales the result with imul esi,esi,3 and shr esi,6.
+    const unsigned char Filter[] = {0x69, 0xf6, 0xb9, 0x79, 0x37, 0x9e};
+    const unsigned char Bank[] = {0x6b, 0xf6, 0x03, 0xc1, 0xee, 0x06};
+    EXPECT_TRUE(Contains(Filter));
+    EXPECT_EQ(Contains(Bank), V == Eligible || V == RedefineAddress);
+    Ctx.finalize();
+    finishLitmus(F);
   }
 }
 
@@ -2642,7 +2749,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
                                           0x66, 0x0f, 0x70, 0xd2, 0xf8};
     EXPECT_EQ(Contains(PayReduction), Filter && !Scaled);
     const unsigned char PayWords[] = {0xf3, 0x0f, 0x70, 0xd2, 0xf9,
-                                      0xf3, 0x0f, 0x70, 0xd2, 0xf9};
+                                      0xf3, 0x0f, 0x70, 0xd2, 0xfd};
     const unsigned char Project[] = {0x66, 0x0f, 0x69, 0xf6};
     EXPECT_EQ(Contains(PayWords), Filter && Scaled);
     EXPECT_EQ(Contains(Project), Filter && Scaled);

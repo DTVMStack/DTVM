@@ -1,0 +1,89 @@
+;; Six chains have distinct logical cursors but share their terminal key.
+;; A union of observed keys can exclude a key only for a completed root.
+(module
+  (memory 1)
+  (func $request (export "request") (param $n i32) (param $root i32) (param $key i32)
+    local.get $n i32.const 3 i32.shl local.tee $n
+    local.get $root i32.store offset=8192
+    local.get $n local.get $key i32.store offset=8196)
+
+  (func (export "init")
+    (local $i i32) (local $tail i32)
+    ;; Nodes 1..576 are (next, key) pairs. Each run of 96 ends at null.
+    i32.const 1 local.set $i
+    loop $nodes
+      local.get $i i32.const 96 i32.rem_u i32.eqz local.set $tail
+      local.get $i i32.const 3 i32.shl
+      i32.const 0 local.get $i i32.const 1 i32.add local.get $tail select i32.store
+      local.get $i i32.const 3 i32.shl
+      i32.const 777 local.get $i local.get $tail select i32.store offset=4
+      local.get $i i32.const 1 i32.add local.tee $i i32.const 576 i32.le_u br_if $nodes
+    end
+    ;; Node 577 is outside all six chains. Its link leads past memory.
+    i32.const 4616 i32.const 8192 i32.store
+    i32.const 4620 i32.const 777 i32.store
+
+    ;; Count down through distinct missing keys. Start A B C A B B C
+    ;; so the third root competes with two reused roots at count 193.
+    i32.const 199 local.set $i
+    loop $requests
+      local.get $i
+      i32.const 199 local.get $i i32.sub i32.const 6 i32.rem_u
+      i32.const 96 i32.mul i32.const 1 i32.add
+      i32.const 1000 local.get $i i32.add call $request
+      local.get $i i32.const 1 i32.sub local.tee $i br_if $requests
+    end
+    i32.const 196 i32.const 1   i32.const 1196 call $request
+    i32.const 195 i32.const 97  i32.const 1195 call $request
+    i32.const 194 i32.const 97  i32.const 1194 call $request
+    i32.const 193 i32.const 193 i32.const 1193 call $request)
+
+  (func (export "run") (param $count i32) (result i32)
+    (local $sum i32) (local $cursor i32) (local $key i32) (local $index i32)
+    loop $batch
+      local.get $count i32.const 1023 i32.and i32.const 3 i32.shl local.tee $index
+      i32.load offset=8196 local.set $key
+      local.get $index i32.load offset=8192 local.set $cursor
+      block $exit
+        loop $scan
+          local.get $cursor i32.const 3 i32.shl i32.load offset=4
+          local.get $key i32.eq br_if $exit
+          local.get $cursor i32.const 3 i32.shl i32.load
+          local.tee $cursor i32.const 0 i32.ne br_if $scan
+        end
+      end
+      local.get $sum local.get $cursor i32.add local.set $sum
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $batch
+    end
+    local.get $sum))
+
+(invoke "init")
+(assert_return (invoke "run" (i32.const 199)) (i32.const 0))
+
+;; A shared key must return the tail of the requested chain.
+(invoke "request" (i32.const 6) (i32.const 1)   (i32.const 777))
+(invoke "request" (i32.const 5) (i32.const 97)  (i32.const 777))
+(invoke "request" (i32.const 4) (i32.const 193) (i32.const 777))
+(invoke "request" (i32.const 3) (i32.const 289) (i32.const 777))
+(invoke "request" (i32.const 2) (i32.const 385) (i32.const 777))
+(invoke "request" (i32.const 1) (i32.const 481) (i32.const 777))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 2016))
+
+;; Key 575 occurs in the sixth chain only. A possible hit must still scan.
+(invoke "request" (i32.const 2) (i32.const 385) (i32.const 575))
+(invoke "request" (i32.const 1) (i32.const 481) (i32.const 575))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 1535))
+
+;; A hit before the poisoned link must not publish a proof of absence.
+;; The very next request for this unproven root must follow that link.
+(invoke "request" (i32.const 2) (i32.const 577) (i32.const 777))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 777))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 2114))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 1001))
+(assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")
+
+;; Repeated hits on the unproven root must not expose stale evidence
+;; when the next query switches back to a previously visited chain.
+(invoke "request" (i32.const 3) (i32.const 577) (i32.const 777))
+(invoke "request" (i32.const 1) (i32.const 97) (i32.const 190))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 1920))
