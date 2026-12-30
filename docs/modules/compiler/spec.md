@@ -355,15 +355,25 @@ allocation. These rules are disabled for dWasm.
   disjoint words. Copy the latch on every continuation exactly once.
   Read-only below refers to the observed link and key bytes. Reload
   the actual query and root even if a store may have changed their table.
-- In a conditional update, one final scale-one store with an unknown
-  index may instead use a post-store guard. Require direct indexing,
-  disjoint earlier stores, no promotion and a latch that overwrites flags
-  before using them. Subtract the store displacement from both field
-  displacements. Both differences must be word aligned and agree on a
-  bit above bit 1 but below the stride shift. Retain only when the index
-  is word aligned and differs on that bit. This excludes overlap modulo
-  the stride even on wraparound. Otherwise discard all evidence on the
-  executed update edge. Never repeat or move the guest store.
+- Tagged conditional outputs with the same static separation proof
+  can use the two-root and position tiers if XMM8 through XMM15 are
+  available. Execute the entire join, predicate, fallthrough effects
+  and countdown on every latch path, including exact hits. Require the
+  full continuation and prefix to preserve the comparison value before
+  carrying it. A change of root or key after deep cold hits can sample
+  history. Reuse still requires both identities. If any scratch, short
+  branch or code-size check fails, try the single-root lowering.
+- One final scale-one store with an unknown index can use a post-store
+  guard on the single-root path. Require direct indexing, separated
+  earlier stores, no promotion, unused XMM8 and a latch that overwrites
+  flags before reading them. Subtract the store displacement from both
+  field displacements. For each low-five-bit index, set a bit only if
+  the entire four-byte store is separate from both field footprints
+  modulo the smaller of the stride and 32. Projecting a larger stride
+  is conservative. A register BT tests the actual index without any
+  extra access to linear memory. Restore the full scratch register.
+  On possible overlap retire the proof after the executed update.
+  Never repeat or reorder a guest store.
 - For an invariant root copied from an unchanged register, keep the
   existing observation limit up to the next multiple of eight. A read-only
   lookup requires a mask that rejects the observed query. A mutable one
@@ -374,7 +384,8 @@ allocation. These rules are disabled for dWasm.
   logical root. Never use facts from a different logical root. Unless
   the two-root policy below applies, a second consecutive request for
   another root may replace the witness through normal observation. A tagged observation
-  requires at least one invariant bit. Stop relearning on a complete or
+  normally needs an invariant bit, except for the aligned bitmap tier
+  below. Stop relearning on a complete or
   partial observation once the unit countdown has advanced by 64 since
   entry or the last saved traversal (mask rejection or exact hit reuse),
   including any short observation charges below. Valid evidence can outlast this window.
@@ -415,9 +426,14 @@ allocation. These rules are disabled for dWasm.
   observed minima. Initialize both pairs from the head and fold the
   same demanded keys into both pairs. Test all four word comparisons.
   Never infer presence, ordering or a matching position from these
-  bounds. Accept an observation only
-  with a nonzero invariant mask, which leaves zero as an empty mask even
-  when zero is a real logical root.
+  bounds. Normally a zero invariant mask marks an empty spare.
+  For indexed bitmap summaries with a nonzero i32 shift, the terminal
+  address is always even, including after wraparound. Initialize the
+  spare with an odd address and use its low bit for validity instead.
+  Neither a logical root of zero nor an address of zero means empty.
+  A complete scan with no common key bits can still use its exact miss,
+  bounds and bitmaps. The two initial unpaid lanes must be nonzero
+  independently of the key mask.
 - For this two-root policy the short observation charge applies to
   complete misses of two through eight nodes until a cold miss
   visits at least nine nodes or a warm scan demands a ninth probe.
@@ -435,14 +451,22 @@ allocation. These rules are disabled for dWasm.
   Replacing an occupied spare requires two actual rejections by the
   active proof, each saving at least eight probes beyond the head. Only
   then consider promoting that proof and observing a new root immediately.
-  For deferred indexed summaries, also check for recent consumption of
-  the spare. On a rejection by the spare, measure the charged age before
-  resetting the trial. For an age of at least three, protect it for
-  eight requests including this one. A denser rejection clears protection.
-  Store the stamp above the saved terminal address and clear it on
-  publication. While protected, route a new contender through the
-  existing two-request gate. Preserve the original expiry check.
-  Otherwise use the two-request gate and replace only the active proof.
+  For deferred indexed summaries, distinguish a rotating set from
+  a handoff between two busy roots. At a spare rejection, first check
+  whether the preceding root was the primary. If it was not and the
+  charged age is at least three, record the current countdown above
+  the active terminal address. Treat this as evidence of competition
+  only. Dense reuse and primary handoffs neither erase nor extend the
+  stamp. A new primary publication clears it. When the primary's
+  initial missing key differs from its head in any invariant bit,
+  use a short interval of eight requests. Otherwise allow half a trial
+  (32 requests). Bias the recorded countdown by 24 in the short case
+  and compare unsigned ages against 32, including the rejection.
+  During this interval a paid primary scans a contender at its own
+  root instead of displacing the spare. The primary cannot renew the
+  interval. The same-key exact miss trial still runs first.
+  If the active proof has not repaid its cost, the consecutive-request
+  gate can still replace just the active proof.
   The original 64-query observation limit still applies. Check it also
   before a one-off scan. Consult a matching spare first since a gap
   between rejections does not invalidate the proof. On expiry of
@@ -490,14 +514,14 @@ allocation. These rules are disabled for dWasm.
   the immutable chain in the same order. Do not replay the prefix or
   latch. The reduction shares one insertion site for head and suffix,
   and measures depth past the head. Only a completed reduction may
-  publish. A nonzero spare mask owns its tag, so never use that tag as
+  publish. A valid spare owns its tag, so never use that tag as
   a timestamp. Fold directly when learning with an occupied spare.
 - In indexed walks that retain an exact missing key and have no output
   stores, form two negative maps per retained root. Use bits 17..23
   and 24..31 of each key times 2654435769 modulo 2^32 for the 128-
   and 256-bit maps respectively. Include the head and terminal key.
-  Publish only on full exhaustion under the existing nonzero invariant
-  and observation gates. A clear bit in either map excludes the key at
+  Publish only on full exhaustion under the observation and spare
+  validity rules above. A clear bit in either map excludes the key at
   this root. Two set bits may still collide. Fall back to demand order.
   Keep the exact miss, invariant and signed bounds checks.
   Pack the first successor beside the head key. Its former register

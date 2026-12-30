@@ -49,7 +49,11 @@ struct LoopProofPolicy {
   // A delayed consumption after intervening requests suggests competing
   // working sets. Dense use alone should not pin an obsolete working set.
   constexpr Gate contested() const { return {Capacity + 1, false}; }
-  constexpr Gate protect() const { return {Price.Displace, true}; }
+  // An independently consumed spare can survive one half-trial. A
+  // primary that keeps paying after migration cannot renew this lease.
+  constexpr Gate protect(bool Simple = false) const {
+    return {Simple ? Price.Displace : Trial / 2, true};
+  }
 
   // Suspend maintenance for cheap queries. Reconsider after more than a
   // full group of probes, then sample a contiguous group per window.
