@@ -1330,8 +1330,21 @@ struct WalkVersion {
         Distance(D);
         emitRR(Code, 0, 0, 0x39, D, V, false);
         Reload(HitWord, D);
-        jump(RestoreProbe, X86::COND_B);
-        jump(Learn);
+        jump(Learn, X86::COND_AE);
+        // Keep the original start in lane zero. A derived suffix
+        // must not shrink the interval for subsequent starts. Give
+        // this proven pair a regular history slot so short rotations
+        // need the interval check only once. The older exact lookup
+        // proved it absent from every other occupied lane.
+        Push(Tag, D);
+        Op(0x70, Tag, Tag);
+        Code.push_back(0xe1); // [S, D, old1, old2]
+        for (unsigned X : {Query, Terminal, Value}) {
+          Op(0x70, X, X);
+          Code.push_back(0x90); // [old0, old0, old1, old2]
+        }
+        Slide(Empty);
+        jump(RestoreProbe);
         Budget += WalkProofPolicy::ProbeSuffixBytes;
       }
       Labels[End] = Code.size();

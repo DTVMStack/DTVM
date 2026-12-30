@@ -2222,6 +2222,9 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     EXPECT_EQ(Contains(Aligned), V == Array || Ring);
     EXPECT_EQ(Contains(Pay), V == Array || Ring);
     EXPECT_EQ(Contains(InRing), Ring);
+    const unsigned char KeepAnchor[] = {0x66, 0x0f, 0x70, 0xc0, 0xe1,
+                                        0x66, 0x0f, 0x70, 0xc9, 0x90};
+    EXPECT_EQ(Contains(KeepAnchor), V == Array || Ring);
     const unsigned char FirstByte[] = {0x0f, 0xbc, 0xc9};
     EXPECT_EQ(Contains(FirstByte), V == Array || Ring);
     EXPECT_EQ(Contains(Distance), Empty && V != SparseMask);

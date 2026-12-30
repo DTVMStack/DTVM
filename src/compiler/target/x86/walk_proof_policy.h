@@ -35,8 +35,9 @@ struct WalkProofPolicy {
   static constexpr unsigned ProbeBytes = 512;
   static constexpr unsigned ProbeHistoryBytes = 768;
   static constexpr unsigned ProbeResumeBytes = 224;
-  // One out-of-line suffix check, including high-register encodings.
-  static constexpr unsigned ProbeSuffixBytes = 112;
+  // One out-of-line suffix check and insertion, including high-register
+  // encodings.
+  static constexpr unsigned ProbeSuffixBytes = 160;
   // Two indexed roots, each with 256 + 128 membership bits, plus
   // the repeated negative path. Other walk budgets are unchanged.
   // Bound displacement accounting, including the two protection

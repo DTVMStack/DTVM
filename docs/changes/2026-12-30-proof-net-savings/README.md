@@ -48,6 +48,11 @@ representative indexed lookup. A one-node absent query regressed by
 copies of identical bit ranges. The same comparison then put the median
 within 2% of the baseline. Keep the existing byte limit.
 
+Revalidating the same suffix on every request made two- and four-start
+rotations over 30% slower. Insert each derived start in the second history
+slot. Preserve the original scan in the first slot so later queries can
+still use its full range. Budget 160 bytes for the check and insertion.
+
 ## Risks
 
 Check net benefit against instruction overhead and altered layout. Retain

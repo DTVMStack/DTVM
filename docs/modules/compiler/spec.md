@@ -235,8 +235,8 @@ allocation. These rules are disabled for dWasm.
   the terminal offset and the last loaded word, including on exhaustion
   where the offset has advanced past the last load. Zero is valid.
   Evidence expires on exit. Cost estimates cannot authorize reuse.
-  - If XMM5 through XMM8 are also dead, retain four positions in FIFO
-    order. Check the newest insertion first. Otherwise require an exact
+  - If XMM5 through XMM8 are also dead, keep four positions, normally
+    in FIFO order. Check the newest scan first. Then require an exact
     match of start and full key in the same occupied lane. Insert only
     on a miss and publish the lane only after normal completion.
     Limit the base version to 768 bytes before padding and exit. If scratch
@@ -274,7 +274,7 @@ allocation. These rules are disabled for dWasm.
     match restore the earliest cursor and its actual word. Consume the
     latch exactly once. Do not retain occupancy across requests.
   - After an exact history miss in either grouped search, allow up to
-    112 additional bytes to check a suffix of the newest completed
+    160 additional bytes to check and record a suffix of the newest completed
     search for the same full key. Let S and T be its start and terminal.
     For the new start D, require 0 < T-D < T-S using unsigned wrapping
     distances, with the ring mask applied to both differences for a
@@ -284,6 +284,10 @@ allocation. These rules are disabled for dWasm.
     nothing. Exhaustion did not load T. Require at least 32 avoided
     strides to pay for the renewed trial. Restore both the terminal and
     the last word through the exact path. A failed check learns from D.
+    Record a proven D in lane one while keeping S in lane zero. Copy the
+    key, terminal and last word from lane zero, shifting the two older
+    entries and evicting the fourth. This preserves the original interval
+    and lets repeated starts use exact lookup without rechecking it.
   - For grouped searches only, allow up to 224 additional bytes for a
     shallow path. Copy the prefix once per request and perform up to
     five ordinary probes with all exits in order. Shallow requests run

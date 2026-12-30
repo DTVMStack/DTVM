@@ -122,6 +122,14 @@
     end
     i32.const 2056 local.get $start i32.store
     i32.const 2060 local.get $key i32.store)
+  ;; Fill and evict derived starts, then revisit a start that was evicted.
+  (func (export "rotate")
+    i32.const 2104 i32.const 832 i32.store
+    i32.const 2096 i32.const 864 i32.store
+    i32.const 2088 i32.const 896 i32.store
+    i32.const 2080 i32.const 928 i32.store
+    i32.const 2072 i32.const 864 i32.store
+    i32.const 2064 i32.const 832 i32.store)
   ;; A start outside the ring and a start inside can share a residue.
   ;; They demand different first loads even with identical distances.
   (func (export "outside")
@@ -187,3 +195,15 @@
 (invoke "init" (i32.const 832) (i32.const 9))
 (invoke "outside")
 (assert_return (invoke "probe" (i32.const 128)) (i32.const 106880))
+(invoke "init" (i32.const 832) (i32.const 9))
+(invoke "rotate")
+(assert_return (invoke "array" (i32.const 128)) (i32.const 131456))
+(assert_return (invoke "probe" (i32.const 128)) (i32.const 9344))
+(invoke "init" (i32.const 834) (i32.const 9))
+(invoke "rotate")
+(assert_return (invoke "array" (i32.const 128)) (i32.const 131272))
+(assert_return (invoke "probe" (i32.const 128)) (i32.const 10114))
+(invoke "init" (i32.const 65536) (i32.const 9))
+(invoke "rotate")
+(assert_trap (invoke "array" (i32.const 128)) "out of bounds memory access")
+(assert_trap (invoke "probe" (i32.const 128)) "out of bounds memory access")
