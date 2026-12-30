@@ -37,5 +37,5 @@ exit recipe, guest memory access order and dMIR.
   shallow admission from repeated negative reuse. Check rotating roots,
   overlapping working sets, shifted phases and real key-order replays.
 - Keep the code-size fallback. Raising the filtered walk allowance by
-  304 bytes covers packing, both extra checks and a bounded copy of
+  368 bytes covers packing, both extra checks and a bounded copy of
   the repeat path. Other walks keep their previous budget.

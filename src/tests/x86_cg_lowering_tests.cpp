@@ -2141,6 +2141,7 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     KeyBucket,
     OtherBucket,
     OverwriteValue,
+    FullPrefix,
     CompactPrefix,
     WidePrefix,
     LiveTag,
@@ -2179,15 +2180,15 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
         GuardedIndexed, WrongBase,      ChangedCounter, UpdateJump,
         Writes,         RootChange,     LoadedRoot,     IndexedRoot,
         OutputLatch,    ComputedQuery,  LoadedQuery,    KeyBucket,
-        OtherBucket,    OverwriteValue, CompactPrefix,  WidePrefix,
-        LiveTag,        LivePending,    LiveCredit,     LiveCost,
-        LiveHitKey,     LiveHitCursor,  LiveSavedTag,   LiveSavedMask,
-        LiveSavedTail,  LiveSavedBound, LiveBound,      Promote,
-        WrongSuccessor, WrongHead,      KeyStore,       ClobberNode,
-        Adjacent,       OverlapKey,     OverlapNext,    Unaligned,
-        DynamicField,   TwoUnknown,     ScaledStore,    LatchFlags,
-        IndirectWrite,  KeyAlias,       LiveVector,     WrongStep,
-        NoMemory,       TwoBuckets,     OutputLatch}) {
+        OtherBucket,    OverwriteValue, FullPrefix,     CompactPrefix,
+        WidePrefix,     LiveTag,        LivePending,    LiveCredit,
+        LiveCost,       LiveHitKey,     LiveHitCursor,  LiveSavedTag,
+        LiveSavedMask,  LiveSavedTail,  LiveSavedBound, LiveBound,
+        Promote,        WrongSuccessor, WrongHead,      KeyStore,
+        ClobberNode,    Adjacent,       OverlapKey,     OverlapNext,
+        Unaligned,      DynamicField,   TwoUnknown,     ScaledStore,
+        LatchFlags,     IndirectWrite,  KeyAlias,       LiveVector,
+        WrongStep,      NoMemory,       TwoBuckets,     OutputLatch}) {
     SCOPED_TRACE(V);
     const bool Move = V == Promote || V == WrongSuccessor || V == WrongHead ||
                       V == KeyStore || V == ClobberNode;
@@ -2199,10 +2200,10 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
     const bool LiveBackup = V >= LiveSavedTag && V <= LiveBound;
     const bool Derived = V == KeyBucket || V == TwoBuckets;
     const bool Bucket = Derived || V == OtherBucket;
-    const bool IndexedRootCase = Bucket || V == IndexedRoot ||
-                                 V == OutputLatch || V == ComputedQuery ||
-                                 V == LoadedQuery || V == OverwriteValue ||
-                                 V == CompactPrefix || V == WidePrefix;
+    const bool IndexedRootCase =
+        Bucket || V == IndexedRoot || V == OutputLatch || V == ComputedQuery ||
+        V == LoadedQuery || V == OverwriteValue || V == FullPrefix ||
+        V == CompactPrefix || V == WidePrefix;
     const bool Retained = V == LoadedRoot || V == RootChange || IndexedRootCase;
     const bool Loaded = IndexedRootCase || LiveBackup || V == LoadedRoot ||
                         V == LiveTag || V == LivePending || V == LiveCredit ||
@@ -2273,8 +2274,11 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       Emit(Outer, X86::MOV32rr, {Def(X86::EDX), Reg(X86::ESI)});
     // Grow the prefix until the entry can only fit compact history,
     // then until it must fall back to the proof without history.
-    if (V == WidePrefix || V == CompactPrefix)
-      for (unsigned I = 0; I < (V == WidePrefix ? 11u : 6u); ++I)
+    if (V == FullPrefix || V == WidePrefix || V == CompactPrefix)
+      for (unsigned I = 0; I < (V == WidePrefix      ? 11u
+                                : V == CompactPrefix ? 6u
+                                                     : 4u);
+           ++I)
         Emit(Outer, X86::LEA64_32r,
              {Def(X86::R8D), Reg(X86::RSI), Imm(1), Reg(0), Imm(1024), Reg(0)});
     Outer->addSuccessorWithoutProb(Scan);
