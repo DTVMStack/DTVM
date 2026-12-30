@@ -144,7 +144,6 @@ ExpectedResult readExpectedResult(const std::string &FilePath) {
   return Result;
 }
 
-#ifdef ZEN_ENABLE_MULTIPASS_JIT
 struct EVMExecutionResult {
   evmc_status_code Status = EVMC_INTERNAL_ERROR;
   std::string OutputHex;
@@ -229,6 +228,45 @@ EVMExecutionResult executeEvmBytecode(const std::string &ModuleName,
   return Exec;
 }
 
+TEST(PrepaidStaticJump, MeterTargetAndPreserveFallthrough) {
+  auto Run = [](const std::vector<uint8_t> &Code, uint64_t Gas) {
+    return executeEvmBytecode("static_jump", Code, common::RunMode::InterpMode,
+                              {}, Gas);
+  };
+  const std::vector<uint8_t> Jump = {0x60, 4, 0x56, 0xfe, 0x5b, 0};
+  EXPECT_EQ(Run(Jump, 10).Status, EVMC_OUT_OF_GAS);
+  EXPECT_EQ(Run(Jump, 11).Status, EVMC_OUT_OF_GAS);
+  auto Exact = Run(Jump, 12);
+  EXPECT_EQ(Exact.Status, EVMC_SUCCESS);
+  EXPECT_EQ(Exact.GasLeft, 0);
+
+  // Both paths must consume the condition. POP would succeed if it leaked.
+  for (uint8_t Cond : {0, 1}) {
+    std::vector<uint8_t> Code = {0x60, Cond, 0x61, 0, 7, 0x57, 0, 0x5b, 0};
+    auto Result = Run(Code, 20);
+    EXPECT_EQ(Result.Status, EVMC_SUCCESS);
+    EXPECT_EQ(Result.GasLeft, 4 - Cond);
+    Code[6] = Code[8] = 0x50;
+    EXPECT_EQ(Run(Code, 20).Status, EVMC_STACK_UNDERFLOW);
+  }
+}
+
+TEST(PrepaidStaticJump, PreserveStackFaultsAndInvalidTargets) {
+  auto Status = [](const std::vector<uint8_t> &Code) {
+    return executeEvmBytecode("static_jump_fault", Code,
+                              common::RunMode::InterpMode)
+        .Status;
+  };
+  EXPECT_EQ(Status({0x60, 3, 0x57, 0x5b}), EVMC_STACK_UNDERFLOW);
+  std::vector<uint8_t> Full(1024, 0x5f);
+  Full.insert(Full.end(), {0x61, 4, 4, 0x56, 0x5b});
+  EXPECT_EQ(Status(Full), EVMC_STACK_OVERFLOW);
+  EXPECT_EQ(Status({0x60, 4, 0x56, 0x60, 0x5b}), EVMC_BAD_JUMP_DESTINATION);
+  EXPECT_EQ(Status({0x5f, 0x60, 1, 0x57}), EVMC_SUCCESS);
+  EXPECT_EQ(Status({0x7f}), EVMC_SUCCESS); // Truncated PUSH32.
+}
+
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
 EVMExecutionResult executeEvmBytecodeFile(const std::string &FilePath,
                                           common::RunMode Mode,
                                           std::vector<uint8_t> CallData = {}) {

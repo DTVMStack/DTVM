@@ -22,6 +22,8 @@ struct EVMBytecodeCache {
   std::vector<uint32_t> GasChunkEnd;
   // Per-chunk-start unshifted gas cost. Interpreter reads this — it must
   // equal the original block base cost (see PR #371).
+  // At the first immediate byte of a validated PUSHn + JUMP/JUMPI pair
+  // (never a chunk start), stores destination PC + 1 instead of zero.
   std::vector<uint64_t> GasChunkCost;
   // Per-chunk-start SPP-shifted gas cost for the multipass JIT. Produced by
   // buildGasChunksSPP's metering pass; never read by the interpreter.
