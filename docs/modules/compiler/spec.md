@@ -388,6 +388,31 @@ allocation. These rules are disabled for dWasm.
   Use the saved root or the unchanged source register, even when another
   root issued the write. Preserve the entire borrowed register. This
   path has no cached exact hits, negative keys, bounds or bitmaps.
+- A proof only affects execution after the matcher independently proves
+  identity, effects, bounds and reconstruction of the live outputs.
+  Share a cost policy across carried positions and summaries. Prices
+  estimate work in avoided probes, not elapsed time. Charge construction
+  for a new fact or re-observation after invalidation, repair for a
+  possible alias, and a displacement premium for an occupied victim.
+  An invalidated fact is unusable regardless of its balance. Qualifying
+  bypasses repay the estimate in discrete units. No credit is inferred
+  from a mere candidate match. A carried position needs three saved
+  strides. A deep summary uses the eight-probe threshold below.
+- On a repairable walk with XMM7 free, also bound maintenance by requests
+  since entry, the last actual rejection or resumed observation. For a
+  trial T, use a limit of floor(T * saving / (saving + cost)). Repair and
+  re-observation each cost one summary unit, so they get 32 requests
+  out of 64. Charge this age only when maintenance is due. Check at age
+  31 before the latch on the possible-alias edge, or 32 after the latch
+  on the shared cold and invalidation continuation. Disjoint hot writes
+  avoid that check. Any actual rejection renews this clock independently
+  of the deeper displacement credits.
+  On expiry restore the borrowed register and finish the committed
+  update exactly once. Run the original prefix, demanded loads, join,
+  conditional update and countdown without consulting a fact. The first
+  complete miss restarts observation. Continue at its join with the
+  terminal values and flags intact. Only a subsequent cold walk can
+  publish again. A fixed root with live XMM7 retains unmetered repair.
 - On a tagged repairable walk, a different root may start observation
   after three requests since the current observation began or last
   rejected a query. Check this on the foreign request after the
@@ -396,7 +421,7 @@ allocation. These rules are disabled for dWasm.
   Only a completed proof can reach reuse. Updating evidence does not
   establish validity or depend on host time.
 - For an invariant root copied from an unchanged register, keep the
-  existing observation limit up to the next multiple of eight. A read-only
+  next-multiple-of-eight limit unless maintenance is metered. A read-only
   lookup requires a mask that rejects the observed query. A mutable one
   may accept any complete miss of at least two nodes.
 - Otherwise require a zero-extending i32 copy, load or address calculation
@@ -478,26 +503,35 @@ allocation. These rules are disabled for dWasm.
   premium and settle both credits. This remains a single saved walk.
   A spare rejection never pays the primary's debt. Short walks retain
   their nonzero depth lane regardless of the number of rejections.
-  Keep the ordinary scan at its prior offset. In the primary bitmap
+  In the primary bitmap
   probe a checked short branch and a register-only MOVAPS recover the
   five bytes used by the additional credit shuffle. The usual branch
   range and size limits still apply.
   For deferred indexed summaries, distinguish a rotating set from
   a handoff between two busy roots. At a spare rejection, first check
   whether the preceding root was the primary. If it was not and the
-  charged age is at least three, record the current countdown above
+  charged age is at least two, record the current countdown above
   the active terminal address. Treat this as evidence of competition
   only. Dense reuse and primary handoffs neither erase nor extend the
   stamp. A new primary publication clears it. When the primary's
   initial missing key differs from its head in any invariant bit,
-  use a short interval of eight requests. Otherwise allow half a trial
-  (32 requests). Bias the recorded countdown by 24 in the short case
-  and compare unsigned ages against 32, including the rejection.
+  use a short interval of eight requests. Otherwise leave eight
+  requests per resident for fresh observation and use the remaining
+  48. Bias the recorded countdown by 40 in the short case and compare
+  unsigned ages against 48, including the rejection.
   During this interval a paid primary scans a contender at its own
   root instead of displacing the spare. The primary cannot renew the
   interval. The same-key exact miss trial still runs first.
   If the active proof has not repaid its cost, the consecutive-request
-  gate can still replace just the active proof.
+  gate can still replace just the active proof. For deferred
+  summaries give each of the two residents a chance per required
+  credit first. Below a charged age of four, still save the actual
+  challenger and scan its root but defer the consecutive-root test.
+  For the aligned encoding, unpaid lanes begin at all ones and the
+  depth marker shifts in whole words. Extract word two of the packed
+  vector to test the low word of the first credit. This leaves space
+  for the delay check. An arbitrary invariant mask requires a full
+  dword test.
   The original 64-query observation limit still applies. Check it also
   before a one-off scan. Consult a matching spare first since a gap
   between rejections does not invalidate the proof. On expiry of

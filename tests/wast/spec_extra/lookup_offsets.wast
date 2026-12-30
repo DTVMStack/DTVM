@@ -54,6 +54,31 @@
       local.get $count i32.const 1 i32.sub local.tee $count br_if $queries
     end
     local.get $sum)
+  ;; Write the queried key at the head, then replace its successor
+  ;; during a run of shallow hits. Change the query for the final 32
+  ;; iterations so the first full miss also performs a store.
+  (func (export "resume") (param $head i32) (param $count i32)
+      (param $slot i32) (param $value i32) (result i32)
+    (local $node i32) (local $addr i32) (local $key i32) (local $sum i32)
+    loop $outer
+      local.get $head local.set $node
+      local.get $value local.get $count i32.const 33 i32.lt_u
+      i32.add local.set $key
+      block $found
+        loop $scan
+          local.get $node i32.const 5 i32.shl local.tee $addr i32.load offset=68
+          local.get $key i32.eq br_if $found
+          local.get $addr i32.load offset=64 local.tee $node br_if $scan
+        end
+      end
+      local.get $sum local.get $node i32.add local.set $sum
+      local.get $count i32.const 31 i32.and i32.eqz if
+        local.get $slot local.get $count i32.const 64 i32.gt_u
+        i32.const 2 i32.shl i32.add local.get $key i32.store offset=64
+      end
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $outer
+    end
+    local.get $sum local.get $addr i32.add)
   (func (export "scan") (param $count i32) (param $at i32)
       (param $step i32) (param $value i32) (param $key i32) (result i32)
     (local $node i32) (local $sum i32)
@@ -104,6 +129,20 @@
 ;; write. Node 3 becomes unreachable and the final 31 queries hit 4.
 (invoke "reset")
 (assert_return (invoke "scan" (i32.const 95) (i32.const 136) (i32.const -36) (i32.const 4) (i32.const 1)) (i32.const 124))
+
+;; Counts 128 and 96 write key 3. The 95 head hits at counts 127..33
+;; include a write at 64 bypassing node 2. Key 4 therefore misses at 32
+;; and links the head to node 4. The final address contributes 4 << 5.
+(invoke "reset")
+(assert_return (invoke "resume" (i32.const 1) (i32.const 159) (i32.const 32) (i32.const 3)) (i32.const 223))
+(assert_return (invoke "get" (i32.const 96)) (i32.const 4))
+(assert_return (invoke "get" (i32.const 100)) (i32.const 3))
+;; A poisoned link stays unread on shallow hits. The first miss traps
+;; before its store, leaving both earlier writes visible.
+(invoke "reset")
+(assert_trap (invoke "resume" (i32.const 1) (i32.const 159) (i32.const 32) (i32.const 4096)) "out of bounds memory access")
+(assert_return (invoke "get" (i32.const 96)) (i32.const 4096))
+(assert_return (invoke "get" (i32.const 100)) (i32.const 4096))
 
 ;; Count 91 first writes during a query at root 10. Exactly 22 later
 ;; queries visit root 7. Check its head, its tail and a new successor.

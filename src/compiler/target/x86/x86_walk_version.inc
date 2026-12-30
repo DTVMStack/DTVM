@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 25, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 26, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = LoopProofPolicy::summaries().Trial;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -295,6 +295,9 @@ struct WalkVersion {
     bool Tagged = false;
     bool GuardScratch = false;
     bool RepairScratch = false;
+    // Optional clock for post-store maintenance. A fixed root otherwise
+    // needs no XMM7, so keep its original repair path under pressure.
+    bool RepairWindow = true;
     bool Measure = false;
     bool CanRepeat = false;
     bool Retain = false;
@@ -355,6 +358,9 @@ struct WalkVersion {
               (TRI->regsOverlap(Op.getReg(), X86::XMM9) ||
                TRI->regsOverlap(Op.getReg(), X86::XMM10)))
             Lookup->CanRepeat = false;
+          if (Lookup && Lookup->RepairScratch &&
+              TRI->regsOverlap(Op.getReg(), X86::XMM7))
+            Lookup->RepairWindow = false;
           if (Lookup && Lookup->RepairScratch &&
               TRI->regsOverlap(Op.getReg(), X86::XMM9))
             Lookup->RepairScratch = false;
@@ -1600,6 +1606,7 @@ struct WalkVersion {
         Join != Last && Access.DisjointWrites && Retain;
     const bool Mutable = Join != Last && !ConditionalOutput;
     const bool RepairKey = Access.StoreValue < 16;
+    const bool LimitRepair = RepairKey && Access.RepairWindow;
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     auto CopyBlock = [&](unsigned Number) {
       for (auto &MI : *F.getCgBasicBlock(Number)) {
@@ -1719,6 +1726,7 @@ struct WalkVersion {
       ExactExit,
       AfterHead,
       ReplaceKey,
+      StopRepair,
       BuildSummary
     };
     static_assert(BuildSummary < Restore,
@@ -1727,16 +1735,18 @@ struct WalkVersion {
     // saved traversal, plus the cost of short observations. Charges
     // apply only inside the window and never affect guest state.
     constexpr auto Plan = LoopProofPolicy::summaries();
-    static_assert(!Plan.contested().Below,
-                  "skip protection below the contention threshold");
+    using Action = LoopProofPolicy::Action;
+    static_assert(!Plan.stampSpare().Below && !Plan.reconsider().Below &&
+                      !Plan.maintain(Action::Invalidate, false).Below,
+                  "maintenance checks use unsigned ages");
     auto CheckWindow = [&](unsigned R, unsigned N = RelearnWindow) {
       checkProofAge(WindowOrigin, Trips, R, {N, false});
     };
     // Temp is dead on both cold continuations. The latch may have
     // changed V. Restore it in full without clobbering the flags.
-    auto CheckRemaining = [&] {
+    auto CheckRemaining = [&](LoopProofPolicy::Gate Gate) {
       emitRR(Code, 0x66, 0x0f, 0x6e, Temp, V, true);
-      CheckWindow(V);
+      checkProofAge(WindowOrigin, Trips, V, Gate);
       emitRR(Code, 0x66, 0x0f, 0x7e, Temp, V, true);
     };
     const auto &Move = Access.Move;
@@ -1836,6 +1846,17 @@ struct WalkVersion {
         emitRR(Code, 0, 0, 0x85, R, R, false);
       }
     };
+    // Local forward branches over short instruction sequences.
+    auto SkipBlock = [&](unsigned CC = Unconditional) {
+      Code.push_back(char(CC == Unconditional ? 0xeb : 0x70 + CC));
+      Code.push_back(0);
+      return Code.size() - 1;
+    };
+    auto Patch = [&](size_t At) {
+      const size_t Distance = Code.size() - At - 1;
+      ZEN_ASSERT(Distance <= 127);
+      Code[At] = char(Distance);
+    };
     auto EmitOther = [&](unsigned Repaid) {
       // Prefer an already proven root. When the spare slot is full,
       // a new observation needs repayment by the current primary.
@@ -1847,9 +1868,18 @@ struct WalkVersion {
         Reload(OldTag, V);
         emitRR(Code, 0, 0, 0x39, V, D, false);
         jump(Previous, X86::COND_E);
-        emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Invariant, false);
-        Code.push_back(0x55);
-        Reload(HitKey, V);
+        if (AlignedSpare) {
+          // Unpaid lanes start at all ones. The depth sentinel is shifted
+          // by whole words, so its low word is nonzero iff the lane is.
+          // PEXTRW leaves room for the challenger check before the scan.
+          emitRR(Code, 0x66, 0x0f, 0xc5, V, Invariant, false);
+          Code.push_back(2);
+        } else {
+          // Generic masks can have nonzero bits only in the high word.
+          emitRR(Code, 0x66, 0x0f, 0x70, HitKey, Invariant, false);
+          Code.push_back(0x55);
+          Reload(HitKey, V);
+        }
         emitRR(Code, 0, 0, 0x85, V, V, false);
         jump(Repaid, X86::COND_E);
       }
@@ -1862,15 +1892,28 @@ struct WalkVersion {
         CheckWindow(V);
         jump(PlainProbe, X86::COND_AE);
       }
+      // The age in V came from the expiry check above. Give the primary
+      // a chance to earn back its build before a pair of requests can
+      // displace it. Still record the actual challenger on every scan.
+      size_t Defer = 0;
+      if (Fingerprint) {
+        constexpr auto Delay = Plan.reconsider();
+        static_assert(Delay.Threshold <= 127);
+        emitRR(Code, 0, 0, 0x83, 7, V, false);
+        Code.push_back(Delay.Threshold);
+        Defer = SkipBlock(X86::COND_B);
+      }
       Reload(Pending, V);
       emitRR(Code, 0, 0, 0x39, V, D, false);
       jump(Learn, X86::COND_E);
+      if (Fingerprint)
+        Patch(Defer);
       if (RepairKey) {
         // Alternating contenders never pass the consecutive-root test.
         // Relearn after a gap since publication or the last saved walk.
         // Check on a foreign query, independently of the write cadence.
         emitRR(Code, 0, 0x0f, 0x12, HitKey, Tag, false);
-        jump(Learn, checkProofAge(HitKey, Trips, V, Plan.contested()));
+        jump(Learn, checkProofAge(HitKey, Trips, V, Plan.relearnForeign()));
       }
       Save(Pending, D);
     };
@@ -1898,17 +1941,6 @@ struct WalkVersion {
     auto TestBit = [&](unsigned Bit) {
       emitRR(Code, 0, 0x0f, 0xba, 4, V, false);
       Code.push_back(Bit);
-    };
-    // Local forward branches over one or two register instructions.
-    auto SkipBlock = [&](unsigned CC = Unconditional) {
-      Code.push_back(char(CC == Unconditional ? 0xeb : 0x70 + CC));
-      Code.push_back(0);
-      return Code.size() - 1;
-    };
-    auto Patch = [&](size_t At) {
-      const size_t Distance = Code.size() - At - 1;
-      ZEN_ASSERT(Distance <= 127);
-      Code[At] = char(Distance);
     };
     auto NextSlice = [&] {
       emitRR(Code, 0, 0, 0xc1, 5, V, false);
@@ -2085,7 +2117,7 @@ struct WalkVersion {
         return false;
       jump(End, X86::COND_E);
       if (IsCold && !Retain) {
-        CheckRemaining();
+        CheckRemaining(Plan.expire(false));
         jump(Slow, X86::COND_AE);
       }
       // Execute the prefix once. A mismatch must resume after it, even
@@ -2283,11 +2315,11 @@ struct WalkVersion {
           Reload(HitKey, D);
           emitRR(Code, 0, 0, 0x85, D, D, false);
           auto Primary = SkipBlock(X86::COND_NE);
-          checkProofAge(WindowOrigin, Trips, V, Plan.contested());
+          checkProofAge(WindowOrigin, Trips, V, Plan.stampSpare());
           auto Short = SkipBlock(X86::COND_B);
           // Did the primary's initial absent key differ in a common
           // bit? Such streams can benefit from rotating cheap filters.
-          // Use one displacement interval there, half a trial otherwise.
+          // Allow the longer lease only for more costly reductions.
           // Bias the origin once, leaving a single unsigned age check
           // at admission. This never changes either membership proof.
           constexpr unsigned Bias =
@@ -2431,7 +2463,7 @@ struct WalkVersion {
 
     // Only a complete demand-ordered miss can publish a membership
     // filter. A partial walk can establish only its exact hit.
-    if (Access.Tagged)
+    if (Access.Tagged || LimitRepair)
       Save(WindowOrigin, Trips);
     if (Access.Measure) {
       // Charge a quarter of the observation window for learning a tiny
@@ -2678,10 +2710,12 @@ struct WalkVersion {
     if (!Copy(Last))
       return false;
     jump(End, X86::COND_E);
-    if (Access.Tagged) {
-      // A root switch or write can be phase-locked to the countdown.
-      // Bound re-observation by the remaining budget instead.
-      CheckRemaining();
+    if (Access.Tagged || LimitRepair) {
+      // Cold attempts and invalidations share the cost of re-observation
+      // at repairable sites. A root switch or write can be phase-locked
+      // to the latch, so compare elapsed requests instead.
+      CheckRemaining(LimitRepair ? Plan.maintain(Action::Invalidate, false)
+                                 : Plan.expire(false));
       jump(Cold, X86::COND_B);
     } else {
       // Keep the original eight-query limit for invariant roots.
@@ -2689,7 +2723,7 @@ struct WalkVersion {
       appendU32LE(Code, 7);
       jump(Cold, X86::COND_NE);
     }
-    if (Retain)
+    if (Retain || LimitRepair)
       jump(Plain);
     else
       jump(Slow);
@@ -2777,7 +2811,7 @@ struct WalkVersion {
       // [mask, a, b, short] -> [mask, b, short, short].
       Credit();
     }
-    if (Access.Tagged)
+    if (Access.Tagged || LimitRepair)
       Save(WindowOrigin, Trips);
     if (RepairKey && Access.Tagged)
       emitRR(Code, 0, 0x0f, 0x16, Tag, WindowOrigin, false);
@@ -2836,6 +2870,12 @@ struct WalkVersion {
         emitRR(Code, 0x66, 0x0f, 0x7e, ShortCost, R, true);
       };
       emitRR(Code, 0x66, 0x0f, 0x6e, ShortCost, R, true);
+      if (LimitRepair) {
+        // A committed write is charged before repairing or abandoning a
+        // witness. Only actual avoided traversals reset the trial.
+        jump(StopRepair, checkProofAge(WindowOrigin, Trips, R,
+                                       Plan.maintain(Action::Repair, true)));
+      }
       // Test the actual stride, including strides larger than the
       // BT period. Partial keys and possible link writes retire all
       // facts. Do not replay the store or read any guest memory.
@@ -2882,6 +2922,36 @@ struct WalkVersion {
       Repair(LastKey);
       RestoreScratch();
       jump(Resume);
+      if (LimitRepair) {
+        // The final store already executed. Complete the countdown once,
+        // then resume the original loop without its proof.
+        Labels[StopRepair] = Code.size();
+        RestoreScratch();
+        Labels[PlainDone] = Code.size();
+        if (!Copy(Last))
+          return false;
+        jump(End, X86::COND_E);
+        Labels[Plain] = Code.size();
+        if (!Copy(First))
+          return false;
+        Labels[PlainBody] = Code.size();
+        ReadAndCompare();
+        auto Found = SkipBlock(X86::COND_E);
+        Code.append(Advance.begin(), Advance.end());
+        JumpBack(PlainBody, X86::COND_NE);
+        // A full miss is fresh evidence of demand. Next finishes this
+        // request without any fact. Only a subsequent cold traversal
+        // can publish again. MOVD preserves the terminal flags.
+        Save(WindowOrigin, Trips);
+        jump(Next);
+        Patch(Found);
+        if (!Copy(Join))
+          return false;
+        JumpBack(PlainDone, Skip);
+        if (!CopyUpdate(false))
+          return false;
+        JumpBack(PlainDone);
+      }
     }
     if (Retain) {
       // Keep exits behind the probes so mismatches fall through to links.

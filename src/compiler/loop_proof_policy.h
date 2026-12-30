@@ -40,17 +40,37 @@ struct LoopProofFields {
 struct LoopProofPolicy {
   // Prices are thresholds in avoided probe steps. An occupied victim adds
   // an opportunity cost. Only actual shortcuts earn credit.
+  // Invalidation prices a future rebuild. It can never authorize
+  // retention of the affected fact. A replacement may also evict a
+  // still useful entry. The caller establishes both effects.
+  enum class Action { Retain, Build, Repair, Invalidate, Replace };
   struct Cost {
     unsigned Build;
     unsigned Displace;
     unsigned Saving;
+    unsigned Repair;
+
+    constexpr unsigned debit(Action A) const {
+      switch (A) {
+      case Action::Retain:
+        return 0;
+      case Action::Build:
+      case Action::Invalidate:
+        return Build;
+      case Action::Repair:
+        return Repair;
+      case Action::Replace:
+        return Build + Displace;
+      }
+      return Build + Displace;
+    }
 
     // A rejection that needed the full reduction demonstrates demand
     // for another summary. Waive only the displacement premium. A hit
     // in a simpler filter still has to repay both costs.
     constexpr unsigned usesToRepay(bool UsedReduction = false) const {
-      const unsigned Premium = UsedReduction ? 0 : Displace;
-      return (Build + Premium + Saving - 1) / Saving;
+      const auto A = UsedReduction ? Action::Build : Action::Replace;
+      return (debit(A) + Saving - 1) / Saving;
     }
   };
 
@@ -71,21 +91,43 @@ struct LoopProofPolicy {
 
   // Timers age in guest requests, never host time. At a pre-latch check
   // include the in-flight request, which has not decremented the clock.
-  constexpr Gate expire(bool BeforeLatch) const {
-    return {Trial - unsigned(BeforeLatch), false};
+  // A client renews after observing saved work. Discount the trial
+  // according to the extra cost relative to one use. This maps work to
+  // requests at compile time, leaving one comparison at the edge.
+  constexpr Gate maintain(Action A, bool BeforeLatch) const {
+    const unsigned Limit =
+        Trial * Price.Saving / (Price.Saving + Price.debit(A));
+    return {Limit ? Limit - unsigned(BeforeLatch) : 0, false};
   }
+  constexpr Gate expire(bool BeforeLatch) const {
+    return maintain(Action::Retain, BeforeLatch);
+  }
+
+  // Give each resident one chance per required use before allowing a
+  // repeated challenger to displace an unpaid primary.
+  constexpr Gate reconsider() const {
+    return {Capacity * Price.usesToRepay(), false};
+  }
+
   constexpr Gate renew(unsigned Stride = 1) const {
     return {Price.Saving * Stride, false};
   }
-  constexpr Gate admit() const { return {Window / Price.Build, true}; }
+  constexpr Gate admit() const {
+    return {Window / Price.debit(Action::Build), true};
+  }
 
-  // A delayed consumption after intervening requests suggests competing
-  // working sets. Dense use alone should not pin an obsolete working set.
-  constexpr Gate contested() const { return {Capacity + 1, false}; }
-  // An independently consumed spare can survive one half-trial. A
-  // primary that keeps paying after migration cannot renew this lease.
+  // Tagged writes may outlive a sequence of alternating challengers.
+  // Allow a fresh observation one request beyond a complete rotation.
+  constexpr Gate relearnForeign() const { return {Capacity + 1, false}; }
+  // A delayed spare rejection suggests competition. Dense reuse alone
+  // should not pin an obsolete working set.
+  constexpr Gate stampSpare() const { return {Capacity, false}; }
   constexpr Gate protect(bool Simple = false) const {
-    return {Simple ? Price.Displace : Trial / 2, true};
+    // Leave room to observe each resident again. Simpler filters only
+    // get the displacement allowance. A short trial may have no surplus.
+    const unsigned Reserve = Capacity * admit().Threshold;
+    const unsigned Surplus = Trial > Reserve ? Trial - Reserve : 0;
+    return {Simple ? Price.Displace : Surplus, true};
   }
 
   // Suspend maintenance for cheap queries. Reconsider after more than a
@@ -100,10 +142,10 @@ struct LoopProofPolicy {
   // use of the reduction or two simpler deep rejections. The prices
   // are work estimates in probes.
   static constexpr LoopProofPolicy positions() {
-    return {{3, 0, 3}, 4, Window / 2};
+    return {{3, 0, 3, 3}, 4, Window / 2};
   }
   static constexpr LoopProofPolicy summaries() {
-    return {{8, 8, 8}, 2, Window};
+    return {{8, 8, 8, 8}, 2, Window};
   }
 };
 
