@@ -585,8 +585,24 @@ allocation. These rules are disabled for dWasm.
   1024-bit footprint of link dependencies. Publish only after a full
   miss and include the terminal null link in the footprint. The index
   shift must preserve at least ten low bits. Check the actual scaled
-  link store address against this footprint after the write. Possible
-  overlap retires the whole bank after the guest latch. An optional
+  link store address against this footprint after the write. On the
+  first potential overlap, clear both tag vectors and exclude that
+  scaled address from any subsequent certification in the epoch.
+  Zero is the initial exclusion, including indices that scale to zero.
+  Repeated stores to the excluded address cannot change a certified
+  link. Another potential overlap retires the trial after the guest
+  latch. Never subtract individual bits from either union.
+
+  For a link-only update under tag pressure (twelve occupied lanes),
+  test the remaining suffix again after eight demanded advances.
+  A negative proof there completes the already scanned prefix.
+  Otherwise only that suffix needs replay after a complete miss.
+  For scalar i32 results, RDX may serve as dead scratch under the
+  same liveness checks as other volatile non-result registers.
+  Omit mutable versioning when a local constant countdown is known
+  below the entry guard. Dynamic counts retain the runtime guard.
+
+  An optional
   preceding aligned store of the query into a key field adds its bits
   before that update block. This remains conservative even when tails
   overlap. Keep the shared code cap. Partial stores and unproved
