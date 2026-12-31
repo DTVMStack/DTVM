@@ -33,3 +33,32 @@ affinity where available, output digests, paired nanosecond samples in execution
 order and per-engine medians in milliseconds. Compare baseline and candidate
 within rounds. Report host, source revisions and runtime versions alongside the
 file. Use separate instrumentation for JIT compilation or steady-state timings.
+
+## Embench-IoT subset
+
+Use the same tools and engine arguments with [Embench-IoT](https://github.com/embench/embench-iot/tree/09c2ed8c3b7008c95d08b038de4a3f6dc103ed70).
+Run in a separate fresh directory. The default kernels cover state machine
+control (statemate), conditional branches (nsichneu) and depthwise convolution
+(depthconv).
+
+```sh
+python3 benchmarks/paper/harness/community/embench.py \
+  --baseline /path/to/main/dtvm --candidate /path/to/branch/dtvm \
+  --wasmer /path/to/wasmer --wasmtime /path/to/wasmtime \
+  --rounds 21 --out /tmp/embench-run
+```
+
+Both drivers support selecting a subset with `--cases` followed by kernel
+names. The Embench script downloads pinned sources and support headers with
+SHA-256 checks. Both builds use the same freestanding memset implementation,
+upstream local scale factors and a global scale factor of 20. Each invocation
+calls upstream initialization, benchmark and verification. The harness
+requires a successful verifier result of 1 on every engine. The reported
+times include verification and process overhead. This subset does not
+produce an official Embench score.
+
+Use `--cases xgboost` separately as a stricter correctness check. The
+upstream verifier tests a threshold that can pass even when predictions
+differ. The driver also compares the exact count of correct predictions
+across all 20 passes (126 of 128 per pass, 2520 total). Any discrepancy
+aborts timing. Keep failed runs out of performance comparisons.

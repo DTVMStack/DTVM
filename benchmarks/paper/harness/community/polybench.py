@@ -153,8 +153,8 @@ def measure(cmd):
     return value & 0xffffffff, elapsed
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_suite(description, upstream, cases, builder, *, defaults=None, required_results=None):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--baseline", required=True)
@@ -162,13 +162,17 @@ def main():
     parser.add_argument("--wasmer", required=True)
     parser.add_argument("--wasmtime")
     parser.add_argument("--rounds", type=int, default=11)
+    parser.add_argument("--cases", nargs="+", choices=cases, default=defaults or list(cases),
+                        help="select kernels from this suite")
     args = parser.parse_args()
+    if len(set(args.cases)) != len(args.cases):
+        parser.error("duplicate benchmark case")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     folder = args.out.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     report = {
-        "upstream": BASE,
+        "upstream": upstream,
         "host": platform.platform(),
         "cpu_affinity": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
         "tools": {},
@@ -185,11 +189,13 @@ def main():
                 version = subprocess.check_output([exe, "--version"], text=True)
                 report["tools"][exe]["version"] = version.strip()
     rng = random.Random(0)
-    for case in CASES:
-        native, wasm, data = build(folder, case, args.clang)
+    for case in args.cases:
+        native, wasm, data = builder(folder, case, args.clang)
         cmds = commands(args, native, wasm)
         # Verify every engine once outside the timed rounds to warm file caches.
         expected, _ = measure(cmds["clang-native"])
+        if required_results is not None and expected != required_results[case]:
+            raise ValueError(f"{case} failed native verification with {expected}")
         for label in list(cmds)[1:]:
             value, _ = measure(cmds[label])
             if value != expected:
@@ -212,4 +218,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_suite(__doc__, BASE, CASES, build)
