@@ -2318,6 +2318,72 @@ TEST(MIRValueOptLitmus, DominatedCrossBlockGVNAndConstProp) {
   EXPECT_NE(Dump.find("shl ($1, const.i32 2)"), std::string::npos) << Dump;
 }
 
+TEST(MIRValueOptLitmus, EdgeFactsRespectOrderAndValueIdentity) {
+  using C = CmpInstruction;
+  auto Check = [](C::Predicate Repeat, bool Redefine, bool EarlierExit,
+                  int ExpectedTrue, int ExpectedFalse) {
+    MirBuilder B;
+    MModule Mod(B.Ctx);
+    auto *Yes = B.F.createBasicBlock();
+    auto *No = B.F.createBasicBlock();
+    for (auto *BB : {Yes, No}) {
+      B.F.appendBlock(BB);
+      B.Entry->addSuccessor(BB);
+    }
+    if (EarlierExit)
+      B.F.createInstruction<BrIfInstruction>(true, *B.Entry, B.Ctx, B.param(),
+                                             Yes);
+    B.F.createInstruction<BrIfInstruction>(
+        true, *B.Entry, B.Ctx, B.cmp(C::ICMP_ULT, B.param(), B.iconst(42)), Yes,
+        No);
+    auto Emit = [&](MBasicBlock *BB) {
+      auto Read = [&]() {
+        return B.F.createInstruction<DreadInstruction>(false, *BB, B.I32, 0);
+      };
+      auto Const = [&](unsigned V) {
+        return B.F.createInstruction<ConstantInstruction>(
+            false, *BB, B.I32, *MConstantInt::get(B.Ctx, *B.I32, V));
+      };
+      if (Redefine)
+        B.F.createInstruction<DassignInstruction>(
+            true, *BB, &B.Ctx.VoidType,
+            B.F.createInstruction<BinaryInstruction>(false, *BB, OP_add, B.I32,
+                                                     Read(), Const(1)),
+            0);
+      // Reverse the operand order on both edges.
+      auto *Cmp = B.F.createInstruction<C>(false, *BB, Repeat, B.I32, Const(42),
+                                           Read());
+      return B.F.createInstruction<ReturnInstruction>(true, *BB, B.I32, Cmp);
+    };
+    auto *T = Emit(Yes);
+    auto *F = Emit(No);
+    MIRValueOpt Opt;
+    Opt.runOnMFunction(B.F);
+    MVerifier Verifier(Mod, B.F, llvm::errs());
+    EXPECT_TRUE(Verifier.verify());
+    auto Verify = [&](ReturnInstruction *Ret, int Expected) {
+      auto *V = Ret->getOperand<0>();
+      if (Expected < 0) {
+        EXPECT_TRUE(llvm::isa<C>(V)) << dumpFunc(B.F);
+        return;
+      }
+      auto *CI = llvm::dyn_cast<ConstantInstruction>(V);
+      ASSERT_NE(CI, nullptr) << dumpFunc(B.F);
+      EXPECT_EQ(
+          llvm::cast<MConstantInt>(CI->getConstant()).getValue().getZExtValue(),
+          static_cast<uint64_t>(Expected));
+    };
+    Verify(T, ExpectedTrue);
+    Verify(F, ExpectedFalse);
+  };
+  Check(C::ICMP_UGT, false, false, 1, 0);
+  Check(C::ICMP_ULE, false, false, 0, 1);
+  Check(C::ICMP_NE, false, false, 1, -1);
+  Check(C::ICMP_SGT, false, false, -1, -1);
+  Check(C::ICMP_UGT, true, false, -1, -1);
+  Check(C::ICMP_UGT, false, true, -1, -1);
+}
+
 TEST(MIRValueOptLitmus, DeadDassignPreservesTrappingAndCallRHS) {
   MirBuilder B;
   auto *V = B.F.createVariable(B.I32);

@@ -1363,6 +1363,11 @@ in layout order once the stack offsets are fixed.
   across statements. An equivalent local at the first use can change
   before a later use. The whole expression can still be replaced by a
   previously assigned result while its value number remains valid.
+- `MIRValueOpt` may specialize integer comparisons with up to four
+  dominating two-way branch outcomes. Only a unique predecessor with
+  no earlier exits can introduce a fact. Facts use operand value numbers
+  and integer widths, distinguish signed and unsigned order, and expire
+  on leaving the dominated subtree. They carry no memory state.
 - `MIRPeephole` is function-local and deterministic: it rewrites nested
   integer expression trees and constant `br_if` terminators, and hoists
   non-zero FP constants used outside the entry block into an entry
