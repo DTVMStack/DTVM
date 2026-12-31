@@ -564,7 +564,7 @@ bool WasmJITCompiler::compileWasmToMC(
     WasmFrontendContext &Ctx, MModule &Mod, uint32_t FuncIdx,
     bool DisableGreedyRA, uint8_t *LoopTick, bool AllowLoopGreedy,
     const LazyInitialRAPolicy::Timer *CompileTimer, bool CollectPrivateMetadata,
-    [[maybe_unused]] bool *DeferredWalk) {
+    [[maybe_unused]] WalkRegion *DeferredWalk) {
   if (Ctx.Inited) {
     // Release all memory allocated by previous function compilation
     Ctx.MemPool.reset();
@@ -1079,7 +1079,7 @@ void LazyJITCompiler::precompile() {
 uint8_t *LazyJITCompiler::compileFunction(
     WasmFrontendContext &Ctx, uint32_t FuncIdx, bool DisableGreedyRA,
     uint8_t *LoopTick, bool AllowLoopGreedy, bool *SelectedLoopGreedy,
-    bool CollectPrivateMetadata, [[maybe_unused]] bool *DeferredWalk) {
+    bool CollectPrivateMetadata, [[maybe_unused]] WalkRegion *DeferredWalk) {
 #ifdef ZEN_USE_LLVM_IR
   Ctx.LoopTick = LoopTick;
   return native::compileWasm(Ctx, *Mod, DisableGreedyRA, Stubs, FuncIdx)
@@ -1108,10 +1108,11 @@ uint8_t *LazyJITCompiler::compileFunction(
   uint8_t *JITFuncCodePtr = Ctx.CodePtr;
   auto *Entry = JITFuncCodePtr;
 #ifdef ZEN_LAZY_WALK_GATE
-  if (DeferredWalk && *DeferredWalk && Ctx.getMCLowering().hasDirectText()) {
-    Entry = LazyWalkGate::emit(JITFuncCodePtr, Ctx.CodeSize,
-                               TO_MPROTECT_CODE_SIZE(Ctx.CodeSize),
-                               StubBuilder.getFuncStubCodePtr(FuncIdx));
+  if (DeferredWalk && DeferredWalk->ExitBlock &&
+      Ctx.getMCLowering().hasDirectText()) {
+    Entry = LazyWalkGate::emit(
+        JITFuncCodePtr, Ctx.CodeSize, TO_MPROTECT_CODE_SIZE(Ctx.CodeSize),
+        StubBuilder.getFuncStubCodePtr(FuncIdx), *DeferredWalk);
   }
 #endif
   platform::mprotect(JITFuncCodePtr, TO_MPROTECT_CODE_SIZE(Ctx.CodeSize),
@@ -1577,10 +1578,10 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
                                           [[maybe_unused]] uint32_t FirstArg) {
   uint32_t FuncIdx = StubBuilder.getFuncIdxByStubCodePtr(FuncStubCodePtr);
   std::unique_lock<std::mutex> ForegroundGuard;
-  bool *WalkRequest = nullptr;
+  WalkRegion *WalkRequest = nullptr;
   bool Serialize = CompactReactor || PrivateFunctions;
 #ifdef ZEN_LAZY_WALK_GATE
-  bool Deferred = false;
+  WalkRegion Deferred;
   Serialize |= !ThreadPool;
 #endif
   if (Serialize)
@@ -1592,9 +1593,24 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
     const int32_t Offset = stub_jmp::loadRel32(FuncStubCodePtr);
     if (Offset != stub_jmp::kTrampolineRel32) {
       auto *Entry = FuncStubCodePtr + 5 + Offset;
-      if (!LazyWalkGate::installed(Entry) || FirstArg < LazyWalkGate::Threshold)
+      const bool FirstDemand = LazyWalkGate::installed(Entry + 1);
+      auto *Gate = FirstDemand ? Entry + 1 : Entry;
+      if (!LazyWalkGate::installed(Gate) || FirstArg < LazyWalkGate::Threshold)
         return Entry;
+      if (FirstDemand && FirstArg < LazyWalkGate::Immediate) {
+        JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Gate);
+        return LazyWalkGate::body(Gate);
+      }
+      auto Timer =
+          Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
+      auto *Hot = LazyWalkGate::promote(Gate, WasmMod->getJITCodeMemPool());
+      Stats.stopRecord(Timer);
+      if (Hot != LazyWalkGate::body(Gate))
+        ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);
+      JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Hot);
+      return Hot;
     } else if (FirstArg < LazyWalkGate::Threshold) {
+      Deferred.ExitBlock = 0;
       WalkRequest = &Deferred;
     }
   }

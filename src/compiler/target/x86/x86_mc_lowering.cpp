@@ -2899,6 +2899,29 @@ static const CgInstruction *tryByteGuard(CgBasicBlock &BB, CgInstruction &Mask,
 
 } // namespace
 
+#ifndef ZEN_ENABLE_DWASM
+bool WalkRegion::generate(llvm::SmallVectorImpl<char> &Bytes) const {
+  WalkVersion W;
+  W.First = 1;
+  W.Last = ExitBlock - 1;
+  WalkVersion::LookupAccess Access;
+  Access.Address = Address;
+  Access.AddressShift = AddressShift;
+  Access.PatchKey = PatchKey;
+  Access.LinkIndex = LinkIndex;
+  Access.PatchBeforeLink = PatchBeforeLink;
+  Read.appendTo(Access.Read);
+  Compare.appendTo(Access.Compare);
+  Advance.appendTo(Access.Advance);
+  if (!W.emitLookup(
+          nullptr, Join, Trips, Cursor, Value, Key, {}, Access, nullptr,
+          [](auto &, auto &) { return false; }, this))
+    return false;
+  Bytes.append(W.Code.begin(), W.Code.end());
+  return true;
+}
+#endif
+
 bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions,
                                       [[maybe_unused]] WalkMemory Memory) {
   using namespace llvm;
@@ -2963,7 +2986,12 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions,
           continue;
         --WalkBudget;
         WalkVersion V;
-        if (!V.build(*BB, *Latch, Memory, ValidBlock,
+        // A promoted entry copies the straight-line prologue. Never
+        // move a relative branch, call or reference to a constant pool.
+        auto Candidate = Memory;
+        if (!Fixups.empty() || Bytes.size() > 128)
+          Candidate.DeferredWalk = nullptr;
+        if (!V.build(*BB, *Latch, Candidate, ValidBlock,
                      [&](CgInstruction &MI, SmallVectorImpl<char> &Out) {
                        raw_svector_ostream Buffer(Out);
                        SmallVector<MCFixup, 2> Local;
@@ -3316,6 +3344,10 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions,
     } else {
       support::endian::write32le(Bytes.data() + Offset, Disp);
     }
+  }
+  if (auto *R = Memory.DeferredWalk; R && R->ExitBlock) {
+    R->ScanOffset = FinalBlocks[1];
+    R->ExitOffset = FinalBlocks[R->ExitBlock];
   }
   Discard.release();
   return true;

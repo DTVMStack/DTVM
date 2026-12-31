@@ -985,7 +985,7 @@ TEST(WasmGuardedMemory, ReleasedReservationsAndFreshImagesStayIndependent) {
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
     !defined(ZEN_ENABLE_DUMP_CALL_STACK) && !defined(ZEN_USE_LLVM_IR) &&       \
     defined(ZEN_ENABLE_CPU_EXCEPTION)
-TEST(LazyJitGreedyOndemand, SerialWalkDefersOnlyUntilFirstLongCall) {
+TEST(LazyJitGreedyOndemand, SerialWalkDefersOneMediumBatch) {
   if (!__builtin_cpu_supports("avx2"))
     GTEST_SKIP() << "mutable lookup requires AVX2";
   const auto Bytes =
@@ -1003,8 +1003,18 @@ TEST(LazyJitGreedyOndemand, SerialWalkDefersOnlyUntilFirstLongCall) {
       Call(126);
       ASSERT_EQ(LM.Lazy->getForegroundCompileCount(), 1u);
     }
+    const auto *End = LM.Mod->getJITCodeMemPool().getMemEnd();
     Call(127);
+    ASSERT_EQ(LM.Lazy->getForegroundCompileCount(), 1u);
+    if (StartShort)
+      EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
     Call(1);
+    Call(127);
+    if (StartShort) {
+      EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd() - End,
+                zen::common::CodeMemPool::PageSize);
+      ASSERT_EQ(LM.Lazy->getForegroundCompileCount(), 2u);
+    }
     Call(1024);
     EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), StartShort ? 2u : 1u);
   }
@@ -1026,7 +1036,8 @@ TEST(LazyJitGreedyOndemand, SerialWalkCoalescesRacingResolverEntries) {
     Worker.join();
   for (auto *Ptr : Resolved)
     EXPECT_EQ(Ptr, resolvedJitBody(Stub));
-  EXPECT_LE(LM.Lazy->getForegroundCompileCount(), 2u);
+  if (__builtin_cpu_supports("avx2"))
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 2u);
   EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 2048), 0);
 }
 #endif

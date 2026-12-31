@@ -4,6 +4,7 @@
 
 #include "common/mem_pool.h"
 #include "compiler/target/x86/walk_proof_policy.h"
+#include "compiler/target/x86/walk_region.h"
 #include <cstring>
 
 namespace COMPILER {
@@ -25,9 +26,49 @@ struct LazyWalkGate {
            0;
   }
 
+  // Enter one byte earlier until the first medium batch. Publishing
+  // the adjacent gate records demand without a counter or mutable RX data.
+  // With no reuse evidence, budget one full observation window per
+  // resident root. A repeat demand needs just the bank's own guard.
+  static constexpr unsigned Immediate =
+      WalkProofPolicy::SharedRoots * (Threshold + 1);
+
+  static uint8_t *body(uint8_t *Gate) {
+    int32_t Delta;
+    std::memcpy(&Delta, Gate + 10, 4);
+    return Gate + Size + Delta;
+  }
+
+  static uint8_t *promote(uint8_t *Gate, zen::common::CodeMemPool &Pool) {
+    WalkRegion R;
+    std::memcpy(&R, Gate - 1 - sizeof(R), sizeof(R));
+    auto *Cold = body(Gate);
+    llvm::SmallVector<char, 1024> Code;
+    constexpr auto Page = zen::common::CodeMemPool::PageSize;
+    const size_t Used = Pool.getMemEnd() - Pool.getMemStart();
+    if (!R.generate(Code) || R.ScanOffset + Code.size() + 10 > Page ||
+        Used > Pool.MaxCodeSize - 2 * Page)
+      return Cold;
+    auto *Hot = static_cast<uint8_t *>(Pool.allocate(Page, Page));
+    std::memcpy(Hot, Cold, R.ScanOffset);
+    auto *Out = Hot + R.ScanOffset;
+    std::memcpy(Out, Code.data(), Code.size());
+    Out += Code.size();
+    // finish() places Slow immediately after the five-byte exit jump.
+    // Both edges reuse the original frame, including the remaining trips.
+    for (unsigned Target : {R.ExitOffset, R.ScanOffset}) {
+      *Out++ = 0xe9;
+      const int32_t Disp = Cold + Target - (Out + 4);
+      std::memcpy(Out, &Disp, 4);
+      Out += 4;
+    }
+    zen::platform::mprotect(Hot, Page, PROT_READ | PROT_EXEC);
+    return Hot;
+  }
+
   static uint8_t *emit(uint8_t *Body, size_t Used, size_t Reserved,
-                       uint8_t *Stub) {
-    if (Reserved < Used || Reserved - Used < Size ||
+                       uint8_t *Stub, const WalkRegion &R) {
+    if (Reserved < Used || Reserved - Used < Size + 1 + sizeof(R) ||
         !installed(Body + Reserved - Size))
       return Body;
     auto *Gate = Body + Reserved - Size;
@@ -46,7 +87,9 @@ struct LazyWalkGate {
     const int32_t ToShort = static_cast<int32_t>(Short);
     std::memcpy(Gate + 5, &ToResolver, 4);
     std::memcpy(Gate + 10, &ToShort, 4);
-    return Gate;
+    Gate[-1] = 0x90;
+    std::memcpy(Gate - 1 - sizeof(R), &R, sizeof(R));
+    return Gate - 1;
   }
 };
 
