@@ -2347,9 +2347,12 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     const unsigned char MissPair[] = {0x45, 0x0f, 0x12, 0xd7, 0x66,
                                       0x4c, 0x0f, 0x7e, 0xd6};
     EXPECT_EQ(Contains(MissPair), Contains(Bank));
-    // PEXTRW ECX,XMM15,1 reads the distance budget independently.
-    const unsigned char Credit[] = {0x66, 0x41, 0x0f, 0xc5, 0xcf, 0x01};
-    EXPECT_EQ(Contains(Credit), Contains(Bank));
+    // PSHUFD duplicates the low fingerprint half of XMM12. The
+    // high half stores only the exact trial, read via MOVHLPS.
+    const unsigned char Fold[] = {0x66, 0x45, 0x0f, 0x70, 0xd4, 0x44};
+    const unsigned char Trial[] = {0x45, 0x0f, 0x12, 0xd4};
+    EXPECT_EQ(Contains(Fold), Contains(Bank));
+    EXPECT_EQ(Contains(Trial), Contains(Bank));
     Ctx.finalize();
     finishLitmus(F);
   }

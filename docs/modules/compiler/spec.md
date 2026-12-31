@@ -559,14 +559,16 @@ allocation. These rules are disabled for dWasm.
   load result and scaled address to be disposable across the latch,
   next prefix and all exits. Retain the original private-memory,
   countdown, register and control-flow proofs. The shared tier may
-  add at most 1216 bytes after the existing version fits. Otherwise
+  add at most 1312 bytes after the existing version fits. Otherwise
   leave the original challenger edge intact.
   Sample at countdowns congruent to zero or one modulo 64, with
   more than 64 requests left. Follow the guest order until a hit,
   null or 64 non-null advances. Only in the last case, with a nonzero
   root, reuse the dead XMM registers and replay the immutable prefix.
   Keep up to eight full nonzero root indices and the union of their
-  key fingerprints in 1536 bits. In the second dword of the age
+  key fingerprints in 1472 bits. The last two logical 64-bit slices
+  share the same physical bits for insertion and testing. A collision
+  can only force a fallback. In the second dword of the age
   register, keep the complement of the union of key prefixes. Use
   bits 16 through 20 as the index. Start with all 32 bits set. Each
   observed prefix clears one bit. Only a fresh bank may set it again.
@@ -578,7 +580,7 @@ allocation. These rules are disabled for dWasm.
   replay of the immutable chain. Before replay, require at least
   eight future requests both before guest exit and before shared
   expiry (one full tag rotation per required reuse). Otherwise retain
-  only the exact miss for adjacent reuse. Only a null successor
+  only an exact trial miss. Only a null successor
   after replay publishes a tag. A negative shortcut requires a full
   root match and either
   a set prefix bit or a clear fingerprint bit. With the same
@@ -597,25 +599,21 @@ allocation. These rules are disabled for dWasm.
   active cursor lanes before checking the same request. This lets
   recurring hits use the existing bounded history without reducing
   the fingerprint capacity. Otherwise continue with plain scanning.
-  After scanning, pack the first cursor (zero on a miss) and the
-  logical root together in scratch. Carry the requested key across
-  the latch. Reuse the cursor only if both key and root match after
-  the next prefix. On mismatch resume after that prefix.
+  After a hit, pack its first cursor and logical root in scratch.
+  Carry the key across the latch. Reuse only if key and root match
+  after the next prefix. A mismatch resumes after that prefix.
 
-  A fallback walk reaching null can trial its full key and logical
-  root in the upper half of the age register. Trial alone does not
-  renew the bank. Reusing the exact miss protects it for two competing
-  completed misses. The next such miss replaces it. Adjacent reuse
-  of a miss immediately installs and protects that pair. Other hits
-  and cheap exclusions do not age the slot. Store this credit in
-  word one and the low countdown in word zero. Compare age modulo
-  65536 on every request except adjacent reuse, which renews it.
-  The 127-request deadline bounds the difference across wrap.
-  Consult this entry only on the fallback scan path. Require equality
-  of both full i32 values. A zero root in the entry means invalid,
-  even for a query at zero. A zero key is valid. Learning a root clears
-  both the validity lane and protection before borrowing the register. Bank
-  expiry discards the entry. No exact result publishes a root tag.
+  A fallback walk reaching null writes a trial pair to the upper
+  half of the last fingerprint register without renewing the bank.
+  Check the hot pair in the upper half of the age register before
+  testing tags. Consult the trial only on the fallback path. A trial
+  hit promotes it and demotes the previous hot pair to trial. A hot
+  hit only renews the full countdown. Other misses replace the trial.
+  Require both full i32 values to match. A zero root is invalid in
+  either entry. A zero key is valid. Learning a new root clears the
+  hot validity lane before borrowing the register, preserving the
+  trial under the existing immutability proof. Bank expiry discards
+  both entries. No exact result publishes a root tag.
   Never consume overwritten evidence. All state is invocation local
   and has no effect on dMIR.
   If the active proof has not repaid its cost, the consecutive-request

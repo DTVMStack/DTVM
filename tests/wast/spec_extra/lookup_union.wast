@@ -12,6 +12,13 @@
     i32.const 764 i32.const 0xffff0610 i32.store
     i32.const 1532 i32.const 0x11019c i32.store)
 
+  ;; The first and last bits of the two folded slices alias.
+  (func (export "fold")
+    i32.const 708  i32.const 317  i32.store  ;; node 88, bit 1408
+    i32.const 716  i32.const 652  i32.store  ;; node 89, bit 1471
+    i32.const 1476 i32.const 1262 i32.store  ;; node 184, bit 1472
+    i32.const 1484 i32.const 987  i32.store) ;; node 185, bit 1535
+
   ;; Populate all 32 prefix classes in the first shared root.
   (func (export "saturate")
     (local $i i32)
@@ -218,4 +225,22 @@
 (invoke "request" (i32.const 1)  (i32.const 97) (i32.const 97))
 (assert_return (invoke "run" (i32.const 199)) (i32.const 294))
 (invoke "request" (i32.const 1) (i32.const 577) (i32.const 97))
+(assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")
+
+;; Promote two misses then test both halves of the folded projection.
+;; Neither a trial nor a hot pair can exclude a hit in another root.
+(invoke "init")
+(invoke "fold")
+(invoke "request" (i32.const 10) (i32.const 1) (i32.const 1262))
+(invoke "request" (i32.const 9) (i32.const 1) (i32.const 1262))
+(invoke "request" (i32.const 8) (i32.const 97) (i32.const 652))
+(invoke "request" (i32.const 7) (i32.const 97) (i32.const 652))
+(invoke "request" (i32.const 6) (i32.const 1) (i32.const 1262))
+(invoke "request" (i32.const 5) (i32.const 97) (i32.const 652))
+(invoke "request" (i32.const 4) (i32.const 97) (i32.const 1262))
+(invoke "request" (i32.const 3) (i32.const 1) (i32.const 652))
+(invoke "request" (i32.const 2) (i32.const 1) (i32.const 317))
+(invoke "request" (i32.const 1) (i32.const 97) (i32.const 987))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 546))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 652))
 (assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")
