@@ -7,6 +7,21 @@ from polybench import run_suite, sha
 
 DRIVER = r"""
 unsigned run(void) {
+#ifdef ORDERED
+    // The range keeps the outer edge predictable. The second test
+    // uses a different predicate over the same pair of values.
+    unsigned x = 0x1234u, y = 0x7fffffffu, sum = 0;
+    for (unsigned i = 0; i < 20000000; ++i) {
+        x = x * 1664525u + 1013904223u;
+        y += (i & 3);
+        unsigned key = x >> 2;
+        if (key < y) {
+            __asm__ volatile("" : "+r"(key));
+            sum += key != y ? key : 0;
+        }
+    }
+    return sum;
+#else
     unsigned x = 0x243f6a88u, y = 0x85a308d3u;
     for (unsigned i = 0; i < 5000000; ++i) {
 #ifdef TEE
@@ -43,6 +58,7 @@ unsigned run(void) {
 #endif
     }
     return y;
+#endif
 }
 
 #ifndef __wasm__
@@ -54,7 +70,8 @@ int main(void) {
 #endif
 """
 
-CASES = {"inverse": [], "tee": ["-DTEE"], "invalidate": ["-DINVALIDATE"]}
+CASES = {"inverse": [], "tee": ["-DTEE"], "invalidate": ["-DINVALIDATE"],
+         "ordered": ["-DORDERED"]}
 
 
 def build(folder, case, clang):
@@ -74,4 +91,4 @@ def build(folder, case, clang):
 if __name__ == "__main__":
     run_suite(__doc__, "DTVM synthetic", CASES, build,
               required_results={"inverse": 2681175447, "tee": 2437942741,
-                                "invalidate": 2858849447})
+                                "invalidate": 2858849447, "ordered": 1819617280})

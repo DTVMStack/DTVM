@@ -78,3 +78,8 @@ the dominated arm, and `tee` repeats unsigned greater-than after two
 `local.tee` assignments. In `invalidate`, flipping the high bit of one
 operand between tests makes reuse unsafe. Every execution checks the final
 32-bit accumulator against a pinned result after five million iterations.
+
+The `ordered` diagnostic uses a predictable unsigned less-than edge
+followed by a non-equality check. It tests implication between distinct
+predicates. Keep the artificial register barriers and synthetic workloads
+separate from the upstream community scores.
