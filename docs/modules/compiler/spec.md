@@ -414,6 +414,12 @@ allocation. These rules are disabled for dWasm.
   whole-key repair or retire the proof. Statically or dynamically
   disjoint metadata writes do not invalidate it. If XMM10 is live, keep
   the original repair without an exact negative.
+  For a fixed root, duplicate the initial negative across four lanes.
+  Rotate in a fresh exact negative on a completed warm miss. Compare
+  full keys, including zero. If a replacement conflicts with part of
+  the history, duplicate a surviving negative before the stride check.
+  Retire when every lane conflicts. Tagged roots never share these
+  exact witnesses.
 - A proof only affects execution after the matcher independently proves
   identity, effects, bounds and reconstruction of the live outputs.
   Share a cost policy across carried positions and summaries. Prices
@@ -553,6 +559,23 @@ allocation. These rules are disabled for dWasm.
   During this interval a paid primary scans a contender at its own
   root instead of displacing the spare. The primary cannot renew the
   interval. The same-key exact miss trial still runs first.
+  A separate AVX2 version permits a complete aligned key store with
+  independent loaded roots, disjoint link bytes and disposable probe
+  outputs. Require every vector alias to be unused. For a conditional
+  update, patch the union with the value of the last committed store.
+  For a common latch, require the stored query register unchanged
+  through the latch. Insert it before the store without moving any
+  guest operation. These versions retain only negative membership,
+  never positions, exact misses or prefix exclusions. Admit a nonzero
+  root after eight non-null advances and a complete miss. Replay only
+  the demanded path. Keep eight tags and a shared dual projection.
+  Overwrite adds bits even for a node shared by several roots. Never
+  remove individual bits. Retire to the original loop after 127
+  requests without an avoided walk. Reset all bits and tags together
+  on countdown multiples of 512 on unconditional writes or 2048 on
+  conditional writes. Keep the shared code cap. Partial overwrites
+  and topology changes do not qualify for this mechanism.
+
   For an aligned indexed lookup with independent roots and immutable
   key and link fields,
   consider sharing a single negative filter when a paid primary
