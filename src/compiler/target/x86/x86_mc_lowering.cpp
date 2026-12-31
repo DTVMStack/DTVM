@@ -11,6 +11,7 @@
 #include "compiler/target/x86/x86_mc_inst_lower.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -18,6 +19,7 @@
 #include "llvm/MC/MCObjectStreamer.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/Endian.h"
+#include "llvm/Support/Host.h"
 using namespace COMPILER;
 
 namespace {
@@ -2561,6 +2563,17 @@ static bool tryPairPointerWalk(const CgBasicBlock &BB, WalkCheckpoint &Plan,
   }
   Emit(false);
   return true;
+}
+
+// This direct text backend runs in the current process. LLVM checks both
+// CPU support and OS-enabled vector state. Never rely on build-host flags.
+static bool supportsWideLookup() {
+  static const bool Available = [] {
+    llvm::StringMap<bool> Features;
+    return llvm::sys::getHostCPUFeatures(Features) && Features.lookup("avx") &&
+           Features.lookup("avx2");
+  }();
+  return Available;
 }
 
 #include "compiler/target/x86/x86_walk_version.inc"

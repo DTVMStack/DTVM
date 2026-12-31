@@ -444,9 +444,12 @@ public:
       computeCFGAndRPO();
     }
     runDeadDassignElim();
+    for (MBasicBlock *BB : FoldedBlocks)
+      selectFoldedDiamond(BB);
   }
 
 private:
+  llvm::SmallVector<MBasicBlock *, 4> FoldedBlocks;
   MFunction &F;
   CompileContext &Ctx;
   uint32_t NumVars = 0;
@@ -2760,6 +2763,8 @@ private:
           continue;
         }
         const bool HadFalse = BrIf->hasFalseBlock();
+        if (HadFalse)
+          FoldedBlocks.push_back(BB);
         BrInstruction *NewBr =
             F.createInstruction<BrInstruction>(false, *BB, Ctx, Keep);
         BB->replaceStatement(BrIf, NewBr);
@@ -2802,6 +2807,130 @@ private:
       }
     }
     return ChangedCFG;
+  }
+
+  // A folded inner branch can expose a tiny diamond. Restrict speculation
+  // to single integer ALU operations on the two locals already read by the
+  // comparison. Neither arm can trap, touch memory or increase input liveness.
+  void selectFoldedDiamond(MBasicBlock *Folded) {
+    if (!llvm::hasSingleElement(Folded->predecessors()))
+      return;
+    auto *Head = *Folded->predecessors().begin();
+    if (Head->empty() || BlockHasCarryChain[Head->getIdx()] ||
+        std::distance(Head->successors().begin(), Head->successors().end()) !=
+            2)
+      return;
+    auto *Br = llvm::dyn_cast<BrIfInstruction>(Head->end()[-1]);
+    if (!Br || !Br->hasFalseBlock() ||
+        Br->getTrueBlock() == Br->getFalseBlock() ||
+        (Br->getTrueBlock() != Folded && Br->getFalseBlock() != Folded))
+      return;
+    const int32_t RPO = RPOIdxByBB[Head->getIdx()];
+    if (RPO < 0 || !BlockNonTermTargets[RPO].empty())
+      return;
+    auto *Cond = llvm::dyn_cast<CmpInstruction>(Br->getOperand<0>());
+    if (!Cond || !orderMask(Cond->getPredicate(), false))
+      return;
+    auto *L = llvm::dyn_cast<DreadInstruction>(Cond->getOperand<0>());
+    auto *R = llvm::dyn_cast<DreadInstruction>(Cond->getOperand<1>());
+    if (!L || !R || L->getVarIdx() == ProtectedVar ||
+        R->getVarIdx() == ProtectedVar)
+      return;
+    auto *Ty = L->getType();
+    if ((!Ty->isI32() && !Ty->isI64()) || R->getType() != Ty)
+      return;
+
+    auto UniqueEdge = [&](MBasicBlock *From, MBasicBlock *To) {
+#ifdef ZEN_ENABLE_EVM
+      if (To->isJumpDestBB())
+        return false;
+#endif
+      return To != F.getEntryBasicBlock() && To != Head &&
+             llvm::hasSingleElement(To->predecessors()) &&
+             *To->predecessors().begin() == From &&
+             llvm::hasSingleElement(To->successors()) &&
+             !BlockHasCarryChain[To->getIdx()];
+    };
+    MBasicBlock *Join = nullptr;
+    uint32_t Var = kNoVar;
+    llvm::SmallVector<MBasicBlock *, 4> Arms;
+    auto Match = [&](MBasicBlock *BB) -> MInstruction * {
+      if (!UniqueEdge(Head, BB))
+        return nullptr;
+      Arms.push_back(BB);
+      // Folding may have left a single forwarding edge.
+      if (BB->getNumStatements() == 1) {
+        auto *Jump = llvm::dyn_cast<BrInstruction>(*BB->begin());
+        if (!Jump || !UniqueEdge(BB, Jump->getTargetBlock()))
+          return nullptr;
+        BB = Jump->getTargetBlock();
+        Arms.push_back(BB);
+      }
+      if (BB->getNumStatements() != 2)
+        return nullptr;
+      auto *Assign = llvm::dyn_cast<DassignInstruction>(*BB->begin());
+      auto *Exit = llvm::dyn_cast<BrInstruction>(BB->end()[-1]);
+      if (!Assign || !Exit || (Join && Exit->getTargetBlock() != Join) ||
+          (Var != kNoVar && Var != Assign->getVarIdx()) ||
+          Assign->getVarIdx() == ProtectedVar)
+        return nullptr;
+      Join = Exit->getTargetBlock();
+      Var = Assign->getVarIdx();
+      auto *Expr = Assign->getOperand<0>();
+      if (Expr->getKind() != MInstruction::BINARY || Expr->getType() != Ty ||
+          SharedTrees.contains(Expr) || PinnedPhiExprs.contains(Expr) ||
+          PinnedSharedExprs.contains(Expr))
+        return nullptr;
+      switch (Expr->getOpcode()) {
+      case OP_add:
+      case OP_sub:
+      case OP_xor:
+      case OP_and:
+      case OP_or:
+        break;
+      default:
+        return nullptr;
+      }
+      for (unsigned I : {0u, 1u}) {
+        auto *D = llvm::dyn_cast<DreadInstruction>(Expr->getOperand(I));
+        if (!D || D->getType() != Ty ||
+            (D->getVarIdx() != L->getVarIdx() &&
+             D->getVarIdx() != R->getVarIdx()))
+          return nullptr;
+      }
+      return Expr;
+    };
+
+    auto *Yes = Match(Br->getTrueBlock());
+    if (!Yes)
+      return;
+    auto *No = Match(Br->getFalseBlock());
+    if (!No || !Join || Join == Head || !Join->phis().empty() ||
+        llvm::is_contained(Arms, Join))
+      return;
+    auto Copy = [&](MInstruction *E) {
+      auto Read = [&](unsigned I) {
+        return makeFreshDread(
+            *Head, Ty,
+            llvm::cast<DreadInstruction>(E->getOperand(I))->getVarIdx());
+      };
+      return makeBin(*Head, E->getOpcode(), Ty, Read(0), Read(1));
+    };
+    auto *Left = Copy(Yes);
+    auto *Right = Copy(No);
+    auto *Sel = F.createInstruction<SelectInstruction>(false, *Head, Ty, Cond,
+                                                       Left, Right);
+    auto *Store = F.createInstruction<DassignInstruction>(
+        false, *Head, &Ctx.VoidType, Sel, Var);
+    Head->replaceStatement(Br, Store);
+    Head->removeSuccessor(Br->getTrueBlock());
+    Head->removeSuccessor(Br->getFalseBlock());
+    for (auto *BB : Arms) {
+      BB->removeSuccessor(*BB->successors().begin());
+      BB->clear();
+    }
+    F.createInstruction<BrInstruction>(true, *Head, Ctx, Join);
+    Head->addSuccessor(Join);
   }
 
   void runDeadDassignElim() {

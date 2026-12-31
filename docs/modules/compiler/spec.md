@@ -568,7 +568,14 @@ allocation. These rules are disabled for dWasm.
   Keep up to eight full nonzero root indices and the union of their
   key fingerprints in 1536 bits when R10 or R11 is unused by the
   entire region and dead on every exit. Use that register for the hot
-  pair and the upper half of the age register for the trial. Otherwise
+  pair and the upper half of the age register for the trial. When
+  both registers are available and the host OS and CPU support AVX2,
+  use 12 YMM registers for 3072 bits. Match the same 15-bit hash
+  projection on insertion and query. Select a 256-bit vector with
+  bits 8 and above, its half with bit 7 and a word with bit 6.
+  Keep active vector operations VEX encoded and clear upper halves on
+  expiry and normal exit. The shared byte cap is unchanged. When
+  neither R10 nor R11 is available,
   use 1472 fingerprint bits, with the hot pair above the age and the
   trial above the final 64 fingerprint bits. In this fallback the last
   two logical slices share the same physical bits for insertion and
@@ -1370,6 +1377,11 @@ in layout order once the stack offsets are fixed.
   no earlier exits can introduce a fact. Facts use operand value numbers
   and integer widths, distinguish signed and unsigned order, and expire
   on leaving the dominated subtree. They carry no memory state.
+  After folding an inner branch, a two-arm integer diamond may
+  become a select. Both arms must write the same local using one
+  non-trapping add, subtract, AND, OR or XOR on the compared locals.
+  Require private arm entries and a common join without phis. Preserve
+  all branches if either arm could trap or have other observable effects.
 - `MIRPeephole` is function-local and deterministic: it rewrites nested
   integer expression trees and constant `br_if` terminators, and hoists
   non-zero FP constants used outside the entry block into an entry
