@@ -3552,7 +3552,7 @@ struct WalkVersion {
       };
       // Use a caller-saved register only when the entire versioned
       // region leaves it untouched and all exit paths kill it.
-      unsigned Hot = 16;
+      unsigned Hot = 16, PrefixReg = 16;
       for (unsigned R : {10u, 11u}) {
         const auto Reg = GPR[R];
         const auto *TRI = &F.getRegisterInfo();
@@ -3565,8 +3565,10 @@ struct WalkVersion {
             }
         if (Free &&
             WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg)) {
-          Hot = R;
-          break;
+          if (Hot == 16)
+            Hot = R;
+          else
+            PrefixReg = R;
         }
       }
       const bool Dedicated = Hot != 16;
@@ -3647,11 +3649,17 @@ struct WalkVersion {
         if (X != Scratch)
           emitRR(Code, 0, 0x0f, 0x57, X, X, false);
       }
-      // The second lane represents prefixes still provably absent.
+      // A second unused GPR doubles the projection without growing the
+      // proof bank. Otherwise keep the narrow mask in the second lane.
       // Only a fresh bank can replenish it. The high half is
       // overwritten in BankLearn before the first read.
       if (Dedicated)
         emitRR(Code, 0, 0, 0x31, Hot, Hot, false);
+      const bool WidePrefix = PrefixReg != 16;
+      if (WidePrefix) {
+        emitRR(Code, 0, 0, 0x83, 1, PrefixReg, true);
+        Code.push_back(0xff); // OR r64, -1
+      }
       Vec(0x76, Age, Age);
       Save(Scratch, Trips);
       emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false); // MOVSS
@@ -3722,24 +3730,33 @@ struct WalkVersion {
            checkProofAge(Age, Trips, V, WalkProofPolicy::skipReplay()));
       emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
       Reload(Scratch, D);
-      // During construction: countdown, absent prefixes, root, zero.
-      // BTS/BT on a 32-bit register select (key >> 16) modulo 32.
+      // Both BT and BTR on a 64-bit register select (key >> 16)
+      // modulo 64. The narrow path uses BTS and BT modulo 32.
       // Keep the original key for the full multiplicative fingerprint.
       constexpr unsigned PrefixShift = 16;
       Labels[BankFold] = Code.size();
       ReadAndCompare();
       jump(BankDone, X86::COND_E);
-      Save(Scratch, V);
+      // D is scratch until MakeBit. Advance uses the saved address.
+      if (WidePrefix)
+        emitRR(Code, 0, 0, 0x89, V, D, false);
+      else
+        Save(Scratch, V);
       emitRR(Code, 0, 0, 0xc1, 5, V, false);
       Code.push_back(PrefixShift);
-      emitRR(Code, 0, 0, 0x31, D, D, false);
-      emitRR(Code, 0, 0x0f, 0xab, V, D, false);
-      Reload(Scratch, V);
-      Save(Scratch, D);
-      Vec(0x73, 7, Scratch);
-      Code.push_back(4);
-      Vec(0xdf, Scratch, Age); // PANDN clears only the observed prefix.
-      emitRR(Code, 0, 0x0f, 0x28, Age, Scratch, false); // MOVAPS
+      if (WidePrefix) {
+        emitRR(Code, 0, 0x0f, 0xb3, V, PrefixReg, true);
+        emitRR(Code, 0, 0, 0x89, D, V, false);
+      } else {
+        emitRR(Code, 0, 0, 0x31, D, D, false);
+        emitRR(Code, 0, 0x0f, 0xab, V, D, false);
+        Reload(Scratch, V);
+        Save(Scratch, D);
+        Vec(0x73, 7, Scratch);
+        Code.push_back(4);
+        Vec(0xdf, Scratch, Age); // PANDN clears only the observed prefix.
+        emitRR(Code, 0, 0x0f, 0x28, Age, Scratch, false); // MOVAPS
+      }
       HashBank(V);
       MakeBit();
       Select(true);
@@ -3766,16 +3783,19 @@ struct WalkVersion {
       // The prefix mask only loses bits. The fingerprint map only
       // gains bits. Neither set can confirm presence.
       Labels[BankTest] = Code.size();
-      emitRR(Code, 0x66, 0x0f, 0x7e, Age, A, true);
-      emitRR(Code, 0, 0, 0xc1, 5, A, true);
-      Code.push_back(32);
-      // A zero complement means the projection is saturated.
-      // SHR already set ZF, so no explicit comparison is required.
+      if (WidePrefix) {
+        emitRR(Code, 0, 0, 0x85, PrefixReg, PrefixReg, true);
+      } else {
+        emitRR(Code, 0x66, 0x0f, 0x7e, Age, A, true);
+        emitRR(Code, 0, 0, 0xc1, 5, A, true);
+        Code.push_back(32);
+      }
+      // TEST and SHR both leave ZF set on saturation.
       auto FullPrefix = SkipBlock(X86::COND_E);
       emitRR(Code, 0, 0, 0x89, K, V, false);
       emitRR(Code, 0, 0, 0xc1, 5, V, false);
       Code.push_back(PrefixShift);
-      emitRR(Code, 0, 0x0f, 0xa3, V, A, false);
+      emitRR(Code, 0, 0x0f, 0xa3, V, WidePrefix ? PrefixReg : A, WidePrefix);
       jump(BankAbsent, X86::COND_B);
       Patch(FullPrefix);
       HashBank(K);

@@ -2349,7 +2349,13 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     EXPECT_EQ(Contains(Bank), V == Eligible || V == RedefineAddress ||
                                   V == LiveBoth || V == LiveR10);
     EXPECT_EQ(Contains(Prefix), Contains(Bank));
-    EXPECT_EQ(Contains(ClearPrefix), Contains(Bank));
+    // With two dead GPRs, BTR and BT must use the same 64-bit
+    // projection. Never place it in a live register on fallback.
+    const unsigned char WideClear[] = {0x49, 0x0f, 0xb3, 0xf3};
+    const unsigned char WideTest[] = {0x49, 0x0f, 0xa3, 0xf3};
+    EXPECT_EQ(Contains(WideClear), V == Eligible);
+    EXPECT_EQ(Contains(WideTest), V == Eligible);
+    EXPECT_EQ(Contains(ClearPrefix), Contains(Bank) && V != Eligible);
     // MOVHLPS XMM10,XMM15 followed by MOVQ RSI,XMM10 reads the pair.
     const unsigned char MissPair[] = {0x45, 0x0f, 0x12, 0xd7, 0x66,
                                       0x4c, 0x0f, 0x7e, 0xd6};

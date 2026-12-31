@@ -572,12 +572,14 @@ allocation. These rules are disabled for dWasm.
   use 1472 fingerprint bits, with the hot pair above the age and the
   trial above the final 64 fingerprint bits. In this fallback the last
   two logical slices share the same physical bits for insertion and
-  testing. A collision can only force a fallback. In the second dword of the age
-  register, keep the complement of the union of key prefixes. Use
-  bits 16 through 20 as the index. Start with all 32 bits set. Each
+  testing. A collision can only force a fallback. When both R10 and
+  R11 meet the same dead-register proof, use R11 as a 64-bit absent
+  prefix mask indexed by key bits 16 through 21. Otherwise use the
+  second dword of the age register indexed by bits 16 through 20.
+  Initialize the selected mask with every bit set. Each
   observed prefix clears one bit. Only a fresh bank may set it again.
   Once zero, this mask cannot exclude any further keys in this bank.
-  Use the zero flag from extracting the mask to skip the remaining
+  Use the zero flag from testing or extracting the mask to skip the remaining
   projection check. The primary fingerprint set still only grows.
   Never let saturation suppress exact reuse or admit a tag. Probe an
   unregistered chain before folding it. Only a complete miss warrants

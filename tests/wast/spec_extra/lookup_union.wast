@@ -29,6 +29,17 @@
       local.get $i i32.const 1 i32.add local.tee $i i32.const 32 i32.lt_u br_if $bits
     end)
 
+  ;; Fill classes 32..63 without changing classes 0..31.
+  (func (export "upper")
+    (local $i i32)
+    i32.const 32 local.set $i
+    loop $bits
+      local.get $i i32.const 3 i32.shl
+      local.get $i i32.const 16 i32.shl i32.const 42 i32.or
+      i32.store offset=1548
+      local.get $i i32.const 1 i32.add local.tee $i i32.const 64 i32.lt_u br_if $bits
+    end)
+
   (func (export "init")
     (local $i i32) (local $tail i32)
     ;; Nodes 1..576 are (next, key) pairs. Each run of 96 ends at null.
@@ -167,6 +178,16 @@
 (assert_return (invoke "run" (i32.const 199)) (i32.const 1611))
 (invoke "request" (i32.const 1) (i32.const 577) (i32.const 575))
 (assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")
+
+(invoke "init")
+(invoke "saturate")
+(invoke "request" (i32.const 3) (i32.const 193) (i32.const 0x20002a))
+(invoke "request" (i32.const 2) (i32.const 193) (i32.const 0x3f002a))
+(invoke "request" (i32.const 1) (i32.const 193) (i32.const 42))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 193))
+;; A fresh invocation must recognize the newly present high classes.
+(invoke "upper")
+(assert_return (invoke "run" (i32.const 199)) (i32.const 674))
 
 ;; Expiring membership evidence cannot become a saved cursor. Preserve
 ;; the current prefix and use the first cursor for each distinct root.
