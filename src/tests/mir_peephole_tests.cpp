@@ -2384,6 +2384,76 @@ TEST(MIRValueOptLitmus, EdgeFactsRespectOrderAndValueIdentity) {
   Check(C::ICMP_UGT, false, true, -1, -1);
 }
 
+TEST(MIRValueOptLitmus, SelectOnlySpeculatableFoldedDiamonds) {
+  for (bool Forward : {false, true}) {
+    for (bool MayTrap : {false, true}) {
+      MirBuilder B;
+      MModule Mod(B.Ctx);
+      const auto Y = B.F.createVariable(B.I32)->getVarIdx();
+      const auto Result = B.F.createVariable(B.I32)->getVarIdx();
+      auto *Yes = B.F.createBasicBlock();
+      auto *Inner = B.F.createBasicBlock();
+      auto *No = B.F.createBasicBlock();
+      auto *Join = B.F.createBasicBlock();
+      for (auto *BB : {Yes, Inner, No, Join})
+        B.F.appendBlock(BB);
+      auto Read = [&](uint32_t Var) {
+        return B.F.createInstruction<DreadInstruction>(false, *B.Entry, B.I32,
+                                                       Var);
+      };
+      auto Store = [&](MBasicBlock *BB, uint32_t Var, MInstruction *V) {
+        B.F.createInstruction<DassignInstruction>(true, *BB, &B.Ctx.VoidType, V,
+                                                  Var);
+      };
+      auto Cond = [&](MBasicBlock *BB, MBasicBlock *T, MBasicBlock *F) {
+        auto *C = B.cmp(CmpInstruction::ICMP_ULT, B.param(), Read(Y));
+        B.F.createInstruction<BrIfInstruction>(true, *BB, B.Ctx, C, T, F);
+        BB->addSuccessor(T);
+        BB->addSuccessor(F);
+      };
+      auto Finish = [&](MBasicBlock *BB) {
+        B.F.createInstruction<BrInstruction>(true, *BB, B.Ctx, Join);
+        BB->addSuccessor(Join);
+      };
+      Store(B.Entry, Y, B.bin(OP_add, B.param(), B.iconst(1)));
+      Cond(B.Entry, Yes, No);
+      if (Forward) {
+        Cond(Yes, Inner, Join);
+        Store(Inner, Result, B.bin(OP_xor, B.param(), Read(Y)));
+      } else {
+        Store(Yes, Result, B.bin(OP_xor, B.param(), Read(Y)));
+        Cond(Yes, Join, Inner);
+        Store(Inner, Result, B.iconst(17));
+      }
+      Finish(Inner);
+      Store(No, Result, B.bin(MayTrap ? OP_udiv : OP_sub, Read(Y), B.param()));
+      Finish(No);
+      B.F.createInstruction<ReturnInstruction>(true, *Join, B.I32,
+                                               Read(Result));
+      MIRValueOpt Opt;
+      Opt.runOnMFunction(B.F);
+      DeadMBasicBlockElim DCE;
+      DCE.runOnMFunction(B.F);
+      MVerifier Verifier(Mod, B.F, llvm::errs());
+      EXPECT_TRUE(Verifier.verify());
+      if (MayTrap) {
+        EXPECT_TRUE(llvm::isa<BrIfInstruction>(B.Entry->end()[-1]))
+            << dumpFunc(B.F);
+        continue;
+      }
+      ASSERT_EQ(B.F.getNumBasicBlocks(), 2u) << dumpFunc(B.F);
+      ASSERT_GE(B.Entry->getNumStatements(), 2u);
+      auto *DA = llvm::dyn_cast<DassignInstruction>(B.Entry->end()[-2]);
+      ASSERT_NE(DA, nullptr);
+      EXPECT_EQ(DA->getVarIdx(), Result);
+      auto *Sel = llvm::dyn_cast<SelectInstruction>(DA->getOperand<0>());
+      ASSERT_NE(Sel, nullptr);
+      EXPECT_EQ(Sel->getOperand<1>()->getOpcode(), OP_xor);
+      EXPECT_EQ(Sel->getOperand<2>()->getOpcode(), OP_sub);
+    }
+  }
+}
+
 TEST(MIRValueOptLitmus, DeadDassignPreservesTrappingAndCallRHS) {
   MirBuilder B;
   auto *V = B.F.createVariable(B.I32);
