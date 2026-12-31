@@ -2002,6 +2002,9 @@ TEST(X86CgLowering, CrossLoopProofSavedLinks) {
   }
   EXPECT_FALSE(WalkProofPolicy::sharedExpiry().accepts(126));
   EXPECT_TRUE(WalkProofPolicy::sharedExpiry().accepts(127));
+  EXPECT_EQ(WalkProofPolicy::ReplayHorizon, 8u);
+  EXPECT_FALSE(WalkProofPolicy::skipReplay().accepts(118));
+  EXPECT_TRUE(WalkProofPolicy::skipReplay().accepts(119));
   EXPECT_FALSE(Plan.repaid(0, UINT32_MAX, true));
   EXPECT_FALSE(Plan.repaid(UINT32_MAX, 1, false));
   EXPECT_TRUE(Plan.repaid(UINT32_MAX, 2, false));
