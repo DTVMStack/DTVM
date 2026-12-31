@@ -2244,6 +2244,8 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
 TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
   enum Variant {
     Eligible,
+    DisjointStore,
+    ReadBeforeStore,
     LiveR10,
     LiveBoth,
     RedefineAddress,
@@ -2255,10 +2257,12 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     ExitValue,
     PreservedAddress
   };
-  for (auto V :
-       {Eligible, LiveR10, LiveBoth, RedefineAddress, LatchAddress, LatchValue,
-        PrefixAddress, PrefixValue, ExitAddress, ExitValue, PreservedAddress}) {
+  for (auto V : {Eligible, DisjointStore, ReadBeforeStore, LiveR10, LiveBoth,
+                 RedefineAddress, LatchAddress, LatchValue, PrefixAddress,
+                 PrefixValue, ExitAddress, ExitValue, PreservedAddress}) {
     SCOPED_TRACE(V);
+    const bool Output = V == DisjointStore || V == ReadBeforeStore;
+    const bool FullBank = V == Eligible || V == DisjointStore;
     CompileContext Ctx;
     Ctx.Lazy = true;
     Ctx.initialize();
@@ -2301,7 +2305,7 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     const unsigned Addr = V == PreservedAddress ? X86::EBX : X86::ECX;
     const unsigned Scaled = V == PreservedAddress ? X86::RBX : X86::RCX;
     Emit(Scan, X86::MOV32rr, {Def(Addr), Reg(X86::EDI)});
-    Emit(Scan, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(3)});
+    Emit(Scan, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(Output ? 4 : 3)});
     Emit(Scan, X86::MOV32rm,
          {Def(X86::ESI), Reg(X86::RAX), Imm(1), Reg(Scaled), Imm(4), Reg(0)});
     Emit(Scan, X86::CMP32rr, {Reg(X86::ESI), Reg(X86::EDX)});
@@ -2312,6 +2316,14 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     Emit(Step, X86::TEST32rr, {Reg(X86::EDI), Reg(X86::EDI)});
     emitCondBr(MF, *Step, Scan, X86::COND_NE);
     Step->addSuccessorWithoutProb(Latch);
+    if (Output) {
+      if (V == ReadBeforeStore)
+        Emit(Latch, X86::MOV32rr, {Def(X86::R8D), Reg(Addr)});
+      Emit(Latch, X86::MOV32rr, {Def(Addr), Reg(X86::EDI)});
+      Emit(Latch, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(4)});
+      Emit(Latch, X86::MOV32mr,
+           {Reg(X86::RAX), Imm(1), Reg(Scaled), Imm(8), Reg(0), Reg(X86::R9D)});
+    }
     if (V == LatchAddress || V == LatchValue)
       Emit(Latch, X86::MOV32rr,
            {Def(X86::R8D), Reg(V == LatchAddress ? X86::ECX : X86::ESI)});
@@ -2345,33 +2357,41 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     const unsigned char WideBank[] = {0x6b, 0xf6, 0x03, 0xc1, 0xee, 0x05};
     const unsigned char InsertHigh[] = {0xc4, 0x43, 0x2d, 0x46, 0xd2, 8};
     const unsigned char ReadHigh[] = {0xc4, 0x43, 0x7d, 0x39, 0xd2, 1};
+    // Rotate bits 10..15 into the word index, then restore the key.
+    const unsigned char InsertSecond[] = {0xc1, 0xce, 10,   0x48, 0x0f,
+                                          0xab, 0xf7, 0xc1, 0xc6, 10};
+    // Mask the word by the primary carry and test the same second bit.
+    const unsigned char TestSecond[] = {0x48, 0x19, 0xf6, 0x48, 0x21,
+                                        0xf1, 0x89, 0xd6, 0xc1, 0xee,
+                                        10,   0x48, 0x0f, 0xa3, 0xf1};
     const unsigned char Clean[] = {0xc5, 0xf8, 0x77};
     llvm::StringMap<bool> Features;
-    const bool Wide = V == Eligible &&
-                      llvm::sys::getHostCPUFeatures(Features) &&
+    const bool Wide = FullBank && llvm::sys::getHostCPUFeatures(Features) &&
                       Features.lookup("avx") && Features.lookup("avx2");
     EXPECT_EQ(Contains(WideBank), Wide);
     EXPECT_EQ(Contains(InsertHigh), Wide);
     EXPECT_EQ(Contains(ReadHigh), Wide);
+    EXPECT_EQ(Contains(InsertSecond), Wide);
+    EXPECT_EQ(Contains(TestSecond), Wide);
     EXPECT_EQ(Contains(Clean), Wide);
     EXPECT_FALSE(Contains(WideBank) && Contains(Bank));
     const bool Shared = Contains(Bank) || Contains(WideBank);
-    EXPECT_TRUE(Contains(Filter));
+    EXPECT_EQ(Contains(Filter), V != ReadBeforeStore);
     // The coarse projection uses SHR ESI,16 and a register BTS.
     // Never discard live terminal outputs to make this tier fit.
     const unsigned char Prefix[] = {0xc1, 0xee, 0x10};
     // PANDN XMM10,XMM15 clears the observed prefix in the complement.
     const unsigned char ClearPrefix[] = {0x66, 0x45, 0x0f, 0xdf, 0xd7};
-    EXPECT_EQ(Shared, V == Eligible || V == RedefineAddress || V == LiveBoth ||
+    EXPECT_EQ(Shared, FullBank || V == RedefineAddress || V == LiveBoth ||
                           V == LiveR10);
     EXPECT_EQ(Contains(Prefix), Shared);
     // With two dead GPRs, BTR and BT must use the same 64-bit
     // projection. Never place it in a live register on fallback.
     const unsigned char WideClear[] = {0x49, 0x0f, 0xb3, 0xf3};
     const unsigned char WideTest[] = {0x49, 0x0f, 0xa3, 0xf3};
-    EXPECT_EQ(Contains(WideClear), V == Eligible);
-    EXPECT_EQ(Contains(WideTest), V == Eligible);
-    EXPECT_EQ(Contains(ClearPrefix), Contains(Bank) && V != Eligible);
+    EXPECT_EQ(Contains(WideClear), FullBank);
+    EXPECT_EQ(Contains(WideTest), FullBank);
+    EXPECT_EQ(Contains(ClearPrefix), Contains(Bank) && !FullBank);
     // MOVHLPS XMM10,XMM15 followed by MOVQ RSI,XMM10 reads the pair.
     const unsigned char MissPair[] = {0x45, 0x0f, 0x12, 0xd7, 0x66,
                                       0x4c, 0x0f, 0x7e, 0xd6};
@@ -2384,7 +2404,7 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     EXPECT_EQ(Contains(Trial), V == LiveBoth);
     const unsigned char Hot10[] = {0x45, 0x31, 0xd2};
     const unsigned char Hot11[] = {0x45, 0x31, 0xdb};
-    EXPECT_EQ(Contains(Hot10), V == Eligible);
+    EXPECT_EQ(Contains(Hot10), FullBank);
     EXPECT_EQ(Contains(Hot11), V == LiveR10 || V == RedefineAddress);
     Ctx.finalize();
     finishLitmus(F);

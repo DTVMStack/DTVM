@@ -553,11 +553,18 @@ allocation. These rules are disabled for dWasm.
   During this interval a paid primary scans a contender at its own
   root instead of displacing the spare. The primary cannot renew the
   interval. The same-key exact miss trial still runs first.
-  For an aligned, read-only indexed lookup with independent roots,
+  For an aligned indexed lookup with independent roots and immutable
+  key and link fields,
   consider sharing a single negative filter when a paid primary
   encounters a challenger during spare protection. Require the key
   load result and scaled address to be disposable across the latch,
-  next prefix and all exits. Retain the original private-memory,
+  next prefix and all exits. Allow unconditional output stores only
+  in the common latch when their field ranges are disjoint from both
+  observed words, including after i32 index wraparound. A full MOV32rr
+  redefinition of the address before its first read kills the old
+  address. A self copy does not. Execute the latch exactly once even
+  after a proof skips the scan. Re-execute the next request prefix
+  after the store. Retain the original private-memory,
   countdown, register and control-flow proofs. The shared tier may
   add at most 1312 bytes after the existing version fits. Otherwise
   leave the original challenger edge intact.
@@ -573,7 +580,11 @@ allocation. These rules are disabled for dWasm.
   use 12 YMM registers for 3072 bits. Match the same 15-bit hash
   projection on insertion and query. Select a 256-bit vector with
   bits 8 and above, its half with bit 7 and a word with bit 6.
-  Keep active vector operations VEX encoded and clear upper halves on
+  In the AVX2 tier set a second bit in the same word using key bits
+  10 through 15, below the prefix and above common alignment bits.
+  Require both bits before treating the fingerprint as a possible hit.
+  Equal bit positions are valid. A positive test alone cannot return
+  a position. Keep active vector operations VEX encoded and clear upper halves on
   expiry and normal exit. The shared byte cap is unchanged. When
   neither R10 nor R11 is available,
   use 1472 fingerprint bits, with the hot pair above the age and the
