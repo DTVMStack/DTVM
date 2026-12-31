@@ -41,6 +41,8 @@ stubResolver:
     fxsave64 (%rsp)
     /* get trampolineAddr as compileOnRequestTrampoline second argument */
     /* when trampoline call resolver, the trampoline rip will saved in stack */
+    /* Forward the original first integer argument as a compilation hint. */
+    movl %esi, %edx
     movq 0x08(%rbp), %rsi
 #ifdef ZEN_BUILD_PLATFORM_DARWIN
     .globl _stubResolverPatchPoint

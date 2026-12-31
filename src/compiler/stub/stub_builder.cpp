@@ -8,7 +8,7 @@ using namespace COMPILER;
 
 static uint64_t
 compileOnRequestTrampoline([[maybe_unused]] zen::runtime::Instance *Inst,
-                           uint8_t *NextFuncStubCodePtr) {
+                           uint8_t *NextFuncStubCodePtr, uint32_t FirstArg) {
   auto *LJITComiler = Inst->getModule()->getLazyJITCompiler();
   ZEN_ASSERT(LJITComiler);
 
@@ -18,7 +18,7 @@ compileOnRequestTrampoline([[maybe_unused]] zen::runtime::Instance *Inst,
       NextFuncStubCodePtr - JITStubBuilder::EachStubCodeSize);
 
   uint8_t *FuncJITCodePtr =
-      LJITComiler->compileFunctionOnRequest(CurFuncStubCodePtr);
+      LJITComiler->compileFunctionOnRequest(CurFuncStubCodePtr, FirstArg);
 
   // Return new jited code addr to re-entry in stub trampoline
   return reinterpret_cast<uint64_t>(FuncJITCodePtr);

@@ -979,6 +979,58 @@ TEST(WasmGuardedMemory, ReleasedReservationsAndFreshImagesStayIndependent) {
   EXPECT_EQ(Call(Inst, "read", {"33619967"}), 0u);
 }
 
+#if defined(LAZY_WALK_SPEC_DIR) && defined(ZEN_BUILD_TARGET_X86_64) &&         \
+    defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_SGX) &&           \
+    !defined(ZEN_ENABLE_OCCLUM) && !defined(ZEN_ENABLE_LINUX_PERF) &&          \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
+    !defined(ZEN_ENABLE_DUMP_CALL_STACK) && !defined(ZEN_USE_LLVM_IR) &&       \
+    defined(ZEN_ENABLE_CPU_EXCEPTION)
+TEST(LazyJitGreedyOndemand, SerialWalkDefersOnlyUntilFirstLongCall) {
+  if (!__builtin_cpu_supports("avx2"))
+    GTEST_SKIP() << "mutable lookup requires AVX2";
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.0.wasm");
+  ASSERT_FALSE(Bytes.empty());
+  for (bool StartShort : {true, false}) {
+    auto LM = loadModule(Bytes, StartShort ? "walk_short" : "walk_long", true,
+                         false, true);
+    // Leave the table zeroed. Every query matches the first node.
+    auto Call = [&](int32_t Count) {
+      EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", Count), 0);
+    };
+    if (StartShort) {
+      Call(1);
+      Call(126);
+      ASSERT_EQ(LM.Lazy->getForegroundCompileCount(), 1u);
+    }
+    Call(127);
+    Call(1);
+    Call(1024);
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), StartShort ? 2u : 1u);
+  }
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkCoalescesRacingResolverEntries) {
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.0.wasm");
+  auto LM = loadModule(Bytes, "walk_race", true, false, true);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 1), 0);
+  auto *Stub = const_cast<uint8_t *>(LM.Mod->getCodeEntry(1)->JITCodePtr);
+  std::vector<uint8_t *> Resolved(8);
+  std::vector<std::thread> Workers;
+  for (size_t I = 0; I < Resolved.size(); ++I)
+    Workers.emplace_back([&, I] {
+      Resolved[I] = LM.Lazy->compileFunctionOnRequest(Stub, 2048);
+    });
+  for (auto &Worker : Workers)
+    Worker.join();
+  for (auto *Ptr : Resolved)
+    EXPECT_EQ(Ptr, resolvedJitBody(Stub));
+  EXPECT_LE(LM.Lazy->getForegroundCompileCount(), 2u);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 2048), 0);
+}
+#endif
+
 #if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64) &&  \
     defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_SGX) &&           \
     !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \

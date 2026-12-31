@@ -1740,9 +1740,10 @@ struct WalkVersion {
       return false;
     };
     Access.RootFromKey = Access.Retain && RootFromKey();
-    if (emitLookup(F, Join, Trips, D, V, K, Access, Decrement, Emit))
+    if (emitLookup(F, Join, Trips, D, V, K, Memory, Access, Decrement, Emit))
       return true;
-    if (!UpdateWrites || !Access.Retain)
+    if ((Memory.DeferredWalk && *Memory.DeferredWalk) || !UpdateWrites ||
+        !Access.Retain)
       return false;
     // A repeated conditional latch can exhaust a short branch or the
     // code budget. Retry once with the original single-root lowering.
@@ -1751,12 +1752,12 @@ struct WalkVersion {
     std::fill(std::begin(Labels), std::end(Labels), 0);
     Access.Measure = Access.CanRepeat = Access.Retain = false;
     Access.HasOutput = Access.RootFromKey = false;
-    return emitLookup(F, Join, Trips, D, V, K, Access, Decrement, Emit);
+    return emitLookup(F, Join, Trips, D, V, K, Memory, Access, Decrement, Emit);
   }
 
   template <typename Encode>
   bool emitLookup(const CgFunction &F, unsigned Join, unsigned Trips,
-                  unsigned D, unsigned V, unsigned K,
+                  unsigned D, unsigned V, unsigned K, WalkMemory Memory,
                   const LookupAccess &Access, const CgInstruction *Decrement,
                   const Encode &Emit) {
     const auto &Read = Access.Read;
@@ -2120,6 +2121,29 @@ struct WalkVersion {
               break;
           }
         }
+      }
+    }
+    // The serial resolver observed a short i32 parameter. Only defer
+    // when the countdown is that parameter, through entry copies.
+    if (PatchBank && Memory.DeferredWalk && First == 1) {
+      const auto &Entry = *F.getCgBasicBlock(0);
+      unsigned Source = Trips;
+      for (auto I = Entry.end(); I != Entry.begin();) {
+        const auto &MI = *--I;
+        if (!MI.modifiesRegister(GPR[Source], &F.getRegisterInfo()))
+          continue;
+        if (MI.getOpcode() != X86::MOV32rr ||
+            encodeGPR32(MI.getOperand(0).getReg()) != Source) {
+          Source = 16;
+          break;
+        }
+        Source = encodeGPR32(MI.getOperand(1).getReg());
+        if (Source >= 16)
+          break;
+      }
+      if (Source < 16 && GPR[Source] == X86::RSI) {
+        *Memory.DeferredWalk = true;
+        return false;
       }
     }
     if (DirectPatch && !PatchBank)
@@ -2662,6 +2686,9 @@ struct WalkVersion {
           if (Wide) {
             if (Write)
               VectorRR(0x66, 0xeb, Vector, Scratch, false, true); // VPOR
+            else if (TrackLinks && !Footprint)
+              // VPERMD YMM10, YMM10, Vector
+              Bytes({0xc4, 0x62, 0x2d, 0x36, 0xd0u | Vector});
             else
               VectorRR(0, 0x28, Scratch, Vector, false, true); // VMOVAPS
           } else if (Write) {
@@ -2708,6 +2735,23 @@ struct WalkVersion {
       Select(true, Footprint);
     };
     auto TestPosition = [&](bool Footprint) {
+      if (TrackLinks && !Footprint) {
+        // Select both dwords of the original 64-bit word together.
+        // V[7:6] chooses an even dword pair. BT uses V[5:0] as before.
+        static_assert(Scratch == 10);
+        emitRR(Code, 0, 0, 0x89, V, A, false);
+        emitRR(Code, 0, 0, 0xc1, 5, A, false);
+        Code.push_back(5);
+        emitRR(Code, 0, 0, 0x83, 4, A, false);
+        Code.push_back(6);
+        VectorRR(0x66, 0x6e, Scratch, A, false);
+        emitRR(Code, 0, 0, 0xff, 0, A, false);
+        Bytes({0xc4, 0x63u ^ ((A >> 3) << 5), 0x29, 0x22, 0xd0u | (A & 7), 1});
+        Select(false);
+        VectorRR(0x66, 0x7e, Scratch, A, true);
+        emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
+        return;
+      }
       Select(false, Footprint);
       if (Wide) {
         TestBit(7);
