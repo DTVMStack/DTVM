@@ -2441,7 +2441,11 @@ TEST(MIRValueOptLitmus, SelectOnlySpeculatableFoldedDiamonds) {
             << dumpFunc(B.F);
         continue;
       }
-      ASSERT_EQ(B.F.getNumBasicBlocks(), 2u) << dumpFunc(B.F);
+      ASSERT_TRUE(llvm::hasSingleElement(B.Entry->successors()));
+      EXPECT_EQ(*B.Entry->successors().begin(), Join);
+      ASSERT_TRUE(llvm::hasSingleElement(Join->predecessors()));
+      EXPECT_EQ(*Join->predecessors().begin(), B.Entry);
+      EXPECT_TRUE(Yes->empty() && Inner->empty() && No->empty());
       ASSERT_GE(B.Entry->getNumStatements(), 2u);
       auto *DA = llvm::dyn_cast<DassignInstruction>(B.Entry->end()[-2]);
       ASSERT_NE(DA, nullptr);
