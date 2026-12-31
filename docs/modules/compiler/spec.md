@@ -1359,6 +1359,10 @@ in layout order once the stack offsets are fixed.
 - `MVerifier` must pass before entering CgIR lowering
 - `DeadMBasicBlockElim` preserves the relative order of live predecessors
   when it removes unreachable edges from the CFG.
+- `MIRValueOpt` must preserve saved reads inside an expression shared
+  across statements. An equivalent local at the first use can change
+  before a later use. The whole expression can still be replaced by a
+  previously assigned result while its value number remains valid.
 - `MIRPeephole` is function-local and deterministic: it rewrites nested
   integer expression trees and constant `br_if` terminators, and hoists
   non-zero FP constants used outside the entry block into an entry
