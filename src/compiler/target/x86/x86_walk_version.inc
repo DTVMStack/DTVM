@@ -1922,17 +1922,6 @@ struct WalkVersion {
     const auto Policy = WalkProofPolicy::select(
         Retain, Access.RootFromKey, CarryKey && !Access.ComputedKey);
     const bool RememberMiss = Policy.KeepPosition;
-    // For independent request streams retain the existing exact negative
-    // and word bounds. With no output stores, reuse Second for the small
-    // bitmap and pack the original successor alongside the head key.
-    // A and D are scratch only for these indexed walks.
-    const auto Admission = Policy.admission(Access.HasOutput);
-    const bool Fingerprint = Admission.deferred();
-    // A zero mask can still prove misses through the signed bounds and
-    // bitmaps. Neither a zero logical tag nor a zero terminal address
-    // denotes an empty spare. A nonzero SHL32 count guarantees that a
-    // published terminal offset is even, including on i32 wraparound.
-    const bool AlignedSpare = Fingerprint && Access.AddressShift;
     // Drop the reconstructed key and address on a proven miss only
     // where the shared tier could discard them for every retained
     // chain. Both scratch values must be dead on exit and until the
@@ -1945,9 +1934,17 @@ struct WalkVersion {
           Reg != X86::R11)
         return false;
       auto *TRI = &F.getRegisterInfo();
-      for (const auto &MI : *F.getCgBasicBlock(Last))
+      for (const auto &MI : *F.getCgBasicBlock(Last)) {
         if (MI.readsRegister(Reg, TRI))
           return false;
+        // A store may form a new address from the result cursor. A
+        // full i32 definition also clears the upper half of its alias.
+        // Check reads first so self copies cannot certify a kill.
+        if (Access.HasOutput && R == Access.Address &&
+            MI.getOpcode() == X86::MOV32rr &&
+            encodeGPR32(MI.getOperand(0).getReg()) == R)
+          return true;
+      }
       for (const auto &MI : *F.getCgBasicBlock(First)) {
         if (MI.readsRegister(Reg, TRI))
           return false;
@@ -1958,10 +1955,18 @@ struct WalkVersion {
       }
       return WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg);
     };
-    const bool DeadTerminal = AlignedSpare && CarryKey && !Access.HasOutput &&
-                              Join == Last && Last + 1 < F.size() &&
-                              DeadAfterProbe(Access.Address) &&
-                              DeadAfterProbe(V);
+    // Every unconditional latch store passed separateField against both
+    // observed words. Replay the latch once per request, including skipped
+    // scans. Keep conditional or live-output paths on their original policy.
+    const bool DeadTerminal =
+        RememberMiss && Access.AddressShift && CarryKey && Join == Last &&
+        Last + 1 < F.size() && DeadAfterProbe(Access.Address) &&
+        DeadAfterProbe(V);
+    const bool SampledOutput = Access.HasOutput && !DeadTerminal;
+    const auto Admission = Policy.admission(SampledOutput);
+    const bool Fingerprint = Admission.deferred();
+    // A shifted terminal address leaves bit zero free even after i32 wrap.
+    const bool AlignedSpare = Fingerprint && Access.AddressShift;
     // A protected challenger normally enters ScanPair. Redirect only
     // after the optional shared filter fits in its own budget.
     size_t Challenger = 0;
@@ -2191,7 +2196,7 @@ struct WalkVersion {
     // The copied output latch can squeeze optional history out of the
     // code budget. Bound fruitless membership checks even for just two
     // resident roots, which never visit the one-off root expiry path.
-    const bool SampleOutput = Policy.sampleOutput(Access.HasOutput);
+    const bool SampleOutput = Policy.sampleOutput(SampledOutput);
     // Budget the extra tier only on peeled history. Compact forms
     // must still fit in their previous space.
     const unsigned FilterBytes = Fingerprint ? WalkProofPolicy::FilterBytes : 0;
