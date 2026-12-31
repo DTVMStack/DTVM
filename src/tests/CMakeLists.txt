@@ -862,6 +862,18 @@ if(ZEN_ENABLE_SPEC_TEST)
     )
     add_dependencies(lazyJitGreedyOndemandTests lazy_wasi_entry_wasm)
     if(NOT ZEN_ENABLE_DWASM)
+      set(LAZY_WALK_SPEC_DIR
+          "${CMAKE_BINARY_DIR}/wast/spec_extra/lookup_region_repair"
+      )
+      add_custom_target(
+        lazy_walk_wasm
+        DEPENDS "${LAZY_WALK_SPEC_DIR}/lookup_region_repair.json"
+      )
+      add_dependencies(lazyJitGreedyOndemandTests lazy_walk_wasm)
+      target_compile_definitions(
+        lazyJitGreedyOndemandTests
+        PRIVATE LAZY_WALK_SPEC_DIR="${LAZY_WALK_SPEC_DIR}"
+      )
       set(LAZY_LOOP_SPEC_DIR
           "${CMAKE_BINARY_DIR}/wast/multipass/lazy_loop_reactor"
       )

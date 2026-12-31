@@ -601,6 +601,14 @@ allocation. These rules are disabled for dWasm.
   same liveness checks as other volatile non-result registers.
   Omit mutable versioning when a local constant countdown is known
   below the entry guard. Dynamic counts retain the runtime guard.
+  In serial Linux x86-64 lazy compilation, a short first i32 argument
+  traced through entry copies to the countdown may defer generation.
+  Use a page-tail gate to resolve the first long call under the
+  foreground lock. Publish an immutable complete body and retain the
+  cold mapping for active calls. When the gate does not fit, keep the
+  plain scan. Background tiering, OSR and dWasm do not use this gate.
+  A link-tracked key test may select the two halves of its fingerprint
+  word together without changing the bit projection or link footprint.
 
   An optional
   preceding aligned store of the query into a key field adds its bits

@@ -70,7 +70,8 @@ protected:
                        bool DisableGreedyRA, uint8_t *LoopTick = nullptr,
                        bool AllowLoopGreedy = false,
                        const LazyInitialRAPolicy::Timer *CompileTimer = nullptr,
-                       bool CollectPrivateMetadata = false);
+                       bool CollectPrivateMetadata = false,
+                       bool *DeferredWalk = nullptr);
 
   runtime::Module *WasmMod;
   const uint32_t NumInternalFunctions;
@@ -104,14 +105,16 @@ public:
                            bool DisableGreedyRA, uint8_t *LoopTick = nullptr,
                            bool AllowLoopGreedy = false,
                            bool *SelectedLoopGreedy = nullptr,
-                           bool CollectPrivateMetadata = false);
+                           bool CollectPrivateMetadata = false,
+                           bool *DeferredWalk = nullptr);
 
   void compileFunctionInBackgroud(WasmFrontendContext &Ctx, uint32_t FuncIdx);
 
 #ifdef ZEN_USE_LLVM_IR
   uint8_t *compileFunctionOnRequest(uint32_t FuncIdx);
 #else
-  uint8_t *compileFunctionOnRequest(uint8_t *FuncStubCodePtr);
+  uint8_t *compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
+                                    uint32_t FirstArg = UINT32_MAX);
 #endif
 
   /// Test seam: false for single-internal-function lazy modules (no FastRA
