@@ -7,6 +7,11 @@
     local.get $root i32.store offset=8192
     local.get $n local.get $key i32.store offset=8196)
 
+  ;; Install two distinct keys that share the primary filter bit with 95.
+  (func (export "collide")
+    i32.const 764 i32.const 0xffff0610 i32.store
+    i32.const 1532 i32.const 0x11019c i32.store)
+
   (func (export "init")
     (local $i i32) (local $tail i32)
     ;; Nodes 1..576 are (next, key) pairs. Each run of 96 ends at null.
@@ -93,3 +98,28 @@
 (invoke "request" (i32.const 2) (i32.const 0x20000241) (i32.const 777))
 (invoke "request" (i32.const 1) (i32.const 1) (i32.const 777))
 (assert_return (invoke "run" (i32.const 199)) (i32.const 0x20000722))
+
+;; Bits 31 and 17 in the prefix summary must both survive folding,
+;; shortcuts and the first-hit renewal on an unregistered root.
+(invoke "init")
+(invoke "collide")
+(invoke "request" (i32.const 6) (i32.const 1) (i32.const 0x100eb))
+(invoke "request" (i32.const 5) (i32.const 1) (i32.const 0xffff0610))
+(invoke "request" (i32.const 4) (i32.const 577) (i32.const 777))
+(invoke "request" (i32.const 3) (i32.const 577) (i32.const 777))
+(invoke "request" (i32.const 2) (i32.const 97) (i32.const 0x11019c))
+(invoke "request" (i32.const 1) (i32.const 1) (i32.const 0xffff0610))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 1535))
+
+;; The key is in the union but absent from root 1. Reuse the exact
+;; miss only for root 1, then reuse the first hit only for root 97.
+;; A key change must also retire the saved zero cursor.
+(invoke "init")
+(invoke "request" (i32.const 7) (i32.const 1) (i32.const 191))
+(invoke "request" (i32.const 6) (i32.const 1) (i32.const 191))
+(invoke "request" (i32.const 5) (i32.const 97) (i32.const 191))
+(invoke "request" (i32.const 4) (i32.const 97) (i32.const 191))
+(invoke "request" (i32.const 3) (i32.const 1) (i32.const 191))
+(invoke "request" (i32.const 2) (i32.const 1) (i32.const 191))
+(invoke "request" (i32.const 1) (i32.const 1) (i32.const 777))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 478))

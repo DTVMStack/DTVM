@@ -2332,7 +2332,11 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     const unsigned char Filter[] = {0x69, 0xf6, 0xb9, 0x79, 0x37, 0x9e};
     const unsigned char Bank[] = {0x6b, 0xf6, 0x03, 0xc1, 0xee, 0x06};
     EXPECT_TRUE(Contains(Filter));
+    // The coarse projection uses SHR ESI,16 and a register BTS.
+    // Never discard live terminal outputs to make this tier fit.
+    const unsigned char Prefix[] = {0xc1, 0xee, 0x10};
     EXPECT_EQ(Contains(Bank), V == Eligible || V == RedefineAddress);
+    EXPECT_EQ(Contains(Prefix), Contains(Bank));
     Ctx.finalize();
     finishLitmus(F);
   }

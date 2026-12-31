@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 36, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 39, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = LoopProofPolicy::summaries().Trial;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -1815,9 +1815,12 @@ struct WalkVersion {
       BankHit,
       BankReady,
       BankFold,
+      BankAbsent,
       BankTest,
       BankDone,
       BankScan,
+      BankWalk,
+      BankEmpty,
       BuildSummary
     };
     static_assert(BuildSummary < Restore,
@@ -1926,6 +1929,35 @@ struct WalkVersion {
     // denotes an empty spare. A nonzero SHL32 count guarantees that a
     // published terminal offset is even, including on i32 wraparound.
     const bool AlignedSpare = Fingerprint && Access.AddressShift;
+    // Drop the reconstructed key and address on a proven miss only
+    // where the shared tier could discard them for every retained
+    // chain. Both scratch values must be dead on exit and until the
+    // next probe. Accept only a full independent kill in the prefix.
+    auto DeadAfterProbe = [&](unsigned R) {
+      // Caller-saved, excluding implicit result registers.
+      const unsigned Reg = GPR[R];
+      if (Reg != X86::RCX && Reg != X86::RSI && Reg != X86::RDI &&
+          Reg != X86::R8 && Reg != X86::R9 && Reg != X86::R10 &&
+          Reg != X86::R11)
+        return false;
+      auto *TRI = &F.getRegisterInfo();
+      for (const auto &MI : *F.getCgBasicBlock(Last))
+        if (MI.readsRegister(Reg, TRI))
+          return false;
+      for (const auto &MI : *F.getCgBasicBlock(First)) {
+        if (MI.readsRegister(Reg, TRI))
+          return false;
+        if ((MI.getOpcode() == X86::MOV32rr || MI.getOpcode() == X86::MOV32rm ||
+             MI.getOpcode() == X86::LEA64_32r) &&
+            encodeGPR32(MI.getOperand(0).getReg()) == R)
+          break;
+      }
+      return WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg);
+    };
+    const bool DeadTerminal = AlignedSpare && CarryKey && !Access.HasOutput &&
+                              Join == Last && Last + 1 < F.size() &&
+                              DeadAfterProbe(Access.Address) &&
+                              DeadAfterProbe(V);
     // A protected challenger normally enters ScanPair. Redirect only
     // after the optional shared filter fits in its own budget.
     size_t Challenger = 0;
@@ -2448,13 +2480,15 @@ struct WalkVersion {
           AccountingBytes += Code.size() - Labels[OldMissing];
         }
         Save(WindowOrigin, Trips);
-        if (Access.AddressBytes) {
-          emitRR(Code, 0x66, 0x0f, 0x70, HitKey,
-                 Fingerprint ? OldInvariant : OldKey, false);
-          Code.push_back(0x55);
-          Reload(HitKey, Access.Address);
+        if (!DeadTerminal) {
+          if (Access.AddressBytes) {
+            emitRR(Code, 0x66, 0x0f, 0x70, HitKey,
+                   Fingerprint ? OldInvariant : OldKey, false);
+            Code.push_back(0x55);
+            Reload(HitKey, Access.Address);
+          }
+          ReloadLast(OldMax);
         }
-        ReloadLast(OldMax);
         emitRR(Code, 0, 0, 0x31, D, D, false);
         jump(Done);
         // The primary has earned another build. If the same missing key
@@ -2953,9 +2987,11 @@ struct WalkVersion {
       Save(WindowOrigin, Trips);
     if (RepairKey && Access.Tagged)
       emitRR(Code, 0, 0x0f, 0x16, Tag, WindowOrigin, false);
-    if (Access.AddressBytes)
-      Reload(Temp, Access.Address);
-    ReloadLast(Maximum);
+    if (!DeadTerminal) {
+      if (Access.AddressBytes)
+        Reload(Temp, Access.Address);
+      ReloadLast(Maximum);
+    }
     emitRR(Code, 0, 0, 0x31, D, D, false);
     Labels[Done] = Code.size();
     if (Mutable) {
@@ -3489,35 +3525,7 @@ struct WalkVersion {
         break;
       }
     }
-    // A shared filter does not keep the last key and address of every
-    // chain. Both scratch values must be dead on exit and until the
-    // next probe. Accept only a full independent kill in the prefix.
-    auto DeadAfterProbe = [&](unsigned R) {
-      // Caller-saved, excluding implicit result registers.
-      const unsigned Reg = GPR[R];
-      if (Reg != X86::RCX && Reg != X86::RSI && Reg != X86::RDI &&
-          Reg != X86::R8 && Reg != X86::R9 && Reg != X86::R10 &&
-          Reg != X86::R11)
-        return false;
-      auto *TRI = &F.getRegisterInfo();
-      for (const auto &MI : *F.getCgBasicBlock(Last))
-        if (MI.readsRegister(Reg, TRI))
-          return false;
-      for (const auto &MI : *F.getCgBasicBlock(First)) {
-        if (MI.readsRegister(Reg, TRI))
-          return false;
-        if ((MI.getOpcode() == X86::MOV32rr || MI.getOpcode() == X86::MOV32rm ||
-             MI.getOpcode() == X86::LEA64_32r) &&
-            encodeGPR32(MI.getOperand(0).getReg()) == R)
-          break;
-      }
-      return WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg);
-    };
-    const bool SharedFilter =
-        AlignedSpare && CarryKey && !Access.HasOutput && Challenger &&
-        Join == Last && Last + 1 < F.size() && DeadAfterProbe(Access.Address) &&
-        DeadAfterProbe(V);
-    if (SharedFilter && Code.size() <= MaxCodeBytes) {
+    if (DeadTerminal && Challenger && Code.size() <= MaxCodeBytes) {
       const size_t Start = Code.size();
       const auto Fixups = Jumps.size();
       // This tier owns all sixteen already-dead XMM registers. Two
@@ -3634,9 +3642,23 @@ struct WalkVersion {
       JumpBack(BankProbe, X86::COND_NE);
       emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
       Reload(Scratch, D);
+      // Age lanes: countdown, prefix bitmap, candidate root, unused.
+      // BTS/BT on a 32-bit register select (key >> 16) modulo 32.
+      // Keep the original key for the full multiplicative fingerprint.
+      constexpr unsigned PrefixShift = 16;
       Labels[BankFold] = Code.size();
       ReadAndCompare();
       jump(BankDone, X86::COND_E);
+      Save(Scratch, V);
+      emitRR(Code, 0, 0, 0xc1, 5, V, false);
+      Code.push_back(PrefixShift);
+      emitRR(Code, 0, 0, 0x31, D, D, false);
+      emitRR(Code, 0, 0x0f, 0xab, V, D, false);
+      Reload(Scratch, V);
+      Save(Scratch, D);
+      Vec(0x73, 7, Scratch);
+      Code.push_back(4);
+      Vec(0xeb, Age, Scratch);
       HashBank(V);
       MakeBit();
       Select(true);
@@ -3660,7 +3682,17 @@ struct WalkVersion {
       jump(BankDone);
       // A clear bit and a full tag match prove a miss. Renew only on
       // such a shortcut. Collisions keep the original first-hit order.
+      // Dense prefix sets fall through to the full filter. Neither
+      // set can confirm presence. Both grow until the tier expires.
       Labels[BankTest] = Code.size();
+      emitRR(Code, 0x66, 0x0f, 0x7e, Age, A, true);
+      emitRR(Code, 0, 0, 0xc1, 5, A, true);
+      Code.push_back(32);
+      emitRR(Code, 0, 0, 0x89, K, V, false);
+      emitRR(Code, 0, 0, 0xc1, 5, V, false);
+      Code.push_back(PrefixShift);
+      emitRR(Code, 0, 0x0f, 0xa3, V, A, false);
+      jump(BankAbsent, X86::COND_AE);
       HashBank(K);
       Select(false);
       TestBit(6);
@@ -3670,15 +3702,29 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, A, true);
       emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
       jump(BankScan, X86::COND_B);
-      Save(Age, Trips);
+      // MOVD to Age would discard the bitmap and allow false misses.
+      auto Renew = [&] {
+        Save(Scratch, Trips);
+        emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false); // MOVSS
+      };
+      Labels[BankAbsent] = Code.size();
+      Renew();
       emitRR(Code, 0, 0, 0x31, D, D, false);
       jump(BankDone);
       Labels[BankScan] = Code.size();
-      ProbeNode(BankDone, BankDone, false);
-      ProbeNode(BankDone, BankDone, true);
-      JumpBack(BankScan, X86::COND_NE);
-      jump(BankDone);
-      // A first hit on an unregistered root can answer consecutive
+      Save(Scratch, D);
+      emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
+      // If both filters are inconclusive or all tags are occupied,
+      // lend the scratch vector to one exact result after this walk.
+      Labels[BankWalk] = Code.size();
+      ProbeNode(BankHit, BankEmpty, false);
+      ProbeNode(BankHit, BankDone, true);
+      JumpBack(BankWalk, X86::COND_NE);
+      // Null successor: D is zero but V still holds the last node key.
+      // Remember the query key instead. Do not publish a root tag.
+      Labels[BankEmpty] = Code.size();
+      emitRR(Code, 0, 0, 0x89, K, V, false);
+      // The first hit or a completed miss can answer consecutive
       // identical requests. CarryKey preserves V across the latch and
       // prefix. Scratch holds the first cursor and Age.high the root.
       // Both mismatch exits have already executed the next prefix.
@@ -3700,8 +3746,7 @@ struct WalkVersion {
       emitRR(Code, 0, 0, 0x89, K, V, false);
       // Renew only after actual reuse. Register MOVSS replaces just
       // the countdown, leaving the root intact for the next comparison.
-      Save(Scratch, Trips);
-      emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false);
+      Renew();
       JumpBack(BankHit);
       if (Code.size() - Start <= WalkProofPolicy::SharedFilterBytes) {
         Jumps[Challenger].second = BankStart;
