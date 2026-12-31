@@ -2015,11 +2015,16 @@ struct WalkVersion {
     // chain. Both scratch values must be dead on exit and until the
     // next probe. Accept only a full independent kill in the prefix.
     auto DeadAfterProbe = [&](unsigned R) {
-      // Caller-saved, excluding implicit result registers.
+      // RDX can carry an additional result. Only borrow it for
+      // link-tracked searches with a proven scalar i32 return in EAX.
       const unsigned Reg = GPR[R];
-      if (Reg != X86::RCX && Reg != X86::RSI && Reg != X86::RDI &&
-          Reg != X86::R8 && Reg != X86::R9 && Reg != X86::R10 &&
-          Reg != X86::R11)
+      if (Reg == X86::RDX && Access.LinkIndex < 16) {
+        const auto *Type = F.getFunction().getFunctionType();
+        if (!Type || !Type->getReturnType()->isI32())
+          return false;
+      } else if (Reg != X86::RCX && Reg != X86::RSI && Reg != X86::RDI &&
+                 Reg != X86::R8 && Reg != X86::R9 && Reg != X86::R10 &&
+                 Reg != X86::R11)
         return false;
       auto *TRI = &F.getRegisterInfo();
       for (const auto &MI : *F.getCgBasicBlock(Last)) {
@@ -2066,6 +2071,25 @@ struct WalkVersion {
                      !Access.ComputedKey && Last + 1 < F.size() &&
                      DeadAfterProbe(Access.Address) && DeadAfterProbe(V) &&
                      supportsWideLookup();
+    // A known countdown below the entry guard cannot start the
+    // mutable trial. Leave its entire proof out of the code stream.
+    // Unknown or overwritten bounds keep the normal dynamic decision.
+    if (PatchBank && First) {
+      const auto &Preheader = *F.getCgBasicBlock(First - 1);
+      auto I = Preheader.end();
+      for (unsigned Left = 12; I != Preheader.begin() && Left; --Left) {
+        const auto &MI = *--I;
+        if (!MI.modifiesRegister(GPR[Trips], &F.getRegisterInfo()))
+          continue;
+        if (MI.getOpcode() == X86::MOV32ri &&
+            encodeGPR32(MI.getOperand(0).getReg()) == Trips &&
+            MI.getOperand(1).isImm() &&
+            uint32_t(MI.getOperand(1).getImm()) <
+                WalkProofPolicy::sharedExpiry().Threshold)
+          return false;
+        break;
+      }
+    }
     if (PatchBank) {
       const auto *TRI = &F.getRegisterInfo();
       // Neither a proof nor its maintenance preserves incoming flags.
@@ -2773,9 +2797,9 @@ struct WalkVersion {
 
       const unsigned EpochMask = DirectPatch ? 511 : 2047;
       Labels[BankStart] = Code.size();
-      for (unsigned X = 0; X < Age; ++X)
-        if (X != Scratch)
-          VectorRR(0, 0x57, X, X, false);
+      // This tier already requires all sixteen vector aliases to be
+      // dead. VZEROALL clears the footprint, keys, tags and quarantine.
+      Bytes({0xc5, 0xfc, 0x77});
       SaveBank(Age, Trips);
       Labels[BankReady] = Code.size();
       if (!Copy(First))
@@ -2788,31 +2812,63 @@ struct WalkVersion {
         emitRR(Code, 0, 0, 0x85, D, D, false);
         jump(BankScan, X86::COND_E);
       }
-      for (unsigned X : {Low, High}) {
+      auto BindSuffix = [&] {
+        for (unsigned X : {Low, High}) {
+          SaveBank(Scratch, D);
+          Bytes({0xc4, 0x42, 0x7d, 0x58, 0xd2}); // VPBROADCASTD YMM10,XMM10
+          VectorRR(0x66, 0x76, Scratch, X, false, true);
+          VectorRR(0, 0x50, V, Scratch, false, true);
+          emitRR(Code, 0, 0, 0x85, V, V, false);
+          jump(BankTest, X86::COND_NE);
+          if (!TrackLinks)
+            break;
+        }
         SaveBank(Scratch, D);
-        Bytes({0xc4, 0x42, 0x7d, 0x58, 0xd2}); // VPBROADCASTD YMM10,XMM10
-        VectorRR(0x66, 0x76, Scratch, X, false, true);
-        VectorRR(0, 0x50, V, Scratch, false, true);
-        emitRR(Code, 0, 0, 0x85, V, V, false);
-        jump(BankTest, X86::COND_NE);
-        if (!TrackLinks)
-          break;
-      }
-      SaveBank(Scratch, D);
-      VectorRR(0, 0x16, Age, Scratch, false);
+        VectorRR(0, 0x16, Age, Scratch, false);
+      };
+      BindSuffix();
       // Require eight non-null advances. Short searches finish in
       // guest order and cannot renew the filter. Replay the prefix only
       // after the first full miss, never past an undemanded load.
       Vec(0x76, Scratch, Scratch);
+      auto LoadExcluded = [&](unsigned R) {
+        static_assert(Age == 15);
+        // VPEXTRD R, XMM15, 1. Zero denotes no quarantine.
+        Bytes({0xc4, 0x63u ^ ((R >> 3) << 5), 0x79, 0x16, 0xf8u | (R & 7), 1});
+      };
+      auto Learn = [&](bool LastInGroup) {
+        if (!TrackLinks) {
+          ProbeNode(BankDone, BankDone, LastInGroup);
+          return;
+        }
+        ReadAndCompare();
+        jump(BankDone, X86::COND_E);
+        LoadExcluded(V);
+        emitRR(Code, 0, 0, 0x39, V, A, false);
+        jump(BankScan, X86::COND_E);
+        Code.append(Advance.begin(), Advance.end());
+        if (!LastInGroup)
+          jump(BankDone, X86::COND_E);
+      };
       Labels[BankDepth] = Code.size();
-      ProbeNode(BankDone, BankDone, false);
+      Learn(false);
       Vec(0x73, 2, Scratch);
       Code.push_back(8);
       VectorRR(0x66, 0x7e, Scratch, V, true);
       emitRR(Code, 0, 0, 0x85, V, V, true);
       jump(BankDepth, X86::COND_NE);
+      if (TrackLinks && !Access.PatchBeforeLink) {
+        // When twelve distinct paths occupy the tag queue, reuse a
+        // suffix behind the demanded prefix. If no tag matches, the
+        // second walk only needs to cover the remaining suffix.
+        // VPEXTRD V, XMM14, 3
+        Bytes({0xc4, 0x63u ^ ((V >> 3) << 5), 0x79, 0x16, 0xf0u | (V & 7), 3});
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        jump(BankLearn, X86::COND_E);
+        BindSuffix();
+      }
       Labels[BankLearn] = Code.size();
-      ProbeNode(BankDone, BankDone, true);
+      Learn(true);
       jump(BankLearn, X86::COND_NE);
       // A new tag costs a second walk. Count future requests before
       // the next epoch reset, excluding this one, even at wrap.
@@ -2847,7 +2903,12 @@ struct WalkVersion {
       ProbeKey();
       jump(DirectPatch ? BankHit : BankScan, X86::COND_B);
       // Renew only when a registered root actually avoids a scan.
-      SaveBank(Age, Trips);
+      if (TrackLinks) {
+        SaveBank(Scratch, Trips);
+        VectorRR(0xf3, 0x10, Age, Scratch, false);
+      } else {
+        SaveBank(Age, Trips);
+      }
       emitRR(Code, 0, 0, 0x31, D, D, false);
       jump(BankDone);
       Labels[BankScan] = Code.size();
@@ -2883,10 +2944,21 @@ struct WalkVersion {
         Code.push_back(Access.AddressShift);
         TestPosition(true);
         jump(BankEmpty, X86::COND_AE);
-        // Retire after the guest latch. On a continuing trip the
-        // unsigned age 0 - Trips exceeds the lease for every positive
-        // i32 Trips. Avoid repeatedly relearning a shared tail.
+        // A second distinct conflict terminates the trial.
+        emitRR(Code, 0, 0, 0xc1, 4, V, false);
+        Code.push_back(Access.AddressShift);
+        LoadExcluded(A);
+        emitRR(Code, 0, 0, 0x39, V, A, false);
+        jump(BankEmpty, X86::COND_E);
+        emitRR(Code, 0, 0, 0x85, A, A, false);
+        auto FirstConflict = SkipBlock(X86::COND_E);
         VectorRR(0, 0x57, Age, Age, false);
+        jump(BankEmpty);
+        Patch(FirstConflict);
+        // VPINSRD XMM15, XMM15, V, 1
+        Bytes({0xc4, 0x63u ^ ((V >> 3) << 5), 0x01, 0x22, 0xf8u | (V & 7), 1});
+        for (unsigned X : {Low, High})
+          VectorRR(0, 0x57, X, X, false);
       } else {
         PatchValue(Access.PatchKey);
       }
