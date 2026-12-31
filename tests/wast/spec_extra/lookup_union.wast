@@ -53,6 +53,18 @@
     i32.const 194 i32.const 97  i32.const 1194 call $request
     i32.const 193 i32.const 193 i32.const 1193 call $request)
 
+  ;; Switch from absent keys to six recurring hits with one shared key.
+  (func (export "hits")
+    (local $i i32)
+    i32.const 160 local.set $i
+    loop $fill
+      local.get $i
+      local.get $i i32.const 1 i32.sub i32.const 6 i32.rem_u
+      i32.const 96 i32.mul i32.const 1 i32.add
+      i32.const 777 call $request
+      local.get $i i32.const 1 i32.sub local.tee $i br_if $fill
+    end)
+
   (func (export "run") (param $count i32) (result i32)
     (local $sum i32) (local $cursor i32) (local $key i32) (local $index i32)
     loop $batch
@@ -148,3 +160,21 @@
 (assert_return (invoke "run" (i32.const 199)) (i32.const 1611))
 (invoke "request" (i32.const 1) (i32.const 577) (i32.const 575))
 (assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")
+
+;; Expiring membership evidence cannot become a saved cursor. Preserve
+;; the current prefix and use the first cursor for each distinct root.
+(invoke "init")
+(invoke "hits")
+(assert_return (invoke "run" (i32.const 199)) (i32.const 53376))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 777))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 53857))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 575))
+(assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")
+
+;; An unregistered root near guest exit can reuse a completed miss.
+;; Changing only the key must still discover the first matching node.
+(invoke "init")
+(invoke "request" (i32.const 8) (i32.const 482) (i32.const 999))
+(invoke "request" (i32.const 7) (i32.const 482) (i32.const 999))
+(invoke "request" (i32.const 6) (i32.const 482) (i32.const 482))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 482))

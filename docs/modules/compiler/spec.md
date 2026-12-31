@@ -575,8 +575,12 @@ allocation. These rules are disabled for dWasm.
   projection check. The primary fingerprint set still only grows.
   Never let saturation suppress exact reuse or admit a tag. Probe an
   unregistered chain before folding it. Only a complete miss warrants
-  replay of the immutable chain and only a null successor publishes
-  a tag. A negative shortcut requires a full root match and either
+  replay of the immutable chain. Before replay, require at least
+  eight future requests both before guest exit and before shared
+  expiry (one full tag rotation per required reuse). Otherwise retain
+  only the exact miss for adjacent reuse. Only a null successor
+  after replay publishes a tag. A negative shortcut requires a full
+  root match and either
   a set prefix bit or a clear fingerprint bit. With the same
   dead-register proof, omit restoration of the terminal key and
   scaled address on a primary or spare rejection. Keep the existing spare protection interval.
@@ -588,7 +592,11 @@ allocation. These rules are disabled for dWasm.
   Allow two observation windows including the renewal and current
   request to tolerate
   bursts of collisions or hits. At a countdown difference of 127,
-  enter plain scanning after the current prefix.
+  discard the shared summary after the current prefix. When the
+  position history fits, initialize fresh budgets and clear all its
+  active cursor lanes before checking the same request. This lets
+  recurring hits use the existing bounded history without reducing
+  the fingerprint capacity. Otherwise continue with plain scanning.
   On a hit remember the first cursor. After scanning on a collision,
   a zero root or a full tag set, an observed miss can also occupy
   this one exact slot. Use the requested key with a zero cursor,

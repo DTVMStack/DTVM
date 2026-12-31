@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 39, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 40, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = LoopProofPolicy::summaries().Trial;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -1821,6 +1821,7 @@ struct WalkVersion {
       BankScan,
       BankWalk,
       BankEmpty,
+      HistoryInit,
       BuildSummary
     };
     static_assert(BuildSummary < Restore,
@@ -3136,6 +3137,8 @@ struct WalkVersion {
         JumpBack(PlainDone);
       }
     }
+    // The optional history may be absent or rolled back for size.
+    unsigned OnExpiry = PlainProbe;
     if (Retain) {
       // Keep exits behind the probes so mismatches fall through to links.
       // The prefix runs once per query, including on history expiry.
@@ -3228,6 +3231,9 @@ struct WalkVersion {
         auto RefillScans = [&] {
           emitRR(Code, 0x66, 0x0f, 0x76, ScanBudget, ScanBudget, false);
         };
+        // Both entries have run the guest prefix. Reset both budgets
+        // and clear every active cursor bank before matching any lane.
+        Labels[HistoryInit] = Code.size();
         Renew();
         // MOVQ initializes only the low scan budget. The high qword is
         // a one-shot reserve, earned by RefillScans on useful reuse.
@@ -3522,6 +3528,9 @@ struct WalkVersion {
           ShortBranches.resize(ShortFixups);
           Labels[TryColdHits] = Labels[Learn];
           Labels[TryWarmHits] = Labels[CheckRoot];
+        } else {
+          // Only commit the handoff after the last size retry.
+          OnExpiry = HistoryInit;
         }
         break;
       }
@@ -3609,8 +3618,8 @@ struct WalkVersion {
       Save(Scratch, Trips);
       emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false); // MOVSS
       jump(BankLearn);
-      // No return to the old proof registers. On expiry, enter plain
-      // scanning after the prefix with the current root still in D.
+      // Expire after the prefix with D and K intact. History starts
+      // empty and has its own bounded trial before plain scanning.
       Labels[BankDone] = Code.size();
       if (!Copy(Last))
         return false;
@@ -3618,7 +3627,7 @@ struct WalkVersion {
       if (!Copy(First))
         return false;
       Labels[BankReady] = Code.size();
-      jump(PlainProbe,
+      jump(OnExpiry,
            checkProofAge(Age, Trips, V, WalkProofPolicy::sharedExpiry()));
       emitRR(Code, 0, 0, 0x85, D, D, false);
       jump(BankScan, X86::COND_E);
@@ -3647,6 +3656,16 @@ struct WalkVersion {
       Labels[BankProbe] = Code.size();
       ProbeNode(BankHit, BankDone, true);
       JumpBack(BankProbe, X86::COND_NE);
+      // Trips includes this completed miss. If either deadline is too
+      // close, keep the exact miss without publishing or renewing a tag.
+      // D is zero and the logical root is still in the high half of Age.
+      constexpr unsigned Horizon = WalkProofPolicy::ReplayHorizon;
+      static_assert(Horizon < WalkProofPolicy::sharedExpiry().Threshold);
+      emitRR(Code, 0, 0, 0x83, 7, Trips, false);
+      Code.push_back(Horizon);
+      jump(BankEmpty, X86::COND_BE);
+      jump(BankEmpty,
+           checkProofAge(Age, Trips, V, WalkProofPolicy::skipReplay()));
       emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
       Reload(Scratch, D);
       // Age lanes: countdown, absent prefixes, candidate root, unused.

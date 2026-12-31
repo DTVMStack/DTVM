@@ -55,6 +55,15 @@ struct WalkProofPolicy {
     return {2 * LoopProofPolicy::summaries().Trial - 1, false};
   }
 
+  // A new tag costs a second walk. Allow one full rotation of the
+  // eight resident roots per required reuse before either deadline.
+  static constexpr unsigned SharedRoots = 8;
+  static constexpr unsigned ReplayHorizon =
+      SharedRoots * LoopProofPolicy::summaries().Price.usesToRepay(true);
+  static constexpr LoopProofPolicy::Gate skipReplay() {
+    return {sharedExpiry().Threshold - ReplayHorizon, false};
+  }
+
   // Count guest requests, not time. A completed miss within this
   // interval is evidence for building a summary, never for using one.
   static constexpr unsigned MissInterval =
