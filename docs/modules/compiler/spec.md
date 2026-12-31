@@ -597,14 +597,19 @@ allocation. These rules are disabled for dWasm.
   active cursor lanes before checking the same request. This lets
   recurring hits use the existing bounded history without reducing
   the fingerprint capacity. Otherwise continue with plain scanning.
-  On a hit remember the first cursor. After scanning on a collision,
-  a zero root or a full tag set, an observed miss can also occupy
-  this one exact slot. Use the requested key with a zero cursor,
-  never the terminal key. Keep the full logical root in
-  the high half of the age register. Require both the original key
-  and the root to match after the next prefix. Reuse renews only
-  the countdown, preserving the root and prefix set. On either mismatch, resume
-  after the already executed prefix. This does not publish a tag.
+  After scanning, pack the first cursor (zero on a miss) and the
+  logical root together in scratch. Carry the requested key across
+  the latch. Reuse the cursor only if both key and root match after
+  the next prefix. On mismatch resume after that prefix.
+
+  When adjacent reuse avoids a complete unsuccessful walk, keep its
+  exact key and nonzero root in the upper two lanes of the age register.
+  Consult this entry only on the fallback scan path. Require equality
+  of both full i32 values. A zero root in the entry means invalid,
+  even for a query at zero. A zero key is valid. Ordinary hits, unrelated
+  scans and countdown renewal preserve this entry. Learning another
+  root clears the validity lane before the register is borrowed. Bank
+  expiry discards the entry. No exact result publishes a root tag.
   Never consume overwritten evidence. All state is invocation local
   and has no effect on dMIR.
   If the active proof has not repaid its cost, the consecutive-request

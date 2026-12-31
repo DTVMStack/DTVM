@@ -178,3 +178,25 @@
 (invoke "request" (i32.const 7) (i32.const 482) (i32.const 999))
 (invoke "request" (i32.const 6) (i32.const 482) (i32.const 482))
 (assert_return (invoke "run" (i32.const 199)) (i32.const 482))
+
+;; Key 97 defeats the union because it is present under another root.
+;; Two adjacent misses can admit (1, 97). Neither a hit on a different
+;; root nor a filtered absence may turn it into an answer for (97, 97).
+(invoke "init")
+(invoke "request" (i32.const 10) (i32.const 1)  (i32.const 97))
+(invoke "request" (i32.const 9)  (i32.const 1)  (i32.const 97))
+(invoke "request" (i32.const 8)  (i32.const 97) (i32.const 97))
+(invoke "request" (i32.const 7)  (i32.const 1)  (i32.const 97))
+(invoke "request" (i32.const 6)  (i32.const 1)  (i32.const 0x10000))
+(invoke "request" (i32.const 5)  (i32.const 1)  (i32.const 97))
+(invoke "request" (i32.const 4)  (i32.const 1)  (i32.const 95))
+(invoke "request" (i32.const 3)  (i32.const 1)  (i32.const 95))
+(invoke "request" (i32.const 2)  (i32.const 1)  (i32.const 97))
+(invoke "request" (i32.const 1)  (i32.const 97) (i32.const 97))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 384))
+;; Same physical node with a different logical cursor must return
+;; the full index. A late trapping link must still be followed.
+(invoke "request" (i32.const 1) (i32.const 0x80000061) (i32.const 97))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 0x80000180))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 97))
+(assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")

@@ -3609,8 +3609,12 @@ struct WalkVersion {
       Reload(Pending, D);
       emitRR(Code, 0, 0, 0x85, D, D, false);
       jump(ScanPair, X86::COND_E);
-      for (unsigned X = 0; X < Age; ++X)
-        Vec(0xef, X, X);
+      // XORPS clears the same 128 bits as PXOR with one less byte.
+      // Scratch is overwritten by Save below. Keep the cold byte cap.
+      for (unsigned X = 0; X < Age; ++X) {
+        if (X != Scratch)
+          emitRR(Code, 0, 0x0f, 0x57, X, X, false);
+      }
       // The second lane represents prefixes still provably absent.
       // Only a fresh bank can replenish it. The high half is
       // overwritten in BankLearn before the first read.
@@ -3651,6 +3655,8 @@ struct WalkVersion {
       // its full identity above the age. Only reaching null justifies
       // replaying the immutable chain to build the shared filter.
       Labels[BankLearn] = Code.size();
+      // MOVD clears the upper lanes. Age[2] borrows the candidate root
+      // and Age[3] becomes zero, invalidating any previous exact miss.
       Save(Scratch, D);
       emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
       Labels[BankProbe] = Code.size();
@@ -3668,7 +3674,7 @@ struct WalkVersion {
            checkProofAge(Age, Trips, V, WalkProofPolicy::skipReplay()));
       emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
       Reload(Scratch, D);
-      // Age lanes: countdown, absent prefixes, candidate root, unused.
+      // During construction: countdown, absent prefixes, root, zero.
       // BTS/BT on a 32-bit register select (key >> 16) modulo 32.
       // Keep the original key for the full multiplicative fingerprint.
       constexpr unsigned PrefixShift = 16;
@@ -3732,7 +3738,7 @@ struct WalkVersion {
       Patch(UseLow);
       emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, A, true);
       emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
-      jump(BankScan, X86::COND_B);
+      Local(BankScan, X86::COND_B);
       // Preserve the remaining absent prefixes and candidate root.
       auto Renew = [&] {
         Save(Scratch, Trips);
@@ -3743,10 +3749,21 @@ struct WalkVersion {
       emitRR(Code, 0, 0, 0x31, D, D, false);
       jump(BankDone);
       Labels[BankScan] = Code.size();
+      // Consult the retained miss only after cheaper proofs fail.
+      // Age[2:3] holds [key, root]. An invalid root cannot match even
+      // if the candidate in Age[2] happens to equal the requested key.
+      emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+      emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, V, true);
+      emitRR(Code, 0, 0, 0x39, K, V, false);
+      auto OtherKey = SkipBlock(X86::COND_NE);
+      emitRR(Code, 0, 0, 0xc1, 5, V, true);
+      Code.push_back(32);
+      auto NotAdmitted = SkipBlock(X86::COND_E);
+      emitRR(Code, 0, 0, 0x39, V, D, false);
+      JumpBack(BankAbsent, X86::COND_E);
+      Patch(NotAdmitted);
+      Patch(OtherKey);
       Save(Scratch, D);
-      emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
-      // If both filters are inconclusive or all tags are occupied,
-      // lend the scratch vector to one exact result after this walk.
       Labels[BankWalk] = Code.size();
       // All fallbacks leave through the same two local exits. Group
       // three nodes per backedge without looking past a hit or null.
@@ -3761,10 +3778,16 @@ struct WalkVersion {
       emitRR(Code, 0, 0, 0x89, K, V, false);
       // The first hit or a completed miss can answer consecutive
       // identical requests. CarryKey preserves V across the latch and
-      // prefix. Scratch holds the first cursor and Age.high the root.
+      // prefix. Pack [cursor, root] into Scratch, leaving Age intact.
+      // Both fields are logical i32s, including for wrapping aliases.
       // Both mismatch exits have already executed the next prefix.
       Labels[BankHit] = Code.size();
-      Save(Scratch, D);
+      Reload(Scratch, A);
+      emitRR(Code, 0, 0, 0xc1, 4, A, true);
+      Code.push_back(32);
+      emitRR(Code, 0, 0, 0x89, D, D, false);
+      emitRR(Code, 0, 0, 0x09, D, A, true);
+      emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, A, true);
       if (!Copy(Last))
         return false;
       jump(End, X86::COND_E);
@@ -3773,15 +3796,30 @@ struct WalkVersion {
       emitRR(Code, 0, 0, 0x39, K, V, false);
       jump(BankReady, X86::COND_NE);
       Reload(Scratch, A);
-      emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
-      Reload(Scratch, V);
+      emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, V, true);
+      emitRR(Code, 0, 0, 0xc1, 5, V, true);
+      Code.push_back(32);
       emitRR(Code, 0, 0, 0x39, V, D, false);
       jump(BankReady, X86::COND_NE);
       emitRR(Code, 0, 0, 0x89, A, D, false);
-      emitRR(Code, 0, 0, 0x89, K, V, false);
-      // Renew only after actual reuse. Register MOVSS replaces just
-      // the countdown, leaving the root intact for the next comparison.
+      // Admit only after reuse saved a complete traversal. V is the
+      // zero-extended logical root. MOVLHPS preserves both lower lanes.
+      emitRR(Code, 0, 0, 0x85, D, D, false);
+      auto Positive = SkipBlock(X86::COND_NE);
+      emitRR(Code, 0, 0, 0x89, K, A, false);
+      emitRR(Code, 0, 0, 0xc1, 4, A, true);
+      Code.push_back(32);
+      emitRR(Code, 0, 0, 0x09, V, A, true);
+      emitRR(Code, 0, 0, 0xc1, 0, A, true); // ROL swaps the two i32s.
+      Code.push_back(32);
+      emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, A, true);
+      emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
+      Patch(Positive);
+      // Renew clobbers Scratch but preserves the upper lanes of Age.
+      // Restore the logical root and requested key for the next latch.
       Renew();
+      Save(Scratch, V);
+      emitRR(Code, 0, 0, 0x89, K, V, false);
       JumpBack(BankHit);
       if (Code.size() - Start <= WalkProofPolicy::SharedFilterBytes) {
         Jumps[Challenger].second = BankStart;

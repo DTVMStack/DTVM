@@ -2343,6 +2343,10 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     EXPECT_EQ(Contains(Bank), V == Eligible || V == RedefineAddress);
     EXPECT_EQ(Contains(Prefix), Contains(Bank));
     EXPECT_EQ(Contains(ClearPrefix), Contains(Bank));
+    // MOVHLPS XMM10,XMM15 followed by MOVQ RSI,XMM10 reads the pair.
+    const unsigned char MissPair[] = {0x45, 0x0f, 0x12, 0xd7, 0x66,
+                                      0x4c, 0x0f, 0x7e, 0xd6};
+    EXPECT_EQ(Contains(MissPair), Contains(Bank));
     Ctx.finalize();
     finishLitmus(F);
   }
