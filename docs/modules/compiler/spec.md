@@ -573,8 +573,24 @@ allocation. These rules are disabled for dWasm.
   remove individual bits. Retire to the original loop after 127
   requests without an avoided walk. Reset all bits and tags together
   on countdown multiples of 512 on unconditional writes or 2048 on
-  conditional writes. Keep the shared code cap. Partial overwrites
-  and topology changes do not qualify for this mechanism.
+  conditional writes. Before replay, require at least the shared
+  repayment horizon in the current epoch. Compare eight tags at once.
+  When both fingerprint bits are already set, an unconditional store
+  of the query still runs after the ordered scan but needs no bit update.
+
+  A conditional final link replacement can use a different partition
+  of the same register bank. Demand the head key and, only on a miss,
+  the head link on every query. Tag the selected nonzero suffix instead
+  of the head. Keep up to sixteen suffix tags, 2048 key bits and a
+  1024-bit footprint of link dependencies. Publish only after a full
+  miss and include the terminal null link in the footprint. The index
+  shift must preserve at least ten low bits. Check the actual scaled
+  link store address against this footprint after the write. Possible
+  overlap retires the whole bank after the guest latch. An optional
+  preceding aligned store of the query into a key field adds its bits
+  before that update block. This remains conservative even when tails
+  overlap. Keep the shared code cap. Partial stores and unproved
+  address calculations cannot use this suffix proof.
 
   For an aligned indexed lookup with independent roots and immutable
   key and link fields,

@@ -312,6 +312,10 @@ struct WalkVersion {
     // Complete key-word replacements can only add a possible member.
     // No topology or exact position may be inferred from this register.
     unsigned PatchKey = 16;
+    // A whole link store at a scaled index may change any reachable
+    // suffix. Check this address against all learned tail dependencies.
+    unsigned LinkIndex = 16;
+    bool PatchBeforeLink = false;
     unsigned StoreIndex = 0;
     uint32_t SafeOffsets = 0;
     unsigned StoreValue = 16;
@@ -1491,6 +1495,7 @@ struct WalkVersion {
     }
     unsigned Count = 0;
     bool UpdateWrites = false;
+    bool PendingKey = false;
     const CgInstruction *FinalStore = nullptr;
     Access.DisjointWrites = Indexed && !Indirect && Join != Last;
     const unsigned Shift = Indirect ? 0 : Access.AddressShift;
@@ -1512,14 +1517,16 @@ struct WalkVersion {
           if (Shift && separateField(MI, Previous, Shift, Link, Key)) {
             Access.HasOutput |= !Update;
           } else {
-            // One potentially aliasing word is repairable only if it
-            // always writes an entire key and cannot straddle a link.
+            // An aligned key replacement may precede a final link
+            // store. Only the last update block can patch this pair.
             if (Update && Access.DisjointWrites && I + 1 == Last &&
                 &MI == &B.back())
               FinalStore = &MI;
+            const bool Prefix =
+                Update && Access.DisjointWrites && I + 1 == Last && !FinalStore;
             Access.DisjointWrites = false;
             const bool KeyStore =
-                (!Update || FinalStore) && Shift >= 3 &&
+                (!Update || FinalStore || Prefix) && Shift >= 3 &&
                 Key.getOpcode() == X86::MOV32rm && Previous &&
                 Previous->getOpcode() == X86::SHL32ri &&
                 Previous->getOperand(0).getReg() ==
@@ -1538,7 +1545,45 @@ struct WalkVersion {
                 (!KeyStore || Access.PatchKey < 16 ||
                  MI.getOperand(5).getReg() != Cmp.getOperand(1).getReg()))
               return false;
-            if (KeyStore)
+            if ((FinalStore == &MI || (PendingKey && &MI == &B.back())) &&
+                Shift >= 3 && Shift <= 22 && Key.getOpcode() == X86::MOV32rm &&
+                MI.getOperand(1).isImm() && MI.getOperand(1).getImm() == 1 &&
+                MI.getOperand(2).getReg() && MI.getOperand(3).isImm() &&
+                Link.getOperand(4).isImm() && Key.getOperand(4).isImm() &&
+                MI.getOperand(3).getImm() == Link.getOperand(4).getImm() &&
+                LoopProofFields::separate(Key.getOperand(4).getImm(),
+                                          Link.getOperand(4).getImm(), Shift)) {
+              const auto Reg = MI.getOperand(2).getReg();
+              // The store may compute its replacement after scaling.
+              // Require the scaled index still to be its last definition.
+              for (auto It = B.end(); It != B.begin();) {
+                const auto &Def = *--It;
+                if (!Def.modifiesRegister(Reg, TRI))
+                  continue;
+                if (Def.getOpcode() == X86::SHL32ri &&
+                    Def.getOperand(0).getReg() == Def.getOperand(1).getReg() &&
+                    Def.getOperand(2).isImm() &&
+                    (Def.getOperand(2).getImm() & 31) == Shift &&
+                    encodeGPR32(Def.getOperand(0).getReg()) == encodeGPR64(Reg))
+                  Access.LinkIndex = encodeGPR64(Reg);
+                break;
+              }
+            }
+            Access.PatchBeforeLink = PendingKey && Access.LinkIndex < 16;
+            PendingKey =
+                Prefix && KeyStore &&
+                MI.getOperand(5).getReg() == Cmp.getOperand(1).getReg();
+            if (PendingKey) {
+              // Patch before the first store. The later link address
+              // may reuse the register that held the inserted key.
+              for (const auto &Op : B) {
+                if (&Op == &MI)
+                  break;
+                if (Op.modifiesRegister(GPR[K], TRI))
+                  PendingKey = false;
+              }
+            }
+            if (KeyStore && !Prefix)
               Access.PatchKey = encodeGPR32(MI.getOperand(5).getReg());
           }
         } else {
@@ -1557,9 +1602,9 @@ struct WalkVersion {
           return false;
       }
     }
-    const bool AlignedKey = Access.PatchKey < 16;
-    Access.Measure =
-        Access.Tagged && (!UpdateWrites || Access.DisjointWrites || AlignedKey);
+    const bool AlignedUpdate = Access.PatchKey < 16 || Access.LinkIndex < 16;
+    Access.Measure = Access.Tagged &&
+                     (!UpdateWrites || Access.DisjointWrites || AlignedUpdate);
     Access.CanRepeat = Access.Measure;
     Access.Retain = Access.Measure;
     // The post-store guard can borrow the depth register only when it
@@ -1571,14 +1616,15 @@ struct WalkVersion {
         !privateBase(Outer, Base, Memory, &Access))
       return false;
 
-    if (AlignedKey && (!Access.Measure || !Access.CanRepeat || !Access.Retain ||
-                       (Join != Last && Join + 2 != Last) ||
-                       RootDef->getOpcode() != X86::MOV32rm)) {
+    if (AlignedUpdate &&
+        (!Access.Measure || !Access.CanRepeat || !Access.Retain ||
+         (Join != Last && Join + 2 != Last) ||
+         RootDef->getOpcode() != X86::MOV32rm)) {
       if (Join == Last)
         return false;
-      Access.PatchKey = 16;
+      Access.PatchKey = Access.LinkIndex = 16;
     }
-    if (AlignedKey && Join == Last) {
+    if (AlignedUpdate && Join == Last) {
       for (const auto &MI : Latch)
         if (MI.modifiesRegister(GPR[K], TRI))
           return false;
@@ -2014,10 +2060,12 @@ struct WalkVersion {
     // On both the taken and skipped store edges neither probe output
     // may be consumed before an independent definition.
     const bool DirectPatch = Join == Last && Access.PatchKey < 16;
+    const bool LinkPatch = Access.LinkIndex < 16;
     bool PatchBank = (DirectPatch || Mutable) && !RepairKey && !Move.Detach &&
-                     Access.PatchKey < 16 && !Access.ComputedKey &&
-                     Last + 1 < F.size() && DeadAfterProbe(Access.Address) &&
-                     DeadAfterProbe(V) && supportsWideLookup();
+                     (Access.PatchKey < 16 || LinkPatch) &&
+                     !Access.ComputedKey && Last + 1 < F.size() &&
+                     DeadAfterProbe(Access.Address) && DeadAfterProbe(V) &&
+                     supportsWideLookup();
     if (PatchBank) {
       const auto *TRI = &F.getRegisterInfo();
       // Neither a proof nor its maintenance preserves incoming flags.
@@ -2033,6 +2081,10 @@ struct WalkVersion {
             break;
         }
       }
+      if (Access.PatchBeforeLink)
+        for (const auto &MI : *F.getCgBasicBlock(Join + 1))
+          if (MI.readsRegister(X86::EFLAGS, TRI))
+            PatchBank = false;
       for (unsigned R : {Access.Address, V}) {
         for (unsigned I = Join; I < Last; ++I) {
           for (const auto &MI : *F.getCgBasicBlock(I)) {
@@ -2496,15 +2548,15 @@ struct WalkVersion {
     Code.push_back(PatchBank ? WalkProofPolicy::sharedExpiry().Threshold : 32);
     jump(Slow, X86::COND_L);
 
-    // This tier owns all sixteen already-dead XMM registers. Two
-    // vectors hold eight full i32 roots, one holds the age and the
-    // candidate root, one is scratch. The other twelve are a single
-    // monotone set of key fingerprints shared across these roots.
+    // The shared bank reserves two tag vectors, an age and a scratch.
+    // Link updates partition the other twelve YMMs into eight for keys
+    // and four for dependencies. Otherwise all twelve hold keys.
     const unsigned A = Access.Address;
     constexpr unsigned Scratch = HitCursor, Low = OldKey, High = OldMax,
                        Age = Maximum;
     bool Dedicated = false;
     bool Wide = PatchBank;
+    const bool TrackLinks = PatchBank && LinkPatch;
     auto Bytes = [&](std::initializer_list<unsigned> Sequence) {
       for (auto B : Sequence)
         Code.push_back(B);
@@ -2565,6 +2617,11 @@ struct WalkVersion {
     // This can only add collisions. No fingerprint proves presence.
     auto HashBank = [&](unsigned R) {
       Hash(R);
+      if (TrackLinks) {
+        emitRR(Code, 0, 0, 0xc1, 5, V, false);
+        Code.push_back(4);
+        return;
+      }
       emitRR(Code, 0, 0, 0x6b, V, V, false);
       Code.push_back(3);
       emitRR(Code, 0, 0, 0xc1, 5, V, false);
@@ -2573,7 +2630,7 @@ struct WalkVersion {
     // No data-dependent memory access. Bit 10 (11 on AVX2) selects eight vs
     // four vectors, then halve the range down to one vector. Skip XMM10
     // (MakeBit scratch). Even the eight-leaf arm fits a short jump.
-    auto Select = [&](bool Write) {
+    auto Select = [&](bool Write, bool Footprint = false) {
       auto Tree = [&](auto &&Self, unsigned FirstVector,
                       unsigned Width) -> void {
         if (Width == 1) {
@@ -2606,10 +2663,42 @@ struct WalkVersion {
         Self(Self, FirstVector + Cut, Width - Cut);
         Patch(Exit);
       };
-      Tree(Tree, 0, 12);
+      Tree(Tree, Footprint ? 8 : 0, Footprint ? 4 : TrackLinks ? 8 : 12);
     };
     constexpr unsigned PrefixShift = 16;
     constexpr unsigned WordShift = PrefixShift - 6;
+    auto SetPosition = [&](bool Footprint) {
+      TestBit(6);
+      auto LowWord = SkipBlock(X86::COND_AE);
+      Vec(0x73, 7, Scratch);
+      Code.push_back(8);
+      Patch(LowWord);
+      if (Wide) {
+        TestBit(7);
+        auto LowSlice = SkipBlock(X86::COND_AE);
+        // VPERM2I128 YMM10,YMM10,YMM10,8 moves the one bit into
+        // the high half. The low half becomes zero.
+        Bytes({0xc4, 0x43, 0x2d, 0x46, 0xd2, 8});
+        Patch(LowSlice);
+      }
+      Select(true, Footprint);
+    };
+    auto TestPosition = [&](bool Footprint) {
+      Select(false, Footprint);
+      if (Wide) {
+        TestBit(7);
+        auto LowSlice = SkipBlock(X86::COND_AE);
+        // VEXTRACTI128 XMM10,YMM10,1 selects the matching half.
+        Bytes({0xc4, 0x43, 0x7d, 0x39, 0xd2, 1});
+        Patch(LowSlice);
+      }
+      TestBit(6);
+      auto UseLow = SkipBlock(X86::COND_AE);
+      VectorRR(0, 0x12, Scratch, Scratch, false);
+      Patch(UseLow);
+      VectorRR(0x66, 0x7e, Scratch, A, true);
+      emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
+    };
     auto InsertKey = [&] {
       // With the wider bank, spend a second bit in the same word to
       // reject aliasing primary hashes. Use the six bits immediately
@@ -2628,37 +2717,11 @@ struct WalkVersion {
         emitRR(Code, 0, 0, 0x31, D, D, false);
       emitRR(Code, 0, 0x0f, 0xab, V, D, true);
       VectorRR(0x66, 0x6e, Scratch, D, true);
-      TestBit(6);
-      auto LowWord = SkipBlock(X86::COND_AE);
-      Vec(0x73, 7, Scratch);
-      Code.push_back(8);
-      Patch(LowWord);
-      if (Wide) {
-        TestBit(7);
-        auto LowSlice = SkipBlock(X86::COND_AE);
-        // VPERM2I128 YMM10,YMM10,YMM10,8 moves the one bit into
-        // the high half. The low half becomes zero.
-        Bytes({0xc4, 0x43, 0x2d, 0x46, 0xd2, 8});
-        Patch(LowSlice);
-      }
-      Select(true);
+      SetPosition(false);
     };
     auto ProbeKey = [&] {
       HashBank(K);
-      Select(false);
-      if (Wide) {
-        TestBit(7);
-        auto LowSlice = SkipBlock(X86::COND_AE);
-        // VEXTRACTI128 XMM10,YMM10,1 selects the matching half.
-        Bytes({0xc4, 0x43, 0x7d, 0x39, 0xd2, 1});
-        Patch(LowSlice);
-      }
-      TestBit(6);
-      auto UseLow = SkipBlock(X86::COND_AE);
-      VectorRR(0, 0x12, Scratch, Scratch, false);
-      Patch(UseLow);
-      VectorRR(0x66, 0x7e, Scratch, A, true);
-      emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
+      TestPosition(false);
       if (Wide) {
         // BT put the primary bit in CF. Mask the word to zero when
         // it is clear. The second BT now tests both bits without a
@@ -2674,6 +2737,24 @@ struct WalkVersion {
     auto PublishRoot = [&] {
       // Only a null successor certifies the whole chain. Shift the
       // packed tags by one lane and insert the completed nonzero root.
+      if (PatchBank) {
+        // A link update can toggle between two distinct tails at each
+        // root. Use both halves of each tag vector. VPERM2I128 selects
+        // the preceding 128-bit lane, then VPALIGNR carries its last
+        // dword across the lane boundary. The first lane gets zero.
+        static_assert(Scratch == 10 && Low == 13 && High == 14);
+        if (TrackLinks) {
+          Bytes({0xc4, 0x43, 0x0d, 0x46, 0xd5, 0x03});
+          Bytes({0xc4, 0x43, 0x0d, 0x0f, 0xf2, 12});
+        }
+        Bytes({0xc4, 0x43, 0x15, 0x46, 0xd5, 8});
+        Bytes({0xc4, 0x43, 0x15, 0x0f, 0xea, 12});
+        VectorRR(0, 0x12, Scratch, Age, false);
+        LoadBank(Scratch, V);
+        SaveBank(Scratch, V);
+        VectorRR(0x66, 0xeb, Low, Scratch, false, true);
+        return;
+      }
       Vec(0x70, Scratch, Low);
       Code.push_back(0xff);
       Vec(0x73, 3, Scratch);
@@ -2690,6 +2771,7 @@ struct WalkVersion {
     };
     if (PatchBank) {
 
+      const unsigned EpochMask = DirectPatch ? 511 : 2047;
       Labels[BankStart] = Code.size();
       for (unsigned X = 0; X < Age; ++X)
         if (X != Scratch)
@@ -2698,16 +2780,23 @@ struct WalkVersion {
       Labels[BankReady] = Code.size();
       if (!Copy(First))
         return false;
-      emitRR(Code, 0, 0, 0x85, D, D, false);
-      jump(BankScan, X86::COND_E);
+      // The head may have changed. Read it in guest order (including
+      // index zero) and tag only the non-null suffix it selects now.
+      if (TrackLinks) {
+        ProbeNode(BankDone, BankDone, false);
+      } else {
+        emitRR(Code, 0, 0, 0x85, D, D, false);
+        jump(BankScan, X86::COND_E);
+      }
       for (unsigned X : {Low, High}) {
         SaveBank(Scratch, D);
-        Vec(0x70, Scratch, Scratch);
-        Code.push_back(0);
-        Vec(0x76, Scratch, X);
-        VectorRR(0, 0x50, V, Scratch, false);
+        Bytes({0xc4, 0x42, 0x7d, 0x58, 0xd2}); // VPBROADCASTD YMM10,XMM10
+        VectorRR(0x66, 0x76, Scratch, X, false, true);
+        VectorRR(0, 0x50, V, Scratch, false, true);
         emitRR(Code, 0, 0, 0x85, V, V, false);
         jump(BankTest, X86::COND_NE);
+        if (!TrackLinks)
+          break;
       }
       SaveBank(Scratch, D);
       VectorRR(0, 0x16, Age, Scratch, false);
@@ -2725,18 +2814,38 @@ struct WalkVersion {
       Labels[BankLearn] = Code.size();
       ProbeNode(BankDone, BankDone, true);
       jump(BankLearn, X86::COND_NE);
+      // A new tag costs a second walk. Count future requests before
+      // the next epoch reset, excluding this one, even at wrap.
+      emitRR(Code, 0, 0, 0x89, Trips, V, false);
+      emitRR(Code, 0, 0, 0x83, 5, V, false);
+      Code.push_back(1);
+      emitRR(Code, 0, 0, 0x81, 4, V, false);
+      appendU32LE(Code, EpochMask);
+      emitRR(Code, 0, 0, 0x83, 7, V, false);
+      Code.push_back(WalkProofPolicy::ReplayHorizon);
+      jump(BankDone, X86::COND_B);
       VectorRR(0, 0x12, Scratch, Age, false);
       LoadBank(Scratch, D);
       Labels[BankFold] = Code.size();
+      if (TrackLinks) {
+        // The low ten bits of D survive i32 scaling. Every link word
+        // in a certified tail sets its bit, including the last one.
+        emitRR(Code, 0, 0, 0x89, D, V, false);
+        emitRR(Code, 0, 0, 0x31, A, A, false);
+        emitRR(Code, 0, 0x0f, 0xab, V, A, true);
+        VectorRR(0x66, 0x6e, Scratch, A, true);
+        SetPosition(true);
+      }
       ReadAndCompare();
       InsertKey();
       Code.append(Advance.begin(), Advance.end());
       jump(BankFold, X86::COND_NE);
       PublishRoot();
+
       jump(BankDone);
       Labels[BankTest] = Code.size();
       ProbeKey();
-      jump(BankScan, X86::COND_B);
+      jump(DirectPatch ? BankHit : BankScan, X86::COND_B);
       // Renew only when a registered root actually avoids a scan.
       SaveBank(Age, Trips);
       emitRR(Code, 0, 0, 0x31, D, D, false);
@@ -2745,23 +2854,42 @@ struct WalkVersion {
       ProbeNode(BankDone, BankDone, false);
       ProbeNode(BankDone, BankDone, true);
       jump(BankScan, X86::COND_NE);
+      // Preserve the full result. A replacement may alias any
+      // learned suffix, so add its fingerprint to the entire union.
+      auto PatchValue = [&](unsigned R) {
+        VectorRR(0x66, 0x6e, Scratch, D, true);
+        VectorRR(0, 0x16, Age, Scratch, false);
+        emitRR(Code, 0, 0, 0x89, R, V, false);
+        InsertKey();
+        VectorRR(0, 0x12, Scratch, Age, false);
+        VectorRR(0x66, 0x7e, Scratch, D, true);
+      };
       Labels[BankDone] = Code.size();
       if (!DirectPatch) {
         if (!Copy(Join))
           return false;
         jump(BankEmpty, Skip);
+        if (TrackLinks && Access.PatchBeforeLink)
+          PatchValue(K);
         if (!CopyBlock(Join + 1))
           return false;
       }
-      // A conditional store has already executed. For a common latch
-      // the value is the invariant query register, so patch before
-      // executing the store. Restore all 64 bits across InsertKey.
-      VectorRR(0x66, 0x6e, Scratch, D, true);
-      VectorRR(0, 0x16, Age, Scratch, false);
-      emitRR(Code, 0, 0, 0x89, Access.PatchKey, V, false);
-      InsertKey();
-      VectorRR(0, 0x12, Scratch, Age, false);
-      VectorRR(0x66, 0x7e, Scratch, D, true);
+      if (TrackLinks) {
+        // A miss in the projected write set proves disjointness. On
+        // possible overlap, revoke all tags before the next lookup.
+        // Old fingerprint bits can only cause extra scans.
+        emitRR(Code, 0, 0, 0x89, Access.LinkIndex, V, false);
+        emitRR(Code, 0, 0, 0xc1, 5, V, false);
+        Code.push_back(Access.AddressShift);
+        TestPosition(true);
+        jump(BankEmpty, X86::COND_AE);
+        // Retire after the guest latch. On a continuing trip the
+        // unsigned age 0 - Trips exceeds the lease for every positive
+        // i32 Trips. Avoid repeatedly relearning a shared tail.
+        VectorRR(0, 0x57, Age, Age, false);
+      } else {
+        PatchValue(Access.PatchKey);
+      }
       Labels[BankEmpty] = Code.size();
       if (!Copy(Last))
         return false;
@@ -2771,12 +2899,21 @@ struct WalkVersion {
       // An unconditional write fills the union faster. Reset tags
       // together with bits at a countdown boundary. Expiry above exits
       // before the next prefix, resuming the unmodified loop.
-      appendU32LE(Code, DirectPatch ? 511 : 2047);
+      appendU32LE(Code, EpochMask);
       jump(BankReady, X86::COND_NE);
       jump(BankStart);
       Labels[BankRetire] = Code.size();
       Bytes({0xc5, 0xf8, 0x77});
       jump(Slow);
+      if (DirectPatch) {
+        // Positive fingerprints are inconclusive for lookup but prove
+        // that inserting the identical query fingerprint changes no bit.
+        // Keep the demanded scan and every common latch effect.
+        Labels[BankHit] = Code.size();
+        ProbeNode(BankEmpty, BankEmpty, true);
+        jump(BankHit, X86::COND_NE);
+        jump(BankEmpty);
+      }
       Labels[BankExit] = Code.size();
       Bytes({0xc5, 0xf8, 0x77});
       Labels[End] = Code.size();
