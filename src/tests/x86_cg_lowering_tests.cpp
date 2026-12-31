@@ -2335,8 +2335,11 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     // The coarse projection uses SHR ESI,16 and a register BTS.
     // Never discard live terminal outputs to make this tier fit.
     const unsigned char Prefix[] = {0xc1, 0xee, 0x10};
+    // PANDN XMM10,XMM15 clears the observed prefix in the complement.
+    const unsigned char ClearPrefix[] = {0x66, 0x45, 0x0f, 0xdf, 0xd7};
     EXPECT_EQ(Contains(Bank), V == Eligible || V == RedefineAddress);
     EXPECT_EQ(Contains(Prefix), Contains(Bank));
+    EXPECT_EQ(Contains(ClearPrefix), Contains(Bank));
     Ctx.finalize();
     finishLitmus(F);
   }

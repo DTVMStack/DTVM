@@ -567,19 +567,26 @@ allocation. These rules are disabled for dWasm.
   root, reuse the dead XMM registers and replay the immutable prefix.
   Keep up to eight full nonzero root indices and the union of their
   key fingerprints in 1536 bits. In the second dword of the age
-  register, keep a second union of key bits 16 through 20, using
-  their value as the index into a 32-bit set. A saturated set simply
-  cannot exclude any keys. Insert with the same mapping used to
-  query. Never clear a bit while the tier is active. Probe an
+  register, keep the complement of the union of key prefixes. Use
+  bits 16 through 20 as the index. Start with all 32 bits set. Each
+  observed prefix clears one bit. Only a fresh bank may set it again.
+  Once zero, this mask cannot exclude any further keys in this bank.
+  Use the zero flag from extracting the mask to skip the remaining
+  projection check. The primary fingerprint set still only grows.
+  Never let saturation suppress exact reuse or admit a tag. Probe an
   unregistered chain before folding it. Only a complete miss warrants
   replay of the immutable chain and only a null successor publishes
-  a tag. A negative shortcut requires both a full root match and a
-  clear bit in either set. With the same dead-register proof, omit
-  restoration of the terminal key and scaled address on a primary
-  or spare rejection. Keep the existing spare protection interval.
+  a tag. A negative shortcut requires a full root match and either
+  a set prefix bit or a clear fingerprint bit. With the same
+  dead-register proof, omit restoration of the terminal key and
+  scaled address on a primary or spare rejection. Keep the existing spare protection interval.
   A possible hit, zero root or overflow of the tag set still scans
-  in guest order. A skipped walk renews the trial. Allow two observation
-  windows including the renewal and current request to tolerate
+  in guest order. Group up to three demanded probes per backedge,
+  checking each match before loading its link and each null link
+  before reading another node. Discard local branch fixups if the
+  optional tier exceeds its budget. A skipped walk renews the trial.
+  Allow two observation windows including the renewal and current
+  request to tolerate
   bursts of collisions or hits. At a countdown difference of 127,
   enter plain scanning after the current prefix.
   On a hit remember the first cursor. After scanning on a collision,
