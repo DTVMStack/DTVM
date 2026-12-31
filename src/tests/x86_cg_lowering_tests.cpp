@@ -22,8 +22,10 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/Support/Endian.h"
+#include "llvm/Support/Host.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -2337,18 +2339,32 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
                          std::end(Pattern)) != Finish;
     };
     // All variants must retain the baseline multiplicative filter.
-    // Only the shared tier scales the result with imul esi,esi,3 and shr esi,6.
+    // Only the shared tier scales the result with imul esi,esi,3 and a shift.
     const unsigned char Filter[] = {0x69, 0xf6, 0xb9, 0x79, 0x37, 0x9e};
     const unsigned char Bank[] = {0x6b, 0xf6, 0x03, 0xc1, 0xee, 0x06};
+    const unsigned char WideBank[] = {0x6b, 0xf6, 0x03, 0xc1, 0xee, 0x05};
+    const unsigned char InsertHigh[] = {0xc4, 0x43, 0x2d, 0x46, 0xd2, 8};
+    const unsigned char ReadHigh[] = {0xc4, 0x43, 0x7d, 0x39, 0xd2, 1};
+    const unsigned char Clean[] = {0xc5, 0xf8, 0x77};
+    llvm::StringMap<bool> Features;
+    const bool Wide = V == Eligible &&
+                      llvm::sys::getHostCPUFeatures(Features) &&
+                      Features.lookup("avx") && Features.lookup("avx2");
+    EXPECT_EQ(Contains(WideBank), Wide);
+    EXPECT_EQ(Contains(InsertHigh), Wide);
+    EXPECT_EQ(Contains(ReadHigh), Wide);
+    EXPECT_EQ(Contains(Clean), Wide);
+    EXPECT_FALSE(Contains(WideBank) && Contains(Bank));
+    const bool Shared = Contains(Bank) || Contains(WideBank);
     EXPECT_TRUE(Contains(Filter));
     // The coarse projection uses SHR ESI,16 and a register BTS.
     // Never discard live terminal outputs to make this tier fit.
     const unsigned char Prefix[] = {0xc1, 0xee, 0x10};
     // PANDN XMM10,XMM15 clears the observed prefix in the complement.
     const unsigned char ClearPrefix[] = {0x66, 0x45, 0x0f, 0xdf, 0xd7};
-    EXPECT_EQ(Contains(Bank), V == Eligible || V == RedefineAddress ||
-                                  V == LiveBoth || V == LiveR10);
-    EXPECT_EQ(Contains(Prefix), Contains(Bank));
+    EXPECT_EQ(Shared, V == Eligible || V == RedefineAddress || V == LiveBoth ||
+                          V == LiveR10);
+    EXPECT_EQ(Contains(Prefix), Shared);
     // With two dead GPRs, BTR and BT must use the same 64-bit
     // projection. Never place it in a live register on fallback.
     const unsigned char WideClear[] = {0x49, 0x0f, 0xb3, 0xf3};
