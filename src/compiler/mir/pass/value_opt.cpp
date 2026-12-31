@@ -501,6 +501,7 @@ private:
   llvm::DenseMap<const MInstruction *, SharedExprInfo> FuncSeenExprs;
   llvm::SmallPtrSet<const MInstruction *, 16> PinnedSharedExprs;
   llvm::SmallPtrSet<const MInstruction *, 16> PinnedPhiExprs;
+  llvm::SmallPtrSet<const MInstruction *, 16> SharedTrees;
 
   // Undo logs for dominator tree scoping
   struct VarUndo {
@@ -1087,27 +1088,49 @@ private:
     NumVars = NewNumVars;
   }
 
-  void collectPhiPinnedExprs(const MInstruction *Inst) {
+  // The first use of a shared expression may replace its operands with
+  // equivalent locals. Those locals need not remain equivalent at a later
+  // statement (for example, a deferred local.tee result). Discover sharing
+  // before any in-place rewrite, including descendants of a shared root.
+  using ExprOwners = llvm::DenseMap<const MInstruction *, const MInstruction *>;
+
+  void collectPinnedExprs(const MInstruction *Inst, const MInstruction *Owner,
+                          ExprOwners &Owners, bool Shared = false) {
     if (!Inst || Inst->getKind() == MInstruction::CONSTANT ||
         Inst->getKind() == MInstruction::DREAD ||
         Inst->getKind() == MInstruction::PHI) {
       return;
     }
-    if (!PinnedPhiExprs.insert(Inst).second) {
-      return;
+    if (!Owner) {
+      if (!PinnedPhiExprs.insert(Inst).second)
+        return;
+    } else if (Inst != Owner) {
+      if (!Shared) {
+        auto Entry = Owners.try_emplace(Inst, Owner);
+        if (!Entry.second) {
+          if (Entry.first->second == Owner)
+            return;
+          Shared = true;
+        }
+      }
+      if (Shared && !SharedTrees.insert(Inst).second)
+        return;
     }
+    auto Visit = [&](const MInstruction *Child) {
+      collectPinnedExprs(Child, Owner, Owners, Shared);
+    };
     for (OperandNum I = 0, E = Inst->getNumOperands(); I != E; ++I) {
-      collectPhiPinnedExprs(Inst->getOperand(I));
+      Visit(Inst->getOperand(I));
     }
     if (const auto *Ld = llvm::dyn_cast<LoadInstruction>(Inst)) {
-      collectPhiPinnedExprs(Ld->getIndex());
+      Visit(Ld->getIndex());
     } else if (const auto *St = llvm::dyn_cast<StoreInstruction>(Inst)) {
-      collectPhiPinnedExprs(St->getIndex());
+      Visit(St->getIndex());
     } else if (const auto *Chk =
                    llvm::dyn_cast<WasmCheckMemoryAccessInstruction>(Inst)) {
-      collectPhiPinnedExprs(Chk->getBase());
+      Visit(Chk->getBase());
     } else if (const auto *IC = llvm::dyn_cast<ICallInstruction>(Inst)) {
-      collectPhiPinnedExprs(IC->getCalleeAddr());
+      Visit(IC->getCalleeAddr());
     }
   }
 
@@ -1123,13 +1146,17 @@ private:
     PinnedSharedExprs.clear();
     PinnedPhiExprs.clear();
     PhiVNs.clear();
+    SharedTrees.clear();
 
+    ExprOwners Owners;
     for (MBasicBlock *BB : RPOBlocks) {
       for (const MInstruction *Stmt : *BB) {
         if (const auto *Phi = llvm::dyn_cast<PhiInstruction>(Stmt)) {
           for (size_t J = 0; J < Phi->getNumIncoming(); ++J) {
-            collectPhiPinnedExprs(Phi->getIncomingValue(J));
+            collectPinnedExprs(Phi->getIncomingValue(J), nullptr, Owners);
           }
+        } else {
+          collectPinnedExprs(Stmt, Stmt, Owners);
         }
       }
     }
@@ -1933,6 +1960,11 @@ private:
       PinnedSharedExprs.insert(Inst);
       return {Inst, 0};
     }
+
+    // An earlier assignment with a valid VN may replace the whole tree
+    // above. Otherwise leave its original snapshot reads intact.
+    if (SharedTrees.contains(Inst))
+      return {Inst, 0};
 
     // 6. Recursively rewrite children.
     const bool ChildIsCarry = (Inst->getKind() == MInstruction::ADC ||
