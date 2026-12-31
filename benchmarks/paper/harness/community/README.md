@@ -62,3 +62,19 @@ upstream verifier tests a threshold that can pass even when predictions
 differ. The driver also compares the exact count of correct predictions
 across all 20 passes (126 of 128 per pass, 2520 total). Any discrepancy
 aborts timing. Keep failed runs out of performance comparisons.
+
+## Cross-block predicate diagnostics
+
+Run `predicates.py` with the same arguments as `polybench.py`. This local
+synthetic suite needs no downloads. Keep its results separate from community
+scores. It uses empty Clang inline assembly with a tied register to preserve
+an otherwise redundant comparison through the C frontend. Both native and
+Wasm builds receive the same directives. Native timings therefore describe
+this diagnostic workload only.
+
+Check the generated Wasm with `wasm2wat` when changing Clang versions.
+With Clang 16, `inverse` tests unsigned less-than then greater-or-equal in
+the dominated arm, and `tee` repeats unsigned greater-than after two
+`local.tee` assignments. In `invalidate`, flipping the high bit of one
+operand between tests makes reuse unsafe. Every execution checks the final
+32-bit accumulator against a pinned result after five million iterations.
