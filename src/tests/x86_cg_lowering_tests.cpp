@@ -2347,6 +2347,9 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     const unsigned char MissPair[] = {0x45, 0x0f, 0x12, 0xd7, 0x66,
                                       0x4c, 0x0f, 0x7e, 0xd6};
     EXPECT_EQ(Contains(MissPair), Contains(Bank));
+    // PEXTRW ECX,XMM15,1 reads the distance budget independently.
+    const unsigned char Credit[] = {0x66, 0x41, 0x0f, 0xc5, 0xcf, 0x01};
+    EXPECT_EQ(Contains(Credit), Contains(Bank));
     Ctx.finalize();
     finishLitmus(F);
   }

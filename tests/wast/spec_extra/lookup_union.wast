@@ -200,3 +200,22 @@
 (assert_return (invoke "run" (i32.const 199)) (i32.const 0x80000180))
 (invoke "request" (i32.const 1) (i32.const 577) (i32.const 97))
 (assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")
+
+;; Trial a miss without adjacent reuse. Hit the same key on another
+;; root, protect the trial, spend two credits and switch the working set.
+(invoke "init")
+(invoke "request" (i32.const 12) (i32.const 1)  (i32.const 97))
+(invoke "request" (i32.const 11) (i32.const 97) (i32.const 97))
+(invoke "request" (i32.const 10) (i32.const 1)  (i32.const 97))
+(invoke "request" (i32.const 9)  (i32.const 97) (i32.const 1))
+(invoke "request" (i32.const 8)  (i32.const 1)  (i32.const 98))
+(invoke "request" (i32.const 7)  (i32.const 1)  (i32.const 99))
+(invoke "request" (i32.const 6)  (i32.const 97) (i32.const 99))
+(invoke "request" (i32.const 5)  (i32.const 1)  (i32.const 99))
+(invoke "request" (i32.const 4)  (i32.const 1)  (i32.const 1))
+(invoke "request" (i32.const 3)  (i32.const 97) (i32.const 1))
+(invoke "request" (i32.const 2)  (i32.const 1)  (i32.const 97))
+(invoke "request" (i32.const 1)  (i32.const 97) (i32.const 97))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 294))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 97))
+(assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")
