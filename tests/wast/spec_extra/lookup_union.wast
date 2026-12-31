@@ -12,6 +12,16 @@
     i32.const 764 i32.const 0xffff0610 i32.store
     i32.const 1532 i32.const 0x11019c i32.store)
 
+  ;; Populate all 32 prefix classes in the first shared root.
+  (func (export "saturate")
+    (local $i i32)
+    loop $bits
+      local.get $i i32.const 3 i32.shl
+      local.get $i i32.const 16 i32.shl i32.const 42 i32.or
+      i32.store offset=1548
+      local.get $i i32.const 1 i32.add local.tee $i i32.const 32 i32.lt_u br_if $bits
+    end)
+
   (func (export "init")
     (local $i i32) (local $tail i32)
     ;; Nodes 1..576 are (next, key) pairs. Each run of 96 ends at null.
@@ -123,3 +133,18 @@
 (invoke "request" (i32.const 2) (i32.const 1) (i32.const 191))
 (invoke "request" (i32.const 1) (i32.const 1) (i32.const 777))
 (assert_return (invoke "run" (i32.const 199)) (i32.const 478))
+
+;; Saturation must not prevent later roots from adding their full keys.
+;; First and last prefix classes still hit. A different root does not
+;; inherit that hit, and the same chain still requires its late trap.
+(invoke "init")
+(invoke "saturate")
+(invoke "request" (i32.const 6) (i32.const 193) (i32.const 0x1f002a))
+(invoke "request" (i32.const 5) (i32.const 193) (i32.const 42))
+(invoke "request" (i32.const 4) (i32.const 1) (i32.const 42))
+(invoke "request" (i32.const 3) (i32.const 481) (i32.const 575))
+(invoke "request" (i32.const 2) (i32.const 193) (i32.const 575))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 777))
+(assert_return (invoke "run" (i32.const 199)) (i32.const 1611))
+(invoke "request" (i32.const 1) (i32.const 577) (i32.const 575))
+(assert_trap (invoke "run" (i32.const 199)) "out of bounds memory access")

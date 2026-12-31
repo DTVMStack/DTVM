@@ -2301,8 +2301,8 @@ struct WalkVersion {
       Code.append(Read.begin(), Read.end());
       Code.append(Compare.begin(), Compare.end());
     };
-    auto ExitProbe = [&](unsigned Target) {
-      if (Target == WarmHit) {
+    auto ExitProbe = [&](unsigned Target, bool Nearby) {
+      if (Target == WarmHit || Nearby) {
         Local(Target, X86::COND_E);
         return;
       }
@@ -2314,16 +2314,17 @@ struct WalkVersion {
     };
     // Every probe exits on a match before reading its link. Only the
     // last probe in a group can use the loop backedge for the null test.
-    auto ProbeNode = [&](unsigned Hit, unsigned Miss, bool LastInGroup) {
+    auto ProbeNode = [&](unsigned Hit, unsigned Miss, bool LastInGroup,
+                         bool Nearby = false) {
       ReadAndCompare();
-      ExitProbe(Hit);
+      ExitProbe(Hit, Nearby);
       if (Move.Detach) {
         Save(PrevAddress, Access.Address);
         Save(PrevKey, V);
       }
       Code.append(Advance.begin(), Advance.end());
       if (!LastInGroup)
-        ExitProbe(Miss);
+        ExitProbe(Miss, Nearby);
     };
     // After two demanded probes, compare [0, key, root, 0] with the
     // saved tuple. MOVMSKPS takes one sign bit per PCMPEQD lane. Only
@@ -3528,6 +3529,7 @@ struct WalkVersion {
     if (DeadTerminal && Challenger && Code.size() <= MaxCodeBytes) {
       const size_t Start = Code.size();
       const auto Fixups = Jumps.size();
+      const auto ShortFixups = ShortBranches.size();
       // This tier owns all sixteen already-dead XMM registers. Two
       // vectors hold eight full i32 roots, one holds the age and the
       // candidate root, one is scratch. The other twelve are a single
@@ -3600,7 +3602,12 @@ struct WalkVersion {
       jump(ScanPair, X86::COND_E);
       for (unsigned X = 0; X < Age; ++X)
         Vec(0xef, X, X);
-      Save(Age, Trips);
+      // The second lane represents prefixes still provably absent.
+      // Only a fresh bank can replenish it. The high half is
+      // overwritten in BankLearn before the first read.
+      Vec(0x76, Age, Age);
+      Save(Scratch, Trips);
+      emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false); // MOVSS
       jump(BankLearn);
       // No return to the old proof registers. On expiry, enter plain
       // scanning after the prefix with the current root still in D.
@@ -3642,7 +3649,7 @@ struct WalkVersion {
       JumpBack(BankProbe, X86::COND_NE);
       emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
       Reload(Scratch, D);
-      // Age lanes: countdown, prefix bitmap, candidate root, unused.
+      // Age lanes: countdown, absent prefixes, candidate root, unused.
       // BTS/BT on a 32-bit register select (key >> 16) modulo 32.
       // Keep the original key for the full multiplicative fingerprint.
       constexpr unsigned PrefixShift = 16;
@@ -3658,7 +3665,8 @@ struct WalkVersion {
       Save(Scratch, D);
       Vec(0x73, 7, Scratch);
       Code.push_back(4);
-      Vec(0xeb, Age, Scratch);
+      Vec(0xdf, Scratch, Age); // PANDN clears only the observed prefix.
+      emitRR(Code, 0, 0x0f, 0x28, Age, Scratch, false); // MOVAPS
       HashBank(V);
       MakeBit();
       Select(true);
@@ -3682,17 +3690,21 @@ struct WalkVersion {
       jump(BankDone);
       // A clear bit and a full tag match prove a miss. Renew only on
       // such a shortcut. Collisions keep the original first-hit order.
-      // Dense prefix sets fall through to the full filter. Neither
-      // set can confirm presence. Both grow until the tier expires.
+      // The prefix mask only loses bits. The fingerprint map only
+      // gains bits. Neither set can confirm presence.
       Labels[BankTest] = Code.size();
       emitRR(Code, 0x66, 0x0f, 0x7e, Age, A, true);
       emitRR(Code, 0, 0, 0xc1, 5, A, true);
       Code.push_back(32);
+      // A zero complement means the projection is saturated.
+      // SHR already set ZF, so no explicit comparison is required.
+      auto FullPrefix = SkipBlock(X86::COND_E);
       emitRR(Code, 0, 0, 0x89, K, V, false);
       emitRR(Code, 0, 0, 0xc1, 5, V, false);
       Code.push_back(PrefixShift);
       emitRR(Code, 0, 0x0f, 0xa3, V, A, false);
-      jump(BankAbsent, X86::COND_AE);
+      jump(BankAbsent, X86::COND_B);
+      Patch(FullPrefix);
       HashBank(K);
       Select(false);
       TestBit(6);
@@ -3702,7 +3714,7 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, A, true);
       emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
       jump(BankScan, X86::COND_B);
-      // MOVD to Age would discard the bitmap and allow false misses.
+      // Preserve the remaining absent prefixes and candidate root.
       auto Renew = [&] {
         Save(Scratch, Trips);
         emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false); // MOVSS
@@ -3717,8 +3729,12 @@ struct WalkVersion {
       // If both filters are inconclusive or all tags are occupied,
       // lend the scratch vector to one exact result after this walk.
       Labels[BankWalk] = Code.size();
-      ProbeNode(BankHit, BankEmpty, false);
-      ProbeNode(BankHit, BankDone, true);
+      // All fallbacks leave through the same two local exits. Group
+      // three nodes per backedge without looking past a hit or null.
+      // The earlier learning probe still needs a long jump to BankHit.
+      ProbeNode(BankHit, BankEmpty, false, true);
+      ProbeNode(BankHit, BankEmpty, false, true);
+      ProbeNode(BankHit, BankEmpty, true, true);
       JumpBack(BankWalk, X86::COND_NE);
       // Null successor: D is zero but V still holds the last node key.
       // Remember the query key instead. Do not publish a root tag.
@@ -3754,6 +3770,7 @@ struct WalkVersion {
       } else {
         Code.resize(Start);
         Jumps.resize(Fixups);
+        ShortBranches.resize(ShortFixups);
       }
     }
     for (auto [At, Target] : ShortBranches) {
