@@ -243,7 +243,7 @@ struct WalkVersion {
   SmallVector<char, 768> Code;
   SmallVector<std::pair<unsigned, unsigned>, 16> Jumps;
   // Internal lookup labels are independent of the maximum guest CFG span.
-  static constexpr unsigned Restore = Limit + 40, Slow = Restore + 1;
+  static constexpr unsigned Restore = Limit + 41, Slow = Restore + 1;
   static constexpr unsigned RelearnWindow = LoopProofPolicy::summaries().Trial;
   unsigned Labels[Slow + 1]{};
   unsigned First, Last;
@@ -269,10 +269,15 @@ struct WalkVersion {
   }
 
   unsigned checkProofAge(unsigned Origin, unsigned Trips, unsigned Scratch,
-                         LoopProofPolicy::Gate Gate) {
+                         LoopProofPolicy::Gate Gate, bool Packed = false) {
     ZEN_ASSERT(Gate.Threshold <= 127);
     emitRR(Code, 0x66, 0x0f, 0x7e, Origin, Scratch, false);
     emitRR(Code, 0, 0, 0x29, Trips, Scratch, false);
+    // The bank checks every request or renews on the adjacent path.
+    // Its age cannot pass 127 between checks, so word subtraction
+    // remains exact across a countdown wrap. Ignore the credit word.
+    if (Packed)
+      emitRR(Code, 0, 0x0f, 0xb7, Scratch, Scratch, false);
     emitRR(Code, 0, 0, 0x83, 7, Scratch, false);
     Code.push_back(Gate.Threshold);
     return taken(Gate);
@@ -1821,6 +1826,7 @@ struct WalkVersion {
       BankScan,
       BankWalk,
       BankEmpty,
+      BankAdmit,
       HistoryInit,
       BuildSummary
     };
@@ -3587,7 +3593,7 @@ struct WalkVersion {
       // Keep the old history fallthrough out of the shared filter.
       jump(End);
       // Sample two adjacent requests per window. Require a full trial
-      // remaining and 32 pairs of non-null successors before paying
+      // remaining and 64 non-null successors before paying
       // to replay an immutable prefix. A short walk completes normally.
       static_assert(Plan.Trial == 64 && Plan.sampleMask() == 62);
       Labels[BankStart] = Code.size();
@@ -3600,8 +3606,7 @@ struct WalkVersion {
       Vec(0x76, HitKey, HitKey);
       Labels[BankDepth] = Code.size();
       ProbeNode(Done, Done, false);
-      ProbeNode(Done, Done, false);
-      Vec(0x72, 2, HitKey);
+      Vec(0x73, 2, HitKey); // PSRLQ counts 64 advances with one probe.
       Code.push_back(1);
       Reload(HitKey, V);
       emitRR(Code, 0, 0, 0x85, V, V, false);
@@ -3615,6 +3620,18 @@ struct WalkVersion {
         if (X != Scratch)
           emitRR(Code, 0, 0x0f, 0x57, X, X, false);
       }
+      // Word zero tracks the shared deadline, word one the distance
+      // budget. PINSRW preserves the prefix and both full identities.
+      auto PutWord = [&](unsigned Word, unsigned Reg) {
+        emitRR(Code, 0x66, 0x0f, 0xc4, Age, Reg, false);
+        Code.push_back(Word);
+      };
+      auto Protect = [&] {
+        emitRR(Code, 0, 0, 0x31, A, A, false);
+        emitRR(Code, 0, 0, 0x83, 0, A, false);
+        Code.push_back(WalkProofPolicy::MissProtection);
+        PutWord(1, A);
+      };
       // The second lane represents prefixes still provably absent.
       // Only a fresh bank can replenish it. The high half is
       // overwritten in BankLearn before the first read.
@@ -3632,7 +3649,7 @@ struct WalkVersion {
         return false;
       Labels[BankReady] = Code.size();
       jump(OnExpiry,
-           checkProofAge(Age, Trips, V, WalkProofPolicy::sharedExpiry()));
+           checkProofAge(Age, Trips, V, WalkProofPolicy::sharedExpiry(), true));
       emitRR(Code, 0, 0, 0x85, D, D, false);
       jump(BankScan, X86::COND_E);
       // Zero is an empty tag. A query at root zero still demands a
@@ -3659,6 +3676,8 @@ struct WalkVersion {
       // and Age[3] becomes zero, invalidating any previous exact miss.
       Save(Scratch, D);
       emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
+      emitRR(Code, 0, 0, 0x31, V, V, false);
+      PutWord(1, V);
       Labels[BankProbe] = Code.size();
       ProbeNode(BankHit, BankDone, true);
       JumpBack(BankProbe, X86::COND_NE);
@@ -3671,7 +3690,7 @@ struct WalkVersion {
       Code.push_back(Horizon);
       jump(BankEmpty, X86::COND_BE);
       jump(BankEmpty,
-           checkProofAge(Age, Trips, V, WalkProofPolicy::skipReplay()));
+           checkProofAge(Age, Trips, V, WalkProofPolicy::skipReplay(), true));
       emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
       Reload(Scratch, D);
       // During construction: countdown, absent prefixes, root, zero.
@@ -3740,10 +3759,7 @@ struct WalkVersion {
       emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
       Local(BankScan, X86::COND_B);
       // Preserve the remaining absent prefixes and candidate root.
-      auto Renew = [&] {
-        Save(Scratch, Trips);
-        emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false); // MOVSS
-      };
+      auto Renew = [&] { PutWord(0, Trips); };
       Labels[BankAbsent] = Code.size();
       Renew();
       emitRR(Code, 0, 0, 0x31, D, D, false);
@@ -3760,7 +3776,10 @@ struct WalkVersion {
       Code.push_back(32);
       auto NotAdmitted = SkipBlock(X86::COND_E);
       emitRR(Code, 0, 0, 0x39, V, D, false);
-      JumpBack(BankAbsent, X86::COND_E);
+      auto OtherRoot = SkipBlock(X86::COND_NE);
+      Protect();
+      JumpBack(BankAbsent);
+      Patch(OtherRoot);
       Patch(NotAdmitted);
       Patch(OtherKey);
       Save(Scratch, D);
@@ -3773,8 +3792,18 @@ struct WalkVersion {
       ProbeNode(BankHit, BankEmpty, true, true);
       JumpBack(BankWalk, X86::COND_NE);
       // Null successor: D is zero but V still holds the last node key.
-      // Remember the query key instead. Do not publish a root tag.
+      // A completed scan competes for the slot. Borrow on zero
+      // admits a trial without renewing the summary or granting
+      // protection. Otherwise spend one credit and keep the old pair.
+      // PEXTRW reads only the budget. Scratch still holds the root.
       Labels[BankEmpty] = Code.size();
+      Reload(Scratch, V);
+      emitRR(Code, 0x66, 0x0f, 0xc5, A, Age, false);
+      Code.push_back(1);
+      emitRR(Code, 0, 0, 0x83, 5, A, false);
+      Code.push_back(1);
+      jump(BankAdmit, X86::COND_B);
+      PutWord(1, A);
       emitRR(Code, 0, 0, 0x89, K, V, false);
       // The first hit or a completed miss can answer consecutive
       // identical requests. CarryKey preserves V across the latch and
@@ -3802,10 +3831,13 @@ struct WalkVersion {
       emitRR(Code, 0, 0, 0x39, V, D, false);
       jump(BankReady, X86::COND_NE);
       emitRR(Code, 0, 0, 0x89, A, D, false);
-      // Admit only after reuse saved a complete traversal. V is the
+      Renew();
+      // Adjacent reuse overrides protection. V is the
       // zero-extended logical root. MOVLHPS preserves both lower lanes.
       emitRR(Code, 0, 0, 0x85, D, D, false);
       auto Positive = SkipBlock(X86::COND_NE);
+      Protect();
+      Labels[BankAdmit] = Code.size();
       emitRR(Code, 0, 0, 0x89, K, A, false);
       emitRR(Code, 0, 0, 0xc1, 4, A, true);
       Code.push_back(32);
@@ -3815,9 +3847,8 @@ struct WalkVersion {
       emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, A, true);
       emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
       Patch(Positive);
-      // Renew clobbers Scratch but preserves the upper lanes of Age.
+      // Admission borrows Scratch for the pair.
       // Restore the logical root and requested key for the next latch.
-      Renew();
       Save(Scratch, V);
       emitRR(Code, 0, 0, 0x89, K, V, false);
       JumpBack(BankHit);

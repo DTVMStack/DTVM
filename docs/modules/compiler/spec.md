@@ -559,7 +559,7 @@ allocation. These rules are disabled for dWasm.
   load result and scaled address to be disposable across the latch,
   next prefix and all exits. Retain the original private-memory,
   countdown, register and control-flow proofs. The shared tier may
-  add at most 1152 bytes after the existing version fits. Otherwise
+  add at most 1216 bytes after the existing version fits. Otherwise
   leave the original challenger edge intact.
   Sample at countdowns congruent to zero or one modulo 64, with
   more than 64 requests left. Follow the guest order until a hit,
@@ -602,13 +602,19 @@ allocation. These rules are disabled for dWasm.
   the latch. Reuse the cursor only if both key and root match after
   the next prefix. On mismatch resume after that prefix.
 
-  When adjacent reuse avoids a complete unsuccessful walk, keep its
-  exact key and nonzero root in the upper two lanes of the age register.
+  A fallback walk reaching null can trial its full key and logical
+  root in the upper half of the age register. Trial alone does not
+  renew the bank. Reusing the exact miss protects it for two competing
+  completed misses. The next such miss replaces it. Adjacent reuse
+  of a miss immediately installs and protects that pair. Other hits
+  and cheap exclusions do not age the slot. Store this credit in
+  word one and the low countdown in word zero. Compare age modulo
+  65536 on every request except adjacent reuse, which renews it.
+  The 127-request deadline bounds the difference across wrap.
   Consult this entry only on the fallback scan path. Require equality
   of both full i32 values. A zero root in the entry means invalid,
-  even for a query at zero. A zero key is valid. Ordinary hits, unrelated
-  scans and countdown renewal preserve this entry. Learning another
-  root clears the validity lane before the register is borrowed. Bank
+  even for a query at zero. A zero key is valid. Learning a root clears
+  both the validity lane and protection before borrowing the register. Bank
   expiry discards the entry. No exact result publishes a root tag.
   Never consume overwritten evidence. All state is invocation local
   and has no effect on dMIR.
