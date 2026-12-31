@@ -566,9 +566,13 @@ allocation. These rules are disabled for dWasm.
   null or 64 non-null advances. Only in the last case, with a nonzero
   root, reuse the dead XMM registers and replay the immutable prefix.
   Keep up to eight full nonzero root indices and the union of their
-  key fingerprints in 1472 bits. The last two logical 64-bit slices
-  share the same physical bits for insertion and testing. A collision
-  can only force a fallback. In the second dword of the age
+  key fingerprints in 1536 bits when R10 or R11 is unused by the
+  entire region and dead on every exit. Use that register for the hot
+  pair and the upper half of the age register for the trial. Otherwise
+  use 1472 fingerprint bits, with the hot pair above the age and the
+  trial above the final 64 fingerprint bits. In this fallback the last
+  two logical slices share the same physical bits for insertion and
+  testing. A collision can only force a fallback. In the second dword of the age
   register, keep the complement of the union of key prefixes. Use
   bits 16 through 20 as the index. Start with all 32 bits set. Each
   observed prefix clears one bit. Only a fresh bank may set it again.
@@ -603,16 +607,15 @@ allocation. These rules are disabled for dWasm.
   Carry the key across the latch. Reuse only if key and root match
   after the next prefix. A mismatch resumes after that prefix.
 
-  A fallback walk reaching null writes a trial pair to the upper
-  half of the last fingerprint register without renewing the bank.
-  Check the hot pair in the upper half of the age register before
+  A fallback walk reaching null writes a trial pair without
+  renewing the bank. Check the hot pair before
   testing tags. Consult the trial only on the fallback path. A trial
   hit promotes it and demotes the previous hot pair to trial. A hot
   hit only renews the full countdown. Other misses replace the trial.
   Require both full i32 values to match. A zero root is invalid in
   either entry. A zero key is valid. Learning a new root clears the
-  hot validity lane before borrowing the register, preserving the
-  trial under the existing immutability proof. Bank expiry discards
+  validity lane of the pair sharing the age register. The other
+  pair remains valid under the existing immutability proof. Bank expiry discards
   both entries. No exact result publishes a root tag.
   Never consume overwritten evidence. All state is invocation local
   and has no effect on dMIR.

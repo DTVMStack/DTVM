@@ -7,7 +7,8 @@
 ## Overview
 
 Promote only on trial reuse. Keep the hot entry on unrelated scans.
-Fold two fingerprint slices to make room without another register.
+Use a dead caller-saved register when proven available. Otherwise
+fold two fingerprint slices to make room without spilling.
 
 ## Motivation
 

@@ -3550,6 +3550,26 @@ struct WalkVersion {
       auto Vec = [&](unsigned Opcode, unsigned Dst, unsigned Src) {
         emitRR(Code, 0x66, 0x0f, Opcode, Dst, Src, false);
       };
+      // Use a caller-saved register only when the entire versioned
+      // region leaves it untouched and all exit paths kill it.
+      unsigned Hot = 16;
+      for (unsigned R : {10u, 11u}) {
+        const auto Reg = GPR[R];
+        const auto *TRI = &F.getRegisterInfo();
+        bool Free = true;
+        for (unsigned I = First; I <= Last && Free; ++I)
+          for (const auto &MI : *F.getCgBasicBlock(I))
+            if (MI.readsRegister(Reg, TRI) || MI.modifiesRegister(Reg, TRI)) {
+              Free = false;
+              break;
+            }
+        if (Free &&
+            WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg)) {
+          Hot = R;
+          break;
+        }
+      }
+      const bool Dedicated = Hot != 16;
       // OldInvariant is the last fingerprint vector after skipping
       // Scratch. Its low half covers both terminal fingerprint slices.
       constexpr unsigned Spare = OldInvariant;
@@ -3575,10 +3595,10 @@ struct WalkVersion {
             if (Write) {
               // MakeBit leaves the i64 mask in D. At the last leaf
               // always set a bit in the low half, preserving Spare.high.
-              if (Vector == Spare)
+              if (!Dedicated && Vector == Spare)
                 emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, D, true);
               Vec(0xeb, Vector, Scratch); // POR
-            } else if (Vector == Spare) {
+            } else if (!Dedicated && Vector == Spare) {
               Vec(0x70, Scratch, Spare);
               Code.push_back(0x44); // Duplicate the shared low half.
             } else {
@@ -3630,6 +3650,8 @@ struct WalkVersion {
       // The second lane represents prefixes still provably absent.
       // Only a fresh bank can replenish it. The high half is
       // overwritten in BankLearn before the first read.
+      if (Dedicated)
+        emitRR(Code, 0, 0, 0x31, Hot, Hot, false);
       Vec(0x76, Age, Age);
       Save(Scratch, Trips);
       emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false); // MOVSS
@@ -3648,12 +3670,14 @@ struct WalkVersion {
       emitRR(Code, 0, 0, 0x85, D, D, false);
       jump(BankScan, X86::COND_E);
       // A full exact match bypasses both tag and fingerprint probes.
-      // Age[2:3] holds [key, root]. An invalid root cannot match even
-      // if the candidate in Age[2] happens to equal the requested key.
-      emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
-      emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, V, true);
-      emitRR(Code, 0, 0, 0x39, K, V, false);
+      if (!Dedicated) {
+        emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+        emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, V, true);
+      }
+      emitRR(Code, 0, 0, 0x39, K, Dedicated ? Hot : V, false);
       auto OtherKey = SkipBlock(X86::COND_NE);
+      if (Dedicated)
+        emitRR(Code, 0, 0, 0x89, Hot, V, true);
       emitRR(Code, 0, 0, 0xc1, 5, V, true);
       Code.push_back(32);
       emitRR(Code, 0, 0, 0x39, V, D, false);
@@ -3775,7 +3799,8 @@ struct WalkVersion {
       Labels[BankScan] = Code.size();
       // Only consult a trial after cheaper exclusions fail. Like the hot
       // pair, a zero root invalidates both lanes, including a zero key.
-      emitRR(Code, 0, 0x0f, 0x12, Scratch, Spare, false);
+      const unsigned Trial = Dedicated ? Age : Spare;
+      emitRR(Code, 0, 0x0f, 0x12, Scratch, Trial, false);
       emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, V, true);
       emitRR(Code, 0, 0, 0x39, K, V, false);
       auto DifferentKey = SkipBlock(X86::COND_NE);
@@ -3815,7 +3840,7 @@ struct WalkVersion {
         emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, A, true);
         emitRR(Code, 0, 0x0f, 0x16, Slot, Scratch, false);
       };
-      SaveMiss(Spare);
+      SaveMiss(Trial);
       jump(BankDone);
       // A first hit can answer consecutive
       // identical requests. CarryKey preserves V across the latch and
@@ -3848,10 +3873,18 @@ struct WalkVersion {
       emitRR(Code, 0, 0, 0x89, K, V, false);
       JumpBack(BankHit);
       Labels[BankAdmit] = Code.size();
-      // Move the displaced hot pair back to probation.
-      emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
-      emitRR(Code, 0, 0x0f, 0x16, Spare, Scratch, false);
-      SaveMiss(Age);
+      // Promote the verified trial and demote the old hot pair.
+      if (Dedicated) {
+        emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+        emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, A, true);
+        emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, Hot, true);
+        emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
+        emitRR(Code, 0, 0, 0x89, A, Hot, true);
+      } else {
+        emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+        emitRR(Code, 0, 0x0f, 0x16, Spare, Scratch, false);
+        SaveMiss(Age);
+      }
       jump(BankDone);
       if (Code.size() - Start <= WalkProofPolicy::SharedFilterBytes) {
         Jumps[Challenger].second = BankStart;

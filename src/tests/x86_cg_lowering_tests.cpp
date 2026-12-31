@@ -2242,6 +2242,8 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
 TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
   enum Variant {
     Eligible,
+    LiveR10,
+    LiveBoth,
     RedefineAddress,
     LatchAddress,
     LatchValue,
@@ -2252,8 +2254,8 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     PreservedAddress
   };
   for (auto V :
-       {Eligible, RedefineAddress, LatchAddress, LatchValue, PrefixAddress,
-        PrefixValue, ExitAddress, ExitValue, PreservedAddress}) {
+       {Eligible, LiveR10, LiveBoth, RedefineAddress, LatchAddress, LatchValue,
+        PrefixAddress, PrefixValue, ExitAddress, ExitValue, PreservedAddress}) {
     SCOPED_TRACE(V);
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -2288,7 +2290,7 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     const unsigned Index = V == PrefixValue ? X86::RSI
                            : (V == PrefixAddress || V == RedefineAddress)
                                ? X86::RCX
-                               : X86::R10;
+                               : X86::R8;
     Emit(Outer, X86::MOV32rm,
          {Def(X86::EDI), Reg(X86::RAX), Imm(1), Reg(Index), Imm(0), Reg(0)});
     Emit(Outer, X86::MOV32rm,
@@ -2319,6 +2321,10 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     if (V == ExitAddress || V == ExitValue)
       Emit(Exit, X86::MOV32rr,
            {Def(X86::R8D), Reg(V == ExitAddress ? X86::ECX : X86::ESI)});
+    if (V == LiveR10 || V == LiveBoth)
+      Emit(Exit, X86::MOV32rr, {Def(X86::EAX), Reg(X86::R10D)});
+    if (V == LiveBoth)
+      Emit(Exit, X86::MOV32rr, {Def(X86::EDX), Reg(X86::R11D)});
     emitRet(MF, *Exit);
     auto &MC = Ctx.getMCLowering();
     MC.runOnCgFunction(MF, 1, {320u, 1u});
@@ -2340,7 +2346,8 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     const unsigned char Prefix[] = {0xc1, 0xee, 0x10};
     // PANDN XMM10,XMM15 clears the observed prefix in the complement.
     const unsigned char ClearPrefix[] = {0x66, 0x45, 0x0f, 0xdf, 0xd7};
-    EXPECT_EQ(Contains(Bank), V == Eligible || V == RedefineAddress);
+    EXPECT_EQ(Contains(Bank), V == Eligible || V == RedefineAddress ||
+                                  V == LiveBoth || V == LiveR10);
     EXPECT_EQ(Contains(Prefix), Contains(Bank));
     EXPECT_EQ(Contains(ClearPrefix), Contains(Bank));
     // MOVHLPS XMM10,XMM15 followed by MOVQ RSI,XMM10 reads the pair.
@@ -2351,8 +2358,12 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     // high half stores only the exact trial, read via MOVHLPS.
     const unsigned char Fold[] = {0x66, 0x45, 0x0f, 0x70, 0xd4, 0x44};
     const unsigned char Trial[] = {0x45, 0x0f, 0x12, 0xd4};
-    EXPECT_EQ(Contains(Fold), Contains(Bank));
-    EXPECT_EQ(Contains(Trial), Contains(Bank));
+    EXPECT_EQ(Contains(Fold), V == LiveBoth);
+    EXPECT_EQ(Contains(Trial), V == LiveBoth);
+    const unsigned char Hot10[] = {0x45, 0x31, 0xd2};
+    const unsigned char Hot11[] = {0x45, 0x31, 0xdb};
+    EXPECT_EQ(Contains(Hot10), V == Eligible);
+    EXPECT_EQ(Contains(Hot11), V == LiveR10 || V == RedefineAddress);
     Ctx.finalize();
     finishLitmus(F);
   }
