@@ -3815,8 +3815,22 @@ struct WalkVersion {
         Vec(0xdf, Scratch, Age); // PANDN clears only the observed prefix.
         emitRR(Code, 0, 0x0f, 0x28, Age, Scratch, false); // MOVAPS
       }
+      // With the wider bank, spend a second bit in the same word to
+      // reject aliasing primary hashes. Use the six bits immediately
+      // below the prefix to avoid commonly aligned low bits. ROR makes
+      // them the BTS index, then ROL restores the exact i32 key.
+      constexpr unsigned WordShift = PrefixShift - 6;
+      if (Wide) {
+        emitRR(Code, 0, 0, 0x31, D, D, false);
+        emitRR(Code, 0, 0, 0xc1, 1, V, false);
+        Code.push_back(WordShift);
+        emitRR(Code, 0, 0x0f, 0xab, V, D, true);
+        emitRR(Code, 0, 0, 0xc1, 0, V, false);
+        Code.push_back(WordShift);
+      }
       HashBank(V);
-      emitRR(Code, 0, 0, 0x31, D, D, false);
+      if (!Wide)
+        emitRR(Code, 0, 0, 0x31, D, D, false);
       emitRR(Code, 0, 0x0f, 0xab, V, D, true);
       VectorRR(0x66, 0x6e, Scratch, D, true);
       TestBit(6);
@@ -3886,6 +3900,17 @@ struct WalkVersion {
       Patch(UseLow);
       VectorRR(0x66, 0x7e, Scratch, A, true);
       emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
+      if (Wide) {
+        // BT put the primary bit in CF. Mask the word to zero when
+        // it is clear. The second BT now tests both bits without a
+        // data-dependent branch. Coincident indices are harmless.
+        emitRR(Code, 0, 0, 0x19, V, V, true); // SBB V,V
+        emitRR(Code, 0, 0, 0x21, V, A, true);
+        emitRR(Code, 0, 0, 0x89, K, V, false);
+        emitRR(Code, 0, 0, 0xc1, 5, V, false);
+        Code.push_back(WordShift);
+        emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
+      }
       Local(BankScan, X86::COND_B);
       // Preserve the remaining absent prefixes and candidate root.
       auto Renew = [&] {

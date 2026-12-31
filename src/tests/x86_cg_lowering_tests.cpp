@@ -2345,6 +2345,13 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     const unsigned char WideBank[] = {0x6b, 0xf6, 0x03, 0xc1, 0xee, 0x05};
     const unsigned char InsertHigh[] = {0xc4, 0x43, 0x2d, 0x46, 0xd2, 8};
     const unsigned char ReadHigh[] = {0xc4, 0x43, 0x7d, 0x39, 0xd2, 1};
+    // Rotate bits 10..15 into the word index, then restore the key.
+    const unsigned char InsertSecond[] = {0xc1, 0xce, 10,   0x48, 0x0f,
+                                          0xab, 0xf7, 0xc1, 0xc6, 10};
+    // Mask the word by the primary carry and test the same second bit.
+    const unsigned char TestSecond[] = {0x48, 0x19, 0xf6, 0x48, 0x21,
+                                        0xf1, 0x89, 0xd6, 0xc1, 0xee,
+                                        10,   0x48, 0x0f, 0xa3, 0xf1};
     const unsigned char Clean[] = {0xc5, 0xf8, 0x77};
     llvm::StringMap<bool> Features;
     const bool Wide = V == Eligible &&
@@ -2353,6 +2360,8 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     EXPECT_EQ(Contains(WideBank), Wide);
     EXPECT_EQ(Contains(InsertHigh), Wide);
     EXPECT_EQ(Contains(ReadHigh), Wide);
+    EXPECT_EQ(Contains(InsertSecond), Wide);
+    EXPECT_EQ(Contains(TestSecond), Wide);
     EXPECT_EQ(Contains(Clean), Wide);
     EXPECT_FALSE(Contains(WideBank) && Contains(Bank));
     const bool Shared = Contains(Bank) || Contains(WideBank);
