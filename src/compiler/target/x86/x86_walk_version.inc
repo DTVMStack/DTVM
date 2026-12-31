@@ -269,15 +269,10 @@ struct WalkVersion {
   }
 
   unsigned checkProofAge(unsigned Origin, unsigned Trips, unsigned Scratch,
-                         LoopProofPolicy::Gate Gate, bool Packed = false) {
+                         LoopProofPolicy::Gate Gate) {
     ZEN_ASSERT(Gate.Threshold <= 127);
     emitRR(Code, 0x66, 0x0f, 0x7e, Origin, Scratch, false);
     emitRR(Code, 0, 0, 0x29, Trips, Scratch, false);
-    // The bank checks every request or renews on the adjacent path.
-    // Its age cannot pass 127 between checks, so word subtraction
-    // remains exact across a countdown wrap. Ignore the credit word.
-    if (Packed)
-      emitRR(Code, 0, 0x0f, 0xb7, Scratch, Scratch, false);
     emitRR(Code, 0, 0, 0x83, 7, Scratch, false);
     Code.push_back(Gate.Threshold);
     return taken(Gate);
@@ -3555,8 +3550,35 @@ struct WalkVersion {
       auto Vec = [&](unsigned Opcode, unsigned Dst, unsigned Src) {
         emitRR(Code, 0x66, 0x0f, Opcode, Dst, Src, false);
       };
-      // Map 15 hash bits into [0,1536). Construction and lookup use
-      // the same bit. A set bit always requires a real scan.
+      // Use a caller-saved register only when the entire versioned
+      // region leaves it untouched and all exit paths kill it.
+      unsigned Hot = 16, PrefixReg = 16;
+      for (unsigned R : {10u, 11u}) {
+        const auto Reg = GPR[R];
+        const auto *TRI = &F.getRegisterInfo();
+        bool Free = true;
+        for (unsigned I = First; I <= Last && Free; ++I)
+          for (const auto &MI : *F.getCgBasicBlock(I))
+            if (MI.readsRegister(Reg, TRI) || MI.modifiesRegister(Reg, TRI)) {
+              Free = false;
+              break;
+            }
+        if (Free &&
+            WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg)) {
+          if (Hot == 16)
+            Hot = R;
+          else
+            PrefixReg = R;
+        }
+      }
+      const bool Dedicated = Hot != 16;
+      // OldInvariant is the last fingerprint vector after skipping
+      // Scratch. Its low half covers both terminal fingerprint slices.
+      constexpr unsigned Spare = OldInvariant;
+      static_assert(Spare == 12 && Scratch == 10);
+      // Map 15 hash bits into [0,1536). Select folds the last 64
+      // positions onto the preceding 64 for both insertion and lookup.
+      // This can only add collisions. No fingerprint proves presence.
       auto HashBank = [&](unsigned R) {
         Hash(R);
         emitRR(Code, 0, 0, 0x6b, V, V, false);
@@ -3573,7 +3595,14 @@ struct WalkVersion {
           if (Width == 1) {
             unsigned Vector = FirstVector + (FirstVector >= Scratch);
             if (Write) {
+              // MakeBit leaves the i64 mask in D. At the last leaf
+              // always set a bit in the low half, preserving Spare.high.
+              if (!Dedicated && Vector == Spare)
+                emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, D, true);
               Vec(0xeb, Vector, Scratch); // POR
+            } else if (!Dedicated && Vector == Spare) {
+              Vec(0x70, Scratch, Spare);
+              Code.push_back(0x44); // Duplicate the shared low half.
             } else {
               emitRR(Code, 0, 0x0f, 0x28, Scratch, Vector, false); // MOVAPS
             }
@@ -3620,21 +3649,17 @@ struct WalkVersion {
         if (X != Scratch)
           emitRR(Code, 0, 0x0f, 0x57, X, X, false);
       }
-      // Word zero tracks the shared deadline, word one the distance
-      // budget. PINSRW preserves the prefix and both full identities.
-      auto PutWord = [&](unsigned Word, unsigned Reg) {
-        emitRR(Code, 0x66, 0x0f, 0xc4, Age, Reg, false);
-        Code.push_back(Word);
-      };
-      auto Protect = [&] {
-        emitRR(Code, 0, 0, 0x31, A, A, false);
-        emitRR(Code, 0, 0, 0x83, 0, A, false);
-        Code.push_back(WalkProofPolicy::MissProtection);
-        PutWord(1, A);
-      };
-      // The second lane represents prefixes still provably absent.
+      // A second unused GPR doubles the projection without growing the
+      // proof bank. Otherwise keep the narrow mask in the second lane.
       // Only a fresh bank can replenish it. The high half is
       // overwritten in BankLearn before the first read.
+      if (Dedicated)
+        emitRR(Code, 0, 0, 0x31, Hot, Hot, false);
+      const bool WidePrefix = PrefixReg != 16;
+      if (WidePrefix) {
+        emitRR(Code, 0, 0, 0x83, 1, PrefixReg, true);
+        Code.push_back(0xff); // OR r64, -1
+      }
       Vec(0x76, Age, Age);
       Save(Scratch, Trips);
       emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false); // MOVSS
@@ -3649,9 +3674,23 @@ struct WalkVersion {
         return false;
       Labels[BankReady] = Code.size();
       jump(OnExpiry,
-           checkProofAge(Age, Trips, V, WalkProofPolicy::sharedExpiry(), true));
+           checkProofAge(Age, Trips, V, WalkProofPolicy::sharedExpiry()));
       emitRR(Code, 0, 0, 0x85, D, D, false);
       jump(BankScan, X86::COND_E);
+      // A full exact match bypasses both tag and fingerprint probes.
+      if (!Dedicated) {
+        emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+        emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, V, true);
+      }
+      emitRR(Code, 0, 0, 0x39, K, Dedicated ? Hot : V, false);
+      auto OtherKey = SkipBlock(X86::COND_NE);
+      if (Dedicated)
+        emitRR(Code, 0, 0, 0x89, Hot, V, true);
+      emitRR(Code, 0, 0, 0xc1, 5, V, true);
+      Code.push_back(32);
+      emitRR(Code, 0, 0, 0x39, V, D, false);
+      jump(BankAbsent, X86::COND_E);
+      Patch(OtherKey);
       // Zero is an empty tag. A query at root zero still demands a
       // real probe. A full bank scans unfamiliar roots without eviction.
       for (unsigned X : {Low, High}) {
@@ -3676,8 +3715,6 @@ struct WalkVersion {
       // and Age[3] becomes zero, invalidating any previous exact miss.
       Save(Scratch, D);
       emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
-      emitRR(Code, 0, 0, 0x31, V, V, false);
-      PutWord(1, V);
       Labels[BankProbe] = Code.size();
       ProbeNode(BankHit, BankDone, true);
       JumpBack(BankProbe, X86::COND_NE);
@@ -3690,27 +3727,36 @@ struct WalkVersion {
       Code.push_back(Horizon);
       jump(BankEmpty, X86::COND_BE);
       jump(BankEmpty,
-           checkProofAge(Age, Trips, V, WalkProofPolicy::skipReplay(), true));
+           checkProofAge(Age, Trips, V, WalkProofPolicy::skipReplay()));
       emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
       Reload(Scratch, D);
-      // During construction: countdown, absent prefixes, root, zero.
-      // BTS/BT on a 32-bit register select (key >> 16) modulo 32.
+      // Both BT and BTR on a 64-bit register select (key >> 16)
+      // modulo 64. The narrow path uses BTS and BT modulo 32.
       // Keep the original key for the full multiplicative fingerprint.
       constexpr unsigned PrefixShift = 16;
       Labels[BankFold] = Code.size();
       ReadAndCompare();
       jump(BankDone, X86::COND_E);
-      Save(Scratch, V);
+      // D is scratch until MakeBit. Advance uses the saved address.
+      if (WidePrefix)
+        emitRR(Code, 0, 0, 0x89, V, D, false);
+      else
+        Save(Scratch, V);
       emitRR(Code, 0, 0, 0xc1, 5, V, false);
       Code.push_back(PrefixShift);
-      emitRR(Code, 0, 0, 0x31, D, D, false);
-      emitRR(Code, 0, 0x0f, 0xab, V, D, false);
-      Reload(Scratch, V);
-      Save(Scratch, D);
-      Vec(0x73, 7, Scratch);
-      Code.push_back(4);
-      Vec(0xdf, Scratch, Age); // PANDN clears only the observed prefix.
-      emitRR(Code, 0, 0x0f, 0x28, Age, Scratch, false); // MOVAPS
+      if (WidePrefix) {
+        emitRR(Code, 0, 0x0f, 0xb3, V, PrefixReg, true);
+        emitRR(Code, 0, 0, 0x89, D, V, false);
+      } else {
+        emitRR(Code, 0, 0, 0x31, D, D, false);
+        emitRR(Code, 0, 0x0f, 0xab, V, D, false);
+        Reload(Scratch, V);
+        Save(Scratch, D);
+        Vec(0x73, 7, Scratch);
+        Code.push_back(4);
+        Vec(0xdf, Scratch, Age); // PANDN clears only the observed prefix.
+        emitRR(Code, 0, 0x0f, 0x28, Age, Scratch, false); // MOVAPS
+      }
       HashBank(V);
       MakeBit();
       Select(true);
@@ -3737,16 +3783,19 @@ struct WalkVersion {
       // The prefix mask only loses bits. The fingerprint map only
       // gains bits. Neither set can confirm presence.
       Labels[BankTest] = Code.size();
-      emitRR(Code, 0x66, 0x0f, 0x7e, Age, A, true);
-      emitRR(Code, 0, 0, 0xc1, 5, A, true);
-      Code.push_back(32);
-      // A zero complement means the projection is saturated.
-      // SHR already set ZF, so no explicit comparison is required.
+      if (WidePrefix) {
+        emitRR(Code, 0, 0, 0x85, PrefixReg, PrefixReg, true);
+      } else {
+        emitRR(Code, 0x66, 0x0f, 0x7e, Age, A, true);
+        emitRR(Code, 0, 0, 0xc1, 5, A, true);
+        Code.push_back(32);
+      }
+      // TEST and SHR both leave ZF set on saturation.
       auto FullPrefix = SkipBlock(X86::COND_E);
       emitRR(Code, 0, 0, 0x89, K, V, false);
       emitRR(Code, 0, 0, 0xc1, 5, V, false);
       Code.push_back(PrefixShift);
-      emitRR(Code, 0, 0x0f, 0xa3, V, A, false);
+      emitRR(Code, 0, 0x0f, 0xa3, V, WidePrefix ? PrefixReg : A, WidePrefix);
       jump(BankAbsent, X86::COND_B);
       Patch(FullPrefix);
       HashBank(K);
@@ -3759,29 +3808,34 @@ struct WalkVersion {
       emitRR(Code, 0, 0x0f, 0xa3, V, A, true);
       Local(BankScan, X86::COND_B);
       // Preserve the remaining absent prefixes and candidate root.
-      auto Renew = [&] { PutWord(0, Trips); };
+      auto Renew = [&] {
+        Save(Scratch, Trips);
+        emitRR(Code, 0xf3, 0x0f, 0x10, Age, Scratch, false);
+      };
       Labels[BankAbsent] = Code.size();
       Renew();
       emitRR(Code, 0, 0, 0x31, D, D, false);
       jump(BankDone);
       Labels[BankScan] = Code.size();
-      // Consult the retained miss only after cheaper proofs fail.
-      // Age[2:3] holds [key, root]. An invalid root cannot match even
-      // if the candidate in Age[2] happens to equal the requested key.
-      emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+      // Only consult a trial after cheaper exclusions fail. Like the hot
+      // pair, a zero root invalidates both lanes, including a zero key.
+      const unsigned Trial = Dedicated ? Age : Spare;
+      emitRR(Code, 0, 0x0f, 0x12, Scratch, Trial, false);
       emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, V, true);
       emitRR(Code, 0, 0, 0x39, K, V, false);
-      auto OtherKey = SkipBlock(X86::COND_NE);
+      auto DifferentKey = SkipBlock(X86::COND_NE);
       emitRR(Code, 0, 0, 0xc1, 5, V, true);
       Code.push_back(32);
-      auto NotAdmitted = SkipBlock(X86::COND_E);
+      auto InvalidSpare = SkipBlock(X86::COND_E);
       emitRR(Code, 0, 0, 0x39, V, D, false);
-      auto OtherRoot = SkipBlock(X86::COND_NE);
-      Protect();
-      JumpBack(BankAbsent);
-      Patch(OtherRoot);
-      Patch(NotAdmitted);
-      Patch(OtherKey);
+      auto MissSpare = SkipBlock(X86::COND_NE);
+      // Reuse earns promotion. V holds the matched nonzero root.
+      Renew();
+      emitRR(Code, 0, 0, 0x31, D, D, false);
+      jump(BankAdmit);
+      Patch(MissSpare);
+      Patch(InvalidSpare);
+      Patch(DifferentKey);
       Save(Scratch, D);
       Labels[BankWalk] = Code.size();
       // All fallbacks leave through the same two local exits. Group
@@ -3792,20 +3846,23 @@ struct WalkVersion {
       ProbeNode(BankHit, BankEmpty, true, true);
       JumpBack(BankWalk, X86::COND_NE);
       // Null successor: D is zero but V still holds the last node key.
-      // A completed scan competes for the slot. Borrow on zero
-      // admits a trial without renewing the summary or granting
-      // protection. Otherwise spend one credit and keep the old pair.
-      // PEXTRW reads only the budget. Scratch still holds the root.
       Labels[BankEmpty] = Code.size();
       Reload(Scratch, V);
-      emitRR(Code, 0x66, 0x0f, 0xc5, A, Age, false);
-      Code.push_back(1);
-      emitRR(Code, 0, 0, 0x83, 5, A, false);
-      Code.push_back(1);
-      jump(BankAdmit, X86::COND_B);
-      PutWord(1, A);
-      emitRR(Code, 0, 0, 0x89, K, V, false);
-      // The first hit or a completed miss can answer consecutive
+      // V is a zero-extended logical root. Preserve the lower half
+      // of either destination, including the final fingerprint bits.
+      auto SaveMiss = [&](unsigned Slot) {
+        emitRR(Code, 0, 0, 0x89, K, A, false);
+        emitRR(Code, 0, 0, 0xc1, 4, A, true);
+        Code.push_back(32);
+        emitRR(Code, 0, 0, 0x09, V, A, true);
+        emitRR(Code, 0, 0, 0xc1, 0, A, true); // ROL swaps the two i32s.
+        Code.push_back(32);
+        emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, A, true);
+        emitRR(Code, 0, 0x0f, 0x16, Slot, Scratch, false);
+      };
+      SaveMiss(Trial);
+      jump(BankDone);
+      // A first hit can answer consecutive
       // identical requests. CarryKey preserves V across the latch and
       // prefix. Pack [cursor, root] into Scratch, leaving Age intact.
       // Both fields are logical i32s, including for wrapping aliases.
@@ -3832,26 +3889,23 @@ struct WalkVersion {
       jump(BankReady, X86::COND_NE);
       emitRR(Code, 0, 0, 0x89, A, D, false);
       Renew();
-      // Adjacent reuse overrides protection. V is the
-      // zero-extended logical root. MOVLHPS preserves both lower lanes.
-      emitRR(Code, 0, 0, 0x85, D, D, false);
-      auto Positive = SkipBlock(X86::COND_NE);
-      Protect();
-      Labels[BankAdmit] = Code.size();
-      emitRR(Code, 0, 0, 0x89, K, A, false);
-      emitRR(Code, 0, 0, 0xc1, 4, A, true);
-      Code.push_back(32);
-      emitRR(Code, 0, 0, 0x09, V, A, true);
-      emitRR(Code, 0, 0, 0xc1, 0, A, true); // ROL swaps the two i32s.
-      Code.push_back(32);
-      emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, A, true);
-      emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
-      Patch(Positive);
-      // Admission borrows Scratch for the pair.
-      // Restore the logical root and requested key for the next latch.
       Save(Scratch, V);
       emitRR(Code, 0, 0, 0x89, K, V, false);
       JumpBack(BankHit);
+      Labels[BankAdmit] = Code.size();
+      // Promote the verified trial and demote the old hot pair.
+      if (Dedicated) {
+        emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+        emitRR(Code, 0x66, 0x0f, 0x7e, Scratch, A, true);
+        emitRR(Code, 0x66, 0x0f, 0x6e, Scratch, Hot, true);
+        emitRR(Code, 0, 0x0f, 0x16, Age, Scratch, false);
+        emitRR(Code, 0, 0, 0x89, A, Hot, true);
+      } else {
+        emitRR(Code, 0, 0x0f, 0x12, Scratch, Age, false);
+        emitRR(Code, 0, 0x0f, 0x16, Spare, Scratch, false);
+        SaveMiss(Age);
+      }
+      jump(BankDone);
       if (Code.size() - Start <= WalkProofPolicy::SharedFilterBytes) {
         Jumps[Challenger].second = BankStart;
         MaxCodeBytes += WalkProofPolicy::SharedFilterBytes;

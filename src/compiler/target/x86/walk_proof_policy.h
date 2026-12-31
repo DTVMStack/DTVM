@@ -46,11 +46,7 @@ struct WalkProofPolicy {
   static constexpr unsigned FilterBytes = 736 + FilterAccountingBytes;
 
   // Optional cold tier for competing, deep read-only chains.
-  static constexpr unsigned SharedFilterBytes = 1216;
-
-  // Count only competing full misses. A reused pair survives two
-  // such walks. Hits and cheap exclusions do not consume credit.
-  static constexpr unsigned MissProtection = 2;
+  static constexpr unsigned SharedFilterBytes = 1312;
 
   // A shared filter amortizes a full walk over more than one pair of
   // roots. Allow two observation windows between successful skips.

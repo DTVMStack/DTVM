@@ -501,6 +501,7 @@ private:
   llvm::DenseMap<const MInstruction *, SharedExprInfo> FuncSeenExprs;
   llvm::SmallPtrSet<const MInstruction *, 16> PinnedSharedExprs;
   llvm::SmallPtrSet<const MInstruction *, 16> PinnedPhiExprs;
+  llvm::SmallPtrSet<const MInstruction *, 16> SharedTrees;
 
   // Undo logs for dominator tree scoping
   struct VarUndo {
@@ -1087,27 +1088,49 @@ private:
     NumVars = NewNumVars;
   }
 
-  void collectPhiPinnedExprs(const MInstruction *Inst) {
+  // The first use of a shared expression may replace its operands with
+  // equivalent locals. Those locals need not remain equivalent at a later
+  // statement (for example, a deferred local.tee result). Discover sharing
+  // before any in-place rewrite, including descendants of a shared root.
+  using ExprOwners = llvm::DenseMap<const MInstruction *, const MInstruction *>;
+
+  void collectPinnedExprs(const MInstruction *Inst, const MInstruction *Owner,
+                          ExprOwners &Owners, bool Shared = false) {
     if (!Inst || Inst->getKind() == MInstruction::CONSTANT ||
         Inst->getKind() == MInstruction::DREAD ||
         Inst->getKind() == MInstruction::PHI) {
       return;
     }
-    if (!PinnedPhiExprs.insert(Inst).second) {
-      return;
+    if (!Owner) {
+      if (!PinnedPhiExprs.insert(Inst).second)
+        return;
+    } else if (Inst != Owner) {
+      if (!Shared) {
+        auto Entry = Owners.try_emplace(Inst, Owner);
+        if (!Entry.second) {
+          if (Entry.first->second == Owner)
+            return;
+          Shared = true;
+        }
+      }
+      if (Shared && !SharedTrees.insert(Inst).second)
+        return;
     }
+    auto Visit = [&](const MInstruction *Child) {
+      collectPinnedExprs(Child, Owner, Owners, Shared);
+    };
     for (OperandNum I = 0, E = Inst->getNumOperands(); I != E; ++I) {
-      collectPhiPinnedExprs(Inst->getOperand(I));
+      Visit(Inst->getOperand(I));
     }
     if (const auto *Ld = llvm::dyn_cast<LoadInstruction>(Inst)) {
-      collectPhiPinnedExprs(Ld->getIndex());
+      Visit(Ld->getIndex());
     } else if (const auto *St = llvm::dyn_cast<StoreInstruction>(Inst)) {
-      collectPhiPinnedExprs(St->getIndex());
+      Visit(St->getIndex());
     } else if (const auto *Chk =
                    llvm::dyn_cast<WasmCheckMemoryAccessInstruction>(Inst)) {
-      collectPhiPinnedExprs(Chk->getBase());
+      Visit(Chk->getBase());
     } else if (const auto *IC = llvm::dyn_cast<ICallInstruction>(Inst)) {
-      collectPhiPinnedExprs(IC->getCalleeAddr());
+      Visit(IC->getCalleeAddr());
     }
   }
 
@@ -1123,13 +1146,17 @@ private:
     PinnedSharedExprs.clear();
     PinnedPhiExprs.clear();
     PhiVNs.clear();
+    SharedTrees.clear();
 
+    ExprOwners Owners;
     for (MBasicBlock *BB : RPOBlocks) {
       for (const MInstruction *Stmt : *BB) {
         if (const auto *Phi = llvm::dyn_cast<PhiInstruction>(Stmt)) {
           for (size_t J = 0; J < Phi->getNumIncoming(); ++J) {
-            collectPhiPinnedExprs(Phi->getIncomingValue(J));
+            collectPinnedExprs(Phi->getIncomingValue(J), nullptr, Owners);
           }
+        } else {
+          collectPinnedExprs(Stmt, Stmt, Owners);
         }
       }
     }
@@ -1143,13 +1170,102 @@ private:
     visitDomNode(0);
   }
 
+  // A pair of bit vectors can be equal, ordered alike in both domains,
+  // or ordered oppositely when only one operand has its sign bit set.
+  // Each bit denotes one possible (signed, unsigned) ordering.
+  enum : unsigned {
+    Equal = 1,
+    LL = 2,
+    GG = 4,
+    LG = 8,
+    GL = 16,
+    AllOrders = Equal | LL | GG | LG | GL
+  };
+  static unsigned orderMask(CmpInstruction::Predicate P, bool Swap) {
+    using C = CmpInstruction;
+    const unsigned SL = Swap ? GG | GL : LL | LG;
+    const unsigned SG = Swap ? LL | LG : GG | GL;
+    const unsigned UL = Swap ? GG | LG : LL | GL;
+    const unsigned UG = Swap ? LL | GL : GG | LG;
+    switch (P) {
+    case C::ICMP_EQ:
+      return Equal;
+    case C::ICMP_NE:
+      return AllOrders ^ Equal;
+    case C::ICMP_SLT:
+      return SL;
+    case C::ICMP_SLE:
+      return SL | Equal;
+    case C::ICMP_SGT:
+      return SG;
+    case C::ICMP_SGE:
+      return SG | Equal;
+    case C::ICMP_ULT:
+      return UL;
+    case C::ICMP_ULE:
+      return UL | Equal;
+    case C::ICMP_UGT:
+      return UG;
+    case C::ICMP_UGE:
+      return UG | Equal;
+    default:
+      return 0;
+    }
+  }
+
+  struct EdgeFact {
+    uint32_t LHS, RHS;
+    MType::Kind Kind;
+    unsigned Orders;
+  };
+  llvm::SmallVector<EdgeFact, 4> EdgeFacts;
+
+  // Read the terminal statement's VNs before recursing into any child.
+  // Earlier exits, duplicate edges and loop headers cannot certify a fact.
+  const BrIfInstruction *getEdgeFact(uint32_t RPO, EdgeFact &Fact) const {
+    const auto &BB = *RPOBlocks[RPO];
+    if (!BB.getNumStatements() || !BlockNonTermTargets[RPO].empty() ||
+        BlockHasCarryChain[BB.getIdx()] || EdgeFacts.size() >= 4)
+      return nullptr;
+    const auto *Br =
+        llvm::dyn_cast<BrIfInstruction>(BB.begin()[BB.getNumStatements() - 1]);
+    if (!Br || !Br->hasFalseBlock() ||
+        Br->getTrueBlock() == Br->getFalseBlock())
+      return nullptr;
+    const auto *Cmp = llvm::dyn_cast<CmpInstruction>(Br->getOperand<0>());
+    if (!Cmp || !StmtVisitedVN.lookup(Cmp))
+      return nullptr;
+    const auto *L = Cmp->getOperand<0>();
+    const auto *R = Cmp->getOperand<1>();
+    if (!L->getType()->isInteger())
+      return nullptr;
+    Fact = {getSimpleExprVN(L), getSimpleExprVN(R), L->getType()->getKind(), 0};
+    Fact.Orders = orderMask(Cmp->getPredicate(), Fact.LHS > Fact.RHS);
+    if (Fact.LHS > Fact.RHS)
+      std::swap(Fact.LHS, Fact.RHS);
+    return Fact.LHS && Fact.Orders ? Br : nullptr;
+  }
+
   void visitDomNode(uint32_t RPO) {
     MemEntries.clear();
     processBlock(RPO);
+    EdgeFact Fact{};
+    const auto *Br = getEdgeFact(RPO, Fact);
     for (uint32_t ChildRPO : DomChildren[RPO]) {
       const ScopeMark M = pushScope();
       invalidateOnMergeEntry(ChildRPO, RPO);
+      const auto *Child = RPOBlocks[ChildRPO];
+      const bool Push =
+          Br && TruePreds[ChildRPO].size() == 1 &&
+          (Child == Br->getTrueBlock() || Child == Br->getFalseBlock());
+      if (Push) {
+        EdgeFacts.push_back(Fact);
+        if (Child == Br->getFalseBlock())
+          EdgeFacts.back().Orders ^= AllOrders;
+      }
       visitDomNode(ChildRPO);
+      if (Push)
+        EdgeFacts.pop_back();
       popScope(M);
     }
   }
@@ -1512,6 +1628,19 @@ private:
         return Inst;
       }
       const auto Pred = llvm::cast<CmpInstruction>(Inst)->getPredicate();
+      if (!EdgeFacts.empty() && OpVNs.size() == 2 && OpVNs[0] && OpVNs[1]) {
+        auto [L, R] = std::minmax(OpVNs[0], OpVNs[1]);
+        unsigned Possible = AllOrders;
+        for (const auto &Fact : EdgeFacts)
+          if (Fact.LHS == L && Fact.RHS == R &&
+              Fact.Kind == LHS->getType()->getKind())
+            Possible &= Fact.Orders;
+        if (Possible && Possible != AllOrders) {
+          const unsigned Truth = orderMask(Pred, OpVNs[0] > OpVNs[1]);
+          if (Truth && (!(Possible & Truth) || (Possible & Truth) == Possible))
+            return makeIntConst(BB, Ty, (Possible & Truth) != 0);
+        }
+      }
       if (OpVNs.size() == 2 && OpVNs[0] != 0 && OpVNs[0] == OpVNs[1]) {
         switch (Pred) {
         case CmpInstruction::ICMP_EQ:
@@ -1933,6 +2062,11 @@ private:
       PinnedSharedExprs.insert(Inst);
       return {Inst, 0};
     }
+
+    // An earlier assignment with a valid VN may replace the whole tree
+    // above. Otherwise leave its original snapshot reads intact.
+    if (SharedTrees.contains(Inst))
+      return {Inst, 0};
 
     // 6. Recursively rewrite children.
     const bool ChildIsCarry = (Inst->getKind() == MInstruction::ADC ||
