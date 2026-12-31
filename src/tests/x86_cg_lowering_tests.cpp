@@ -3019,7 +3019,15 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       const bool Extra = Capped && V != LiveRepairXMM10;
       EXPECT_EQ(Contains(SaveAbsent), Extra);
       EXPECT_EQ(Contains(ProbeAbsent), Extra);
-      EXPECT_EQ(Contains(MayInsert), Extra);
+      // A store using the root register as a shifted index changes
+      // the root. Those variants cannot learn from all warm misses.
+      const bool Rolling = Extra && V != OverlapKey && V != OverlapNext;
+      const unsigned char Push[] = {0x66, 0x41, 0x0f, 0x73, 0xfa, 0x04,
+                                    0xf3, 0x45, 0x0f, 0x10, 0xd1};
+      const unsigned char Keep[] = {0x66, 0x45, 0x0f, 0x70, 0xd2, 0x39};
+      EXPECT_EQ(Contains(Push), Rolling);
+      EXPECT_EQ(Contains(Keep), Rolling);
+      EXPECT_EQ(Contains(MayInsert), Extra && !Rolling);
     }
     EXPECT_EQ(Contains(Head), RepairKey);
     EXPECT_EQ(Contains(Terminal), RepairKey);

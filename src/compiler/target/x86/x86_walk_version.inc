@@ -1688,6 +1688,9 @@ struct WalkVersion {
     // Retain and RepairKey are mutually exclusive. A repairable lookup
     // has no position history and may reuse its cursor register.
     const bool RepairMiss = LimitRepair && Access.MissingScratch;
+    // Only an immutable root guarantees every warm scan belongs to
+    // the same chain. A tagged walk can also scan a foreign root.
+    const bool RollingMiss = RepairMiss && !Access.Tagged;
     const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
     auto CopyBlock = [&](unsigned Number) {
       for (auto &MI : *F.getCgBasicBlock(Number)) {
@@ -2397,9 +2400,19 @@ struct WalkVersion {
         emitRR(Code, 0x66, 0x0f, 0xef, ShortCost, ShortCost, false);
       }
       Labels[Deep] = Code.size();
-      ProbeNode(Repeat ? WarmHit : Done, Done, false);
+      ProbeNode(Repeat ? WarmHit : Done, RollingMiss ? ReducedMiss : Done, false);
       ProbeNode(Repeat ? WarmHit : Done, Done, true);
       JumpBack(Deep, X86::COND_NE);
+      if (RollingMiss) {
+        // Both null exits have consumed the entire chain. Push the
+        // absent key into the low lane and discard the oldest. These
+        // register-only moves preserve the guest terminal flags.
+        Labels[ReducedMiss] = Code.size();
+        Save(HitKey, K);
+        emitRR(Code, 0x66, 0x0f, 0x73, 7, HitCursor, false);
+        Code.push_back(4);
+        emitRR(Code, 0xf3, 0x0f, 0x10, HitCursor, HitKey, false);
+      }
       jump(Done);
     };
     emitRR(Code, 0, 0, 0x83, 7, Trips, false);
@@ -2769,6 +2782,11 @@ struct WalkVersion {
     // negative remains useful even after the invariant mask reaches zero.
     if (RepairMiss)
       Save(HitCursor, K);
+    if (RollingMiss) {
+      // Duplicate the first miss so all lanes are valid, including zero.
+      emitRR(Code, 0x66, 0x0f, 0x70, HitCursor, HitCursor, false);
+      Code.push_back(0);
+    }
     if (RememberMiss && !Fingerprint) {
       Save(HitKey, K);
       emitRR(Code, 0x66, 0x0f, 0x62, Maximum, HitKey, false);
@@ -2954,6 +2972,16 @@ struct WalkVersion {
       Reload(HitKey, D);
     } else
       Reload(Move.Detach ? Tag : Second, D);
+    // Broadcast a query or replacement key and return the exact match
+    // mask in R. PCMPEQD and MOVMSKPS preserve all 32 key bits.
+    auto MatchMissLanes = [&](unsigned Key, unsigned R) {
+      Save(HitKey, Key);
+      emitRR(Code, 0x66, 0x0f, 0x70, HitKey, HitKey, false);
+      Code.push_back(0);
+      emitRR(Code, 0x66, 0x0f, 0x76, HitKey, HitCursor, false);
+      emitRR(Code, 0, 0x0f, 0x50, R, HitKey, false);
+      emitRR(Code, 0, 0, 0x85, R, R, false);
+    };
     if (RepairMiss) {
       // Only the active root reaches this point. Demand the second
       // node first, avoiding a comparison when a short chain ends
@@ -2962,6 +2990,10 @@ struct WalkVersion {
       Reload(HitCursor, V);
       emitRR(Code, 0, 0, 0x39, K, V, false);
       jump(Missing, X86::COND_E);
+      if (RollingMiss) {
+        MatchMissLanes(K, V);
+        jump(Missing, X86::COND_NE);
+      }
     }
     if (Access.Tagged && !Move.Detach) {
       jump(ScanPair);
@@ -3064,9 +3096,34 @@ struct WalkVersion {
         // A possible insertion retires the negative even on a foreign
         // root. Otherwise the stride check below must still prove a
         // complete key write. Partial and link writes retire all facts.
-        Reload(HitCursor, R);
-        emitRR(Code, 0, 0, 0x39, S, R, false);
-        jump(StopRepair, X86::COND_E);
+        if (RollingMiss) {
+          // Keep one unaffected negative on partial conflict. Drop
+          // all proof state when every lane matches. Otherwise a zero
+          // bit exists and at most three rotations bring its witness
+          // to lane zero. The stride check still runs before reuse.
+          MatchMissLanes(S, R);
+          const auto NoConflict = SkipBlock(X86::COND_E);
+          emitRR(Code, 0, 0, 0x83, 7, R, false);
+          Code.push_back(15);
+          jump(StopRepair, X86::COND_E);
+          const auto Rotate = Code.size();
+          emitRR(Code, 0, 0, 0xd1, 5, R, false);
+          const auto Safe = SkipBlock(X86::COND_AE);
+          emitRR(Code, 0x66, 0x0f, 0x70, HitCursor, HitCursor, false);
+          Code.push_back(0x39);
+          Code.push_back(char(0xeb));
+          const auto Delta = int64_t(Rotate) - int64_t(Code.size()) - 1;
+          ZEN_ASSERT(llvm::isInt<8>(Delta));
+          Code.push_back(char(Delta));
+          Patch(Safe);
+          emitRR(Code, 0x66, 0x0f, 0x70, HitCursor, HitCursor, false);
+          Code.push_back(0);
+          Patch(NoConflict);
+        } else {
+          Reload(HitCursor, R);
+          emitRR(Code, 0, 0, 0x39, S, R, false);
+          jump(StopRepair, X86::COND_E);
+        }
       }
       // Test the actual stride, including strides larger than the
       // BT period. Partial keys and possible link writes retire all
