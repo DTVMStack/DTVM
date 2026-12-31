@@ -2244,6 +2244,11 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
 TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
   enum Variant {
     Eligible,
+    PatchKey,
+    PatchLink,
+    PartialKey,
+    LivePatch,
+    ChangedKey,
     DisjointStore,
     ReadBeforeStore,
     LiveR10,
@@ -2257,11 +2262,13 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     ExitValue,
     PreservedAddress
   };
-  for (auto V : {Eligible, DisjointStore, ReadBeforeStore, LiveR10, LiveBoth,
+  for (auto V : {Eligible, PatchKey, PatchLink, PartialKey, LivePatch,
+                 ChangedKey, DisjointStore, ReadBeforeStore, LiveR10, LiveBoth,
                  RedefineAddress, LatchAddress, LatchValue, PrefixAddress,
                  PrefixValue, ExitAddress, ExitValue, PreservedAddress}) {
     SCOPED_TRACE(V);
-    const bool Output = V == DisjointStore || V == ReadBeforeStore;
+    const bool Patch = V >= PatchKey && V <= ChangedKey;
+    const bool Output = Patch || V == DisjointStore || V == ReadBeforeStore;
     const bool FullBank = V == Eligible || V == DisjointStore;
     CompileContext Ctx;
     Ctx.Lazy = true;
@@ -2317,12 +2324,19 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     emitCondBr(MF, *Step, Scan, X86::COND_NE);
     Step->addSuccessorWithoutProb(Latch);
     if (Output) {
-      if (V == ReadBeforeStore)
+      if (V == ReadBeforeStore || V == LivePatch)
         Emit(Latch, X86::MOV32rr, {Def(X86::R8D), Reg(Addr)});
       Emit(Latch, X86::MOV32rr, {Def(Addr), Reg(X86::EDI)});
       Emit(Latch, X86::SHL32ri, {Def(Addr), Reg(Addr), Imm(4)});
+      if (V == ChangedKey)
+        Emit(Latch, X86::MOV32rr, {Def(X86::EDX), Reg(X86::R9D)});
+      const int Offset = V == PatchLink    ? 0
+                         : V == PartialKey ? 5
+                         : Patch           ? 4
+                                           : 8;
       Emit(Latch, X86::MOV32mr,
-           {Reg(X86::RAX), Imm(1), Reg(Scaled), Imm(8), Reg(0), Reg(X86::R9D)});
+           {Reg(X86::RAX), Imm(1), Reg(Scaled), Imm(Offset), Reg(0),
+            Reg(Patch ? X86::EDX : X86::R9D)});
     }
     if (V == LatchAddress || V == LatchValue)
       Emit(Latch, X86::MOV32rr,
@@ -2366,7 +2380,8 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
                                         10,   0x48, 0x0f, 0xa3, 0xf1};
     const unsigned char Clean[] = {0xc5, 0xf8, 0x77};
     llvm::StringMap<bool> Features;
-    const bool Wide = FullBank && llvm::sys::getHostCPUFeatures(Features) &&
+    const bool Wide = (FullBank || V == PatchKey) &&
+                      llvm::sys::getHostCPUFeatures(Features) &&
                       Features.lookup("avx") && Features.lookup("avx2");
     EXPECT_EQ(Contains(WideBank), Wide);
     EXPECT_EQ(Contains(InsertHigh), Wide);
@@ -2374,6 +2389,10 @@ TEST(X86CgLowering, SharedLookupRequiresDeadProbeOutputs) {
     EXPECT_EQ(Contains(InsertSecond), Wide);
     EXPECT_EQ(Contains(TestSecond), Wide);
     EXPECT_EQ(Contains(Clean), Wide);
+    if (Patch) {
+      EXPECT_FALSE(Contains(Bank));
+      continue;
+    }
     EXPECT_FALSE(Contains(WideBank) && Contains(Bank));
     const bool Shared = Contains(Bank) || Contains(WideBank);
     EXPECT_EQ(Contains(Filter), V != ReadBeforeStore);
@@ -3019,7 +3038,15 @@ TEST(X86CgLowering, ScopeLookupFactsByRootAndField) {
       const bool Extra = Capped && V != LiveRepairXMM10;
       EXPECT_EQ(Contains(SaveAbsent), Extra);
       EXPECT_EQ(Contains(ProbeAbsent), Extra);
-      EXPECT_EQ(Contains(MayInsert), Extra);
+      // A store using the root register as a shifted index changes
+      // the root. Those variants cannot learn from all warm misses.
+      const bool Rolling = Extra && V != OverlapKey && V != OverlapNext;
+      const unsigned char Push[] = {0x66, 0x41, 0x0f, 0x73, 0xfa, 0x04,
+                                    0xf3, 0x45, 0x0f, 0x10, 0xd1};
+      const unsigned char Keep[] = {0x66, 0x45, 0x0f, 0x70, 0xd2, 0x39};
+      EXPECT_EQ(Contains(Push), Rolling);
+      EXPECT_EQ(Contains(Keep), Rolling);
+      EXPECT_EQ(Contains(MayInsert), Extra && !Rolling);
     }
     EXPECT_EQ(Contains(Head), RepairKey);
     EXPECT_EQ(Contains(Terminal), RepairKey);
