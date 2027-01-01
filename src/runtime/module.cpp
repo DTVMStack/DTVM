@@ -185,8 +185,8 @@ Module::~Module() {
 
 void Module::releaseMemoryAllocatorCache() { MemoryAllocator.reset(); }
 
-ModuleUniquePtr Module::newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
-                                  const std::string &EntryHint) {
+ModuleUniquePtr Module::parseModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
+                                    const std::string &EntryHint) {
   void *ObjBuf = RT.allocate(sizeof(Module));
   ZEN_ASSERT(ObjBuf);
 
@@ -212,6 +212,12 @@ ModuleUniquePtr Module::newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
 
   Mod->CodeHolder = std::move(CodeHolder);
 
+  return Mod;
+}
+
+ModuleUniquePtr Module::newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
+                                  const std::string &EntryHint) {
+  auto Mod = parseModule(RT, std::move(CodeHolder), EntryHint);
   if (Mod->NumInternalFunctions > 0) {
     action::performJITCompile(*Mod);
   }

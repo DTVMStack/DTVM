@@ -217,3 +217,13 @@ When `Runtime::setWASIDeterministic(true, base_time_ns, seed)` is enabled,
   without advancing virtual time; if no FD is ready, clock-bearing calls fall
   through to deterministic clock advancement and FD-only calls return
   `__WASI_ENOSYS`.
+
+## Precompiled Wasm
+
+On Linux x86-64 outside SGX, SinglePass exposes explicit precompile, save
+and trusted load APIs (see [user guide](../../user-guide.md#precompiled-wasm)).
+V1 stores six little-endian u32 fields (DTVM magic, version, Wasm length, code
+length, function count, fixup count), Wasm, the compatibility key, u32 entry
+offsets, u32 fixup offsets, native code and a BLAKE2b-256 checksum covering all
+preceding bytes. Rebuild on incompatibility. Only validated, relocated, RX
+code is published. This path bypasses the process cache.

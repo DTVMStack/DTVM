@@ -24,6 +24,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64) &&  \
+    defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_SGX)
+#define ZEN_HAS_WASM_PRECOMPILATION
+#endif
+
 namespace zen::runtime {
 
 class HostModule;
@@ -172,6 +177,20 @@ public:
 
   /// \warning not thread-safe
   bool unloadModule(const Module *Mod) noexcept;
+
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+  /// Compile without executing or registering the module. Not thread-safe.
+  common::Error precompileModule(const std::string &Filename,
+                                 std::vector<uint8_t> &Artifact);
+  static common::Error
+  savePrecompiledModule(const std::string &Filename,
+                        const std::vector<uint8_t> &Artifact);
+  /// Trusted native code only. Optionally require an exact source match.
+  /// Not thread-safe; unload before reusing the same filename.
+  common::MayBe<Module *>
+  loadPrecompiledModule(const std::string &Filename,
+                        const std::string &ExpectedWasm = "");
+#endif
 
 #ifdef ZEN_ENABLE_EVM
   /// \warning not thread-safe
