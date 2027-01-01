@@ -880,8 +880,9 @@ if(ZEN_ENABLE_SPEC_TEST)
       )
       add_custom_target(
         lazy_walk_wasm
-        DEPENDS "${LAZY_WALK_SPEC_DIR}/lookup_region_repair.json"
-                "${CMAKE_BINARY_DIR}/wast/spec_extra/linear_probes/linear_probes.json"
+        DEPENDS
+          "${LAZY_WALK_SPEC_DIR}/lookup_region_repair.json"
+          "${CMAKE_BINARY_DIR}/wast/spec_extra/linear_probes/linear_probes.json"
       )
       add_dependencies(lazyJitGreedyOndemandTests lazy_walk_wasm)
       target_compile_definitions(
