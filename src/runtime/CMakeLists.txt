@@ -18,11 +18,7 @@ if(ZEN_ENABLE_EVM)
   list(APPEND RUNTIME_SRCS evm_module.cpp evm_instance.cpp)
 endif()
 
-if(ZEN_ENABLE_SINGLEPASS_JIT
-   AND ZEN_BUILD_TARGET_X86_64
-   AND ZEN_BUILD_PLATFORM_LINUX
-   AND NOT ZEN_ENABLE_SGX
-)
+if(ZEN_HAS_WASM_PRECOMPILATION)
   list(APPEND RUNTIME_SRCS precompiled.cpp)
   # Invalidate persistent code when the compiler or runtime ABI changes.
   file(

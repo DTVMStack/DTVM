@@ -28,8 +28,12 @@
 #include <variant>
 #include <vector>
 
-#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && defined(ZEN_BUILD_TARGET_X86_64) &&  \
-    defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_SGX)
+#if defined(ZEN_ENABLE_SINGLEPASS_JIT) && !defined(ZEN_ENABLE_SGX) &&          \
+    ((defined(ZEN_BUILD_TARGET_X86_64) &&                                      \
+      defined(ZEN_BUILD_PLATFORM_LINUX)) ||                                    \
+     (defined(ZEN_BUILD_TARGET_AARCH64) &&                                     \
+      (defined(ZEN_BUILD_PLATFORM_LINUX) ||                                    \
+       defined(ZEN_BUILD_PLATFORM_DARWIN))))
 #define ZEN_HAS_WASM_PRECOMPILATION
 #endif
 

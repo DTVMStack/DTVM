@@ -222,8 +222,9 @@ Refer to [docs/user-guide.md](docs/user-guide.md) for command-line arguments.
 
 ### Precompiled Wasm
 
-On Linux x86-64, compile once with SinglePass and run the result in a new
-process. **Only load artifacts you trust as native executables.**
+On Linux x86-64, Linux ARM64 and Apple Silicon, compile once with SinglePass
+and run the result in a new process on the same target.
+**Only load artifacts you trust as native executables.**
 
 ```sh
 dtvm i32.wasm --precompile i32.dtvm
