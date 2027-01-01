@@ -603,10 +603,22 @@ allocation. These rules are disabled for dWasm.
   below the entry guard. Dynamic counts retain the runtime guard.
   In serial Linux x86-64 lazy compilation, a short first i32 argument
   traced through entry copies to the countdown may defer generation.
-  Use a page-tail gate to resolve the first long call under the
-  foreground lock. Publish an immutable complete body and retain the
-  cold mapping for active calls. When the gate does not fit, keep the
-  plain scan. Background tiering, OSR and dWasm do not use this gate.
+  Capture only relocation-free instruction fragments, register numbers
+  and final scan and exit offsets. Require a straight-line prologue
+  with no fixups. Place the immutable recipe and gate in unused page
+  padding. If they do not fit, retain the ordinary scan.
+  After a short first call, batches below 127 bypass the resolver.
+  For the first batch of 127–1023 requests, advance the stub by one
+  byte past a NOP and use the scan. A second such demand or a batch of
+  at least 1024 requests pays for generation. A long first call still
+  compiles normally. This is a bounded demand estimate, independent
+  of wall time and guest keys.
+  Under the serial foreground lock, recheck the stub and emit only
+  the prologue and proof region into one fresh page. Jump to the
+  original scan on rejection or retirement and the original exit on
+  completion. Publish after RX protection. Retain the cold mapping
+  for in-flight calls. No proof contents survive the call. Background
+  tiering, OSR and dWasm do not use this gate.
   A link-tracked key test may select the two halves of its fingerprint
   word together without changing the bit projection or link footprint.
 

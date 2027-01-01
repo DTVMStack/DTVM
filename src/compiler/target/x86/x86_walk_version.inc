@@ -1740,10 +1740,10 @@ struct WalkVersion {
       return false;
     };
     Access.RootFromKey = Access.Retain && RootFromKey();
-    if (emitLookup(F, Join, Trips, D, V, K, Memory, Access, Decrement, Emit))
+    if (emitLookup(&F, Join, Trips, D, V, K, Memory, Access, Decrement, Emit))
       return true;
-    if ((Memory.DeferredWalk && *Memory.DeferredWalk) || !UpdateWrites ||
-        !Access.Retain)
+    if ((Memory.DeferredWalk && Memory.DeferredWalk->ExitBlock) ||
+        !UpdateWrites || !Access.Retain)
       return false;
     // A repeated conditional latch can exhaust a short branch or the
     // code budget. Retry once with the original single-root lowering.
@@ -1752,20 +1752,26 @@ struct WalkVersion {
     std::fill(std::begin(Labels), std::end(Labels), 0);
     Access.Measure = Access.CanRepeat = Access.Retain = false;
     Access.HasOutput = Access.RootFromKey = false;
-    return emitLookup(F, Join, Trips, D, V, K, Memory, Access, Decrement, Emit);
+    return emitLookup(&F, Join, Trips, D, V, K, Memory, Access, Decrement,
+                      Emit);
   }
 
-  template <typename Encode>
-  bool emitLookup(const CgFunction &F, unsigned Join, unsigned Trips,
-                  unsigned D, unsigned V, unsigned K, WalkMemory Memory,
-                  const LookupAccess &Access, const CgInstruction *Decrement,
-                  const Encode &Emit) {
+  bool emitLookup(
+      const CgFunction *F, unsigned Join, unsigned Trips, unsigned D,
+      unsigned V, unsigned K, WalkMemory Memory, const LookupAccess &Access,
+      const CgInstruction *Decrement,
+      llvm::function_ref<bool(CgInstruction &, SmallVectorImpl<char> &)> Emit,
+      const WalkRegion *Recipe = nullptr) {
     const auto &Read = Access.Read;
     const auto &Compare = Access.Compare;
     const auto &Advance = Access.Advance;
     const bool Repeat = Access.CanRepeat && Access.Measure;
     const bool Retain = Repeat && Access.Retain;
 
+    // Replay only accepts a prevalidated bank. It has neither a live
+    // CgFunction nor a history path that needs further liveness queries.
+    ZEN_ASSERT((F != nullptr) != (Recipe != nullptr));
+    ZEN_ASSERT(!Recipe || (!Retain && !Access.Move.Detach));
     const bool ConditionalOutput =
         Join != Last && Access.DisjointWrites && Retain;
     const bool Mutable = Join != Last && !ConditionalOutput;
@@ -1777,9 +1783,19 @@ struct WalkVersion {
     // Only an immutable root guarantees every warm scan belongs to
     // the same chain. A tagged walk can also scan a foreign root.
     const bool RollingMiss = RepairMiss && !Access.Tagged;
-    const auto Skip = F.getCgBasicBlock(Join)->back().getOperand(1).getImm();
+    const auto Skip =
+        Recipe ? Recipe->Skip
+               : F->getCgBasicBlock(Join)->back().getOperand(1).getImm();
     auto CopyBlock = [&](unsigned Number) {
-      for (auto &MI : *F.getCgBasicBlock(Number)) {
+      if (Recipe) {
+        const auto &Part = Number == First  ? Recipe->Prefix
+                           : Number == Last ? Recipe->Latch
+                           : Number == Join ? Recipe->Predicate
+                                            : Recipe->Update;
+        Part.appendTo(Code);
+        return true;
+      }
+      for (auto &MI : *F->getCgBasicBlock(Number)) {
         // Recover space for the history path without moving the plain
         // scan on tables where the key already determines the root.
         if (Retain && !Access.RootFromKey && &MI == Decrement) {
@@ -1945,7 +1961,7 @@ struct WalkVersion {
     // before the first link store. Never repeat even a prefix load.
     auto CopyUpdate = [&](bool Preserve) {
       for (unsigned I = Join + 1; I < Last; ++I) {
-        for (auto &MI : *F.getCgBasicBlock(I)) {
+        for (auto &MI : *F->getCgBasicBlock(I)) {
           if (&MI == Move.Detach) {
             if (!Preserve)
               Labels[Detach] = Code.size();
@@ -2001,9 +2017,10 @@ struct WalkVersion {
     // only if neither writes any alias. The indexed address is scratch
     // here: a match reconstructs it, and a miss resumes before the scan.
     auto PreservesKey = [&](unsigned B) {
-      return llvm::none_of(*F.getCgBasicBlock(B), [&](const CgInstruction &MI) {
-        return MI.modifiesRegister(GPR[V], &F.getRegisterInfo());
-      });
+      return llvm::none_of(
+          *F->getCgBasicBlock(B), [&](const CgInstruction &MI) {
+            return MI.modifiesRegister(GPR[V], &F->getRegisterInfo());
+          });
     };
     bool CarryKey = Retain && Access.AddressBytes && PreservesKey(First);
     for (unsigned I = Join; CarryKey && I <= Last; ++I)
@@ -2020,15 +2037,15 @@ struct WalkVersion {
       // link-tracked searches with a proven scalar i32 return in EAX.
       const unsigned Reg = GPR[R];
       if (Reg == X86::RDX && Access.LinkIndex < 16) {
-        const auto *Type = F.getFunction().getFunctionType();
+        const auto *Type = F->getFunction().getFunctionType();
         if (!Type || !Type->getReturnType()->isI32())
           return false;
       } else if (Reg != X86::RCX && Reg != X86::RSI && Reg != X86::RDI &&
                  Reg != X86::R8 && Reg != X86::R9 && Reg != X86::R10 &&
                  Reg != X86::R11)
         return false;
-      auto *TRI = &F.getRegisterInfo();
-      for (const auto &MI : *F.getCgBasicBlock(Last)) {
+      auto *TRI = &F->getRegisterInfo();
+      for (const auto &MI : *F->getCgBasicBlock(Last)) {
         if (MI.readsRegister(Reg, TRI))
           return false;
         // A store may form a new address from the result cursor. A
@@ -2041,7 +2058,7 @@ struct WalkVersion {
             encodeGPR32(MI.getOperand(0).getReg()) == R)
           return true;
       }
-      for (const auto &MI : *F.getCgBasicBlock(First)) {
+      for (const auto &MI : *F->getCgBasicBlock(First)) {
         if (MI.readsRegister(Reg, TRI))
           return false;
         if ((MI.getOpcode() == X86::MOV32rr || MI.getOpcode() == X86::MOV32rm ||
@@ -2049,15 +2066,15 @@ struct WalkVersion {
             encodeGPR32(MI.getOperand(0).getReg()) == R)
           break;
       }
-      return WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg);
+      return WalkCheckpoint::available(*F->getCgBasicBlock(Last + 1), Reg);
     };
     // Every unconditional latch store passed separateField against both
     // observed words. Replay the latch once per request, including skipped
     // scans. Keep conditional or live-output paths on their original policy.
-    const bool DeadTerminal = RememberMiss && Access.AddressShift && CarryKey &&
-                              Join == Last && Last + 1 < F.size() &&
-                              DeadAfterProbe(Access.Address) &&
-                              DeadAfterProbe(V);
+    const bool DeadTerminal =
+        !Recipe && RememberMiss && Access.AddressShift && CarryKey &&
+        Join == Last && Last + 1 < F->size() &&
+        DeadAfterProbe(Access.Address) && DeadAfterProbe(V);
     const bool SampledOutput = Access.HasOutput && !DeadTerminal;
     const auto Admission = Policy.admission(SampledOutput);
     const bool Fingerprint = Admission.deferred();
@@ -2067,20 +2084,20 @@ struct WalkVersion {
     // may be consumed before an independent definition.
     const bool DirectPatch = Join == Last && Access.PatchKey < 16;
     const bool LinkPatch = Access.LinkIndex < 16;
-    bool PatchBank = (DirectPatch || Mutable) && !RepairKey && !Move.Detach &&
-                     (Access.PatchKey < 16 || LinkPatch) &&
-                     !Access.ComputedKey && Last + 1 < F.size() &&
-                     DeadAfterProbe(Access.Address) && DeadAfterProbe(V) &&
-                     supportsWideLookup();
+    bool PatchBank =
+        Recipe || ((DirectPatch || Mutable) && !RepairKey && !Move.Detach &&
+                   (Access.PatchKey < 16 || LinkPatch) && !Access.ComputedKey &&
+                   Last + 1 < F->size() && DeadAfterProbe(Access.Address) &&
+                   DeadAfterProbe(V) && supportsWideLookup());
     // A known countdown below the entry guard cannot start the
     // mutable trial. Leave its entire proof out of the code stream.
     // Unknown or overwritten bounds keep the normal dynamic decision.
-    if (PatchBank && First) {
-      const auto &Preheader = *F.getCgBasicBlock(First - 1);
+    if (!Recipe && PatchBank && First) {
+      const auto &Preheader = *F->getCgBasicBlock(First - 1);
       auto I = Preheader.end();
       for (unsigned Left = 12; I != Preheader.begin() && Left; --Left) {
         const auto &MI = *--I;
-        if (!MI.modifiesRegister(GPR[Trips], &F.getRegisterInfo()))
+        if (!MI.modifiesRegister(GPR[Trips], &F->getRegisterInfo()))
           continue;
         if (MI.getOpcode() == X86::MOV32ri &&
             encodeGPR32(MI.getOperand(0).getReg()) == Trips &&
@@ -2091,13 +2108,13 @@ struct WalkVersion {
         break;
       }
     }
-    if (PatchBank) {
-      const auto *TRI = &F.getRegisterInfo();
+    if (!Recipe && PatchBank) {
+      const auto *TRI = &F->getRegisterInfo();
       // Neither a proof nor its maintenance preserves incoming flags.
       // Require a known flag definition before any consumer. An arbitrary
       // EFLAGS def can be partial (INC) or conditional (variable shift).
       for (unsigned I : {First, Join, Last}) {
-        for (const auto &MI : *F.getCgBasicBlock(I)) {
+        for (const auto &MI : *F->getCgBasicBlock(I)) {
           if (MI.readsRegister(X86::EFLAGS, TRI))
             PatchBank = false;
           const auto Op = MI.getOpcode();
@@ -2107,12 +2124,12 @@ struct WalkVersion {
         }
       }
       if (Access.PatchBeforeLink)
-        for (const auto &MI : *F.getCgBasicBlock(Join + 1))
+        for (const auto &MI : *F->getCgBasicBlock(Join + 1))
           if (MI.readsRegister(X86::EFLAGS, TRI))
             PatchBank = false;
       for (unsigned R : {Access.Address, V}) {
         for (unsigned I = Join; I < Last; ++I) {
-          for (const auto &MI : *F.getCgBasicBlock(I)) {
+          for (const auto &MI : *F->getCgBasicBlock(I)) {
             if (MI.readsRegister(GPR[R], TRI))
               PatchBank = false;
             if ((MI.getOpcode() == X86::MOV32rr ||
@@ -2126,11 +2143,11 @@ struct WalkVersion {
     // The serial resolver observed a short i32 parameter. Only defer
     // when the countdown is that parameter, through entry copies.
     if (PatchBank && Memory.DeferredWalk && First == 1) {
-      const auto &Entry = *F.getCgBasicBlock(0);
+      const auto &Entry = *F->getCgBasicBlock(0);
       unsigned Source = Trips;
       for (auto I = Entry.end(); I != Entry.begin();) {
         const auto &MI = *--I;
-        if (!MI.modifiesRegister(GPR[Source], &F.getRegisterInfo()))
+        if (!MI.modifiesRegister(GPR[Source], &F->getRegisterInfo()))
           continue;
         if (MI.getOpcode() != X86::MOV32rr ||
             encodeGPR32(MI.getOperand(0).getReg()) != Source) {
@@ -2141,9 +2158,35 @@ struct WalkVersion {
         if (Source >= 16)
           break;
       }
-      if (Source < 16 && GPR[Source] == X86::RSI) {
-        *Memory.DeferredWalk = true;
-        return false;
+      if (Source < 16 && GPR[Source] == X86::RSI &&
+          (DirectPatch || Join + 2 == Last)) {
+        auto &R = *Memory.DeferredWalk;
+        R = {};
+        auto Capture = [&](unsigned I, WalkRegion::Fragment &Part) {
+          const bool OK = CopyBlock(I) && Part.save(Code);
+          Code.clear();
+          return OK;
+        };
+        if (Code.empty() && Capture(First, R.Prefix) &&
+            Capture(Last, R.Latch) &&
+            (DirectPatch ||
+             (Capture(Join, R.Predicate) && Capture(Join + 1, R.Update))) &&
+            R.Read.save(Read) && R.Compare.save(Compare) &&
+            R.Advance.save(Advance)) {
+          R.ExitBlock = Last + 1;
+          R.Join = Join;
+          R.Skip = Skip;
+          R.Trips = Trips;
+          R.Cursor = D;
+          R.Value = V;
+          R.Key = K;
+          R.Address = Access.Address;
+          R.AddressShift = Access.AddressShift;
+          R.PatchKey = Access.PatchKey;
+          R.LinkIndex = Access.LinkIndex;
+          R.PatchBeforeLink = Access.PatchBeforeLink;
+          return false;
+        }
       }
     }
     if (DirectPatch && !PatchBank)
@@ -4225,16 +4268,16 @@ struct WalkVersion {
       unsigned Hot = 16, PrefixReg = 16;
       for (unsigned R : {10u, 11u}) {
         const auto Reg = GPR[R];
-        const auto *TRI = &F.getRegisterInfo();
+        const auto *TRI = &F->getRegisterInfo();
         bool Free = true;
         for (unsigned I = First; I <= Last && Free; ++I)
-          for (const auto &MI : *F.getCgBasicBlock(I))
+          for (const auto &MI : *F->getCgBasicBlock(I))
             if (MI.readsRegister(Reg, TRI) || MI.modifiesRegister(Reg, TRI)) {
               Free = false;
               break;
             }
         if (Free &&
-            WalkCheckpoint::available(*F.getCgBasicBlock(Last + 1), Reg)) {
+            WalkCheckpoint::available(*F->getCgBasicBlock(Last + 1), Reg)) {
           if (Hot == 16)
             Hot = R;
           else

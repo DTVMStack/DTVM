@@ -27,6 +27,7 @@ class Tier0SinglepassCompiler;
 #endif
 
 namespace COMPILER {
+struct WalkRegion;
 
 class CompileContext;
 class WasmFrontendContext;
@@ -71,7 +72,7 @@ protected:
                        bool AllowLoopGreedy = false,
                        const LazyInitialRAPolicy::Timer *CompileTimer = nullptr,
                        bool CollectPrivateMetadata = false,
-                       bool *DeferredWalk = nullptr);
+                       WalkRegion *DeferredWalk = nullptr);
 
   runtime::Module *WasmMod;
   const uint32_t NumInternalFunctions;
@@ -106,7 +107,7 @@ public:
                            bool AllowLoopGreedy = false,
                            bool *SelectedLoopGreedy = nullptr,
                            bool CollectPrivateMetadata = false,
-                           bool *DeferredWalk = nullptr);
+                           WalkRegion *DeferredWalk = nullptr);
 
   void compileFunctionInBackgroud(WasmFrontendContext &Ctx, uint32_t FuncIdx);
 

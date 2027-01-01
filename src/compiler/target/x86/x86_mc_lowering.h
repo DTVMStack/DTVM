@@ -7,6 +7,7 @@
 #pragma once
 
 #include "compiler/cgir/mc_lowering.h"
+#include "compiler/target/x86/walk_region.h"
 
 namespace COMPILER {
 
@@ -15,7 +16,7 @@ struct WalkMemory {
   size_t BaseOffset = 0;
   uint32_t InitialPages = 0;
   // Stack-owned by the serial resolver for a short first i32 argument.
-  bool *DeferredWalk = nullptr;
+  WalkRegion *DeferredWalk = nullptr;
 };
 
 class X86MCLowering final : public MCLowering<X86MCLowering> {
