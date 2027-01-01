@@ -37,6 +37,8 @@ struct WalkRegion {
   uint16_t PackedBytes;
   bool PatchBeforeLink;
   Fragment Prefix, Predicate, Update, Latch, Read, Compare, Advance;
+  // Transient, only used while emitting the cold entry.
+  unsigned InnerOffset;
 
   // Store a fixed header immediately below the gate, followed downwards
   // by length-prefixed fragments. The RX copy contains no unused capacity.

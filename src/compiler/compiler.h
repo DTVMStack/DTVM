@@ -331,11 +331,13 @@ private:
   // Most recently used first, protected by ForegroundMutex. Pool
   // offsets leave room for a rejection key without growing the table.
   struct WalkTemplate {
-    uint32_t ExitPrefix;
-    uint32_t GateOffset;
-    uint32_t EntryOffset;
+    uint64_t ExitPrefix : 24;
+    uint64_t GateEndPage : 20;
+    uint64_t EntryPage : 19;
+    uint64_t Reused : 1;
   };
-  std::array<WalkTemplate, 5> WalkTemplates{};
+  static_assert(sizeof(WalkTemplate) == 8);
+  std::array<WalkTemplate, 8> WalkTemplates{};
 #endif
 };
 

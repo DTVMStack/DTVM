@@ -608,7 +608,19 @@ allocation. These rules are disabled for dWasm.
   with no fixups. Place the immutable recipe and gate in unused page
   padding. If they do not fit, retain the ordinary scan.
   After a short first call, batches below 127 bypass the resolver.
-  For the first batch of 127–1023 requests, advance the stub by one
+  For local conditional link walks with a distinct cursor, first
+  observe the guest scan in unused cold page space. Run two probes
+  per request, including the original shallow exits and updates. A
+  non-null second successor arms the gate for a later batch of at
+  least 127. A batch of 1024 or more requests still enters the resolver
+  before the prologue, bounding lost opportunities on abrupt changes
+  in depth. Continue the sampling batch from the third probe in the
+  original loop. No guest query restarts. The only shared observation
+  is the stub transition, using locked compare-exchange from the
+  sampler address. A stale sampler cannot replace a newer entry.
+  If space or eligibility checks fail, including when the displacement
+  spans cache lines, retain the original count-only gate.
+  In this fallback, for the first batch of 127–1023 requests advance by one
   byte past a NOP and use the scan. A second such demand or a batch of
   at least 1024 requests pays for generation. A long first call still
   compiles normally. This is a bounded demand estimate, independent
@@ -633,7 +645,11 @@ allocation. These rules are disabled for dWasm.
   precede any bank state. Allow 192 additional bytes within the same
   page for this path.
   Store only the live bytes of each fragment. The serial compiler
-  remembers the five most recently used local templates per module.
+  remembers eight local templates per module in recency order. Page
+  indices and a folded 24-bit exit prefix fit with a reuse bit in
+  eight bytes per entry. Reusing a page earns one eviction credit.
+  On insertion, scan from the oldest slot, consuming credits until an
+  unprotected slot is found. If all were protected, evict the oldest.
   Four bytes or fewer from the exit can reject a mismatch. Regardless
   of this prefix, to reuse an entry require equal
   packed recipes and equal complete cold bodies of at most 4096 bytes.
