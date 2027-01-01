@@ -163,6 +163,135 @@ void exportInterfaces(Bytes &Data) {
 using Kind = ComponentInstance::ValueType;
 const ComponentInstance::WitFunction Next{{{"x", Kind::U32}}, Kind::U32};
 
+// wasm-tools 1.239.0 parse + validate:
+// (component
+//   (core module (func (export "f") (param i32) (result i32) local.get 0))
+//   (core instance (instantiate 0))
+//   (alias core export 0 "f" (core func))
+//   (type (resource (rep i32)))
+//   (export "thing" (type 0))
+//   (type (own 1)) (type (borrow 1))
+//   (type (func (param "x" u32) (result 2)))
+//   (type (func (param "x" 3) (result u32)))
+//   (type (func (param "x" 2)))
+//   (core func (canon resource.new 0))
+//   (core func (canon resource.drop 0))
+//   (func (type 4) (canon lift (core func 1)))
+//   (func (type 5) (canon lift (core func 0)))
+//   (func (type 6) (canon lift (core func 2)))
+//   (export "make" (func 0))
+//   (export "read" (func 1))
+//   (export "close" (func 2)))
+Bytes resources(uint8_t R = 1, bool Trap = false) {
+  Bytes Core = CoreHeader;
+  section(Core, 1, {1, 0x60, 1, 0x7f, 1, 0x7f});
+  section(Core, 3, {1, 0});
+  section(Core, 7, {1, 1, 'f', 0, 0});
+  if (Trap) {
+    section(Core, 10, {1, 3, 0, 0, 0x0b}); // unreachable
+  } else {
+    section(Core, 10, {1, 4, 0, 0x20, 0, 0x0b});
+  }
+  Bytes Data = Header;
+  section(Data, 1, Core);
+  section(Data, 2, {1, 0, 0, 0});
+  section(Data, 6, {1, 0, 0, 1, 0, 1, 'f'});
+  section(Data, 7, {1, 0x3f, 0x7f, 0});
+  section(Data, 11, {1, 0, 5, 't', 'h', 'i', 'n', 'g', 3, 0, 0});
+  section(Data, 7, {5, 0x69, R,   0x68, R, 0x40, 1,    1, 'x', 0x79, 0, 2, 0x40,
+                    1, 1,    'x', 3,    0, 0x79, 0x40, 1, 1,   'x',  2, 1, 0});
+  section(Data, 8,
+          {5, 2, 0, 3, 0, 0, 0, 1, 0, 4, 0, 0, 0, 0, 5, 0, 0, 2, 0, 6});
+  section(Data, 11,
+          {3,   0, 4, 'm', 'a', 'k', 'e', 1,   0,   0,   0,   4, 'r', 'e', 'a',
+           'd', 1, 1, 0,   0,   5,   'c', 'l', 'o', 's', 'e', 1, 2,   0});
+  return Data;
+}
+
+TEST(ComponentLoader, BorrowsAndConsumesResourcesAcrossEngines) {
+  for (auto Mode : Engines) {
+    auto RT = runtimeFor(Mode);
+    auto Data = resources();
+    auto Inst = ComponentInstance::load(*RT, Data.data(), Data.size());
+    Bytes{}.swap(Data);
+    auto Owner = Inst->call("make", {UINT32_MAX});
+    auto Copy = Owner;
+    auto Other = Inst->call("make", {UINT32_MAX});
+    EXPECT_NE(Owner, Other);
+    EXPECT_EQ(Inst->call("read", {Copy}), ComponentValue(UINT32_MAX));
+    EXPECT_EQ(Inst->call("read", {Owner}), ComponentValue(UINT32_MAX));
+    EXPECT_THROW(Inst->call("close", {Owner, Other}), Error);
+    EXPECT_EQ(Inst->call("close", {Copy}), ComponentValue{});
+    EXPECT_THROW(Inst->call("read", {Owner}), Error);
+    EXPECT_THROW(Inst->call("close", {Copy}), Error);
+    EXPECT_EQ(Inst->call("read", {Other}), ComponentValue(UINT32_MAX));
+    EXPECT_EQ(Inst->call("close", {Other}), ComponentValue{});
+  }
+}
+
+TEST_F(ComponentTest, TrappingBorrowPreventsReentry) {
+  auto Inst = load(resources(1, true));
+  auto Owner = Inst->call("make", {uint32_t(42)});
+  EXPECT_THROW(Inst->call("read", {Owner}), Error);
+  EXPECT_THROW(Inst->call("make", {uint32_t(0)}), Error);
+  EXPECT_THROW(Inst->call("close", {Owner}), Error);
+}
+
+TEST_F(ComponentTest, RejectsForeignAndForgedOwners) {
+  auto Data = resources();
+  // A second local i32 resource and its own constructor.
+  section(Data, 7, {1, 0x3f, 0x7f, 0});
+  section(Data, 11, {1, 0, 1, 'b', 3, 7, 0});
+  section(Data, 7, {2, 0x69, 8, 0x40, 1, 1, 'x', 0x79, 0, 9});
+  section(Data, 8, {2, 2, 7, 0, 0, 3, 0, 10});
+  section(Data, 11, {1, 0, 5, 'o', 't', 'h', 'e', 'r', 1, 6, 0});
+  auto Inst = load(Data);
+  auto Wrong = Inst->call("other", {uint32_t(0)});
+  EXPECT_THROW(Inst->call("read", {Wrong}), Error);
+  EXPECT_THROW(Inst->call("close", {Wrong}), Error);
+  EXPECT_THROW(Inst->call("read", {uint32_t(0)}), Error);
+  EXPECT_THROW(Inst->call("close", {uint32_t(0)}), Error);
+  EXPECT_THROW(Inst->call("make", {int32_t(0)}), Error);
+  auto Owner = Inst->call("make", {uint32_t(0)});
+  auto Other = load(Data);
+  EXPECT_THROW(Other->call("close", {Owner}), Error);
+  EXPECT_EQ(Inst->call("read", {Owner}), ComponentValue(uint32_t(0)));
+  Inst.reset();
+  EXPECT_THROW(load(Data)->call("read", {Owner}), Error);
+}
+
+TEST_F(ComponentTest, ChecksResourceDefinitionsAndLifts) {
+  reject(resources(0), ErrorCode::InvalidType); // private type index
+  reject(resources(2), ErrorCode::UnknownTypeIdx);
+  auto Bad = [&](uint8_t Id, const Bytes &Payload, ErrorCode Code) {
+    auto Data = resources();
+    section(Data, Id, Payload);
+    reject(Data, Code);
+  };
+  const auto Unsupported = ErrorCode::UnsupportedComponentFeature;
+  Bad(7, {1, 0x3f, 0x7e, 0}, Unsupported);            // i64 rep
+  Bad(7, {1, 0x3f, 0x7f, 1, 0}, Unsupported);         // destructor
+  Bad(7, {1, 0x69, 2}, ErrorCode::InvalidType);       // own of own
+  Bad(7, {1, 0x40, 0, 0, 3}, ErrorCode::InvalidType); // borrow result
+  Bad(8, {1, 2, 4}, ErrorCode::InvalidType);          // new on function type
+  Bad(8, {1, 3, 7}, ErrorCode::UnknownTypeIdx);
+  Bad(8, {1, 4, 0}, Unsupported);             // resource.rep
+  Bad(8, {1, 0, 0, 0, 0, 4}, Unsupported);    // guest returning own
+  Bad(8, {1, 0, 0, 0, 0, 6}, Unsupported);    // guest taking own
+  Bad(8, {1, 0, 0, 1, 0, 5}, Unsupported);    // new as borrow -> u32
+  Bad(8, {1, 0, 0, 2, 0, 4}, Unsupported);    // drop as constructor
+  Bad(8, {1, 0, 0, 1, 1, 0, 4}, Unsupported); // new with option
+  Bad(8, {1, 0, 0, 0, 1, 4, 1, 5}, ErrorCode::TypeMismatch); // new as realloc
+  Bad(5, {1, 1, 1, 0, 1, 'f', 1, 1}, Unsupported);
+  auto Data = resources();
+  section(Data, 7, {1, 0x3f, 0x7f, 0});
+  section(Data, 8, {2, 2, 7, 0, 0, 3, 0, 4}); // new for wrong resource
+  reject(Data, Unsupported);
+  ComponentInstance::WitWorld World;
+  World.Functions["read"] = {{{"x", Kind::Borrow}}, Kind::U32};
+  reject(resources(), ErrorCode::TypeMismatch, World);
+}
+
 TEST(ComponentLoader, BindsWorldAcrossEngines) {
   for (auto Mode : Engines) {
     SCOPED_TRACE(static_cast<int>(Mode));

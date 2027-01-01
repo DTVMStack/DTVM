@@ -65,7 +65,7 @@ assert(std::get<uint32_t>(result) == 42);
 - The loader accepts custom sections, at most one embedded core module
   (no imports or start), one argument-free instantiation, core function and default
   memory export aliases, synchronous function types, `canon lift` and
-  unannotated function, inline instance and record/variant type exports. It checks indices
+  unannotated function, inline instance and record/variant/resource type exports. It checks indices
   in declaration order, including across repeated sections, before creating
   a private isolation.
   The embedded module follows the runtime's core validation profile.
@@ -106,10 +106,44 @@ assert(std::get<uint32_t>(result) == 42);
 - Validation and call failures throw `common::Error`. Unsupported forms
   such as imports, nested components,
   `canon lower`, post-return, other encodings or list elements, nested or
-  non-u32 aggregate members, case refinements, indirect parameters and
-  resources are rejected, not executed as core Wasm.
+  non-u32 aggregate members, case refinements and indirect parameters
+  are rejected, not executed as core Wasm.
   Neither the CLI nor
   `Runtime::loadModule` dispatches to this loader.
+
+#### Local resources
+
+For the `resources()` fixture in `src/tests/component_loader_tests.cpp`:
+
+```cpp
+auto owner = instance->call("make", {uint32_t{42}});
+auto alias = owner;
+auto result = instance->call("read", {alias}); // borrow, returns u32(42)
+instance->call("close", {owner});              // consumes the owner
+// A subsequent read or close through either copy throws common::Error.
+```
+
+- Define a local `(resource (rep i32))` without a destructor. Export the
+  type and use the resulting type index in `own` and `borrow` types for
+  flat exports. The alias retains the original resource identity.
+- Direct, option-free lifts of `canon resource.new` and `canon resource.drop`
+  must have signatures `u32 -> own<R>` and `own<R> -> ()` respectively,
+  for the same resource R as the operation. The loader combines the
+  intrinsic and lift without materializing a guest handle table.
+- Each creation returns a distinct opaque `ComponentResource`, even for
+  equal representations. Copies share one live state. Dropping it invalidates
+  all copies; releasing the last copy frees the host state without guest
+  execution. Handles do not keep the instance alive. Raw integers, consumed
+  owners and handles from another type or instance are not valid arguments.
+- A synchronous guest lift may take `borrow<R>` parameters. Pass a live
+  owner; the defining instance receives its i32 representation for the call.
+  No borrowed handle escapes. Calls on an instance must be serialized.
+  Argument validation failures do not start a borrow. Once a borrowing
+  call enters guest execution, a trap or failed result lift leaves the
+  instance unusable; discard it instead of retrying or dropping through it.
+- No borrowed results, guest functions taking or returning ownership,
+  `resource.rep`, imports, destructors, handle contracts or inline interface
+  handles. This is not a general resource ABI or WASI Preview 2 host.
 
 #### WIT world exports
 

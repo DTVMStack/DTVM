@@ -5,6 +5,7 @@
 #define ZEN_ACTION_COMPONENT_LOADER_H
 
 #include "common/errors.h"
+#include "common/type.h"
 #include "runtime/destroyer.h"
 #include <bitset>
 #include <map>
@@ -44,10 +45,34 @@ struct ComponentVariant {
   }
 };
 
+// Copies alias one owner. Consuming the owner invalidates every copy.
+class ComponentResource final {
+public:
+  bool operator==(const ComponentResource &Other) const {
+    return Owner == Other.Owner;
+  }
+  bool operator!=(const ComponentResource &Other) const {
+    return !(*this == Other);
+  }
+
+private:
+  friend class ComponentInstance;
+  struct Identity {};
+  struct State {
+    std::shared_ptr<const Identity> Instance;
+    uint32_t Type;
+    uint32_t Rep;
+    bool Live = true;
+  };
+  explicit ComponentResource(State Value)
+      : Owner(std::make_shared<State>(std::move(Value))) {}
+  std::shared_ptr<State> Owner;
+};
+
 using ComponentValue =
     std::variant<std::monostate, bool, int32_t, uint32_t, int64_t, uint64_t,
                  std::string, std::vector<uint8_t>, ComponentRecord,
-                 ComponentVariant>;
+                 ComponentVariant, ComponentResource>;
 
 // Closed components with synchronous lifts only. RT must outlive this object.
 // Loading and calling throw common::Error on validation or execution failure.
@@ -63,7 +88,9 @@ public:
     String = 0x73,
     ByteList = 0x70,
     Record = 0x72,
-    Variant = 0x71
+    Variant = 0x71,
+    Own = 0x69,
+    Borrow = 0x68
   };
 
   struct WitFunction {
@@ -76,7 +103,7 @@ public:
     std::map<std::string, WitInterface> Interfaces;
   };
 
-  // Require a subset of exports before instantiation. No aggregate contracts.
+  // Check required scalar and buffer exports before instantiation.
   static std::unique_ptr<ComponentInstance>
   loadWorld(runtime::Runtime &RT, const uint8_t *Data, size_t Size,
             const WitWorld &Required, uint64_t GasLimit = 0);
@@ -103,12 +130,20 @@ private:
     return Type == ValueType::String || Type == ValueType::ByteList;
   }
 
+  struct ResourceType {
+    uint32_t Index;
+    bool Exported = false;
+  };
   struct ValueDesc {
     ValueType Kind;
     uint32_t Count = 0;
     std::bitset<16> Payloads{};
     bool Exported = false;
+    uint32_t ResourceIndex = 0;
 
+    bool handle() const {
+      return Kind == ValueType::Own || Kind == ValueType::Borrow;
+    }
     bool aggregate() const {
       return Kind == ValueType::Record || Kind == ValueType::Variant;
     }
@@ -127,17 +162,29 @@ private:
     std::vector<ValueDesc> Params;
     ValueDesc Result{ValueType::Void};
   };
+  ComponentValue
+  liftResult(const ValueDesc &Type,
+             const std::vector<common::TypedValue> &Results) const;
   ComponentValue liftAggregate(const ValueDesc &Type, uint32_t Raw) const;
+  struct CoreFunc {
+    enum class Kind { Guest, New, Drop };
+    Kind Op;
+    uint32_t Index; // Guest function or nominal resource index.
+  };
   struct Lift {
-    uint32_t FuncIdx;
+    CoreFunc Func;
     uint32_t TypeIdx;
     std::optional<uint32_t> Realloc;
   };
 
+  // A surviving handle must not match another instance at a reused address.
+  std::shared_ptr<const ComponentResource::Identity> Identity =
+      std::make_shared<ComponentResource::Identity>();
+  bool BorrowActive = false;
   runtime::ModuleUniquePtr Module;
   runtime::IsolationUniquePtr Isolation;
   runtime::Instance *Core = nullptr;
-  using TypeDef = std::variant<Signature, ValueDesc>;
+  using TypeDef = std::variant<Signature, ValueDesc, ResourceType>;
   std::vector<TypeDef> Types;
   using Functions = std::map<std::string, Lift>;
   const Functions &interfaceFunctions(const std::string &Name) const;
