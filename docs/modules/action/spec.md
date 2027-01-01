@@ -160,3 +160,12 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 | compiler | performJITCompile, performEVMJITCompile |
 | singlepass | WASMByteCodeVisitor |
 | evm | EVMModuleLoader |
+
+## Controlled Wasm dispatch
+
+With [execution controls](../runtime/spec.md#wasm-execution-controls), both
+threaded and switch interpreters poll before each prepared opcode and charge
+one fuel unit, including taken branches, calls and executed ends. A direct
+import entry also costs one unit. Fused opcodes count once; fuel is not a stable
+cross-version gas schedule. Uncontrolled runs use a separate specialization
+without per-dispatch polling.

@@ -188,6 +188,8 @@ DEFINE_ERROR(Compilation,   None,   EVMDynamicJumpConsistencyFailed, "analyzer a
 
 #endif // ZEN_ENABLE_EVM
 
+DEFINE_ERROR(Execution,     None,   WasmInterrupted,           "Wasm execution interrupted")
+
 #endif // DEFINE_ERROR
 
 #ifdef DEFINE_DWASM_ERROR

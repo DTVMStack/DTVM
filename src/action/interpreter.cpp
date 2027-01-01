@@ -332,7 +332,7 @@ private:
 
 public:
   BaseInterpreterImpl(InterpreterExecContext &Context) : Context(Context) {}
-  void interpret();
+  template <bool Controlled> void interpret();
 
 private:
   struct CacheValue {
@@ -1590,6 +1590,7 @@ uint32_t *BaseInterpreterImpl::handleMemoryGrow(MemoryInstance *Memory,
 #define ZEN_THREADED_WASM_INTERPRETER
 #endif
 
+template <bool Controlled>
 #if defined(ZEN_THREADED_WASM_INTERPRETER) && !defined(__clang__)
 // GCC must keep the targets and the base label in the same section.
 __attribute__((optimize("no-reorder-blocks-and-partition")))
@@ -1647,6 +1648,9 @@ void BaseInterpreterImpl::interpret() {
 #define BREAK                                                                  \
   do {                                                                         \
     InterpFrame::interpAssert(Ip < IpEnd);                                     \
+    if constexpr (Controlled) {                                                \
+      CheckDispatch();                                                         \
+    }                                                                          \
     uint8_t NextOp = *Ip++;                                                    \
     goto *(Invalid + OpcodeOffsets[NextOp]);                                   \
   } while (false)
@@ -1688,8 +1692,18 @@ void BaseInterpreterImpl::interpret() {
   Frame->blockPush(ControlStackPtr, IpEnd - 1, ValStackPtr,
                    FuncInst->NumReturnCells, LABEL_FUNCTION);
 
-  // process starting imported function
+  auto CheckDispatch = [ModInst] {
+    ErrorCode Err = ModInst->checkExecutionControls();
+    if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
+      throwTrap(Err);
+    }
+  };
+
+  // A directly invoked import has no CALL opcode to charge.
   if (FuncInst->Kind == FunctionKind::Native) {
+    if constexpr (Controlled) {
+      CheckDispatch();
+    }
     InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
                   LocalPtr, FuncInst};
     callFuncInst(FuncInst, S);
@@ -1697,6 +1711,11 @@ void BaseInterpreterImpl::interpret() {
   }
 
   while (Ip < IpEnd) {
+#ifndef ZEN_THREADED_WASM_INTERPRETER
+    if constexpr (Controlled) {
+      CheckDispatch();
+    }
+#endif
     SWITCH(Ip) {
 #ifdef ZEN_THREADED_WASM_INTERPRETER
       BREAK;
@@ -3351,7 +3370,11 @@ void BaseInterpreterImpl::interpret() {
 
 void BaseInterpreter::interpret() {
   BaseInterpreterImpl Impl(Context);
-  Impl.interpret();
+  if (Context.getInstance()->hasExecutionControls()) {
+    Impl.interpret<true>();
+  } else {
+    Impl.interpret<false>();
+  }
 }
 
 } // namespace zen::action

@@ -12,11 +12,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using zen::common::DefaultBytesNumPerPage;
@@ -455,6 +458,113 @@ Bytes buildMemoryModule(uint32_t InitPages, bool HasMax, uint32_t MaxPages) {
   addCodeBody(Code, {}, {kOpLocalGet, 0, kOpI32Load, 0x02, 0x00});
   appendSection(Mod, kSecCode, Code);
   return Mod;
+}
+
+class WasmExecutionControlTest : public testing::Test {
+protected:
+  Bytes Wasm;
+  RuntimeConfig Config;
+  std::unique_ptr<Runtime> RT;
+  Isolation *Iso = nullptr;
+  Module *Mod = nullptr;
+  std::vector<TypedValue> Results;
+
+  void load(const Bytes &Body, bool Start = false) {
+    appendHeader(Wasm);
+    Bytes Types{1};
+    addFuncType(Types, {}, {});
+    appendSection(Wasm, kSecType, Types);
+    appendSection(Wasm, kSecFunction, {2, 0, 0});
+    if (Start) {
+      appendSection(Wasm, 8, {0});
+    }
+    Bytes Code{2};
+    addCodeBody(Code, {}, Body);
+    addCodeBody(Code, {}, {});
+    appendSection(Wasm, kSecCode, Code);
+
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    Config.DisableWASI = true;
+#endif
+    RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    ASSERT_EQ(RT->getConfig().Mode, RunMode::InterpMode);
+    auto Loaded = RT->loadModule("controlled", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Loaded));
+    Mod = *Loaded;
+    Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+  }
+};
+
+TEST_F(WasmExecutionControlTest, ExactBudgetAcrossCallsAndInstances) {
+  Config.WasmFuel = 3; // call, callee end, caller end
+  ASSERT_NO_FATAL_FAILURE(load({kOpCall, 1}));
+  auto First = Iso->createInstance(*Mod, 42);
+  auto Second = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(First) && bool(Second));
+  EXPECT_TRUE(RT->callWasmFunction(**First, 0, {}, Results));
+  EXPECT_EQ((*First)->getRemainingFuel(), 0u);
+  EXPECT_EQ((*First)->getGas(), 42u);
+  EXPECT_FALSE(RT->callWasmFunction(**First, 1, {}, Results));
+  EXPECT_EQ((*First)->getError().getCode(),
+            getError(ErrorCode::GasLimitExceeded).getCode());
+  EXPECT_EQ((*First)->getRemainingFuel(), 0u);
+  EXPECT_EQ((*Second)->getRemainingFuel(), 3u);
+}
+
+TEST_F(WasmExecutionControlTest, CannotSwitchControlledInstanceToJIT) {
+  Config.WasmFuel = 1;
+  ASSERT_NO_FATAL_FAILURE(load({}));
+  auto Created = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Created));
+  Config.Mode = RunMode::SinglepassMode;
+  RT->setConfig(Config);
+  EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
+  EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::InvalidArgument);
+  EXPECT_EQ((*Created)->getRemainingFuel(), 1u);
+}
+
+TEST_F(WasmExecutionControlTest, StartLoopCannotEscapeBudget) {
+  Config.Mode = RunMode::MultipassMode;
+  Config.WasmFuel = 100;
+  ASSERT_NO_FATAL_FAILURE(load({kOpLoop, kVoid, kOpBr, 0, kOpEnd}, true));
+  auto Created = Iso->createInstance(*Mod);
+  ASSERT_FALSE(bool(Created));
+  EXPECT_EQ(Created.getError().getCode(),
+            getError(ErrorCode::GasLimitExceeded).getCode());
+}
+
+TEST_F(WasmExecutionControlTest, InterruptPrecedesZeroFuel) {
+  Config.WasmFuel = 0;
+  Config.WasmInterrupt = std::make_shared<std::atomic<bool>>(true);
+  ASSERT_NO_FATAL_FAILURE(load({}));
+  auto Created = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Created));
+  EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
+  EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::WasmInterrupted);
+  Config.WasmInterrupt->store(false);
+  (*Created)->clearError();
+  EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
+  EXPECT_EQ((*Created)->getError().getCode(),
+            getError(ErrorCode::GasLimitExceeded).getCode());
+}
+
+TEST_F(WasmExecutionControlTest, InterruptRawConditionalLoopFromAnotherThread) {
+  Config.WasmInterrupt = std::make_shared<std::atomic<bool>>(false);
+  ASSERT_NO_FATAL_FAILURE(
+      load({kOpLoop, kVoid, kOpI32Const, 1, kOpBrIf, 0, kOpEnd}));
+  auto Created = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Created));
+  std::thread Cancel([Flag = Config.WasmInterrupt] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Flag->store(true);
+  });
+  bool Success = RT->callWasmFunction(**Created, 0, {}, Results);
+  Cancel.join();
+  EXPECT_FALSE(Success);
+  EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::WasmInterrupted);
+  EXPECT_FALSE((*Created)->getRemainingFuel().has_value());
 }
 
 } // namespace

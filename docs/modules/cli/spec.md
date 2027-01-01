@@ -131,3 +131,10 @@ Multipass exposes `--enable-lazy-private-tiering`, `--lazy-tier-policy`
 `--lazy-tier-budget-ms` and `--lazy-tier-benefit-ratio`. The feature is off by
 default and requires lazy MT with Greedy enabled. Loop heat is inferred after a
 bounded sample; the budget is elapsed compilation time, not a hard deadline.
+
+## Wasm gas limit
+
+Explicit `--gas-limit N` sets both the existing instrumented gas balance and
+[interpreter fuel](../runtime/spec.md#wasm-execution-controls) to N independently.
+It overrides JIT mode; omitting the option keeps the requested execution mode
+and adds no fuel checks. EVM gas accounting is unchanged.

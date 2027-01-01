@@ -7,6 +7,9 @@
 #include "common/defines.h"
 #include "common/wasm_features.h"
 #include "utils/logging.h"
+#include <atomic>
+#include <memory>
+#include <optional>
 
 namespace zen::runtime {
 
@@ -124,7 +127,16 @@ struct RuntimeConfig {
   size_t RingBufferCapacity = 100;
 #endif // ZEN_ENABLE_MULTIPASS_JIT
 
+  // Each instance gets its own budget but shares the cancellation flag.
+  std::optional<uint64_t> WasmFuel;
+  std::shared_ptr<std::atomic<bool>> WasmInterrupt;
+
   bool validate() {
+    if ((WasmFuel || WasmInterrupt) && Mode != common::RunMode::InterpMode) {
+      ZEN_LOG_WARN("Wasm execution controls require interpreter mode; "
+                   "disabling JIT");
+      Mode = common::RunMode::InterpMode;
+    }
 #ifdef ZEN_ENABLE_DWASM
     if (Features.NonTrappingFloatToInt || Features.BulkMemory ||
         Features.MutableGlobals || Features.ExtendedConst ||

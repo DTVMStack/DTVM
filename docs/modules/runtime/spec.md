@@ -217,3 +217,31 @@ When `Runtime::setWASIDeterministic(true, base_time_ns, seed)` is enabled,
   without advancing virtual time; if no FD is ready, clock-bearing calls fall
   through to deterministic clock advancement and FD-only calls return
   `__WASI_ENOSYS`.
+
+## Wasm execution controls
+
+Configure controls **before** creating the runtime:
+
+```cpp
+zen::runtime::RuntimeConfig Config;
+Config.WasmFuel = 100000;
+auto Cancel = std::make_shared<std::atomic<bool>>(false);
+Config.WasmInterrupt = Cancel;
+auto RT = zen::runtime::Runtime::newRuntime(Config);
+// Another thread can request cancellation with Cancel->store(true).
+```
+
+Either option selects the interpreter during validation, before module loading.
+Native JIT code does not poll. Do not switch execution modes after loading.
+Each instance copies the initial budget before its start function. Calls share
+the remaining balance, visible via `Instance::getRemainingFuel()` while idle.
+An unset budget is unlimited; zero traps before the next dispatch with
+`GasLimitExceeded`. Instrumented gas (`createInstance`'s gas argument) is a
+separate counter: setting it alone does not meter raw Wasm.
+
+Instances sharing the flag observe a level-triggered interrupt. A true flag
+traps with `WasmInterrupted` before spending fuel, even at zero. Leave it set
+until the invocation returns. Only the atomic flag may be accessed concurrently;
+clear the flag and the instance error before retrying. Cancellation is cooperative,
+not a wall-clock timeout: an in-progress host call or bulk operation must return
+before the next check. Neither trap rolls back guest side effects.

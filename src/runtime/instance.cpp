@@ -156,6 +156,8 @@ InstanceUniquePtr Instance::newInstance(Isolation &Iso, const Module &Mod,
                              : nullptr;
 
   Inst->setGas(GasLimit);
+  Inst->RemainingFuel = RT->getConfig().WasmFuel;
+  Inst->Interrupt = RT->getConfig().WasmInterrupt;
 
   action::Instantiator Instantiator;
   Instantiator.instantiate(*Inst);
