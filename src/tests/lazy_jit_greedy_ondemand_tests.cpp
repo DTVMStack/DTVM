@@ -3,6 +3,7 @@
 
 #include "common/thread_pool.h"
 #include "compiler/compiler.h"
+#include "compiler/loop_proof_policy.h"
 #include "compiler/stub/stub_jmp_target.h"
 #include "runtime/isolation.h"
 #include "runtime/memory.h"
@@ -12,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -985,7 +987,21 @@ TEST(WasmGuardedMemory, ReleasedReservationsAndFreshImagesStayIndependent) {
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
     !defined(ZEN_ENABLE_DUMP_CALL_STACK) && !defined(ZEN_USE_LLVM_IR) &&       \
     defined(ZEN_ENABLE_CPU_EXCEPTION)
-TEST(LazyJitGreedyOndemand, SerialWalkDefersOneMediumBatch) {
+TEST(LazyJitGreedyOndemand, SerialWalkSpendsOnlyEarnedCredits) {
+  struct Entry {
+    bool Reused;
+  };
+  std::array<Entry, 8> Slots{};
+  Slots.back().Reused = true;
+  EXPECT_EQ(COMPILER::LoopProofPolicy::replacement(Slots), 6u);
+  EXPECT_EQ(COMPILER::LoopProofPolicy::replacement(Slots), 7u);
+  Slots.fill({true});
+  EXPECT_EQ(COMPILER::LoopProofPolicy::replacement(Slots), 7u);
+  for (const auto &Slot : Slots)
+    EXPECT_FALSE(Slot.Reused);
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkWaitsForDepth) {
   if (!__builtin_cpu_supports("avx2"))
     GTEST_SKIP() << "mutable lookup requires AVX2";
   const auto Bytes =
@@ -1010,11 +1026,10 @@ TEST(LazyJitGreedyOndemand, SerialWalkDefersOneMediumBatch) {
       EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
     Call(1);
     Call(127);
-    if (StartShort) {
-      EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd() - End,
-                zen::common::CodeMemPool::PageSize);
-      ASSERT_EQ(LM.Lazy->getForegroundCompileCount(), 2u);
-    }
+    Call(1023);
+    ASSERT_EQ(LM.Lazy->getForegroundCompileCount(), 1u);
+    if (StartShort)
+      EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
     Call(1024);
     EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), StartShort ? 2u : 1u);
   }
@@ -1070,12 +1085,51 @@ TEST(LazyJitGreedyOndemand, SerialWalkSharesOnlyEquivalentEntries) {
   EXPECT_EQ(Call("same", 1), 11);
 }
 
+TEST(LazyJitGreedyOndemand, SerialWalkSharesDemandButNotGuestState) {
+  if (!__builtin_cpu_supports("avx2"))
+    GTEST_SKIP() << "mutable lookup requires AVX2";
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.0.wasm");
+  auto LM = loadModule(Bytes, "walk_instances", true, false, true);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 1), 0);
+  auto *Iso = LM.RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  std::vector<Instance *> Instances;
+  for (unsigned I = 0; I < 8; ++I) {
+    auto Inst = Iso->createInstance(*LM.Mod);
+    ASSERT_TRUE(Inst);
+    std::vector<TypedValue> Results;
+    ASSERT_TRUE(LM.RT->callWasmFunction(**Inst, "init", {"200"}, Results));
+    Instances.push_back(*Inst);
+  }
+  const auto Before = LM.Lazy->getForegroundCompileCount();
+  std::atomic<bool> Start{false};
+  std::vector<std::thread> Workers;
+  for (auto *Inst : Instances) {
+    Workers.emplace_back([&, Inst] {
+      while (!Start.load(std::memory_order_acquire))
+        std::this_thread::yield();
+      for (unsigned I = 0; I < 3; ++I)
+        EXPECT_EQ(callI32(*LM.RT, *Inst, "lookup", 256), 12800);
+    });
+  }
+  Start.store(true, std::memory_order_release);
+  for (auto &Worker : Workers)
+    Worker.join();
+  EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), Before + 1);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 256), 0);
+}
+
 TEST(LazyJitGreedyOndemand, SerialWalkCoalescesRacingResolverEntries) {
   const auto Bytes =
       loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.0.wasm");
   auto LM = loadModule(Bytes, "walk_race", true, false, true);
   EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 1), 0);
-  auto *Stub = const_cast<uint8_t *>(LM.Mod->getCodeEntry(1)->JITCodePtr);
+  std::vector<TypedValue> Results;
+  ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "init", {"200"}, Results));
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 1), 0);
+  auto *Stub = const_cast<uint8_t *>(LM.Mod->getCodeEntry(2)->JITCodePtr);
+  auto Before = LM.Lazy->getForegroundCompileCount();
   std::vector<uint8_t *> Resolved(8);
   std::vector<std::thread> Workers;
   for (size_t I = 0; I < Resolved.size(); ++I)
@@ -1087,8 +1141,8 @@ TEST(LazyJitGreedyOndemand, SerialWalkCoalescesRacingResolverEntries) {
   for (auto *Ptr : Resolved)
     EXPECT_EQ(Ptr, resolvedJitBody(Stub));
   if (__builtin_cpu_supports("avx2"))
-    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 2u);
-  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 2048), 0);
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), Before + 1);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 256), 12800);
 }
 #endif
 

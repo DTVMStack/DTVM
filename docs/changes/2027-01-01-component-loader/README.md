@@ -18,7 +18,7 @@ component binary to a callable export without treating the container as core Was
 
 ### Affected Modules
 
-[action](../../modules/action/spec.md#scalar-component-loader) owns decoding and calls.
+[action](../../modules/action/spec.md#closed-component-loader) owns decoding and calls.
 [runtime](../../modules/runtime/spec.md) exposes an import check,
 [common](../../modules/common/spec.md) adds an unsupported-feature error and
 [tests](../../modules/tests/spec.md) covers the subset in wasmBoundaryGlobalTests.

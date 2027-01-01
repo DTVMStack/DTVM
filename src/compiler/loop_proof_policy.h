@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace COMPILER {
@@ -150,6 +152,23 @@ struct LoopProofPolicy {
   // full group of probes, then sample a contiguous group per window.
   constexpr unsigned resumeDepth() const { return Capacity + 1; }
   constexpr unsigned sampleMask() const { return Window - Capacity; }
+
+  // Each successful code reuse avoids a whole page build. A second
+  // chance can cost at most one other page. Bank at most one such
+  // saving per entry, so even a complete workload change clears the
+  // old credits within one pass. Entries are ordered newest first.
+  template <typename Entry, std::size_t N>
+  static constexpr std::size_t replacement(std::array<Entry, N> &Entries) {
+    static_assert(N > 0);
+    std::size_t Victim = Entries.size() - 1;
+    while (Entries[Victim].Reused) {
+      Entries[Victim].Reused = 0;
+      if (!Victim)
+        return Entries.size() - 1;
+      --Victim;
+    }
+    return Victim;
+  }
 
   static constexpr unsigned Window = 64;
   static_assert((Window & (Window - 1)) == 0);

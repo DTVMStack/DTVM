@@ -3353,6 +3353,7 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions,
       R->LocalBytes = Bytes.size();
     R->PackedBytes = R->packedSize();
     R->ScanOffset = FinalBlocks[1];
+    R->InnerOffset = FinalBlocks[2];
     R->ExitOffset = FinalBlocks[R->ExitBlock];
   }
   Discard.release();

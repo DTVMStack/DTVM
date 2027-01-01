@@ -47,7 +47,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **Validation hot paths**. The loader decodes one-byte LEB128 operands directly and uses the validating decoder for longer encodings. Branch and block type checks read the operand stack suffix in place.
 - **EVMModuleLoader**: Copies raw EVM bytecode by length; supports empty bytecode (retains non-null code pointer).
 
-### Scalar component loader
+### Closed component loader
 
 `action/component_loader.h` exposes a separate internal C++ entry point for
 Component Model version 0x0d, layer 1. For example, with a live Wasm runtime
@@ -63,20 +63,34 @@ assert(std::get<uint32_t>(result) == 42);
   keeps the runtime alive; the input bytes may be discarded after loading.
   An optional fourth argument passes a gas limit to core instantiation.
 - The loader accepts custom sections, at most one embedded core module
-  (no imports or start), one argument-free instantiation, core function
-  export aliases, synchronous function types, option-free `canon lift` and
+  (no imports or start), one argument-free instantiation, core function and default
+  memory export aliases, synchronous function types, `canon lift` and
   unannotated function exports. It checks indices in declaration order,
   including across repeated sections, before creating a private isolation.
   The embedded module follows the runtime's core validation profile.
-- Function and parameter labels use lowercase kebab-case. The direct
-  Canonical ABI subset supports up to 16 parameters and zero or one result
-  of type `bool`, `s32`, `u32`, `s64` or `u64`. Pass the exact corresponding
-  C++ type. No result maps to `std::monostate`. The component is limited to
+- Function and parameter labels use lowercase kebab-case. The Canonical ABI
+  subset supports up to 16 flattened parameter slots and zero or one result.
+  Pass `bool`, `s32`, `u32`, `s64` and `u64` as the corresponding C++ types.
+  No result maps to `std::monostate`. The component is limited to
   `PresetMaxModuleSize`, names to `PresetMaxNameLength` and vector sections
   to 65,536 definitions in total.
+- Pass `string` as `std::string` (UTF-8, including embedded NUL) and
+  `list<u8>` as `std::vector<uint8_t>`. Each is limited to 16 MiB. Strings
+  use default or explicit UTF-8 and are validated in both directions.
+  Buffer lifts require a `memory` alias for memory 0. Each buffer parameter
+  uses two i32 slots (address, byte length) and requires a `realloc` option
+  naming a core `(i32, i32, i32, i32) -> i32` function. After checking all
+  arguments, the loader calls it with `(0, 0, 1, length)` per buffer, then
+  checks the returned range against current memory before copying.
+- A buffer result is one i32 pointing to a four-byte-aligned pair of
+  little-endian u32s (address, byte length). The loader checks both ranges
+  and returns an owning copy. The guest manages its memory, including reuse
+  of return storage. Guest side effects are not rolled back on failure.
 - Validation and call failures throw `common::Error`. Unsupported forms
-  such as imports, nested components, `canon lower`, memory-backed types and
-  resources are rejected, not executed as core Wasm. Neither the CLI nor
+  such as imports, nested components, WIT world/interface bindings,
+  `canon lower`, post-return, other encodings or list elements, records,
+  variants and resources are rejected, not executed as core Wasm.
+  Neither the CLI nor
   `Runtime::loadModule` dispatches to this loader.
 
 ### 2. Interpretation Execution Model

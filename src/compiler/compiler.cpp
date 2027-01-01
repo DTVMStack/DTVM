@@ -1595,7 +1595,12 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
     if (Offset != stub_jmp::kTrampolineRel32) {
       auto *Entry = FuncStubCodePtr + 5 + Offset;
       const bool FirstDemand = LazyWalkGate::installed(Entry + 1);
-      auto *Gate = FirstDemand ? Entry + 1 : Entry;
+      const bool Sampling =
+          LazyWalkGate::installed(Entry + LazyWalkGate::SampleToGate);
+      if (Sampling && FirstArg < LazyWalkGate::Immediate)
+        return Entry;
+      auto *Gate = Sampling ? Entry + LazyWalkGate::SampleToGate
+                            : (FirstDemand ? Entry + 1 : Entry);
       if (!LazyWalkGate::installed(Gate) || FirstArg < LazyWalkGate::Threshold)
         return Entry;
       if (FirstDemand && FirstArg < LazyWalkGate::Immediate) {
@@ -1605,7 +1610,8 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
       WalkRegion Recipe;
       Recipe.load(Gate - 1);
       auto &Pool = WasmMod->getJITCodeMemPool();
-      static_assert(zen::common::CodeMemPool::MaxCodeSize <= UINT32_MAX);
+      constexpr size_t Page = zen::common::CodeMemPool::PageSize;
+      static_assert(zen::common::CodeMemPool::MaxCodeSize / Page < (1u << 19));
       auto *Base = const_cast<uint8_t *>(Pool.getMemStart());
       auto Remember = [&](WalkTemplate Template, size_t Distance) {
         std::move_backward(WalkTemplates.begin(),
@@ -1622,15 +1628,21 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
           std::memcpy(&ExitPrefix, LazyWalkGate::body(Gate) + Recipe.ExitOffset,
                       std::min<size_t>(sizeof(ExitPrefix),
                                        Recipe.LocalBytes - Recipe.ExitOffset));
+        ExitPrefix = (ExitPrefix ^ (ExitPrefix >> 24)) & 0xffffff;
         for (size_t I = 0; I < WalkTemplates.size(); ++I) {
-          const auto Slot = WalkTemplates[I];
-          if (!Slot.GateOffset)
+          auto Slot = WalkTemplates[I];
+          if (!Slot.GateEndPage)
             break;
           if (Slot.ExitPrefix == ExitPrefix &&
-              LazyWalkGate::matches(Gate, Base + Slot.GateOffset, Recipe)) {
+              LazyWalkGate::matches(
+                  Gate, Base + Slot.GateEndPage * Page - LazyWalkGate::Size,
+                  Recipe)) {
+            Slot.Reused = 1;
             if (I)
               Remember(Slot, I);
-            auto *Shared = Base + Slot.EntryOffset;
+            else
+              WalkTemplates.front() = Slot;
+            auto *Shared = Base + Slot.EntryPage * Page;
             JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Shared);
             return Shared;
           }
@@ -1643,9 +1655,10 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
       if (Hot != LazyWalkGate::body(Gate)) {
         ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);
         if (Recipe.LocalBytes) {
-          Remember({ExitPrefix, static_cast<uint32_t>(Gate - Base),
-                    static_cast<uint32_t>(Hot - Base)},
-                   WalkTemplates.size() - 1);
+          const auto Victim = LoopProofPolicy::replacement(WalkTemplates);
+          Remember({ExitPrefix, size_t(Gate + LazyWalkGate::Size - Base) / Page,
+                    size_t(Hot - Base) / Page, 0},
+                   Victim);
         }
       }
       JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Hot);
