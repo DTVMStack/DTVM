@@ -2887,7 +2887,17 @@ struct WalkVersion {
       // This tier already requires all sixteen vector aliases to be
       // dead. VZEROALL clears the footprint, keys, tags and quarantine.
       Bytes({0xc5, 0xfc, 0x77});
-      SaveBank(Age, Trips);
+      // Before the first deep miss, budget one root rotation per use
+      // needed to repay an occupied summary. Age is subtracted modulo
+      // i32, so biasing the origin needs no check in the scan or latch.
+      // Only a completed deep scan or proven shortcut earns more time.
+      constexpr unsigned Bias = WalkProofPolicy::sharedExpiry().Threshold -
+                                WalkProofPolicy::SharedTrial;
+      static_assert(Bias > 0 && Bias <= 127);
+      emitRR(Code, 0, 0, 0x89, Trips, V, false);
+      emitRR(Code, 0, 0, 0x83, 0, V, false);
+      Code.push_back(Bias);
+      SaveBank(Age, V);
       Labels[BankReady] = Code.size();
       if (!Copy(First))
         return false;
@@ -2983,6 +2993,16 @@ struct WalkVersion {
       InsertKey();
       Code.append(Advance.begin(), Advance.end());
       jump(BankFold, X86::COND_NE);
+      // An empty tag queue gets one longer trial on its first complete
+      // deep scan. Low[0] is always a nonzero root after publication.
+      // Preserve quarantine and the pending root in the other age lanes.
+      static_assert(Low == 13 && Age == 15);
+      Bytes({0xc4, 0x42, 0x79, 0x17, 0xed}); // VPTEST XMM13, XMM13
+      auto Occupied = SkipBlock(X86::COND_NE);
+      // VPINSRD XMM15, XMM15, Trips, 0
+      Bytes({0xc4, 0x63u ^ ((Trips >> 3) << 5), 0x01, 0x22, 0xf8u | (Trips & 7),
+             0});
+      Patch(Occupied);
       PublishRoot();
 
       jump(BankDone);

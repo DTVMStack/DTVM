@@ -619,6 +619,19 @@ allocation. These rules are disabled for dWasm.
   completion. Publish after RX protection. Retain the cold mapping
   for in-flight calls. No proof contents survive the call. Background
   tiering, OSR and dWasm do not use this gate.
+  Use the replacement price and capacity to limit the initial shared
+  proof trial to 16 requests. Without adding per-node instrumentation,
+  the existing eight-advance guard distinguishes a completed deep
+  reduction from shallow hits. The first such reduction into an empty
+  tag queue earns a full reuse window. Subsequent renewals require
+  an actual shortcut. A conflicting link can clear the queue, but
+  extension never clears its quarantine or overrides retirement.
+  Store only the live bytes of each fragment. The serial compiler
+  remembers one promoted entry per module. To reuse it, require equal
+  packed recipes and equal complete cold bodies of at most 4096 bytes.
+  All fixups must be local branches, excluding even a recursive call.
+  This covers the original fallback and return code targeted by the
+  promoted entry. Guest data and proof stamps remain invocation-local.
   A link-tracked key test may select the two halves of its fingerprint
   word together without changing the bit projection or link footprint.
 

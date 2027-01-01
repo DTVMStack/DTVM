@@ -3,6 +3,8 @@
 #pragma once
 
 #include "llvm/ADT/SmallVector.h"
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -30,10 +32,58 @@ struct WalkRegion {
   unsigned Trips, Cursor, Value, Key, Address, AddressShift, PatchKey,
       LinkIndex;
   unsigned Join, Skip;
+  // Zero if the body has any non-local fixup, including a self call.
+  uint32_t LocalBytes;
+  uint16_t PackedBytes;
   bool PatchBeforeLink;
   Fragment Prefix, Predicate, Update, Latch, Read, Compare, Advance;
 
+  // Store a fixed header immediately below the gate, followed downwards
+  // by length-prefixed fragments. The RX copy contains no unused capacity.
+  static constexpr size_t headerSize() { return offsetof(WalkRegion, Prefix); }
+
+  template <typename T> static auto parts(T &R) {
+    return std::array{&R.Prefix, &R.Predicate, &R.Update, &R.Latch,
+                      &R.Read,   &R.Compare,   &R.Advance};
+  }
+
+  size_t packedSize() const {
+    size_t N = headerSize();
+    for (auto *Part : parts(*this))
+      N += 1 + Part->Size;
+    return N;
+  }
+
+  void store(uint8_t *End) const {
+    End -= headerSize();
+    std::memcpy(End, this, headerSize());
+    for (auto *Part : parts(*this)) {
+      *--End = Part->Size;
+      End -= Part->Size;
+      std::memcpy(End, Part->Data, Part->Size);
+    }
+  }
+
+  static uint16_t storedSize(const uint8_t *End) {
+    uint16_t N;
+    std::memcpy(&N, End - headerSize() + offsetof(WalkRegion, PackedBytes),
+                sizeof(N));
+    return N;
+  }
+
+  void load(const uint8_t *End) {
+    End -= headerSize();
+    std::memcpy(this, End, headerSize());
+    for (auto *Part : parts(*this)) {
+      Part->Size = *--End;
+      End -= Part->Size;
+      std::memcpy(Part->Data, End, Part->Size);
+    }
+  }
+
   bool generate(llvm::SmallVectorImpl<char> &Bytes) const;
 };
-static_assert(std::is_trivially_copyable_v<WalkRegion>);
+static_assert(std::is_standard_layout_v<WalkRegion> &&
+              std::is_trivially_copyable_v<WalkRegion>);
+static_assert(sizeof(WalkRegion) <= UINT16_MAX);
 } // namespace COMPILER

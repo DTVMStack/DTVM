@@ -325,6 +325,11 @@ private:
   std::atomic<uint32_t> OSRFailedCount{0};
 #ifdef ZEN_USE_LLVM_IR
   std::atomic<uint64_t> LLVMOSREntries{0};
+#else
+  // Module-local immutable lookup template, only accessed with the
+  // foreground lock held in the serial resolver.
+  uint8_t *WalkTemplateGate = nullptr;
+  uint8_t *WalkTemplateEntry = nullptr;
 #endif
 };
 

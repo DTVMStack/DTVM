@@ -39,9 +39,28 @@ struct LazyWalkGate {
     return Gate + Size + Delta;
   }
 
-  static uint8_t *promote(uint8_t *Gate, zen::common::CodeMemPool &Pool) {
+  // A template returns to the cold body that owns it. Check the entire
+  // scan and exit, including result constants, before sharing that entry.
+  // Both sides are already RX and belong to this serial module.
+  static bool matches(uint8_t *Gate, uint8_t *Previous) {
+    if (!Previous)
+      return false;
+    const auto Size = WalkRegion::storedSize(Gate - 1);
+    if (Size != WalkRegion::storedSize(Previous - 1) ||
+        std::memcmp(Gate - 1 - Size, Previous - 1 - Size, Size))
+      return false;
+    // Only a local body is cached, so a matching recipe has a bounded,
+    // nonzero body length. Its exit may differ even for identical loops.
     WalkRegion R;
-    std::memcpy(&R, Gate - 1 - sizeof(R), sizeof(R));
+    R.load(Gate - 1);
+    return R.LocalBytes &&
+           !std::memcmp(body(Gate), body(Previous), R.LocalBytes);
+  }
+
+  static uint8_t *promote(uint8_t *Gate, zen::common::CodeMemPool &Pool,
+                          uint8_t *&TemplateGate, uint8_t *&TemplateEntry) {
+    WalkRegion R;
+    R.load(Gate - 1);
     auto *Cold = body(Gate);
     llvm::SmallVector<char, 1024> Code;
     constexpr auto Page = zen::common::CodeMemPool::PageSize;
@@ -63,12 +82,16 @@ struct LazyWalkGate {
       Out += 4;
     }
     zen::platform::mprotect(Hot, Page, PROT_READ | PROT_EXEC);
+    if (R.LocalBytes) {
+      TemplateGate = Gate;
+      TemplateEntry = Hot;
+    }
     return Hot;
   }
 
   static uint8_t *emit(uint8_t *Body, size_t Used, size_t Reserved,
                        uint8_t *Stub, const WalkRegion &R) {
-    if (Reserved < Used || Reserved - Used < Size + 1 + sizeof(R) ||
+    if (Reserved < Used || Reserved - Used < Size + 1 + R.PackedBytes ||
         !installed(Body + Reserved - Size))
       return Body;
     auto *Gate = Body + Reserved - Size;
@@ -88,7 +111,7 @@ struct LazyWalkGate {
     std::memcpy(Gate + 5, &ToResolver, 4);
     std::memcpy(Gate + 10, &ToShort, 4);
     Gate[-1] = 0x90;
-    std::memcpy(Gate - 1 - sizeof(R), &R, sizeof(R));
+    R.store(Gate - 1);
     return Gate - 1;
   }
 };

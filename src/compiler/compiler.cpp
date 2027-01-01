@@ -1601,9 +1601,15 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
         JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Gate);
         return LazyWalkGate::body(Gate);
       }
+      if (LazyWalkGate::matches(Gate, WalkTemplateGate)) {
+        JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr,
+                                               WalkTemplateEntry);
+        return WalkTemplateEntry;
+      }
       auto Timer =
           Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
-      auto *Hot = LazyWalkGate::promote(Gate, WasmMod->getJITCodeMemPool());
+      auto *Hot = LazyWalkGate::promote(Gate, WasmMod->getJITCodeMemPool(),
+                                        WalkTemplateGate, WalkTemplateEntry);
       Stats.stopRecord(Timer);
       if (Hot != LazyWalkGate::body(Gate))
         ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);

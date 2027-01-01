@@ -1037,6 +1037,31 @@ TEST(LazyJitGreedyOndemand, SerialWalkPromotedRegionObservesLinkEdits) {
   EXPECT_TRUE(LM.Inst->hasError());
 }
 
+TEST(LazyJitGreedyOndemand, SerialWalkSharesOnlyEquivalentEntries) {
+  if (!__builtin_cpu_supports("avx2"))
+    GTEST_SKIP() << "mutable lookup requires AVX2";
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.1.wasm");
+  ASSERT_FALSE(Bytes.empty());
+  auto LM = loadModule(Bytes, "walk_templates", true, false, true);
+  auto Call = [&](const char *Name, int32_t Count) {
+    return callI32(*LM.RT, *LM.Inst, Name, Count);
+  };
+  EXPECT_EQ(Call("first", 1), 11);
+  EXPECT_EQ(Call("same", 1), 11);
+  EXPECT_EQ(Call("other", 1), 17);
+  EXPECT_EQ(Call("first", 1024), 11);
+  auto &Pool = LM.Mod->getJITCodeMemPool();
+  const auto *End = Pool.getMemEnd();
+  EXPECT_EQ(Call("same", 1024), 11);
+  EXPECT_EQ(Pool.getMemEnd(), End);
+  EXPECT_EQ(resolvedJitBody(LM.Mod->getCodeEntry(0)->JITCodePtr),
+            resolvedJitBody(LM.Mod->getCodeEntry(1)->JITCodePtr));
+  EXPECT_EQ(Call("other", 1024), 17);
+  EXPECT_EQ(Pool.getMemEnd() - End, zen::common::CodeMemPool::PageSize);
+  EXPECT_EQ(Call("same", 1), 11);
+}
+
 TEST(LazyJitGreedyOndemand, SerialWalkCoalescesRacingResolverEntries) {
   const auto Bytes =
       loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.0.wasm");
