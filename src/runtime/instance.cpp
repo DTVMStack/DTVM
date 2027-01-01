@@ -9,6 +9,7 @@
 #include "common/traphandler.h"
 #include "entrypoint/entrypoint.h"
 #include "runtime/config.h"
+#include "runtime/isolation.h"
 #include <algorithm>
 #include <cstring>
 
@@ -112,6 +113,28 @@ InstanceUniquePtr Instance::newInstance(Isolation &Iso, const Module &Mod,
   [[maybe_unused]] static bool _ =
       common::traphandler::initPlatformTrapHandler();
 #endif // ZEN_ENABLE_CPU_EXCEPTION
+
+  // Table elements are inline in the instance allocation. Check minima
+  // before allocating that layout, including for imported resources.
+  const auto &Config = Iso.getRuntime()->getConfig();
+  for (uint32_t I = 0; I < Mod.getNumTotalTables(); ++I) {
+    const auto Size =
+        I < Mod.NumImportTables
+            ? Mod.ImportTableTable[I].InitSize
+            : Mod.InternalTableTable[I - Mod.NumImportTables].InitSize;
+    if (Size > Config.MaxWasmTableElements) {
+      throw common::getError(ErrorCode::WasmTableLimitExceeded);
+    }
+  }
+  for (uint32_t I = 0; I < Mod.getNumTotalMemories(); ++I) {
+    const auto Pages =
+        I < Mod.NumImportMemories
+            ? Mod.ImportMemoryTable[I].InitPages
+            : Mod.InternalMemoryTable[I - Mod.NumImportMemories].InitSize;
+    if (Pages > Config.MaxWasmMemoryPages) {
+      throw common::getError(ErrorCode::WasmMemoryLimitExceeded);
+    }
+  }
 
   const auto &Layout = Mod.Layout;
   Runtime *RT = Mod.getRuntime();

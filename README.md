@@ -138,6 +138,23 @@ You can include the `src/zetaengine.h` or `src/zetaengine-c.h` in you projects, 
 
 Refer to the `example/c_api/main.c` file for an example of how to incorporate ZetaEngine into a C project.
 
+### Wasm resource limits (C++)
+
+Set inclusive limits before creating the runtime:
+
+```cpp
+zen::runtime::RuntimeConfig config;
+config.MaxWasmMemoryPages = 64;         // 4 MiB per linear memory
+config.MaxWasmTableElements = 1024;     // per table
+config.MaxWasmInstancesPerIsolation = 8;
+auto runtime = zen::runtime::Runtime::newRuntime(config);
+```
+
+Each field defaults to `UINT32_MAX` (no additional restriction). Zero is
+a real limit. Oversized minima or a full isolation fail instantiation;
+denied `memory.grow` returns -1 without changing memory. See the
+[runtime contract](docs/modules/runtime/spec.md#wasm-resource-limits).
+
 ## Use as a Rust library
 
 Refer to [rust_crate/README.md](rust_crate/README.md) for more details.

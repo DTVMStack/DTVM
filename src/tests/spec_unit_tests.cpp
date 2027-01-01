@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -158,6 +159,108 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
   };
 
   T.run(UnitPair);
+}
+
+static RuntimeConfig quotaConfig() {
+  auto Config = T.getConfig();
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Config.DisableWASI = true;
+#endif
+  Config.MaxWasmMemoryPages = 2;
+  Config.MaxWasmTableElements = 2;
+  Config.MaxWasmInstancesPerIsolation = 1;
+  return Config;
+}
+
+TEST(WasmQuotas, GuestRetriesCannotExceedMemoryLimit) {
+  auto RT = Runtime::newRuntime(quotaConfig());
+  ASSERT_TRUE(RT);
+  auto Mod =
+      RT->loadModule(findExecutableDir() +
+                     "/wast/spec_extra/resource_limits/resource_limits.0.wasm");
+  ASSERT_TRUE(Mod);
+  auto *Iso = RT->createManagedIsolation();
+  auto Inst = Iso->createInstance(**Mod, 100000);
+  ASSERT_TRUE(Inst);
+  EXPECT_EQ((*Inst)->getTableInst(0)->MaxSize, 2u);
+  auto &Mem = (*Inst)->getDefaultMemoryInst();
+  Mem.MemBase[0] = 42;
+  std::vector<TypedValue> Results;
+  ASSERT_TRUE(RT->callWasmFunction(**Inst, "retry", {}, Results));
+  ASSERT_EQ(Results.size(), 1u);
+  EXPECT_EQ(Results[0].Value.I32, 2);
+  Results.clear();
+  ASSERT_TRUE(RT->callWasmFunction(**Inst, "grow", {}, Results));
+  ASSERT_EQ(Results.size(), 1u);
+  EXPECT_EQ(Results[0].Value.I32, -1);
+  EXPECT_FALSE((*Inst)->growLinearMemory(0, UINT32_MAX));
+  EXPECT_TRUE((*Inst)->growLinearMemory(0, 0));
+  EXPECT_EQ(Mem.CurPages, 2u);
+  EXPECT_EQ(Mem.MemBase[0], 42);
+}
+
+TEST(WasmQuotas, FailedAdmissionsReleaseSlotsAndIsolationsAreIndependent) {
+  auto RT = Runtime::newRuntime(quotaConfig());
+  ASSERT_TRUE(RT);
+  auto *Iso = RT->createManagedIsolation();
+  auto Load = [&](const char *Name, std::initializer_list<uint8_t> Sections) {
+    std::vector<uint8_t> Bytes = {0, 0x61, 0x73, 0x6d, 1, 0, 0, 0};
+    Bytes.insert(Bytes.end(), Sections);
+    return RT->loadModule(Name, Bytes.data(), Bytes.size());
+  };
+  auto Table = Load("table", {4, 4, 1, 0x70, 0, 3});
+  auto Memory = Load("memory", {5, 3, 1, 0, 3});
+  // (import "m" "t" (table 3 funcref)) / (import "m" "p" (memory 3))
+  auto ImportedTable = Load("it", {2, 9, 1, 1, 'm', 1, 't', 1, 0x70, 0, 3});
+  auto ImportedMemory = Load("im", {2, 8, 1, 1, 'm', 1, 'p', 2, 0, 3});
+  auto Empty = Load("empty", {});
+  ASSERT_TRUE(Table);
+  ASSERT_TRUE(Memory);
+  ASSERT_TRUE(ImportedTable);
+  ASSERT_TRUE(ImportedMemory);
+  ASSERT_TRUE(Empty);
+  auto Denied = [&](Module &Mod, ErrorCode Code) {
+    auto Result = Iso->createInstance(Mod);
+    ASSERT_FALSE(Result);
+    EXPECT_EQ(Result.getError().getPhase(), ErrorPhase::Instantiation);
+    EXPECT_EQ(Result.getError().getCode(), Code);
+  };
+  Denied(**ImportedTable, ErrorCode::WasmTableLimitExceeded);
+  Denied(**ImportedMemory, ErrorCode::WasmMemoryLimitExceeded);
+  for (unsigned I = 0; I < 32; ++I) {
+    Denied(**Table, ErrorCode::WasmTableLimitExceeded);
+    Denied(**Memory, ErrorCode::WasmMemoryLimitExceeded);
+    auto Live = Iso->createInstance(**Empty);
+    ASSERT_TRUE(Live);
+    Denied(**Empty, ErrorCode::WasmInstanceLimitExceeded);
+    ASSERT_TRUE(Iso->deleteInstance(*Live));
+  }
+  ASSERT_TRUE(Iso->createInstance(**Empty));
+  ASSERT_TRUE(RT->createManagedIsolation()->createInstance(**Empty));
+}
+
+TEST(WasmQuotas, ZeroIsAnInclusiveLimit) {
+  auto Config = quotaConfig();
+  Config.MaxWasmMemoryPages = 0;
+  Config.MaxWasmTableElements = 0;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  // (module (table 0 funcref) (memory 0))
+  const uint8_t Bytes[] = {0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 4, 4,
+                           1, 0x70, 0,    0,    5, 3, 1, 0, 0};
+  auto Mod = RT->loadModule("zero", Bytes, sizeof(Bytes));
+  ASSERT_TRUE(Mod);
+  auto *Iso = RT->createManagedIsolation();
+  auto Live = Iso->createInstance(**Mod);
+  ASSERT_TRUE(Live);
+  EXPECT_EQ((*Live)->getTableInst(0)->MaxSize, 0u);
+  EXPECT_FALSE((*Live)->growLinearMemory(0, 1));
+  ASSERT_TRUE(Iso->deleteInstance(*Live));
+  Config.MaxWasmInstancesPerIsolation = 0;
+  RT->setConfig(Config);
+  auto Result = Iso->createInstance(**Mod);
+  ASSERT_FALSE(Result);
+  EXPECT_EQ(Result.getError().getCode(), ErrorCode::WasmInstanceLimitExceeded);
 }
 
 TEST_P(SpecUnitTest, TestSpec) {
