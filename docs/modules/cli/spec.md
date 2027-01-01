@@ -138,3 +138,10 @@ On supported builds, `--precompile OUTPUT` and `--load-precompiled` are
 mutually exclusive. Only explicit load accepts native artifacts; optional
 `--expected-wasm PATH` validates cache freshness. See the
 [user guide](../../user-guide.md#precompiled-wasm) for the trust boundary.
+
+## Wasm gas limit
+
+Explicit `--gas-limit N` sets both the existing instrumented gas balance and
+[interpreter fuel](../runtime/spec.md#wasm-execution-controls) to N independently.
+It overrides JIT mode; omitting the option keeps the requested execution mode
+and adds no fuel checks. EVM gas accounting is unchanged.

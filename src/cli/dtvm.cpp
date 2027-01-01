@@ -284,7 +284,8 @@ int main(int argc, char *argv[]) {
     CLIParser->add_option("--args", Args, "Entry function args");
     CLIParser->add_option("--env", Envs, "Environment variables");
     CLIParser->add_option("--dir", Dirs, "Work directories");
-    CLIParser->add_option("--gas-limit", GasLimit, "Gas limit");
+    CLIParser->add_option("--gas-limit", GasLimit,
+                          "Gas limit (Wasm: interpreter fuel, disables JIT)");
     CLIParser->add_option("--log-level", LogLevel, "Log level")
         ->transform(CLI::CheckedTransformer(LogMap, CLI::ignore_case));
     CLIParser->add_option("--save-state", SaveStateFile,
@@ -722,6 +723,9 @@ int main(int argc, char *argv[]) {
 
   /// ================ Create ZetaEngine runtime ================
 
+  if (CLIParser->count("--gas-limit")) {
+    Config.WasmFuel = GasLimit;
+  }
   std::unique_ptr<Runtime> RT = Runtime::newRuntime(Config);
   if (!RT) {
     ZEN_LOG_ERROR("failed to create runtime");

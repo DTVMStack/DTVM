@@ -589,6 +589,7 @@ if(ZEN_ENABLE_SPEC_TEST)
       )
     endif()
     add_test(NAME wasmBoundaryGlobalTests COMMAND wasmBoundaryGlobalTests)
+    set_tests_properties(wasmBoundaryGlobalTests PROPERTIES TIMEOUT 90)
   endif()
 
   if(ZEN_BUILD_TARGET_X86_64)

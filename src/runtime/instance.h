@@ -8,6 +8,9 @@
 #include "common/traphandler.h"
 #include "runtime/module.h"
 #include "utils/backtrace.h"
+#include <atomic>
+#include <memory>
+#include <optional>
 #ifdef ZEN_ENABLE_VIRTUAL_STACK
 #include "utils/virtual_stack.h"
 #include <queue>
@@ -305,6 +308,23 @@ public:
 
   // ==================== Platform Feature Methods ====================
 
+  std::optional<uint64_t> getRemainingFuel() const { return RemainingFuel; }
+
+  bool hasExecutionControls() const { return RemainingFuel || Interrupt; }
+
+  ErrorCode checkExecutionControls() {
+    if (Interrupt && Interrupt->load(std::memory_order_relaxed)) {
+      return ErrorCode::WasmInterrupted;
+    }
+    if (RemainingFuel) {
+      if (*RemainingFuel == 0) {
+        return ErrorCode::GasLimitExceeded;
+      }
+      --*RemainingFuel;
+    }
+    return ErrorCode::NoError;
+  }
+
   uint64_t getGas() const { return Gas; }
   void setGas(uint64_t NewGas) { Gas = NewGas; }
 
@@ -375,6 +395,8 @@ private:
   Error Err = ErrorCode::NoError;
 
   uint64_t Gas = 0;
+  std::optional<uint64_t> RemainingFuel;
+  std::shared_ptr<std::atomic<bool>> Interrupt;
 
   // exit code set by Instance.exit(ExitCode)
   int32_t InstanceExitCode = 0;

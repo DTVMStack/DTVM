@@ -657,6 +657,13 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
   }
 #endif
 
+  // setConfig can bypass validation after instantiation. Never enter
+  // unmetered native code with a controlled instance.
+  if (Inst.hasExecutionControls() && Config.Mode != RunMode::InterpMode) {
+    Inst.setError(common::getError(ErrorCode::InvalidArgument));
+    return false;
+  }
+
   // Check if the function arguments match the expected types
   FunctionInstance *Func = Inst.getFunctionInst(FuncIdx);
   if (!Func) {

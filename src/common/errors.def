@@ -194,6 +194,8 @@ DEFINE_ERROR(Instantiation, None,   WasmMemoryLimitExceeded,   "Wasm memory page
 DEFINE_ERROR(Instantiation, None,   WasmTableLimitExceeded,    "Wasm table element limit exceeded")
 DEFINE_ERROR(Instantiation, None,   WasmInstanceLimitExceeded, "Wasm instance limit exceeded")
 
+DEFINE_ERROR(Execution,     None,   WasmInterrupted,           "Wasm execution interrupted")
+
 #endif // DEFINE_ERROR
 
 #ifdef DEFINE_DWASM_ERROR
