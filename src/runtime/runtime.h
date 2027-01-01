@@ -20,11 +20,35 @@
 #include "utils/logging.h"
 #include "utils/statistics.h"
 
+#include <map>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace zen::runtime {
+
+struct HostGlobal {
+  common::TypedValue Value;
+  bool Mutable = false;
+};
+
+struct HostMemory {
+  uint32_t Pages;
+  std::optional<uint32_t> Maximum;
+  std::vector<uint8_t> Data;
+};
+
+struct HostTable {
+  uint32_t Size;
+  std::optional<uint32_t> Maximum;
+  // Function indices in the importing module; UINT32_MAX denotes null.
+  std::vector<uint32_t> Elements;
+};
+
+using HostImport = std::variant<HostGlobal, HostMemory, HostTable>;
 
 class HostModule;
 class Module;
@@ -143,6 +167,13 @@ public:
   /// \warning not thread-safe
   /// \return true if the module existed otherwise false
   bool unloadHostModule(HostModule *HostMod) noexcept;
+
+  // Register before loading guest modules. Each instance receives its own
+  // copy of the initial state. Definitions live until runtime destruction.
+  bool registerHostImport(const std::string &ModuleName,
+                          const std::string &FieldName, HostImport Value);
+  const HostImport *resolveHostImport(WASMSymbol ModuleName,
+                                      WASMSymbol FieldName) const;
 
   HostModule *resolveHostModule(WASMSymbol HostModName) const;
 
@@ -403,6 +434,7 @@ private:
 #endif // ZEN_ENABLE_EVM
 
   // supplementary module, libc, wasi, and other user defined native modules
+  std::map<std::pair<WASMSymbol, WASMSymbol>, HostImport> HostImports;
   std::unordered_map<WASMSymbol, HostModuleUniquePtr> HostModulePool;
   // multiple module mode
   std::unordered_map<WASMSymbol, ModuleUniquePtr> ModulePool;

@@ -26,6 +26,9 @@ using zen::common::RunMode;
 using zen::common::TypedValue;
 using zen::common::WasmFeatures;
 using zen::common::WASMType;
+using zen::runtime::HostGlobal;
+using zen::runtime::HostMemory;
+using zen::runtime::HostTable;
 using zen::runtime::Instance;
 using zen::runtime::Isolation;
 using zen::runtime::Module;
@@ -459,18 +462,65 @@ Bytes buildMemoryModule(uint32_t InitPages, bool HasMax, uint32_t MaxPages) {
 
 } // namespace
 
+TEST(WasmBoundaryGlobalTests, ImportedStorageIsInstanceLocal) {
+  Bytes Wasm;
+  appendHeader(Wasm);
+  Bytes Imports{2};
+  writeStr(Imports, "env");
+  writeStr(Imports, "table");
+  Imports.insert(Imports.end(), {1, 0x70, 0, 0}); // table 0 funcref
+  writeStr(Imports, "env");
+  writeStr(Imports, "memory");
+  Imports.insert(Imports.end(), {2, 1, 0, 3}); // memory 0 3
+  appendSection(Wasm, kSecImport, Imports);
+
+  for (const auto &Spec : getEngineMatrix()) {
+    SCOPED_TRACE(Spec.Label);
+    auto RT = makeRuntime(Spec);
+    ASSERT_NE(RT, nullptr);
+    ASSERT_TRUE(RT->registerHostImport("env", "table", HostTable{2, 3, {}}));
+    ASSERT_FALSE(RT->registerHostImport("env", "table", HostMemory{1, 2, {}}));
+    ASSERT_TRUE(
+        RT->registerHostImport("env", "memory", HostMemory{1, 2, {42}}));
+    auto Mod = RT->loadModule("storage", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Mod));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto First = Iso->createInstance(**Mod);
+    ASSERT_TRUE(bool(First));
+    auto &Memory = (*First)->getDefaultMemoryInst();
+    ASSERT_EQ(Memory.CurPages, 1u);
+    ASSERT_EQ(Memory.MaxPages, 2u);
+    EXPECT_EQ(Memory.MemBase[0], 42);
+    Memory.MemBase[0] = 7;
+    auto *Table = (*First)->getTableInst(0);
+    ASSERT_EQ(Table->CurSize, 2u);
+    EXPECT_EQ(Table->Elements[1], UINT32_MAX);
+    auto Second = Iso->createInstance(**Mod);
+    ASSERT_TRUE(bool(Second));
+    EXPECT_EQ((*Second)->getDefaultMemoryInst().MemBase[0], 42);
+    EXPECT_NE((*Second)->getTableInst(0)->Elements, Table->Elements);
+  }
+}
+
 TEST(WasmBoundaryGlobalTests, ImportedImmutableGlobalsAllTypes) {
   const Bytes Wasm = buildImportedGlobalsModule(/*Mutable=*/false, false);
   for (const auto &Spec : getEngineMatrix()) {
     auto RT = makeRuntime(Spec);
     ASSERT_NE(RT, nullptr) << Spec.Label;
+    const int32_t HostI32 = std::numeric_limits<int32_t>::min() + 123;
+    const int64_t HostI64 = std::numeric_limits<int64_t>::min() + 456789;
+    const float HostF32 = -0.0f;
+    const double HostF64 = -123.75;
+    ASSERT_TRUE(RT->registerHostImport(
+        "env", "g_i32", HostGlobal{{HostI32, WASMType::I32}, false}));
+    ASSERT_TRUE(RT->registerHostImport(
+        "env", "g_i64", HostGlobal{{HostI64, WASMType::I64}, false}));
+    ASSERT_TRUE(RT->registerHostImport(
+        "env", "g_f32", HostGlobal{{HostF32, WASMType::F32}, false}));
+    ASSERT_TRUE(RT->registerHostImport(
+        "env", "g_f64", HostGlobal{{HostF64, WASMType::F64}, false}));
     auto ModRet = RT->loadModule("imm_globals", Wasm.data(), Wasm.size());
-#ifndef ZEN_ENABLE_SPEC_TEST
-    ASSERT_FALSE(bool(ModRet)) << Spec.Label;
-    EXPECT_EQ(ModRet.getError().getCode(),
-              getError(ErrorCode::UnsupportedImport).getCode())
-        << Spec.Label;
-#else
     ASSERT_TRUE(bool(ModRet)) << Spec.Label;
     Module *Mod = *ModRet;
     Isolation *Iso = RT->createManagedIsolation();
@@ -478,16 +528,6 @@ TEST(WasmBoundaryGlobalTests, ImportedImmutableGlobalsAllTypes) {
     auto InstRet = Iso->createInstance(*Mod);
     ASSERT_TRUE(bool(InstRet)) << Spec.Label;
     Instance *Inst = *InstRet;
-
-    // Host writes distinct patterns directly into imported global slots.
-    const int32_t HostI32 = std::numeric_limits<int32_t>::min() + 123;
-    const int64_t HostI64 = std::numeric_limits<int64_t>::min() + 456789;
-    const float HostF32 = -0.0f;
-    const double HostF64 = -123.75;
-    std::memcpy(Inst->getGlobalAddr(0), &HostI32, sizeof(HostI32));
-    std::memcpy(Inst->getGlobalAddr(1), &HostI64, sizeof(HostI64));
-    std::memcpy(Inst->getGlobalAddr(2), &HostF32, sizeof(HostF32));
-    std::memcpy(Inst->getGlobalAddr(3), &HostF64, sizeof(HostF64));
 
     std::vector<TypedValue> Res;
     uint32_t FIdx = 0;
@@ -529,7 +569,6 @@ TEST(WasmBoundaryGlobalTests, ImportedImmutableGlobalsAllTypes) {
 
     RT->deleteManagedIsolation(Iso);
     RT->unloadModule(Mod);
-#endif
   }
 }
 
@@ -540,15 +579,9 @@ TEST(WasmBoundaryGlobalTests, ImportedImmutableGlobalSetRejected) {
     ASSERT_NE(RT, nullptr) << Spec.Label;
     auto ModRet = RT->loadModule("set_imm_global", Wasm.data(), Wasm.size());
     ASSERT_FALSE(bool(ModRet)) << Spec.Label;
-#ifdef ZEN_ENABLE_SPEC_TEST
     EXPECT_EQ(ModRet.getError().getCode(),
               getError(ErrorCode::GlobalIsImmutable).getCode())
         << Spec.Label;
-#else
-    EXPECT_EQ(ModRet.getError().getCode(),
-              getError(ErrorCode::UnsupportedImport).getCode())
-        << Spec.Label;
-#endif
   }
 }
 
@@ -568,19 +601,13 @@ TEST(WasmBoundaryGlobalTests, ImportedMutableGlobalFeatureGatingAndDWasm) {
     ASSERT_NE(RT, nullptr) << Spec.Label;
     auto ModRet = RT->loadModule("mut_global_gated", Wasm.data(), Wasm.size());
     ASSERT_FALSE(bool(ModRet)) << Spec.Label;
-#ifdef ZEN_ENABLE_SPEC_TEST
     EXPECT_EQ(ModRet.getError().getCode(),
               getError(ErrorCode::InvalidMutability).getCode())
         << Spec.Label;
-#else
-    EXPECT_EQ(ModRet.getError().getCode(),
-              getError(ErrorCode::UnsupportedImport).getCode())
-        << Spec.Label;
-#endif
   }
 }
 
-#if defined(ZEN_ENABLE_SPEC_TEST) && !defined(ZEN_ENABLE_DWASM)
+#ifndef ZEN_ENABLE_DWASM
 TEST(WasmBoundaryGlobalTests, ImportedMutableGlobalsHostAndCrossFuncParity) {
   const Bytes Wasm = buildImportedGlobalsModule(/*Mutable=*/true, true);
   struct ResultSnap {
@@ -598,6 +625,18 @@ TEST(WasmBoundaryGlobalTests, ImportedMutableGlobalsHostAndCrossFuncParity) {
   for (const auto &Spec : getEngineMatrix()) {
     auto RT = makeRuntime(Spec, /*EnableMutableGlobals=*/true);
     ASSERT_NE(RT, nullptr) << Spec.Label;
+    int32_t InitI32 = 10;
+    int64_t InitI64 = -9876543210123LL;
+    float InitF32 = 6.25f;
+    double InitF64 = -42.5;
+    ASSERT_TRUE(RT->registerHostImport(
+        "env", "g_i32", HostGlobal{{InitI32, WASMType::I32}, true}));
+    ASSERT_TRUE(RT->registerHostImport(
+        "env", "g_i64", HostGlobal{{InitI64, WASMType::I64}, true}));
+    ASSERT_TRUE(RT->registerHostImport(
+        "env", "g_f32", HostGlobal{{InitF32, WASMType::F32}, true}));
+    ASSERT_TRUE(RT->registerHostImport(
+        "env", "g_f64", HostGlobal{{InitF64, WASMType::F64}, true}));
     auto ModRet = RT->loadModule("mut_globals", Wasm.data(), Wasm.size());
     ASSERT_TRUE(bool(ModRet)) << Spec.Label;
     Module *Mod = *ModRet;
@@ -606,16 +645,6 @@ TEST(WasmBoundaryGlobalTests, ImportedMutableGlobalsHostAndCrossFuncParity) {
     auto InstRet = Iso->createInstance(*Mod);
     ASSERT_TRUE(bool(InstRet)) << Spec.Label;
     Instance *Inst = *InstRet;
-
-    // Seed imported globals from the host before guest runs.
-    int32_t InitI32 = 10;
-    int64_t InitI64 = -9876543210123LL;
-    float InitF32 = 6.25f;
-    double InitF64 = -42.5;
-    std::memcpy(Inst->getGlobalAddr(0), &InitI32, sizeof(InitI32));
-    std::memcpy(Inst->getGlobalAddr(1), &InitI64, sizeof(InitI64));
-    std::memcpy(Inst->getGlobalAddr(2), &InitF32, sizeof(InitF32));
-    std::memcpy(Inst->getGlobalAddr(3), &InitF64, sizeof(InitF64));
 
     std::vector<TypedValue> Res;
     uint32_t FIdx = 0;
