@@ -1,7 +1,4 @@
-;; WebAssembly 2.0 Core Specification (Multi-Value Proposal, Phase 1):
-;; multi-value `block`/`loop`/`if` block types (`s33 >= 0`), gated by
-;; `WasmFeatures::MultiValue`. Multi-return function signatures remain rejected
-;; in Phase 1 until calling-convention Phase 2.
+;; WebAssembly multi-value blocks and function signatures.
 
 (module
   (type $p1_r2 (func (param i32) (result i32 i32)))
@@ -606,29 +603,69 @@
   "invalid value type"
 )
 
-;; Phase 1: multi-return internal function rejected
-(assert_invalid
-  (module binary
-    "\00\61\73\6d\01\00\00\00\01\06\01\60\00\02\7f\7f\03\02\01\00\0a\08\01\06\00\41\01\41\02\0b"
-  )
-  "invalid result arity"
+(module
+  (type $tuple (func (param i32) (result i32 i64 f32 f64)))
+  (global $bias i32 (i32.const 1))
+  (table 2 funcref)
+  (elem (i32.const 0) $values $wrong)
+  (func $values (export "values") (type $tuple)
+    local.get 0 global.get $bias i32.add i64.const 8589934593
+    f32.const -0.5 f64.const 2.25)
+  (func $wrong (param i32) (result i32 i64 f32 i64)
+    local.get 0 i64.const 1 f32.const 0 i64.const 2)
+  (func (export "indirect") (param i32) (result i32 i64 f32 f64)
+    i32.const 10 local.get 0 call_indirect (type $tuple))
+  (func (export "twice") (result i32 i64 f32 f64 i32 i64 f32 f64)
+    i32.const 20 call $values i32.const 30 call $values return)
+  (func (export "branch") (result i32 i64 f32 f64)
+    i32.const 40 call $values br 0)
+  (func $pair (param i32) (result i32 i32)
+    local.get 0 i32.eqz
+    if
+      i32.const 3 i32.const 4 return
+    end
+    local.get 0 i32.const 1 i32.sub call $pair
+    i32.const 1 i32.add)
+  (func (export "sum") (result i32)
+    i32.const 5 call $pair i32.add)
+  (func $trap (result i32 i64) unreachable)
+  ;; WABT 1.0.27 emits malformed JSON for assert_trap with multiple results.
+  (func (export "trap") call $trap drop drop)
+  (func (export "wrong-type")
+    i32.const 10 i32.const 1 call_indirect (type $tuple) drop drop drop drop)
+  (func (export "wide") (result i64 i64 i64 i64 i64 i64 i64 i64)
+    i64.const 1 i64.const 2 i64.const 3 i64.const 4
+    i64.const 5 i64.const 6 i64.const 7 i64.const 8)
 )
+(assert_return (invoke "values" (i32.const 0))
+  (i32.const 1) (i64.const 8589934593) (f32.const -0.5) (f64.const 2.25))
+(assert_return (invoke "indirect" (i32.const 0))
+  (i32.const 11) (i64.const 8589934593) (f32.const -0.5) (f64.const 2.25))
+(assert_trap (invoke "wrong-type") "indirect call type mismatch")
+(assert_trap (invoke "trap") "unreachable")
+(assert_return (invoke "wide")
+  (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4)
+  (i64.const 5) (i64.const 6) (i64.const 7) (i64.const 8))
+(assert_return (invoke "twice")
+  (i32.const 21) (i64.const 8589934593) (f32.const -0.5) (f64.const 2.25)
+  (i32.const 31) (i64.const 8589934593) (f32.const -0.5) (f64.const 2.25))
+(assert_return (invoke "branch")
+  (i32.const 41) (i64.const 8589934593) (f32.const -0.5) (f64.const 2.25))
+(assert_return (invoke "sum") (i32.const 12))
 
-;; Phase 1: multi-return imported function rejected
+(assert_invalid (module (func (result i32 i64) i32.const 1)) "type mismatch")
 (assert_invalid
-  (module binary
-    "\00\61\73\6d\01\00\00\00\01\06\01\60\00\02\7f\7f\02\07\01\01\6d\01\66\00\00"
-  )
-  "invalid result arity"
-)
+  (module (func (result i32 i64 f32) i32.const 1 i64.const 2 f64.const 3 return))
+  "type mismatch")
+(assert_invalid
+  (module
+    (func $f (result i32 i64) i32.const 1 i64.const 2)
+    (func (result i64 i32) call $f))
+  "type mismatch")
 
-;; Phase 1: multi-return call_indirect rejected
-(assert_invalid
-  (module binary
-    "\00\61\73\6d\01\00\00\00\01\09\02\60\00\02\7f\7f\60\00\00\03\02\01\01\04\04\01\70\00\01\0a\0b\01\09\00\41\00\11\00\00\1a\1a\0b"
-  )
-  "invalid result arity"
-)
+(assert_unlinkable
+  (module (import "spectest" "print_i32" (func (param i32) (result i32 i32))))
+  "incompatible import type")
 
 ;; ExtReturnTypes (>2 returns) exception-unwind cleanup check: invalid 2nd valtype (0x55)
 (assert_invalid

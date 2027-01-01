@@ -89,6 +89,12 @@ also clears the trace. Native frame walking is not used for LLVM bodies.
 
 ## External Contracts
 
+- **Wasm results**: With `WasmFeatures::MultiValue`, the module's `TypeEntry`
+  owns the full result vector. The interpreter copies packed cells. For two or
+  more results, compiled functions and native imports return void and publish
+  one eight-byte slot per value after instance globals. Callers copy slots in
+  declaration order before another call. Void and scalar native ABIs are unchanged.
+
 ### Dependencies
 
 - **common**: `Error`, `ErrorCode`, `TypedValue`, `WASMType`, `ConstStringPool`, `SysMemPool`

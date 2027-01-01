@@ -229,7 +229,7 @@ public:
   public:
     ArgumentInfo(const TypeEntry *Type) {
       ZEN_ASSERT(Type);
-      RetType = Type->getReturnType();
+      RetType = Type->getNativeReturnType();
       uint32_t NumParams = Type->NumParams;
       // Reserve 1 slot for instance
       ArgTypes.resize(NumParams + 1);
@@ -299,6 +299,8 @@ public:
   void handleBranchTable(Operand Index, const std::vector<Operand> &StackTops,
                          const std::vector<uint32_t> &Levels);
 
+  Operand loadResult(uint32_t Index, WASMType Type);
+  void storeResult(uint32_t Index, Operand Value);
   void handleReturn(Operand Opnd);
 
   Operand handleCall(uint32_t FuncIdx, uintptr_t TarGet, bool IsImport,

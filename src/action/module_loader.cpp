@@ -406,7 +406,7 @@ ModuleLoader::resolveImportFunction(WASMSymbol ModuleName, WASMSymbol FieldName,
   }
 
   for (uint32_t I = 0; I < ExpectedNumReturns; ++I) {
-    WASMType ExpectedType = ExpectedFuncType.ReturnTypes[I];
+    WASMType ExpectedType = ExpectedFuncType.getReturnTypes()[I];
     WASMType ActualType = ActualFuncType[I + ActualNumParams];
     if (ExpectedType != ActualType) {
       std::string DetailErrMsg = "return type mismatch (expected ";
@@ -620,14 +620,9 @@ void ModuleLoader::loadTypeSection() {
       throw getError(ErrorCode::TooManyParams);
     }
 
-    // WebAssembly 2.0 Core Specification (Multi-Value Proposal): allow
-    // multi-result signatures in the type section for block/loop/if block types
-    // when MultiValue is enabled; function signatures remain capped at
-    // PresetMaxNumReturns in
-    // loadImportSection/loadFunctionSection/CALL_INDIRECT.
     const bool AllowMultiValue = Mod.getFeatures().MultiValue;
     const size_t MaxReturns =
-        AllowMultiValue ? PresetMaxBlockReturns : PresetMaxNumReturns;
+        AllowMultiValue ? PresetMaxBlockReturns : PresetMaxMVPReturns;
     const size_t MaxReturnCells =
         AllowMultiValue ? PresetMaxBlockReturnCells : PresetMaxNumReturnCells;
 
@@ -726,11 +721,6 @@ void ModuleLoader::loadImportSection() {
         TypeEntry *Type = Mod.getDeclaredType(TypeIdx);
         if (!Type) {
           throw getError(ErrorCode::UnknownTypeIdx);
-        }
-        // Phase 1 supports multi-value block types only; multi-return function
-        // signatures remain rejected until Phase 2 calling-convention support.
-        if (Type->NumReturns > PresetMaxNumReturns) {
-          throw getError(ErrorCode::TooManyReturns);
         }
 
         const void *FuncPtr = nullptr;
@@ -847,11 +837,6 @@ void ModuleLoader::loadFunctionSection() {
     TypeEntry *Type = Mod.getDeclaredType(TypeIdx);
     if (!Type) {
       throw getError(ErrorCode::UnknownTypeIdx);
-    }
-    // Phase 1 supports multi-value block types only; multi-return function
-    // signatures remain rejected until Phase 2 calling-convention support.
-    if (Type->NumReturns > PresetMaxNumReturns) {
-      throw getError(ErrorCode::TooManyReturns);
     }
 
     Entry->OriginTypeIdx = TypeIdx;

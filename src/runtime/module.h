@@ -7,6 +7,7 @@
 #include "common/const_string_pool.h"
 #include "common/enums.h"
 #include "common/errors.h"
+#include "common/type.h"
 #include "common/wasm_features.h"
 #include "runtime/memory.h"
 #include "runtime/object.h"
@@ -140,8 +141,7 @@ struct TypeEntry final {
   uint16_t NumParamCells;
   uint16_t NumReturns;
   uint16_t NumReturnCells;
-  // Keep inline ReturnTypes[2] so 0..1-return FunctionInstance copies stay
-  // compatible; >2-return multi-value block types store results out-of-line.
+  // Larger result vectors are stored out of line.
   WASMType ReturnTypes[2];
   union {
     WASMType *ParamTypes;
@@ -166,9 +166,9 @@ struct TypeEntry final {
     return ReturnTypes;
   }
 
-  WASMType getReturnType() const {
-    ZEN_ASSERT(NumReturns <= 1);
-    return NumReturns > 0 ? ReturnTypes[0] : WASMType::VOID;
+  // Multi-result functions use instance slots, not a native return register.
+  WASMType getNativeReturnType() const {
+    return NumReturns == 1 ? ReturnTypes[0] : WASMType::VOID;
   }
 
   static bool isEqual(TypeEntry *Type1, TypeEntry *Type2);
@@ -388,6 +388,11 @@ class Module final : public BaseModule<Module> {
     size_t GlobalInstancesSize = 0;
     size_t GlobalVarBaseOffset = 0;
     size_t GlobalVarSize = 0;
+    size_t ResultSlotsOffset = 0;
+
+    size_t resultOffset(uint32_t Index) const {
+      return ResultSlotsOffset + Index * sizeof(common::UntypedValue);
+    }
 
     size_t TableInstancesSize = 0;
     size_t TableElemBaseOffset = 0;

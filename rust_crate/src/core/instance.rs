@@ -4,7 +4,7 @@ use std::ffi::CStr;
 
 use crate::core::r#extern::{
     ZenGetErrCodeEnvAbort, ZenGetErrCodeGasLimitExceeded, ZenGetErrCodeOutOfBoundsMemory,
-    ZenInstanceProtectMemoryAgain,
+    ZenGetWasmResultCount, ZenInstanceProtectMemoryAgain,
 };
 use crate::core::runtime::ZenRuntime;
 use cty::c_void;
@@ -14,10 +14,11 @@ use std::rc::Rc;
 use super::{
     isolation::ZenIsolation,
     r#extern::{
-        ZenCallWasmFuncByName, ZenDeleteInstance, ZenGetAppMemOffset, ZenGetHostMemAddr,
-        ZenGetInstanceCustomData, ZenGetInstanceError, ZenGetInstanceGasLeft, ZenInstanceExit,
-        ZenInstanceExtern, ZenSetInstanceCustomData, ZenSetInstanceExceptionByHostapi,
-        ZenSetInstanceGasLeft, ZenValidateAppMemAddr, ZenValidateHostMemAddr, ZenValueExtern,
+        ZenCallWasmFuncByNameWithCapacity, ZenDeleteInstance, ZenGetAppMemOffset,
+        ZenGetHostMemAddr, ZenGetInstanceCustomData, ZenGetInstanceError, ZenGetInstanceGasLeft,
+        ZenInstanceExit, ZenInstanceExtern, ZenSetInstanceCustomData,
+        ZenSetInstanceExceptionByHostapi, ZenSetInstanceGasLeft, ZenValidateAppMemAddr,
+        ZenValidateHostMemAddr, ZenValueExtern,
     },
     runtime::{ZenModule, ERROR_BUF_SIZE},
     types::ZenValue,
@@ -208,21 +209,21 @@ impl<T> ZenInstance<T> {
 
         let func_c_args = func_c_args as *const *const cty::c_char;
 
-        // zero or one output
-        let output_max_count: usize = 1;
-        let out_values: ScopedMalloc<ZenValueExtern> = ScopedMalloc::new(output_max_count);
-        let out_values = out_values.data();
+        let output_max_count =
+            unsafe { ZenGetWasmResultCount(self.ptr, func_name_c_str.as_ptr()) as usize };
+        let mut out_values = vec![ZenValueExtern::default(); output_max_count];
 
         let mut out_num_values: cty::uint32_t = 0;
 
         let ret_bool = unsafe {
-            ZenCallWasmFuncByName(
+            ZenCallWasmFuncByNameWithCapacity(
                 self.rt.borrow().as_ref().unwrap().ptr,
                 self.ptr,
                 func_name_c_str.as_ptr(),
                 func_c_args,
                 args_count as cty::uint32_t,
-                out_values,
+                out_values.as_mut_ptr(),
+                output_max_count as u32,
                 &mut out_num_values,
             )
         };
@@ -244,22 +245,16 @@ impl<T> ZenInstance<T> {
 
             Err(instance_error_str.to_string())
         } else {
-            // get result
-            let mut result_values: Vec<ZenValue> = vec![];
-
-            for i in 0..out_num_values {
-                unsafe {
-                    let item_ptr = out_values.add(i as usize);
-                    let first_result = item_ptr.read();
-                    let value = match first_result.value_type {
-                        0 => ZenValue::ZenI32Value(first_result.value as i32),
-                        1 => ZenValue::ZenI64Value(first_result.value),
-                        2 => ZenValue::ZenF32Value(first_result.value as f32),
-                        3 => ZenValue::ZenF64Value(first_result.value as f64),
-                        _ => return Err("invalid wasm func return value type".to_string()),
-                    };
-                    result_values.push(value);
-                }
+            let mut result_values = Vec::with_capacity(output_max_count);
+            for item in out_values.into_iter().take(out_num_values as usize) {
+                let value = match item.value_type {
+                    0 => ZenValue::ZenI32Value(item.value as i32),
+                    1 => ZenValue::ZenI64Value(item.value),
+                    2 => ZenValue::ZenF32Value(f32::from_bits(item.value as u32)),
+                    3 => ZenValue::ZenF64Value(f64::from_bits(item.value as u64)),
+                    _ => return Err("invalid wasm func return value type".to_string()),
+                };
+                result_values.push(value);
             }
             Ok(result_values)
         }

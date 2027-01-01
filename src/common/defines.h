@@ -117,9 +117,7 @@ constexpr size_t PresetMaxSectionSize = 512 * 1024 * 1024; // 512MB
 constexpr size_t PresetMaxNameLength = UINT16_MAX;
 constexpr size_t PresetMaxNumParams = UINT16_MAX;     // uint16_t
 constexpr size_t PresetMaxNumParamCells = UINT16_MAX; // uint16_t
-// At most one return value on function signatures in Phase 1 (multi-value
-// blocks use PresetMaxBlockReturns / PresetMaxBlockReturnCells when enabled).
-constexpr size_t PresetMaxNumReturns = 1;
+constexpr size_t PresetMaxMVPReturns = 1;
 constexpr size_t PresetMaxNumReturnCells = (1u << 6) - 1;
 constexpr size_t PresetMaxBlockReturns = PresetMaxNumParams;
 constexpr size_t PresetMaxBlockReturnCells = PresetMaxNumParamCells;

@@ -680,10 +680,10 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
 
   // Prepare slots to receive the return values.
   ZEN_ASSERT(Results.empty());
-  uint32_t NumReturns = Func->NumReturns;
+  uint32_t NumReturns = Func->FuncType->NumReturns;
   Results.resize(NumReturns);
   for (uint32_t I = 0; I < NumReturns; ++I) {
-    Results[I].Type = Func->ReturnTypes[I];
+    Results[I].Type = Func->FuncType->getReturnTypes()[I];
   }
 
   auto Timer = Stats.startRecord(utils::StatisticPhase::Execution);
@@ -720,6 +720,13 @@ void Runtime::callWasmFunctionInInterpMode(Instance &Inst, uint32_t FuncIdx,
                                            const std::vector<TypedValue> &Args,
                                            std::vector<TypedValue> &Results) {
   using namespace action;
+  FunctionInstance *Target = Inst.getFunctionInst(FuncIdx);
+  if (Target->Kind == FunctionKind::Native && Results.size() > 1) {
+    entrypoint::callNativeGeneral(&Inst,
+                                  GenericFunctionPointer(Target->CodePtr), Args,
+                                  Results, getMemAllocator(), true);
+    return;
+  }
   RuntimeObjectUniquePtr<InterpStack> Stack =
       InterpStack::newInterpStack(*this, PresetReservedStackSize);
   InterpreterExecContext Context(&Inst, Stack.get());
@@ -770,31 +777,9 @@ void Runtime::callWasmFunctionInInterpMode(Instance &Inst, uint32_t FuncIdx,
   Inst.getRuntime()->endCPUTracing();
 
   for (TypedValue &Result : Results) {
-    UntypedValue &Val = Result.Value;
-    switch (Result.Type) {
-    case WASMType::I32: {
-      Val.I32 = *(int32_t *)Bottom;
-      Bottom += sizeof(int32_t);
-      break;
-    }
-    case WASMType::I64: {
-      Val.I64 = *(int64_t *)Bottom;
-      Bottom += sizeof(int64_t);
-      break;
-    }
-    case WASMType::F32: {
-      Val.F32 = *(float *)Bottom;
-      Bottom += sizeof(float);
-      break;
-    }
-    case WASMType::F64: {
-      Val.F64 = *(double *)Bottom;
-      Bottom += sizeof(double);
-      break;
-    }
-    default:
-      ZEN_ASSERT_TODO();
-    }
+    const auto Size = getWASMTypeSize(Result.Type);
+    std::memcpy(&Result.Value, Bottom, Size);
+    Bottom += Size;
   }
 }
 

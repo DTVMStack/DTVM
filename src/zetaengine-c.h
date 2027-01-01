@@ -77,17 +77,42 @@ void ZenDeleteRuntime(ZenRuntimeRef Runtime);
 bool ZenCallWasmMainFunc(ZenRuntimeRef Runtime, ZenInstanceRef Instance,
                          ZenValue OutResults[], uint32_t *NumOutResults);
 
+// The original calls accept one output slot. WithCapacity variants report the
+// required count and return false without execution for an undersized buffer.
+uint32_t ZenGetWasmResultCount(ZenInstanceRef Instance, const char *FuncName);
+
 bool ZenCallWasmFuncByName(ZenRuntimeRef Runtime, ZenInstanceRef Instance,
                            const char *FuncName, const char *InArgs[],
                            uint32_t NumInArgs, ZenValue OutResults[],
                            uint32_t *NumOutResults);
+
+bool ZenCallWasmFuncByNameWithCapacity(ZenRuntimeRef Runtime,
+                                       ZenInstanceRef Instance,
+                                       const char *FuncName,
+                                       const char *InArgs[], uint32_t NumInArgs,
+                                       ZenValue OutResults[], uint32_t Capacity,
+                                       uint32_t *NumOutResults);
 
 bool ZenCallWasmFuncByIdx(ZenRuntimeRef Runtime, ZenInstanceRef Instance,
                           uint32_t FuncIdx, const ZenValue InArgs[],
                           uint32_t NumInArgs, ZenValue OutResults[],
                           uint32_t *NumOutResults);
 
+bool ZenCallWasmFuncByIdxWithCapacity(ZenRuntimeRef Runtime,
+                                      ZenInstanceRef Instance, uint32_t FuncIdx,
+                                      const ZenValue InArgs[],
+                                      uint32_t NumInArgs, ZenValue OutResults[],
+                                      uint32_t Capacity,
+                                      uint32_t *NumOutResults);
+
 // ==================== Host Module ====================
+
+// Imports declaring multiple results return void and publish their values in
+// declaration order after any nested calls, before returning to Wasm.
+// Pass the same callback address as ZenHostFuncDesc::Ptr. A count or type
+// mismatch returns false without writing any slots.
+bool ZenSetWasmResults(ZenInstanceRef Instance, const void *Callback,
+                       const ZenValue Results[], uint32_t Count);
 
 typedef struct ZenHostFuncDesc {
   const char *Name;

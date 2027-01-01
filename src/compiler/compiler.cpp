@@ -1389,8 +1389,8 @@ void LazyJITCompiler::compileLoopOSR(WasmFrontendContext &Ctx,
 #ifndef ZEN_USE_LLVM_IR
     CgFunction CgFunc(Ctx, MFunc);
 #endif
-    MType *MRetType = Ctx.getMIRTypeFromWASMType(
-        FuncType->NumReturns > 0 ? FuncType->ReturnTypes[0] : WASMType::VOID);
+    MType *MRetType =
+        Ctx.getMIRTypeFromWASMType(FuncType->getNativeReturnType());
     MType *VoidPtrTy = MPointerType::create(Ctx, Ctx.VoidType);
     MType *OSRParamTypes[2] = {VoidPtrTy, VoidPtrTy};
     MFunc.setFunctionType(MFunctionType::create(Ctx, *MRetType, OSRParamTypes));

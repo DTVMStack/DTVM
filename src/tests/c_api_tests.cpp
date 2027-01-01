@@ -101,6 +101,108 @@ TEST(C_API, Normal) {
   ZenDeleteRuntime(Runtime);
 }
 
+#ifndef ZEN_ENABLE_DWASM
+static void hostTriple(ZenInstanceRef Instance, int32_t Input) {
+  ZenValue Results[3] = {};
+  Results[0].Type = ZenTypeI32;
+  Results[0].Value.I32 = Input;
+  Results[1].Type = ZenTypeI64;
+  Results[1].Value.I64 = 8589934593LL;
+  Results[2].Type = ZenTypeF64;
+  Results[2].Value.F64 = 2.25;
+  const auto *Callback = reinterpret_cast<const void *>(hostTriple);
+  EXPECT_FALSE(ZenSetWasmResults(Instance, Callback, Results, 2));
+  Results[2].Type = ZenTypeF32;
+  EXPECT_FALSE(ZenSetWasmResults(Instance, Callback, Results, 3));
+  Results[2].Type = ZenTypeF64;
+  EXPECT_TRUE(ZenSetWasmResults(Instance, Callback, Results, 3));
+}
+
+TEST(C_API, MultiValue) {
+  // Re-export env.triple and invoke it directly and through table slot 0.
+  static uint8_t Buffer[] = {
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x01, 0x60,
+      0x01, 0x7f, 0x03, 0x7f, 0x7e, 0x7c, 0x02, 0x0e, 0x01, 0x03, 0x65, 0x6e,
+      0x76, 0x06, 0x74, 0x72, 0x69, 0x70, 0x6c, 0x65, 0x00, 0x00, 0x03, 0x03,
+      0x02, 0x00, 0x00, 0x04, 0x04, 0x01, 0x70, 0x00, 0x01, 0x07, 0x1c, 0x03,
+      0x04, 0x68, 0x6f, 0x73, 0x74, 0x00, 0x00, 0x06, 0x64, 0x69, 0x72, 0x65,
+      0x63, 0x74, 0x00, 0x01, 0x08, 0x69, 0x6e, 0x64, 0x69, 0x72, 0x65, 0x63,
+      0x74, 0x00, 0x02, 0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00,
+      0x0a, 0x12, 0x02, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b, 0x09, 0x00,
+      0x20, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b};
+  for (ZenRunMode Mode : {
+           ZenModeInterp,
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+           ZenModeSinglepass,
+#endif
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+           ZenModeMultipass,
+#endif
+       }) {
+    SCOPED_TRACE(Mode);
+    auto Config = RuntimeConfig;
+    Config.Mode = Mode;
+    auto Runtime = ZenCreateRuntime(&Config);
+    ASSERT_NE(Runtime, nullptr);
+    ZenType Param = ZenTypeI32;
+    ZenType Types[] = {ZenTypeI32, ZenTypeI64, ZenTypeF64};
+    ZenHostFuncDesc Func = {"triple", 1, &Param, 3, Types, (void *)hostTriple};
+    auto Desc = ZenCreateHostModuleDesc(Runtime, "env", &Func, 1);
+    auto Host = ZenLoadHostModule(Runtime, Desc);
+    ASSERT_NE(Host, nullptr);
+    char Error[256] = {};
+    // Last result differs; the first two match the inline type slots.
+    std::vector<uint8_t> Invalid(Buffer, Buffer + sizeof(Buffer));
+    ASSERT_EQ(Invalid[17], 0x7c);
+    Invalid[17] = 0x7d;
+    EXPECT_EQ(ZenLoadModuleFromBuffer(Runtime, "mismatch", Invalid.data(),
+                                      Invalid.size(), Error, sizeof(Error)),
+              nullptr);
+    EXPECT_NE(std::string(Error).find("incompatible import type"),
+              std::string::npos);
+    auto Module = ZenLoadModuleFromBuffer(Runtime, "multi", Buffer,
+                                          sizeof(Buffer), Error, sizeof(Error));
+    ASSERT_NE(Module, nullptr) << Error;
+    auto Isolation = ZenCreateIsolation(Runtime);
+    auto Instance = ZenCreateInstance(Isolation, Module, Error, sizeof(Error));
+    ASSERT_NE(Instance, nullptr) << Error;
+    const char *Args[] = {"42"};
+    ZenValue Out[3] = {};
+    uint32_t Count = 0;
+    EXPECT_EQ(ZenGetWasmResultCount(Instance, "host"), 3u);
+    EXPECT_FALSE(
+        ZenCallWasmFuncByName(Runtime, Instance, "host", Args, 1, Out, &Count));
+    EXPECT_EQ(Count, 3u);
+    EXPECT_EQ(Out[0].Value.I32, 0);
+    for (auto Name : {"host", "direct", "indirect"}) {
+      SCOPED_TRACE(Name);
+      ASSERT_TRUE(ZenCallWasmFuncByNameWithCapacity(Runtime, Instance, Name,
+                                                    Args, 1, Out, 3, &Count));
+      ASSERT_EQ(Count, 3u);
+      EXPECT_EQ(Out[0].Type, ZenTypeI32);
+      EXPECT_EQ(Out[0].Value.I32, 42);
+      EXPECT_EQ(Out[1].Type, ZenTypeI64);
+      EXPECT_EQ(Out[1].Value.I64, 8589934593LL);
+      EXPECT_EQ(Out[2].Type, ZenTypeF64);
+      EXPECT_EQ(Out[2].Value.F64, 2.25);
+    }
+    ZenValue Arg{};
+    Arg.Type = ZenTypeI32;
+    Arg.Value.I32 = 57;
+    ASSERT_TRUE(ZenCallWasmFuncByIdxWithCapacity(Runtime, Instance, 1, &Arg, 1,
+                                                 Out, 3, &Count));
+    EXPECT_EQ(Count, 3u);
+    EXPECT_EQ(Out[0].Value.I32, 57);
+    EXPECT_TRUE(ZenDeleteInstance(Isolation, Instance));
+    EXPECT_TRUE(ZenDeleteIsolation(Runtime, Isolation));
+    EXPECT_TRUE(ZenDeleteModule(Runtime, Module));
+    EXPECT_TRUE(ZenDeleteHostModule(Runtime, Host));
+    ZenDeleteHostModuleDesc(Runtime, Desc);
+    ZenDeleteRuntime(Runtime);
+  }
+}
+#endif
+
 TEST(C_API, LoadError) {
   ZenEnableLogging();
   ZenRuntimeRef Runtime = ZenCreateRuntime(&RuntimeConfig);

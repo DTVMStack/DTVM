@@ -57,6 +57,14 @@ C++ embedders can register [host globals, memories and funcref tables](docs/modu
 ZetaEngine provides comprehensive programming interfaces in C++, C, and Rust, enabling seamless integration as both a library and a command-line tool for Wasm execution.
 Additionally, it offers native support for Intel SGX enclaves, ensuring secure execution in trusted environments.
 
+With the community Wasm feature profile, functions can return multiple numeric
+values in declaration order in all three modes. C callers can query the arity
+with `ZenGetWasmResultCount` and use `ZenCallWasmFuncByNameWithCapacity` or
+`ZenCallWasmFuncByIdxWithCapacity`. The original one-slot calls reject larger
+results before execution. A multi-result host callback returns `void` and calls
+`ZenSetWasmResults` after any nested calls, passing its registered address and
+typed values. See the [host callback example](src/tests/c_api_tests.cpp).
+
 <a name="teEUv"></a>
 ## Build
 <a name="fj3o5"></a>

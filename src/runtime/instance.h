@@ -54,9 +54,7 @@ struct FunctionInstance final {
   uint32_t CodeSize;
 
   FunctionKind Kind : 2;
-  uint8_t NumReturns : 2;
-  uint8_t NumReturnCells : 4;
-  WASMType ReturnTypes[2];
+  uint16_t NumReturnCells;
 
   union {
     WASMType *ParamTypes;
@@ -129,6 +127,10 @@ public:
   // ==================== Module Accessing Methods ====================
 
   const Module *getModule() const { return Mod; }
+
+  uint8_t *getResultSlots() {
+    return GlobalVarData + Mod->getLayout().ResultSlotsOffset;
+  }
 
   // ==================== Function  Methods ====================
 
