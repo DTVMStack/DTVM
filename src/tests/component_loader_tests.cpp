@@ -98,6 +98,150 @@ protected:
   }
 };
 
+// The default list fixture matches wasm-tools 1.239.0 parse + validate.
+// r returns a scratch address; f stores its two arguments in a result
+// descriptor at address zero and returns the descriptor's address.
+Bytes echo(uint8_t Type = 0, Bytes Options = {2, 3, 0, 4, 0},
+           Bytes Alloc = {0x41, 16}, Bytes Result = {0x41, 0}) {
+  Bytes Core = CoreHeader;
+  section(Core, 1,
+          {2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1,
+           0x7f});
+  section(Core, 3, {2, 0, 1});
+  section(Core, 5, {1, 0, 1});
+  section(Core, 7, {3, 1, 'm', 2, 0, 1, 'r', 0, 0, 1, 'f', 0, 1});
+  Bytes Code = {2};
+  auto Body = [&](const Bytes &Instructions) {
+    Code.push_back(static_cast<uint8_t>(Instructions.size() + 2));
+    Code.push_back(0);
+    Code.insert(Code.end(), Instructions.begin(), Instructions.end());
+    Code.push_back(0x0b);
+  };
+  Body(Alloc);
+  Bytes Stores = {0x41, 0, 0x20, 0, 0x36, 2, 0, 0x41, 4, 0x20, 1, 0x36, 2, 0};
+  Stores.insert(Stores.end(), Result.begin(), Result.end());
+  Body(Stores);
+  section(Core, 10, Code);
+
+  Bytes Out = Header;
+  section(Out, 1, Core);
+  section(Out, 2, {1, 0, 0, 0});
+  section(Out, 6,
+          {3, 0, 2, 1, 0, 1, 'm', 0, 0, 1, 0, 1, 'r', 0, 0, 1, 0, 1, 'f'});
+  section(Out, 7, {2, 0x70, 0x7d, 0x40, 1, 1, 'x', Type, 0, Type});
+  Bytes Lift = {1, 0, 0, 1};
+  Lift.insert(Lift.end(), Options.begin(), Options.end());
+  Lift.push_back(1);
+  section(Out, 8, Lift);
+  section(Out, 11, {1, 0, 4, 'e', 'c', 'h', 'o', 1, 0, 0});
+  return Out;
+}
+
+TEST(ComponentLoader, CopiesStringsAndByteListsAcrossEngines) {
+  for (auto Mode : {
+           RunMode::InterpMode,
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+           RunMode::SinglepassMode,
+#endif
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+           RunMode::MultipassMode,
+#endif
+       }) {
+    auto RT = runtimeFor(Mode);
+    ASSERT_TRUE(RT);
+    auto Data = echo();
+    auto Lists = ComponentInstance::load(*RT, Data.data(), Data.size());
+    Bytes Binary{0xff, 0, 0x80};
+    auto Copy = Lists->call("echo", {Binary});
+    EXPECT_EQ(Lists->call("echo", {Bytes{1}}), ComponentValue(Bytes{1}));
+    EXPECT_EQ(Copy, ComponentValue(Binary));
+    EXPECT_EQ(Lists->call("echo", {Bytes{}}), ComponentValue(Bytes{}));
+    EXPECT_THROW(Lists->call("echo", {std::string{}}), Error);
+
+    Data = echo(0x73, {3, 0, 3, 0, 4, 0});
+    auto Strings = ComponentInstance::load(*RT, Data.data(), Data.size());
+    std::string Text("a\0\xe2\x82\xac", 5);
+    EXPECT_EQ(Strings->call("echo", {Text}), ComponentValue(Text));
+    EXPECT_EQ(Strings->call("echo", {std::string{}}),
+              ComponentValue(std::string{}));
+    EXPECT_THROW(Strings->call("echo", {std::string("\xc0\x80")}), Error);
+    EXPECT_THROW(Strings->call("echo", {Binary}), Error);
+  }
+}
+
+TEST_F(ComponentTest, LiftsBufferWithoutReallocForScalarInputs) {
+  auto Data = echo();
+  // Reuse f as a descriptor constructor: (offset, length) -> list<u8>.
+  section(Data, 7, {1, 0x40, 2, 1, 'p', 0x79, 1, 'n', 0x79, 0, 0});
+  section(Data, 8, {1, 0, 0, 1, 1, 3, 0, 2});
+  section(Data, 11, {1, 0, 4, 'r', 'e', 'a', 'd', 1, 2, 0});
+  auto Inst = load(Data);
+  EXPECT_EQ(Inst->call("read", {uint32_t(65535), uint32_t(1)}),
+            ComponentValue(Bytes{0}));
+  EXPECT_EQ(Inst->call("read", {uint32_t(65536), uint32_t(0)}),
+            ComponentValue(Bytes{}));
+  EXPECT_THROW(Inst->call("read", {uint32_t(65537), uint32_t(0)}), Error);
+  EXPECT_THROW(Inst->call("read", {UINT32_MAX, uint32_t(2)}), Error);
+}
+
+TEST_F(ComponentTest, ChecksCanonicalOptionsAndTypes) {
+  reject(echo(0, {0}), ErrorCode::UnsupportedComponentFeature);
+  reject(echo(0, {1, 3, 0}), ErrorCode::UnsupportedComponentFeature);
+  reject(echo(0, {2, 3, 1, 4, 0}), ErrorCode::UnknownMemory);
+  reject(echo(0, {2, 3, 0, 4, 2}), ErrorCode::UnknownFunction);
+  reject(echo(0, {2, 3, 0, 4, 1}), ErrorCode::TypeMismatch);
+  reject(echo(0, {3, 3, 0, 3, 0, 4, 0}),
+         ErrorCode::UnsupportedComponentFeature);
+  reject(echo(0x73, {3, 1, 3, 0, 4, 0}),
+         ErrorCode::UnsupportedComponentFeature);
+  reject(echo(1), ErrorCode::UnknownTypeIdx);
+  auto Data = echo();
+  section(Data, 6, {1, 0, 2, 1, 0, 1, 'r'});
+  reject(Data, ErrorCode::UnknownMemory);
+  Data = echo();
+  section(Data, 7, {1, 0x70, 0x79});
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
+  Data = echo();
+  section(Data, 8, {1, 0, 0, 1, 0, 0});
+  reject(Data, ErrorCode::InvalidType);
+  Data = echo();
+  Bytes Type = {1, 0x40, 9};
+  for (uint8_t C = 'a'; C <= 'i'; ++C) {
+    Type.insert(Type.end(), {1, C, 0x73});
+  }
+  Type.insert(Type.end(), {1, 0});
+  section(Data, 7, Type);
+  section(Data, 8, {1, 0, 0, 1, 2, 3, 0, 4, 0, 2});
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
+}
+
+TEST_F(ComponentTest, ChecksGuestBuffersAfterCalls) {
+  const Bytes Options{2, 3, 0, 4, 0};
+  // Grow by one page and allocate at the start of the new page.
+  auto Growing =
+      load(echo(0, Options, {0x41, 1, 0x40, 0, 0x1a, 0x41, 0x80, 0x80, 4}));
+  EXPECT_EQ(Growing->call("echo", {Bytes{42}}), ComponentValue(Bytes{42}));
+  try {
+    Growing->call("echo", {Bytes(16 * 1024 * 1024 + 1)});
+    FAIL() << "accepted oversized argument";
+  } catch (const Error &Err) {
+    EXPECT_EQ(Err.getCode(), ErrorCode::MemorySizeTooLarge);
+  }
+  auto BadAlloc = load(echo(0, Options, {0x41, 0x7f}));
+  EXPECT_THROW(BadAlloc->call("echo", {Bytes{42}}), Error);
+  auto Trapping = load(echo(0, Options, {0}));
+  EXPECT_THROW(Trapping->call("echo", {Bytes{42}}), Error);
+  for (const Bytes &Result : {
+           Bytes{0x41, 1},    // unaligned descriptor
+           Bytes{0x41, 0x7c}, // descriptor at -4
+           Bytes{0x41, 4, 0x41, 0x7f, 0x36, 2, 0, 0x41, 0},  // length -1
+           Bytes{0x41, 16, 0x41, 0x7f, 0x3a, 0, 0, 0x41, 0}, // invalid UTF-8
+       }) {
+    auto BadResult = load(echo(0x73, Options, {0x41, 16}, Result));
+    EXPECT_THROW(BadResult->call("echo", {std::string("x")}), Error);
+  }
+}
+
 TEST_F(ComponentTest, PreservesComponentTypesWithSameCoreSignature) {
   auto Signed = load(increment(0x7a, 0x7a));
   auto Boolean = load(increment(0x7f, 0x7f));

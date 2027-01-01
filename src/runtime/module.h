@@ -580,6 +580,8 @@ public:
     return InternalMemoryTable[0];
   }
 
+  bool exportsDefaultMemory(const std::string &Name) const noexcept;
+
   bool getExportFunc(WASMSymbol Name, uint32_t &FuncIdx) const noexcept;
 
   bool getExportFunc(const std::string &Name, uint32_t &FuncIdx) const noexcept;
