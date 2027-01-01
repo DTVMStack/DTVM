@@ -43,9 +43,41 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **Export names**. Check each interned name against earlier declarations of every kind before reading its kind and index. Duplicate names retain error priority. The index never changes declaration order or JIT entry selection.
 - **Function signatures**. Equal parameter and result sequences use the smallest declared type index. The loader checks a bounded table of canonical signatures first and sorts the remaining declarations by signature and index.
 - **FunctionLoader**: Verifies control flow and stack types for each function body and computes `MaxStackSize`, `MaxBlockDepth`, and a compact immutable `FunctionSummary` stored on `CodeEntry`. `FunctionSummary` records exact reachable loop counts, maximum loop depth, memory/call/gas/checked-arithmetic flags, operation counters, and `LazyInitialRAPolicy` structural flags (`FS_initial_greedy_fp`, `FS_initial_greedy_word`, `FS_initial_greedy_loop_carried`) in the same validation pass without extra bytecode scans, and is published only after validation succeeds. For x64 Singlepass it also ranks non-parameter locals for register homes. It selects one `f64` local when eligible, or two to three `f32` locals with reads and writes in loops. With hardware bounds checks it can also select up to three integer locals with reads before updates inside loops. Loop depth, access count and local index determine the order. Imported globals share the unified global index space (`GlobalIdx < NumImportGlobals`) for `global.get`/`global.set` inside function bodies across all engines; writes to immutable imported globals throw `GlobalIsImmutable`.
-- **WasmFeatures gating**: `common::WasmFeatures` (`src/common/wasm_features.h`) centralizes profile-based feature checks (`WasmProfile::{DWasmStrict, Wasm1_0, CommunityDefault}`; `defaultForBuild()` selects `DWasmStrict` under `ZEN_ENABLE_DWASM` and `CommunityDefault` otherwise). Beyond `SignExt` (enabled in all profiles), `CommunityDefault` enables `NonTrappingFloatToInt`, `BulkMemory`, `MutableGlobals` (mutable imported/exported globals), `ExtendedConst` (constant expression arithmetic bounded by `MaxExtendedConstOps = 64` and `MaxExtendedConstStack = 64`), and `TypedSelect` (`0x1c`, result arity 1). `ModuleLoader::loadImportSection()` keeps `IMPORT_GLOBAL` gated behind `ZEN_ENABLE_SPEC_TEST`, and mutable imported globals remain gated behind `Features.MutableGlobals` (`InvalidMutability` when disabled; `RuntimeConfig::validate()` forbids enabling `MutableGlobals` under `ZEN_ENABLE_DWASM`).
+- **WasmFeatures gating**: `common::WasmFeatures` (`src/common/wasm_features.h`) centralizes profile-based feature checks (`WasmProfile::{DWasmStrict, Wasm1_0, CommunityDefault}`; `defaultForBuild()` selects `DWasmStrict` under `ZEN_ENABLE_DWASM` and `CommunityDefault` otherwise). Beyond `SignExt` (enabled in all profiles), `CommunityDefault` enables `NonTrappingFloatToInt`, `BulkMemory`, `MutableGlobals` (mutable imported/exported globals), `ExtendedConst` (constant expression arithmetic bounded by `MaxExtendedConstOps = 64` and `MaxExtendedConstStack = 64`), and `TypedSelect` (`0x1c`, result arity 1). `ModuleLoader::loadImportSection()` accepts table, memory and global imports in all builds. Mutable imported globals remain gated behind `Features.MutableGlobals` (`InvalidMutability` when disabled; `RuntimeConfig::validate()` forbids enabling `MutableGlobals` under `ZEN_ENABLE_DWASM`).
 - **Validation hot paths**. The loader decodes one-byte LEB128 operands directly and uses the validating decoder for longer encodings. Branch and block type checks read the operand stack suffix in place.
 - **EVMModuleLoader**: Copies raw EVM bytecode by length; supports empty bytecode (retains non-null code pointer).
+
+### Scalar component loader
+
+`action/component_loader.h` exposes a separate internal C++ entry point for
+Component Model version 0x0d, layer 1. For example, with a live Wasm runtime
+`RT` and the increment fixture from `src/tests/component_loader_tests.cpp`:
+
+```cpp
+auto instance = zen::action::ComponentInstance::load(RT, data, size);
+auto result = instance->call("increment", {uint32_t{41}});
+assert(std::get<uint32_t>(result) == 42);
+```
+
+- Set `RuntimeConfig::DisableWASI = true` in built-in WASI builds. The caller
+  keeps the runtime alive; the input bytes may be discarded after loading.
+  An optional fourth argument passes a gas limit to core instantiation.
+- The loader accepts custom sections, at most one embedded core module
+  (no imports or start), one argument-free instantiation, core function
+  export aliases, synchronous function types, option-free `canon lift` and
+  unannotated function exports. It checks indices in declaration order,
+  including across repeated sections, before creating a private isolation.
+  The embedded module follows the runtime's core validation profile.
+- Function and parameter labels use lowercase kebab-case. The direct
+  Canonical ABI subset supports up to 16 parameters and zero or one result
+  of type `bool`, `s32`, `u32`, `s64` or `u64`. Pass the exact corresponding
+  C++ type. No result maps to `std::monostate`. The component is limited to
+  `PresetMaxModuleSize`, names to `PresetMaxNameLength` and vector sections
+  to 65,536 definitions in total.
+- Validation and call failures throw `common::Error`. Unsupported forms
+  such as imports, nested components, `canon lower`, memory-backed types and
+  resources are rejected, not executed as core Wasm. Neither the CLI nor
+  `Runtime::loadModule` dispatches to this loader.
 
 ### 2. Interpretation Execution Model
 
@@ -139,7 +171,7 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **WASM version**: Follow module magic and version fields; only accept `WasmVersion`-matching version.
 - **EVM version**: Align `EVMAnalyzer::getRevision()` with EVMC instruction set; undefined opcodes handled by IRBuilder (fallback/interpreter).
 - **Optional features**:
-  - `ZEN_ENABLE_SPEC_TEST`: table/memory/global imports and `spectest` patch.
+  - Host imports link after validation and before instance layout. Missing bindings yield `UnknownImport`; wrong kinds, incompatible limits, invalid initializers or mismatched global types/mutability yield `IncompatibleImportType`.
   - `ZEN_ENABLE_EVM`: `EVMModuleLoader`, `EVMByteCodeVisitor`, `performEVMJITCompile`.
   - `ZEN_ENABLE_CHECKED_ARITHMETIC`: `resolveCheckedArithmeticFunction` and arithmetic Hook.
   - `ZEN_ENABLE_BUILTIN_WASI`: `instantiateWasi`.

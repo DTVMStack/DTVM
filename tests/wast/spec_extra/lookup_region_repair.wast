@@ -28,6 +28,14 @@
     i32.const 6412 i32.const 120 i32.store
     i32.const 6156 i32.const 120 i32.store)
 
+  ;; Start a 256-query batch with two second-node hits. The rest
+  ;; must still observe the edits in the deep scan.
+  (func (export "shallow_prefix")
+    i32.const 1620 i32.const 77 i32.store
+    i32.const 4100 i32.const 77 i32.store
+    i32.const 6136 i32.const 100 i32.store
+    i32.const 6140 i32.const 77 i32.store)
+
   (func (export "lookup") (param $count i32) (result i32)
     (local $sum i32) (local $cursor i32) (local $key i32)
     (local $addr i32) (local $index i32)

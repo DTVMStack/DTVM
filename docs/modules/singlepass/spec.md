@@ -408,3 +408,11 @@ Build target `nativeLoopOSR` and pass it the output of
 It checks the LLVM entry counter as well as values and prints same-host
 first-call medians. This is a synthetic loop comparison, not an
 application-level performance claim.
+
+## Precompiled Wasm
+
+Linux x86-64 precompilation always emits eager code into a non-executable
+image. Preserve direct relative calls, encode absolute labels as image offsets
+with the base tag and use symbolic import indices and helper IDs in external
+call slots. The loader must rebase these before execution. Unknown relocations
+fail compilation.

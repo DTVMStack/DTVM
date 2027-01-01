@@ -37,6 +37,7 @@ struct CodeCacheConfigKey {
   uint8_t Reserved = 0;
   uint32_t GasFuncIdx = static_cast<uint32_t>(-1);
   uint64_t HostCPUFeatureDigest = 0;
+  uint64_t TableElemsSize = 0;
 
   bool operator==(const CodeCacheConfigKey &Other) const;
   bool operator!=(const CodeCacheConfigKey &Other) const {

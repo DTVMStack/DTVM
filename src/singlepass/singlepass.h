@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace zen::singlepass {
 
@@ -58,6 +59,19 @@ private:
   std::unique_ptr<Impl> State;
 };
 
+// V1 relocation words are either Base + a code offset, Import + a Wasm
+// function index, or an index into the runtime helper table.
+struct NativeImage {
+  static constexpr uint64_t Base = uint64_t{1} << 63;
+  static constexpr uint64_t Import = uint64_t{1} << 62;
+  std::vector<uint8_t> Code;
+  std::vector<uint32_t> Entries;
+  std::vector<uint32_t> Fixups;
+
+  static uintptr_t resolve(const runtime::Module &Mod, uint64_t Word,
+                           uintptr_t CodeBase, size_t Size);
+};
+
 class JITCompiler {
   ZEN_STATIC_ASSERT(offsetof(runtime::Instance, GlobalVarData) == 0x40);
   ZEN_STATIC_ASSERT(offsetof(runtime::Instance, Memories) == 0x50);
@@ -68,6 +82,11 @@ class JITCompiler {
 
 public:
   static void compile(runtime::Module *Mod);
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+  static NativeImage precompile(runtime::Module *Mod);
+#endif
+private:
+  static void compileImpl(runtime::Module *Mod, NativeImage *Image);
 };
 
 } // namespace zen::singlepass

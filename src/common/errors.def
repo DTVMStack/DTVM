@@ -188,6 +188,8 @@ DEFINE_ERROR(Compilation,   None,   EVMDynamicJumpConsistencyFailed, "analyzer a
 
 #endif // ZEN_ENABLE_EVM
 
+DEFINE_ERROR(Load,          None,   UnsupportedComponentFeature, "unsupported component feature")
+
 #endif // DEFINE_ERROR
 
 #ifdef DEFINE_DWASM_ERROR

@@ -116,22 +116,23 @@ void Instantiator::instantiateGlobals(Instance &Inst) {
   const Module &Mod = *Inst.Mod;
   Inst.NumTotalGlobals = Mod.getNumTotalGlobals();
 
+  size_t GlobalVarSize = Inst.getModule()->Layout.GlobalVarSize;
+  if (GlobalVarSize > 0) {
+    std::memset(Inst.GlobalVarData, 0, GlobalVarSize);
+  }
+
   uint32_t Idx = 0;
 
   for (uint32_t I = 0; I < Mod.NumImportGlobals; ++I) {
     const auto &Global = Mod.ImportGlobalTable[I];
     uint32_t Offset = Global.Offset;
-    // uint8_t *GlobalPtr = Inst.GlobalVarData + Offset;
+    std::memcpy(Inst.GlobalVarData + Offset, &Global.Host->Value.Value,
+                getWASMTypeSize(Global.Type));
     GlobalInstance &GlobalInst = Inst.Globals[Idx];
     GlobalInst.Offset = Offset;
     GlobalInst.Mutable = Global.Mutable;
     GlobalInst.Type = Global.Type;
     ++Idx;
-  }
-
-  size_t GlobalVarSize = Inst.getModule()->Layout.GlobalVarSize;
-  if (GlobalVarSize > 0) {
-    std::memset(Inst.GlobalVarData, 0, GlobalVarSize);
   }
 
   for (uint32_t I = 0; I < Mod.NumInternalGlobals; ++I) {
@@ -255,6 +256,10 @@ void Instantiator::instantiateTables(Instance &Inst) {
     }
 
     std::memset(TableElemStart, -1, TableInst.CurSize * sizeof(uint32_t));
+    if (I < Mod.NumImportTables) {
+      const auto &Elements = Mod.ImportTableTable[I].Host->Elements;
+      std::copy(Elements.begin(), Elements.end(), TableElemStart);
+    }
     TableInst.Elements = TableElemStart;
     TableElemStart += TableInst.CurSize;
   }
@@ -420,6 +425,12 @@ void Instantiator::instantiateMemories(Instance &Inst) {
 
     MemInst.MemSize = TotalMemSize;
     MemInst.MemBase = reinterpret_cast<uint8_t *>(NewMemDataStruct.MemoryData);
+    if (I < Mod.NumImportMemories) {
+      const auto &Data = Mod.ImportMemoryTable[I].Host->Data;
+      if (!Data.empty()) {
+        std::memcpy(MemInst.MemBase, Data.data(), Data.size());
+      }
+    }
     MemInst.Kind = NewMemDataStruct.Type;
     MemInst.MemEnd = MemInst.MemBase ? MemInst.MemBase + TotalMemSize : nullptr;
   }

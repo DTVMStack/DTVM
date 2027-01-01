@@ -1032,6 +1032,11 @@ TEST(LazyJitGreedyOndemand, SerialWalkPromotedRegionObservesLinkEdits) {
   std::vector<TypedValue> Results;
   ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "init", {"200"}, Results));
   EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 256), 12800);
+  // Queries 256 and 255 now stop at node 101. Query 254 must
+  // continue from node 102, without skipping the later guest writes.
+  ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "init", {"200"}, Results));
+  ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "shallow_prefix", {}, Results));
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 256), 12800 + 2 * 101);
   ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "init", {"4096"}, Results));
   EXPECT_FALSE(LM.RT->callWasmFunction(*LM.Inst, "lookup", {"256"}, Results));
   EXPECT_TRUE(LM.Inst->hasError());

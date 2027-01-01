@@ -29,6 +29,8 @@ run_specs() {
 if [[ ${2:-} == singlepass ]]; then
   run_specs singlepass --mode singlepass --category spec_extra
   "$build/specUnitTests" --mode singlepass --category proposals bulk-memory
+  "$build/specUnitTests" --mode singlepass --category core imports
+  "$build/specUnitTests" --mode singlepass --category proposals host-imports
   exit 0
 fi
 run_specs interpreter --mode interpreter

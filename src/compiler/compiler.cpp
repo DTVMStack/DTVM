@@ -1604,27 +1604,48 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
       }
       WalkRegion Recipe;
       Recipe.load(Gate - 1);
+      auto &Pool = WasmMod->getJITCodeMemPool();
+      static_assert(zen::common::CodeMemPool::MaxCodeSize <= UINT32_MAX);
+      auto *Base = const_cast<uint8_t *>(Pool.getMemStart());
+      auto Remember = [&](WalkTemplate Template, size_t Distance) {
+        std::move_backward(WalkTemplates.begin(),
+                           WalkTemplates.begin() + Distance,
+                           WalkTemplates.begin() + Distance + 1);
+        WalkTemplates.front() = Template;
+      };
+      uint32_t ExitPrefix = 0;
       if (Recipe.LocalBytes) {
-        for (const auto &Slot : WalkTemplates) {
-          if (!Slot.Gate)
+        // Many helpers agree through the latch but compute different
+        // results. Reject those before walking either packed recipe.
+        // Equal prefixes still require full recipe and body equality.
+        if (Recipe.ExitOffset < Recipe.LocalBytes)
+          std::memcpy(&ExitPrefix, LazyWalkGate::body(Gate) + Recipe.ExitOffset,
+                      std::min<size_t>(sizeof(ExitPrefix),
+                                       Recipe.LocalBytes - Recipe.ExitOffset));
+        for (size_t I = 0; I < WalkTemplates.size(); ++I) {
+          const auto Slot = WalkTemplates[I];
+          if (!Slot.GateOffset)
             break;
-          if (LazyWalkGate::matches(Gate, Slot.Gate, Recipe)) {
-            JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Slot.Entry);
-            return Slot.Entry;
+          if (Slot.ExitPrefix == ExitPrefix &&
+              LazyWalkGate::matches(Gate, Base + Slot.GateOffset, Recipe)) {
+            if (I)
+              Remember(Slot, I);
+            auto *Shared = Base + Slot.EntryOffset;
+            JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Shared);
+            return Shared;
           }
         }
       }
       auto Timer =
           Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
-      auto *Hot =
-          LazyWalkGate::promote(Gate, WasmMod->getJITCodeMemPool(), Recipe);
+      auto *Hot = LazyWalkGate::promote(Gate, Pool, Recipe);
       Stats.stopRecord(Timer);
       if (Hot != LazyWalkGate::body(Gate)) {
         ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);
         if (Recipe.LocalBytes) {
-          std::move_backward(WalkTemplates.begin(), WalkTemplates.end() - 1,
-                             WalkTemplates.end());
-          WalkTemplates.front() = {Gate, Hot};
+          Remember({ExitPrefix, static_cast<uint32_t>(Gate - Base),
+                    static_cast<uint32_t>(Hot - Base)},
+                   WalkTemplates.size() - 1);
         }
       }
       JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Hot);
