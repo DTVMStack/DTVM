@@ -409,6 +409,16 @@ bool Module::indexExport(uint32_t I) {
   return true;
 }
 
+bool Module::exportsDefaultMemory(const std::string &Name) const noexcept {
+  auto Symbol = probeSymbol(Name.c_str(), Name.length());
+  if (Symbol == WASM_SYMBOL_NULL) {
+    return false;
+  }
+  const auto *Entry = findExport(Symbol, NumExports);
+  return Entry && Entry->Kind == ExportKind::EXPORT_MEMORY &&
+         Entry->ItemIdx == 0;
+}
+
 bool Module::getExportFunc(WASMSymbol Name, uint32_t &FuncIdx) const noexcept {
   const auto *Entry = findExport(Name, NumExports);
   if (!Entry || Entry->Kind != ExportKind::EXPORT_FUNC) {

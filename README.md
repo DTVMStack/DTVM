@@ -148,9 +148,9 @@ You can include the `src/zetaengine.h` or `src/zetaengine-c.h` in you projects, 
 
 Refer to the `example/c_api/main.c` file for an example of how to incorporate ZetaEngine into a C project.
 
-The experimental [C++ component loader](docs/modules/action/spec.md#scalar-component-loader)
-can call scalar exports from one self-contained core module. It does not
-provide general `wasm32-wasip2` support or change the CLI.
+The experimental [C++ component loader](docs/modules/action/spec.md#closed-component-loader)
+supports scalars, UTF-8 strings and `list<u8>` in synchronous exports from
+one self-contained core module. It does not provide general `wasm32-wasip2` support or change the CLI.
 
 ### Wasm resource limits (C++)
 
