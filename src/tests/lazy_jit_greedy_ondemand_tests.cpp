@@ -1194,14 +1194,19 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
     auto LM = loadModule(Bytes, Name, true, false, true);
     auto Call = [&](int Count, int Expected) {
       EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
-      return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy);
+      // Only the high three bits schedule control searches.
+      return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xe0u;
     };
     // All requests initially match the first word. Short calls do not
     // consume feedback. A deferred batch cannot extend its own debt.
-    EXPECT_EQ(Call(128, 0), 1u);
-    EXPECT_EQ(Call(1, 0), 1u);
+    EXPECT_EQ(Call(128, 0), 0x80u);
+    EXPECT_EQ(Call(1, 0), 0x80u);
+    EXPECT_EQ(Call(128, 0), 0x40u);
+    EXPECT_EQ(Call(128, 0), 0x20u);
     EXPECT_EQ(Call(128, 0), 0u);
-    EXPECT_EQ(Call(128, 0), 1u);
+    // A fresh full trial is now mandatory. A deep control can end
+    // the next window early, with two samples still outstanding.
+    EXPECT_EQ(Call(128, 0), 0x80u);
     std::vector<TypedValue> Results;
     ASSERT_TRUE(
         LM.RT->callWasmFunction(*LM.Inst, "init", {"832", "9"}, Results));
