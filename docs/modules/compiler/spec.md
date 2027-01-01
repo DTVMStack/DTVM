@@ -691,13 +691,22 @@ allocation. These rules are disabled for dWasm.
   forgets pressure. Races can affect the preference only.
   Grouped arrays and open-addressed probes can use one distinct
   byte from the same bounded table in the serial resolver. An unpaid
-  history trial requests one unassisted control search at the start
-  of each of up to three subsequent eligible batches. Use the ordinary
-  search distance in strides as a proxy for potential savings. The high
-  three bits of a byte encode outstanding controls. Shift in one only
-  on regular expiry and zero on a control. A deep observation consumes
-  two more bits so deep trials retain one control and deep controls
-  restore ordinary admission. Never carry positions, values or validity
+  history trial requests one unassisted control per eligible batch.
+  Arrays measure the first query for up to three controls. Rings
+  rotate within the window. In a single nonzero byte snapshot, bit b
+  as the highest set bit selects position 8-b. Ignore bits below bit
+  five unless fewer than four trial lengths remain, in which case
+  rings also accept bits four and three. At eight trial lengths or more,
+  sample immediately to avoid a long scalar prefix. Commit preceding queries
+  normally without publishing their results to history. Shift in one
+  only on regular expiry and zero on a control. On a deep observation
+  consume two extra bits, or four for a small remaining ring batch.
+  The shallow ring restart may share the key and sentinel exit by
+  conditionally substituting a zero key for the comparison. Restore
+  the full original key before the latch. Allow up to 168 additional
+  bytes for the ring control path before alignment.
+  Expiry is relative to the budget. A shorter next batch can still
+  consume a lower bit. Never carry positions, values or validity
   bits across calls. Races can only perturb this preference. In the
   shallow ring restart try two groups of four scalar steps before
   switching to cold probes. The second group continues at the first

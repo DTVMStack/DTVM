@@ -1218,6 +1218,79 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
   }
 }
 
+TEST(LazyJitGreedyOndemand, SerialWalkRotatesUnassistedControls) {
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/../linear_probes/linear_probes.2.wasm");
+  ASSERT_FALSE(Bytes.empty());
+  const char *Name = "probe";
+  auto LM = loadModule(Bytes, Name, true, false, true);
+  auto *Mem = LM.Inst->getDefaultMemoryInst().MemBase;
+  auto Store = [&](unsigned Offset, uint32_t Value) {
+    std::memcpy(Mem + Offset, &Value, sizeof(Value));
+  };
+  for (unsigned I = 0; I < 60; ++I)
+    Store(4 * I, 3);
+  Store(240, 9);
+  // The export selects the request by the low byte of the countdown.
+  for (unsigned I = 0; I < 256; ++I)
+    Store(2052 + 8 * I, 3);
+  auto Hint = [&] {
+    return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xe0u;
+  };
+  auto Call = [&](int Count, unsigned Deep = 0) {
+    // Only the selected request finds 9 at byte offset 240.
+    if (Deep)
+      Store(2052 + 8 * ((Count + 1 - Deep) & 255), 9);
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count),
+              Count * 3 + (Deep ? 240 + 9 - 3 : 0));
+    if (Deep)
+      Store(2052 + 8 * ((Count + 1 - Deep) & 255), 3);
+    return Hint();
+  };
+
+  EXPECT_EQ(Call(128), 0x80u);
+  EXPECT_EQ(Call(128, 1), 0u);
+  // The large window has expired. A smaller next batch can still
+  // spend its fourth position, even if its first lookup is deep.
+  EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xf8u, 0x10u);
+  Call(64, 1);
+  EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xf8u, 0x08u);
+  Call(64, 5);
+  EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xf8u, 0u);
+  EXPECT_EQ(Call(128), 0x80u);
+  EXPECT_EQ(Call(128), 0x40u);
+  // A deep second request must end the window despite a shallow first.
+  EXPECT_EQ(Call(128, 2), 0u);
+  // A small batch may sample positions four and five too.
+  auto Short = [&](unsigned Deep = 0) {
+    Call(64, Deep);
+    return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xf8u;
+  };
+  EXPECT_EQ(Short(), 0x80u);
+  EXPECT_EQ(Short(), 0x40u);
+  EXPECT_EQ(Short(), 0x20u);
+  EXPECT_EQ(Short(), 0x10u);
+  EXPECT_EQ(Short(1), 0x08u);
+  EXPECT_EQ(Short(5), 0u);
+
+  // At eight trial lengths avoid the scalar prefix. The first deep
+  // query should be selected even with the second hint bit active.
+  EXPECT_EQ(Call(256), 0x80u);
+  EXPECT_EQ(Call(256), 0x40u);
+  EXPECT_EQ(Call(256, 1), 0u);
+
+  EXPECT_EQ(Call(128), 0x80u);
+  EXPECT_EQ(Call(128), 0x40u);
+  // The first request must still commit but cannot price the second.
+  EXPECT_EQ(Call(128, 1), 0x20u);
+  // A trap in the third control must leave that sample unconsumed.
+  Store(2048 + 8 * 126, 65536);
+  std::vector<TypedValue> Results;
+  EXPECT_FALSE(LM.RT->callWasmFunction(*LM.Inst, Name, {"128"}, Results));
+  EXPECT_TRUE(LM.Inst->hasError());
+  EXPECT_EQ(Hint(), 0x20u);
+}
+
 TEST(LazyJitGreedyOndemand, SerialWalkResamplesAfterShallowBatches) {
   const auto Bytes =
       loadWasmFile(LAZY_WALK_SPEC_DIR "/../linear_probes/linear_probes.2.wasm");
