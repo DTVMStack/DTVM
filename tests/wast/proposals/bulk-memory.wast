@@ -101,6 +101,7 @@
 (assert_return (invoke "fill" (i32.const 65536) (i32.const 1) (i32.const 0)))
 (assert_trap (invoke "fill" (i32.const 65537) (i32.const 1) (i32.const 0)) "out of bounds memory access")
 (assert_trap (invoke "fill" (i32.const 65535) (i32.const 1) (i32.const 2)) "out of bounds memory access")
+(assert_return (invoke "load8_u" (i32.const 65535)) (i32.const 0))
 (assert_trap (invoke "fill" (i32.const 0xffffffff) (i32.const 1) (i32.const 2)) "out of bounds memory access")
 
 ;; memory.init (passive) + repeated use + data.drop
@@ -114,6 +115,9 @@
 (assert_trap (invoke "init_passive" (i32.const 65537) (i32.const 0) (i32.const 0)) "out of bounds memory access")
 (assert_trap (invoke "init_passive" (i32.const 0) (i32.const 9) (i32.const 0)) "out of bounds memory access")
 (assert_trap (invoke "init_passive" (i32.const 0) (i32.const 6) (i32.const 3)) "out of bounds memory access")
+(assert_return (invoke "load8_u" (i32.const 0)) (i32.const 88))
+(assert_trap (invoke "init_passive" (i32.const 65535) (i32.const 0) (i32.const 2)) "out of bounds memory access")
+(assert_return (invoke "load8_u" (i32.const 65535)) (i32.const 0))
 (assert_return (invoke "drop_passive"))
 (assert_return (invoke "drop_passive")) ;; idempotent
 (assert_return (invoke "init_passive" (i32.const 0) (i32.const 0) (i32.const 0)))
@@ -140,6 +144,9 @@
 (assert_trap (invoke "copy" (i32.const 65537) (i32.const 0) (i32.const 0)) "out of bounds memory access")
 (assert_trap (invoke "copy" (i32.const 0) (i32.const 65537) (i32.const 0)) "out of bounds memory access")
 (assert_trap (invoke "copy" (i32.const 0) (i32.const 65535) (i32.const 2)) "out of bounds memory access")
+(assert_return (invoke "load8_u" (i32.const 0)) (i32.const 88))
+(assert_trap (invoke "copy" (i32.const 65535) (i32.const 0) (i32.const 2)) "out of bounds memory access")
+(assert_return (invoke "load8_u" (i32.const 65535)) (i32.const 0))
 (assert_trap (invoke "copy" (i32.const 0xffffffff) (i32.const 0) (i32.const 2)) "out of bounds memory access")
 
 ;; Active elem segment initialized table and was implicitly dropped.
@@ -206,6 +213,28 @@
 (assert_return (invoke "get" (i32.const 8)) (i32.const 72))
 (assert_return (invoke "get" (i32.const 9)) (i32.const 105))
 
+;; Dropping one passive segment must not affect the other.
+(module
+  (memory 0 1)
+  (data $first "A")
+  (data $second "B")
+  (func (export "grow_and_init") (result i32)
+    (data.drop $first)
+    (drop (memory.grow (i32.const 1)))
+    (memory.init $second (i32.const 65535) (i32.const 0) (i32.const 1))
+    (i32.load8_u (i32.const 65535)))
+  (func (export "reuse_first")
+    (memory.init $first (i32.const 0) (i32.const 0) (i32.const 1))))
+(assert_return (invoke "grow_and_init") (i32.const 66))
+(assert_trap (invoke "reuse_first") "out of bounds memory access")
+
+;; data.drop does not require a memory.
+(module
+  (data $bytes "bytes")
+  (func (export "drop") (data.drop $bytes)))
+(assert_return (invoke "drop"))
+(assert_return (invoke "drop"))
+
 ;; Malformed: memory.init without DataCount section.
 (assert_malformed
   (module binary
@@ -239,6 +268,33 @@
   )
   "data count and data section have inconsistent lengths"
 )
+
+;; UINT32_MAX is a count, not an absent section, with or without Data.
+(assert_malformed
+  (module binary
+    "\00asm\01\00\00\00" "\0c\05\ff\ff\ff\ff\0f")
+  "data count and data section have inconsistent lengths")
+(assert_malformed
+  (module binary
+    "\00asm\01\00\00\00" "\0c\05\ff\ff\ff\ff\0f" "\0b\03\01\01\00")
+  "data count and data section have inconsistent lengths")
+
+(assert_invalid
+  (module (data "A") (func (data.drop 1)))
+  "unknown data segment")
+
+(assert_invalid
+  (module (func (memory.copy (i32.const 0) (i32.const 0) (i32.const 0))))
+  "unknown memory")
+
+(assert_invalid
+  (module (func (memory.fill (i32.const 0) (i32.const 0) (i32.const 0))))
+  "unknown memory")
+
+(assert_invalid
+  (module (data "A")
+    (func (memory.init 0 (i32.const 0) (i32.const 0) (i32.const 0))))
+  "unknown memory")
 
 ;; Invalid: out-of-range data segment index in memory.init.
 (assert_invalid
