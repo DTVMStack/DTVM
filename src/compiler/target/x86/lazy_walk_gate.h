@@ -5,11 +5,14 @@
 #include "common/mem_pool.h"
 #include "compiler/target/x86/walk_proof_policy.h"
 #include "compiler/target/x86/walk_region.h"
+#include <cassert>
 #include <cstring>
 #include <initializer_list>
 
 namespace COMPILER {
 class LazyJITCompiler;
+// Private calling convention. Only generated walk samplers call this.
+extern "C" void lazyWalkResolveBridge();
 
 // Serial lazy bodies start at a page boundary. Reserve a distinct entry
 // offset in unused page padding for an immutable, argument-only gate.
@@ -122,7 +125,19 @@ struct LazyWalkGate {
       Code.push_back(char(0xe9));
       Word(int32_t(Offset) - int32_t(Start + Code.size() + 4));
     };
+    auto Emit = [&](std::initializer_list<uint8_t> Bytes) {
+      Code.append(Bytes.begin(), Bytes.end());
+    };
+    // Value is a dead caller-saved scratch on entry to the next
+    // prefix. Emit a 32-bit transfer to/from a low XMM register.
+    auto Transfer = [&](uint8_t Op, unsigned Xmm, unsigned Gpr) {
+      Emit({0x66});
+      if (Gpr >= 8)
+        Emit({0x41});
+      Emit({0x0f, Op, uint8_t(0xc0 | (Xmm << 3) | (Gpr & 7))});
+    };
     Code.append(Cold, Cold + R.ScanOffset);
+    Emit({0x66, 0x0f, 0xef, 0xd2}); // pxor xmm2,xmm2: no previous sample
     constexpr unsigned Equal = 4, NotEqual = 5;
     const auto Loop = Code.size();
     R.Prefix.appendTo(Code);
@@ -150,14 +165,11 @@ struct LazyWalkGate {
     Bind(Follow, Code.size());
     R.Advance.appendTo(Code);
     Bind(Branch(Equal), Join);
-    auto Emit = [&](std::initializer_list<uint8_t> Bytes) {
-      Code.append(Bytes.begin(), Bytes.end());
-    };
     // One trip is still in progress. Require a full window after it.
     if (R.Trips >= 8)
       Emit({0x41});
     Emit({0x83, uint8_t(0xf8 | (R.Trips & 7)), Threshold});
-    auto ResolveNow = Branch(7); // ja
+    auto Measure = Branch(7); // ja
     // The wide bank proves all vector aliases dead. Preserve the full
     // GPRs without touching the guest frame. CAS only from this sampler,
     // so a late observation cannot downgrade a promoted stub.
@@ -172,8 +184,13 @@ struct LazyWalkGate {
 
     // Finish just this request from its third node. All earlier edits
     // and the countdown are committed before entering the new region.
-    Bind(ResolveNow, Code.size());
+    Bind(Measure, Code.size());
+    // Count actual probes beyond the two inline probes. No guest
+    // memory access is added. A dead SIMD lane keeps the dependence
+    // off the cursor chain and is observed only after the latch.
+    Emit({0x66, 0x0f, 0xef, 0xc0, 0x66, 0x0f, 0x76, 0xc9}); // zero, -1
     const auto Third = Code.size();
+    Emit({0x66, 0x0f, 0xfa, 0xc1}); // psubd xmm0,xmm1
     R.Read.appendTo(Code);
     R.Compare.appendTo(Code);
     auto Found = Branch(Equal);
@@ -186,34 +203,60 @@ struct LazyWalkGate {
     Bind(NoEdit, Code.size());
     R.Latch.appendTo(Code);
 
-    // SysV bridge. PatchBank proved every vector alias and Value dead
-    // across the latch (Value is distinct from the address). Preserve
-    // the leaf red zone, all volatile GPRs and the FP environment.
-    Emit({0x48, 0x83, 0xc4, 0x80, 0x55, 0x48, 0x89,
-          0xe5}); // add rsp,-128; push rbp; mov rbp,rsp
-    Emit({0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52,
-          0x41, 0x53});
-    Emit({0x48, 0x83, 0xe4, 0xf0, 0x48, 0x81, 0xec}); // align; sub rsp,512
-    Word(512);
-    Emit({0x48, 0x0f, 0xae, 0x04, 0x24}); // fxsave64 [rsp]
-    auto Pointer = [&](uint8_t Op, uintptr_t Ptr) {
-      Emit({0x48, Op});
-      const auto *P = reinterpret_cast<const char *>(&Ptr);
-      Code.append(P, P + 8);
+    // The proof bank needs eight advances before it can learn a
+    // suffix. If the first candidate cannot pay that price, stop
+    // sampling this batch. No credit survives the invocation.
+    Transfer(0x7e, 0, R.Value);
+    auto CompareValue = [&](uint8_t Limit) {
+      if (R.Value >= 8)
+        Emit({0x41});
+      Emit({0x83, uint8_t(0xf8 | (R.Value & 7)), Limit});
     };
-    Pointer(0xbf, reinterpret_cast<uintptr_t>(Owner));
-    Pointer(0xbe, reinterpret_cast<uintptr_t>(Stub));
-    Pointer(0xba, reinterpret_cast<uintptr_t>(Cold));
-    Pointer(0xb8, reinterpret_cast<uintptr_t>(ResolveBatch));
-    Emit({0xff, 0xd0, 0x48, 0x0f, 0xae, 0x0c,
-          0x24}); // call rax; fxrstor64 [rsp]
-    Emit({0x48, 0x05});
+    constexpr unsigned MinAdvances = LoopProofPolicy::summaries().Price.Saving;
+    static_assert(MinAdvances > 1 && MinAdvances <= 128);
+    // Two inline probes plus N further probes imply N+1 advances.
+    CompareValue(MinAdvances - 1);
+    auto Deep = Branch(3); // jae
+    Resume(R.ScanOffset);
+    Bind(Deep, Code.size());
+    // Bound the forecast to the bank's initial trial. Require
+    // another expensive scan within this many guest requests.
+    Transfer(0x7e, 2, R.Value);
+    Transfer(0x6e, 2, R.Trips);
+    CompareValue(0);
+    Bind(Branch(Equal), Loop);
+    // sub Value,Trips: both are 32-bit encodings.
+    const unsigned Rex = 0x40 | ((R.Trips >> 3) << 2) | (R.Value >> 3);
+    if (Rex != 0x40)
+      Emit({uint8_t(Rex)});
+    Emit({0x29, uint8_t(0xc0 | ((R.Trips & 7) << 3) | (R.Value & 7))});
+    static_assert(WalkProofPolicy::SharedTrial <= 127);
+    CompareValue(WalkProofPolicy::SharedTrial);
+    Bind(Branch(7), Loop); // ja
+
+    // PatchBank proved all vector aliases and Value dead at the next
+    // prefix. Keep the guest leaf red zone intact across the call.
+    // The shared bridge in stub_x86_64.S reads this immutable record
+    // relative to the return PC. A normal return skips the record.
+    static_assert(sizeof(uintptr_t) == 8);
+    constexpr uint8_t RecordSize = 3 * 8 + 3 * 4;
+    Emit({0x48, 0x8d, 0x64, 0x24, 0x80}); // lea rsp,[rsp-128]
+    Emit({0xff, 0x15, 2, 0, 0, 0});       // call [rip+2]
+    Emit({0xeb, RecordSize});
+    const auto Record = Start + Code.size();
+    auto Pointer = [&](uintptr_t Ptr) {
+      const auto *P = reinterpret_cast<const char *>(&Ptr);
+      Code.append(P, P + sizeof(Ptr));
+    };
+    Pointer(reinterpret_cast<uintptr_t>(lazyWalkResolveBridge));
+    Pointer(reinterpret_cast<uintptr_t>(Owner));
+    Pointer(reinterpret_cast<uintptr_t>(ResolveBatch));
+    Word((Stub - Cold) - int64_t(Record));
+    Word(-int32_t(Record));
     Word(R.ScanOffset);
-    Emit({0x66, 0x48, 0x0f, 0x6e, 0xc0}); // movq xmm0,rax
-    Emit({0x48, 0x8d, 0x65, 0xb8});       // lea rsp,[rbp-72]
-    Emit({0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5a,
-          0x59, 0x58, 0x5d});
-    Emit({0x48, 0x83, 0xec, 0x80}); // sub rsp,-128
+    assert(Start + Code.size() == Record + RecordSize);
+    Emit({0x48, 0x8d, 0xa4, 0x24}); // lea rsp,[rsp+128]
+    Word(128);
     Emit({0x66, uint8_t(R.Value >= 8 ? 0x49 : 0x48), 0x0f, 0x7e,
           uint8_t(0xc0 | (R.Value & 7))});
     if (R.Value >= 8)
