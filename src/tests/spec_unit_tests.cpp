@@ -298,9 +298,11 @@ TEST(WasmQuotas, FailedAdmissionsReleaseSlotsAndIsolationsAreIndependent) {
   };
   auto Table = Load("table", {4, 4, 1, 0x70, 0, 3});
   auto Memory = Load("memory", {5, 3, 1, 0, 3});
-  // (import "m" "t" (table 3 funcref)) / (import "m" "p" (memory 3))
-  auto ImportedTable = Load("it", {2, 9, 1, 1, 'm', 1, 't', 1, 0x70, 0, 3});
-  auto ImportedMemory = Load("im", {2, 8, 1, 1, 'm', 1, 'p', 2, 0, 3});
+  // Declared minima fit, but the linked host resources exceed the quotas.
+  ASSERT_TRUE(RT->registerHostImport("m", "t", HostTable{3, 3, {}}));
+  ASSERT_TRUE(RT->registerHostImport("m", "p", HostMemory{3, 3, {}}));
+  auto ImportedTable = Load("it", {2, 9, 1, 1, 'm', 1, 't', 1, 0x70, 0, 1});
+  auto ImportedMemory = Load("im", {2, 8, 1, 1, 'm', 1, 'p', 2, 0, 1});
   auto Empty = Load("empty", {});
   ASSERT_TRUE(Table);
   ASSERT_TRUE(Memory);
