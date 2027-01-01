@@ -8,6 +8,7 @@
 #include "runtime/module.h"
 #include "runtime/runtime.h"
 #include "utils/unicode.h"
+#include <algorithm>
 #include <cstring>
 #include <set>
 #include <string_view>
@@ -146,6 +147,8 @@ class ComponentLoader {
   bool HasCoreInstance = false;
   std::vector<uint32_t> CoreFuncs;
   std::vector<Lift> Funcs;
+  using Functions = ComponentInstance::Functions;
+  std::vector<std::shared_ptr<const Functions>> Instances;
   std::set<std::string_view> ExportNames;
   uint32_t MemoryAliases = 0;
   uint32_t RemainingDefs = 65536;
@@ -231,9 +234,11 @@ class ComponentLoader {
       unsupported("indirect parameters");
     }
     for (uint32_t I = 0; I < Count; ++I) {
-      if (!Names.insert(R.label()).second) {
+      auto Name = R.label();
+      if (!Names.insert(Name).second) {
         throw getError(ErrorCode::InvalidType);
       }
+      Sig.ParamNames.emplace_back(Name);
       Sig.Params.push_back(valueType(R));
     }
     uint8_t Form = R.byte();
@@ -331,6 +336,51 @@ class ComponentLoader {
     Funcs.push_back({CoreFuncs[Index], TypeIdx, Realloc});
   }
 
+  uint32_t definitionCount(Reader &R) {
+    uint32_t Count = R.u32();
+    if (Count > RemainingDefs) {
+      throw getError(ErrorCode::SectionSizeTooLarge);
+    }
+    RemainingDefs -= Count;
+    return Count;
+  }
+
+  static std::string_view exportName(Reader &R) {
+    if (R.byte() != 0) {
+      unsupported("export name attributes");
+    }
+    return R.label();
+  }
+
+  void inlineInstance(Reader &R) {
+    if (R.byte() != 1) {
+      unsupported("component instantiation");
+    }
+    auto Members = std::make_shared<Functions>();
+    uint32_t Count = definitionCount(R);
+    for (uint32_t I = 0; I < Count; ++I) {
+      auto Name = exportName(R);
+      if (R.byte() != 1) {
+        unsupported("interface member kind");
+      }
+      uint32_t Index = R.u32();
+      if (Index >= Funcs.size()) {
+        throw getError(ErrorCode::UnknownFunction);
+      }
+      const auto &Sig =
+          std::get<Signature>(Instance.Types[Funcs[Index].TypeIdx]);
+      if (Sig.Result.aggregate() ||
+          std::any_of(Sig.Params.begin(), Sig.Params.end(),
+                      [](const ValueDesc &T) { return T.aggregate(); })) {
+        unsupported("interface aggregate");
+      }
+      if (!Members->emplace(Name, Funcs[Index]).second) {
+        throw getError(ErrorCode::DuplicateExportName);
+      }
+    }
+    Instances.push_back(std::move(Members));
+  }
+
   void definition(uint8_t Id, Reader &R) {
     switch (Id) {
     case 2: // core instance
@@ -339,6 +389,9 @@ class ComponentLoader {
         unsupported("core instantiation");
       }
       HasCoreInstance = true;
+      break;
+    case 5:
+      inlineInstance(R);
       break;
     case 6: { // alias core export
       if (!HasCoreInstance || R.byte() != 0) {
@@ -370,12 +423,9 @@ class ComponentLoader {
       lift(R);
       break;
     case 11: {
-      if (R.byte() != 0) {
-        unsupported("export name attributes");
-      }
-      auto Name = R.label();
+      auto Name = exportName(R);
       uint8_t Kind = R.byte();
-      if (Kind != 1 && Kind != 3) {
+      if (Kind != 1 && Kind != 3 && Kind != 5) {
         unsupported("export kind");
       }
       uint32_t Index = R.u32();
@@ -389,6 +439,14 @@ class ComponentLoader {
         throw getError(ErrorCode::DuplicateExportName);
       }
       // Exports also introduce a new entry into their own index space.
+      if (Kind == 5) {
+        if (Index >= Instances.size()) {
+          throw getError(ErrorCode::InvalidType);
+        }
+        Instance.Interfaces.emplace(Name, Instances[Index]);
+        Instances.push_back(Instances[Index]);
+        break;
+      }
       if (Kind == 3) {
         if (Index >= Instance.Types.size()) {
           throw getError(ErrorCode::UnknownTypeIdx);
@@ -425,7 +483,8 @@ class ComponentLoader {
 public:
   explicit ComponentLoader(ComponentInstance &Instance) : Instance(Instance) {}
 
-  void load(runtime::Runtime &RT, Reader Input, uint64_t GasLimit) {
+  void load(runtime::Runtime &RT, Reader Input, uint64_t GasLimit,
+            const ComponentInstance::WitWorld &Required) {
     if (Input.take(4) != std::string_view("\0asm", 4)) {
       throw getError(ErrorCode::MagicNotDetected);
     }
@@ -456,20 +515,20 @@ public:
         }
         continue;
       }
-      if (Id != 2 && Id != 6 && Id != 7 && Id != 8 && Id != 11) {
+      if (Id != 2 && Id != 5 && Id != 6 && Id != 7 && Id != 8 && Id != 11) {
         unsupported("section");
       }
-      uint32_t Count = R.u32();
-      if (Count > RemainingDefs) {
-        throw getError(ErrorCode::SectionSizeTooLarge);
-      }
-      RemainingDefs -= Count;
+      uint32_t Count = definitionCount(R);
       for (uint32_t I = 0; I < Count; ++I) {
         definition(Id, R);
       }
       if (!R.empty()) {
         throw getError(ErrorCode::SectionSizeMismath);
       }
+    }
+    Instance.checkFunctions(Instance.Exports, Required.Functions);
+    for (const auto &[Name, Members] : Required.Interfaces) {
+      Instance.checkFunctions(Instance.interfaceFunctions(Name), Members);
     }
     if (HasCoreInstance) {
 #ifdef ZEN_ENABLE_BUILTIN_WASI
@@ -492,6 +551,13 @@ std::unique_ptr<ComponentInstance> ComponentInstance::load(runtime::Runtime &RT,
                                                            const uint8_t *Data,
                                                            size_t Size,
                                                            uint64_t GasLimit) {
+  return loadWorld(RT, Data, Size, {}, GasLimit);
+}
+
+std::unique_ptr<ComponentInstance>
+ComponentInstance::loadWorld(runtime::Runtime &RT, const uint8_t *Data,
+                             size_t Size, const WitWorld &Required,
+                             uint64_t GasLimit) {
   if (Size > common::PresetMaxModuleSize) {
     throw getError(ErrorCode::ModuleSizeTooLarge);
   }
@@ -501,7 +567,7 @@ std::unique_ptr<ComponentInstance> ComponentInstance::load(runtime::Runtime &RT,
   try {
     auto Instance = std::unique_ptr<ComponentInstance>(new ComponentInstance);
     Reader Input(std::string_view(reinterpret_cast<const char *>(Data), Size));
-    ComponentLoader(*Instance).load(RT, Input, GasLimit);
+    ComponentLoader(*Instance).load(RT, Input, GasLimit, Required);
     return Instance;
   } catch (const common::Error &) {
     RT.getStatistics().clearAllTimers();
@@ -543,8 +609,52 @@ ComponentValue ComponentInstance::liftAggregate(const ValueDesc &Type,
 ComponentValue
 ComponentInstance::call(const std::string &Name,
                         const std::vector<ComponentValue> &Args) {
-  auto It = Exports.find(Name);
-  if (It == Exports.end()) {
+  return invoke(Exports, Name, Args);
+}
+
+const ComponentInstance::Functions &
+ComponentInstance::interfaceFunctions(const std::string &Name) const {
+  auto It = Interfaces.find(Name);
+  if (It == Interfaces.end()) {
+    throw getError(ErrorCode::CannotFindFunction);
+  }
+  return *It->second;
+}
+
+void ComponentInstance::checkFunctions(const Functions &Actual,
+                                       const WitInterface &Required) const {
+  for (const auto &[Name, Expected] : Required) {
+    auto It = Actual.find(Name);
+    if (It == Actual.end()) {
+      throw getError(ErrorCode::CannotFindFunction);
+    }
+    const auto &Sig = std::get<Signature>(Types[It->second.TypeIdx]);
+    if (Sig.Result.aggregate() || Sig.Result.Kind != Expected.Result ||
+        Sig.Params.size() != Expected.Params.size()) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+    for (size_t I = 0; I < Sig.Params.size(); ++I) {
+      const auto &[Label, Kind] = Expected.Params[I];
+      if (Sig.Params[I].aggregate() || Sig.Params[I].Kind != Kind ||
+          Sig.ParamNames[I] != Label) {
+        throw getError(ErrorCode::TypeMismatch);
+      }
+    }
+  }
+}
+
+ComponentValue
+ComponentInstance::callInterface(const std::string &Interface,
+                                 const std::string &Name,
+                                 const std::vector<ComponentValue> &Args) {
+  return invoke(interfaceFunctions(Interface), Name, Args);
+}
+
+ComponentValue
+ComponentInstance::invoke(const Functions &Scope, const std::string &Name,
+                          const std::vector<ComponentValue> &Args) {
+  auto It = Scope.find(Name);
+  if (It == Scope.end()) {
     throw getError(ErrorCode::CannotFindFunction);
   }
   const auto &Sig = std::get<Signature>(Types[It->second.TypeIdx]);

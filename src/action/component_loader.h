@@ -8,8 +8,10 @@
 #include "runtime/destroyer.h"
 #include <bitset>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -51,21 +53,6 @@ using ComponentValue =
 // Loading and calling throw common::Error on validation or execution failure.
 class ComponentInstance final {
 public:
-  static std::unique_ptr<ComponentInstance> load(runtime::Runtime &RT,
-                                                 const uint8_t *Data,
-                                                 size_t Size,
-                                                 uint64_t GasLimit = 0);
-
-  // A successful call with no result returns std::monostate.
-  ComponentValue call(const std::string &Name,
-                      const std::vector<ComponentValue> &Args);
-
-private:
-  ComponentInstance() = default;
-  ComponentInstance(const ComponentInstance &) = delete;
-  ComponentInstance &operator=(const ComponentInstance &) = delete;
-  friend class ComponentLoader;
-
   enum class ValueType : uint8_t {
     Void = 0,
     Bool = 0x7f,
@@ -78,6 +65,40 @@ private:
     Record = 0x72,
     Variant = 0x71
   };
+
+  struct WitFunction {
+    std::vector<std::pair<std::string, ValueType>> Params;
+    ValueType Result = ValueType::Void;
+  };
+  using WitInterface = std::map<std::string, WitFunction>;
+  struct WitWorld {
+    WitInterface Functions;
+    std::map<std::string, WitInterface> Interfaces;
+  };
+
+  // Require a subset of exports before instantiation. No aggregate contracts.
+  static std::unique_ptr<ComponentInstance>
+  loadWorld(runtime::Runtime &RT, const uint8_t *Data, size_t Size,
+            const WitWorld &Required, uint64_t GasLimit = 0);
+
+  static std::unique_ptr<ComponentInstance> load(runtime::Runtime &RT,
+                                                 const uint8_t *Data,
+                                                 size_t Size,
+                                                 uint64_t GasLimit = 0);
+
+  // A successful call with no result returns std::monostate.
+  ComponentValue call(const std::string &Name,
+                      const std::vector<ComponentValue> &Args);
+  ComponentValue callInterface(const std::string &Interface,
+                               const std::string &Name,
+                               const std::vector<ComponentValue> &Args);
+
+private:
+  ComponentInstance() = default;
+  ComponentInstance(const ComponentInstance &) = delete;
+  ComponentInstance &operator=(const ComponentInstance &) = delete;
+  friend class ComponentLoader;
+
   static bool isBuffer(ValueType Type) {
     return Type == ValueType::String || Type == ValueType::ByteList;
   }
@@ -102,6 +123,7 @@ private:
     }
   };
   struct Signature {
+    std::vector<std::string> ParamNames;
     std::vector<ValueDesc> Params;
     ValueDesc Result{ValueType::Void};
   };
@@ -117,7 +139,15 @@ private:
   runtime::Instance *Core = nullptr;
   using TypeDef = std::variant<Signature, ValueDesc>;
   std::vector<TypeDef> Types;
-  std::map<std::string, Lift> Exports;
+  using Functions = std::map<std::string, Lift>;
+  const Functions &interfaceFunctions(const std::string &Name) const;
+  void checkFunctions(const Functions &Actual,
+                      const WitInterface &Required) const;
+  ComponentValue invoke(const Functions &Scope, const std::string &Name,
+                        const std::vector<ComponentValue> &Args);
+
+  Functions Exports;
+  std::map<std::string, std::shared_ptr<const Functions>> Interfaces;
 };
 
 } // namespace zen::action

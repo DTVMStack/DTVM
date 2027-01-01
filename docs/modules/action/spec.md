@@ -65,7 +65,7 @@ assert(std::get<uint32_t>(result) == 42);
 - The loader accepts custom sections, at most one embedded core module
   (no imports or start), one argument-free instantiation, core function and default
   memory export aliases, synchronous function types, `canon lift` and
-  unannotated function and record/variant type exports. It checks indices
+  unannotated function, inline instance and record/variant type exports. It checks indices
   in declaration order, including across repeated sections, before creating
   a private isolation.
   The embedded module follows the runtime's core validation profile.
@@ -104,12 +104,43 @@ assert(std::get<uint32_t>(result) == 42);
   bytes, little-endian u32 payload). The loader checks the entire range and
   tag, ignores inactive payloads, and returns an owning value.
 - Validation and call failures throw `common::Error`. Unsupported forms
-  such as imports, nested components, WIT world/interface bindings,
+  such as imports, nested components,
   `canon lower`, post-return, other encodings or list elements, nested or
   non-u32 aggregate members, case refinements, indirect parameters and
   resources are rejected, not executed as core Wasm.
   Neither the CLI nor
   `Runtime::loadModule` dispatches to this loader.
+
+#### WIT world exports
+
+Describe required world exports in C++ rather than parsing WIT source.
+For example, to require `export math: interface { next: func(x: u32) -> u32; }`:
+
+```cpp
+using Component = zen::action::ComponentInstance;
+using Kind = Component::ValueType;
+Component::WitWorld world;
+world.Interfaces["math"]["next"] = {{{"x", Kind::U32}}, Kind::U32};
+auto bound = Component::loadWorld(RT, data, size, world);
+auto value = bound->callInterface("math", "next", {uint32_t{41}});
+```
+
+- Put freestanding functions in `world.Functions` and call them with `call`.
+  Before core instantiation, `loadWorld` checks each required name in its
+  own scope, ordered parameter names and types, and result type (default
+  `Void`). Missing exports raise `CannotFindFunction`; mismatched signatures
+  raise `TypeMismatch`. Extra exports remain accessible. Plain `load`
+  requires no particular exports.
+- An interface is a binary instance built from exports (section 5, form 1)
+  and exported as kind 5. Members reference existing component functions
+  without adding function indices. Instance exports add instance indices.
+  Each member counts against the shared definition limit. Interface and
+  member names follow the same label rules as freestanding functions.
+- Only the scalar and buffer types above are supported in contracts and
+  interface functions. Named aggregates remain available via flat calls
+  without a contract. No WIT source/package resolution, qualified or
+  versioned interface IDs, interface type members, nested instances,
+  component instance aliases or component instantiation are supported.
 
 ### 2. Interpretation Execution Model
 
