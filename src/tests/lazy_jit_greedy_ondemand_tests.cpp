@@ -1053,12 +1053,15 @@ TEST(LazyJitGreedyOndemand, SerialWalkSharesOnlyEquivalentEntries) {
   EXPECT_EQ(Call("first", 1024), 11);
   auto &Pool = LM.Mod->getJITCodeMemPool();
   const auto *End = Pool.getMemEnd();
+  // The intervening exit needs its own page. It must neither alias
+  // the first template nor evict it before the next matching helper.
+  EXPECT_EQ(Call("other", 1024), 17);
+  EXPECT_EQ(Pool.getMemEnd() - End, zen::common::CodeMemPool::PageSize);
+  End = Pool.getMemEnd();
   EXPECT_EQ(Call("same", 1024), 11);
   EXPECT_EQ(Pool.getMemEnd(), End);
   EXPECT_EQ(resolvedJitBody(LM.Mod->getCodeEntry(0)->JITCodePtr),
             resolvedJitBody(LM.Mod->getCodeEntry(1)->JITCodePtr));
-  EXPECT_EQ(Call("other", 1024), 17);
-  EXPECT_EQ(Pool.getMemEnd() - End, zen::common::CodeMemPool::PageSize);
   EXPECT_EQ(Call("same", 1), 11);
 }
 

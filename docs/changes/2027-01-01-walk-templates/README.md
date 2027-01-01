@@ -30,5 +30,5 @@ Compare admission-only, template-only and combined builds against
 main. Use repeated identical helpers and helpers with different return
 constants. Exercise first and second position hits, sparse deep queries,
 frequent and sparse writes and the existing proof and bounds suites.
-The cache is one non-owning pair of pointers protected by the serial
-foreground lock. Evicting that pair cannot unmap an active entry.
+The cache holds four non-owning pointer pairs protected by the serial
+foreground lock. Evicting a pair cannot unmap an active entry.

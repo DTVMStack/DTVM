@@ -627,7 +627,8 @@ allocation. These rules are disabled for dWasm.
   an actual shortcut. A conflicting link can clear the queue, but
   extension never clears its quarantine or overrides retirement.
   Store only the live bytes of each fragment. The serial compiler
-  remembers one promoted entry per module. To reuse it, require equal
+  remembers the last four newly generated local entries per module in
+  FIFO order. To reuse an entry, require equal
   packed recipes and equal complete cold bodies of at most 4096 bytes.
   All fixups must be local branches, excluding even a recursive call.
   This covers the original fallback and return code targeted by the

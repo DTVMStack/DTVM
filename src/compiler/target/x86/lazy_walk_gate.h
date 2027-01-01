@@ -42,25 +42,15 @@ struct LazyWalkGate {
   // A template returns to the cold body that owns it. Check the entire
   // scan and exit, including result constants, before sharing that entry.
   // Both sides are already RX and belong to this serial module.
-  static bool matches(uint8_t *Gate, uint8_t *Previous) {
-    if (!Previous)
-      return false;
-    const auto Size = WalkRegion::storedSize(Gate - 1);
-    if (Size != WalkRegion::storedSize(Previous - 1) ||
-        std::memcmp(Gate - 1 - Size, Previous - 1 - Size, Size))
-      return false;
-    // Only a local body is cached, so a matching recipe has a bounded,
-    // nonzero body length. Its exit may differ even for identical loops.
-    WalkRegion R;
-    R.load(Gate - 1);
-    return R.LocalBytes &&
+  static bool matches(uint8_t *Gate, uint8_t *Previous, const WalkRegion &R) {
+    const auto Size = R.PackedBytes;
+    return Size == WalkRegion::storedSize(Previous - 1) &&
+           !std::memcmp(Gate - 1 - Size, Previous - 1 - Size, Size) &&
            !std::memcmp(body(Gate), body(Previous), R.LocalBytes);
   }
 
   static uint8_t *promote(uint8_t *Gate, zen::common::CodeMemPool &Pool,
-                          uint8_t *&TemplateGate, uint8_t *&TemplateEntry) {
-    WalkRegion R;
-    R.load(Gate - 1);
+                          const WalkRegion &R) {
     auto *Cold = body(Gate);
     llvm::SmallVector<char, 1024> Code;
     constexpr auto Page = zen::common::CodeMemPool::PageSize;
@@ -82,10 +72,6 @@ struct LazyWalkGate {
       Out += 4;
     }
     zen::platform::mprotect(Hot, Page, PROT_READ | PROT_EXEC);
-    if (R.LocalBytes) {
-      TemplateGate = Gate;
-      TemplateEntry = Hot;
-    }
     return Hot;
   }
 

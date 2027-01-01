@@ -43,6 +43,7 @@
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Host.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -1601,18 +1602,31 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
         JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Gate);
         return LazyWalkGate::body(Gate);
       }
-      if (LazyWalkGate::matches(Gate, WalkTemplateGate)) {
-        JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr,
-                                               WalkTemplateEntry);
-        return WalkTemplateEntry;
+      WalkRegion Recipe;
+      Recipe.load(Gate - 1);
+      if (Recipe.LocalBytes) {
+        for (const auto &Slot : WalkTemplates) {
+          if (!Slot.Gate)
+            break;
+          if (LazyWalkGate::matches(Gate, Slot.Gate, Recipe)) {
+            JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Slot.Entry);
+            return Slot.Entry;
+          }
+        }
       }
       auto Timer =
           Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
-      auto *Hot = LazyWalkGate::promote(Gate, WasmMod->getJITCodeMemPool(),
-                                        WalkTemplateGate, WalkTemplateEntry);
+      auto *Hot =
+          LazyWalkGate::promote(Gate, WasmMod->getJITCodeMemPool(), Recipe);
       Stats.stopRecord(Timer);
-      if (Hot != LazyWalkGate::body(Gate))
+      if (Hot != LazyWalkGate::body(Gate)) {
         ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);
+        if (Recipe.LocalBytes) {
+          std::move_backward(WalkTemplates.begin(), WalkTemplates.end() - 1,
+                             WalkTemplates.end());
+          WalkTemplates.front() = {Gate, Hot};
+        }
+      }
       JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Hot);
       return Hot;
     } else if (FirstArg < LazyWalkGate::Threshold) {
