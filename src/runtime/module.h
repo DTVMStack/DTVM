@@ -12,6 +12,7 @@
 #include "runtime/object.h"
 #include <array>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
@@ -488,9 +489,9 @@ public:
 
   uint32_t getNumDataSegments() const { return NumDataSegments; }
 
-  uint32_t getDataCount() const { return DataCount; }
+  uint32_t getDataCount() const { return DataCount.value_or(0); }
 
-  bool hasDataCount() const { return DataCount != -1u; }
+  bool hasDataCount() const { return DataCount.has_value(); }
 
   const common::WasmFeatures &getFeatures() const { return Features; }
 
@@ -837,7 +838,7 @@ private:
   uint32_t NumElementSegments = 0;
   uint32_t NumCodeSegments = 0;
   uint32_t NumDataSegments = 0;
-  uint32_t DataCount = -1u; // -1 means not exist data count section
+  std::optional<uint32_t> DataCount;
 
   // ==================== Entry Table Members ====================
 

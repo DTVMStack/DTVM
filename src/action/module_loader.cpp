@@ -534,7 +534,7 @@ void ModuleLoader::loadModuleBody() {
   }
 
   // Check data count consistency even when the Data section itself is omitted.
-  if (Mod.DataCount != -1u && Mod.NumDataSegments != Mod.DataCount) {
+  if (Mod.hasDataCount() && Mod.NumDataSegments != Mod.getDataCount()) {
     throw getError(ErrorCode::DataSegAndDataCountInconsistent);
   }
 
@@ -1260,7 +1260,7 @@ void ModuleLoader::loadDataSection() {
   }
 
   // If exist data count section, check the consistency
-  if (Mod.DataCount != -1u && NumDataSegments != Mod.DataCount) {
+  if (Mod.hasDataCount() && NumDataSegments != Mod.getDataCount()) {
     throw getError(ErrorCode::DataSegAndDataCountInconsistent);
   }
 
