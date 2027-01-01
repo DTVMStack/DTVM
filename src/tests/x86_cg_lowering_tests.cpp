@@ -1973,8 +1973,8 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
   EXPECT_TRUE(Positions.expire(false).accepts(32));
   EXPECT_FALSE(Positions.renew(4).accepts(11));
   EXPECT_TRUE(Positions.renew(4).accepts(12));
-  EXPECT_FALSE(Positions.suffix(4).accepts(127));
-  EXPECT_TRUE(Positions.suffix(4).accepts(128));
+  EXPECT_FALSE(Positions.suffix(4).accepts(31));
+  EXPECT_TRUE(Positions.suffix(4).accepts(32));
   EXPECT_EQ(Positions.resumeDepth(), 5u);
   EXPECT_EQ(Positions.sampleMask(), 60u);
 
@@ -2227,10 +2227,15 @@ TEST(X86CgLowering, ReuseOnlyCompletedImmutableLinearProbes) {
     EXPECT_EQ(Contains(Group), V == Array || Ring);
     EXPECT_EQ(Contains(Pack), Ring);
     const unsigned char Aligned[] = {0xf7, 0xc1, 3, 0, 0, 0, 0x0f, 0x85};
-    const unsigned char Pay[] = {0x83, 0xf9, 127, 0x0f, 0x86};
+    const unsigned char Pay[] = {0x83, 0xf9, 31, 0x0f, 0x86};
+    // A full renewal skips the SHR/SUB used for shorter intervals.
+    const unsigned char Full[] = {0x83, 0xf9, 127, 0x0f, 0x87};
+    const unsigned char Partial[] = {0xc1, 0xe9, 0x02, 0x83, 0xe9, 0x20};
     const unsigned char InRing[] = {0x81, 0xfa, 0xff, 3, 0, 0, 0x0f, 0x87};
     EXPECT_EQ(Contains(Aligned), V == Array || Ring);
     EXPECT_EQ(Contains(Pay), V == Array || Ring);
+    EXPECT_EQ(Contains(Full), V == Array || Ring);
+    EXPECT_EQ(Contains(Partial), V == Array || Ring);
     EXPECT_EQ(Contains(InRing), Ring);
     const unsigned char KeepAnchor[] = {0x66, 0x0f, 0x70, 0xc0, 0xe1,
                                         0x66, 0x0f, 0x70, 0xc9, 0x90};

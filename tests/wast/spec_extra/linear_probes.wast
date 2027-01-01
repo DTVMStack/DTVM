@@ -130,6 +130,14 @@
     i32.const 2080 i32.const 928 i32.store
     i32.const 2072 i32.const 864 i32.store
     i32.const 2064 i32.const 832 i32.store)
+  ;; The previous scan has a long observed interval. Request starts
+  ;; 32, 31, 8 and 7 strides before its terminal, then repeat the last.
+  ;; The array exhausts with value 3. The ring wraps to a match at 64.
+  (func (export "suffixes") (param $terminal i32)
+    i32.const 2088 local.get $terminal i32.const 128 i32.sub i32.const 1023 i32.and i32.store
+    i32.const 2080 local.get $terminal i32.const 124 i32.sub i32.const 1023 i32.and i32.store
+    i32.const 2072 local.get $terminal i32.const 32 i32.sub i32.store
+    i32.const 2064 local.get $terminal i32.const 28 i32.sub i32.store)
   ;; A start outside the ring and a start inside can share a residue.
   ;; They demand different first loads even with identical distances.
   (func (export "outside")
@@ -207,3 +215,9 @@
 (invoke "rotate")
 (assert_trap (invoke "array" (i32.const 128)) "out of bounds memory access")
 (assert_trap (invoke "probe" (i32.const 128)) "out of bounds memory access")
+(invoke "init" (i32.const 996) (i32.const 9))
+(invoke "suffixes" (i32.const 1024))
+(assert_return (invoke "array" (i32.const 128)) (i32.const 131456))
+(invoke "init" (i32.const 36) (i32.const 9))
+(invoke "suffixes" (i32.const 64))
+(assert_return (invoke "probe" (i32.const 128)) (i32.const 9344))

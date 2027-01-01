@@ -1221,11 +1221,45 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesExpiredTrials) {
     Store(4100 + 8 * I, 1);
   EXPECT_EQ(Call(8193), 11u);
   EXPECT_EQ(Call(8193), 10u);
-  EXPECT_EQ(Call(8193), 0u);
-  EXPECT_EQ(Call(8193), 0u);
+  EXPECT_EQ(Call(8193), 0x80u);
+  EXPECT_EQ(Call(8193), 0x80u);
   Store(16 * 16 + 4, 1);
   EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "first", 1025), 11 + 16 * 1025);
+  // The first loss consumed the credit. A second loss must back off.
+  EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy), 0u);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "first", 1025), 11 + 16 * 1025);
+  EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy), 9u);
   EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkForgetsPressureAfterMigration) {
+  if (!__builtin_cpu_supports("avx2"))
+    GTEST_SKIP() << "mutable lookup requires AVX2";
+  auto LM = loadModule(
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.1.wasm"),
+      "walk_pressure", true, false, true);
+  auto *Mem = LM.Inst->getDefaultMemoryInst().MemBase;
+  auto Store = [&](unsigned Offset, uint32_t Value) {
+    std::memcpy(Mem + Offset, &Value, sizeof(Value));
+  };
+  auto Call = [&](int32_t Count) {
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "first", Count), 11);
+    return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy);
+  };
+  Call(1);
+  // Twelve disjoint paths with sixteen nodes each. All edits target
+  // node zero, outside these paths. A miss must return zero throughout.
+  for (unsigned I = 1; I <= 192; ++I)
+    Store(16 * I, I % 16 == 0 ? 0 : I + 1);
+  for (unsigned I = 0; I < 256; ++I) {
+    Store(4096 + 8 * I, 1 + 16 * (I % 12));
+    Store(4100 + 8 * I, 1);
+  }
+  EXPECT_EQ(Call(2048), 0x83u);
+  for (unsigned I = 0; I < 256; ++I)
+    Store(4096 + 8 * I, 1);
+  for (auto Hint : {0x82u, 0x81u, 0x80u, 0x80u})
+    EXPECT_EQ(Call(2048), Hint);
 }
 
 TEST(LazyJitGreedyOndemand, SerialWalkSharesOnlyEquivalentEntries) {

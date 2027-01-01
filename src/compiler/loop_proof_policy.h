@@ -114,10 +114,11 @@ struct LoopProofPolicy {
   constexpr Gate renew(unsigned Stride = 1) const {
     return {Price.Saving * Stride, false};
   }
-  // Reusing a suffix needs an extra interval proof. Charge a probe
-  // per request of the new trial, even on a miss in the history bank.
+  // Require at least one extra comparison per resident in addition
+  // to the cost of resuming a scan. The actual distance determines
+  // how much of a new trial the reuse earns.
   constexpr Gate suffix(unsigned Stride) const {
-    return {Trial * Stride, false};
+    return {(resumeDepth() + Price.debit(Action::Replace)) * Stride, false};
   }
 
   // Bound the remaining useful lifetime by zero at a root switch. Each

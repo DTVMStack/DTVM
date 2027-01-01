@@ -36,6 +36,7 @@ struct WalkRegion {
   uint32_t LocalBytes;
   uint16_t PackedBytes;
   bool PatchBeforeLink;
+  bool MeterReplay;
   Fragment Prefix, Predicate, Update, Latch, Read, Compare, Advance;
   // Transient, only used while emitting the cold entry.
   unsigned InnerOffset;
