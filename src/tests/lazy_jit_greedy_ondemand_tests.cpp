@@ -1194,14 +1194,19 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
     auto LM = loadModule(Bytes, Name, true, false, true);
     auto Call = [&](int Count, int Expected) {
       EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
-      return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy);
+      // Only the high three bits schedule control searches.
+      return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xe0u;
     };
     // All requests initially match the first word. Short calls do not
     // consume feedback. A deferred batch cannot extend its own debt.
-    EXPECT_EQ(Call(128, 0), 1u);
-    EXPECT_EQ(Call(1, 0), 1u);
+    EXPECT_EQ(Call(128, 0), 0x80u);
+    EXPECT_EQ(Call(1, 0), 0x80u);
+    EXPECT_EQ(Call(128, 0), 0x40u);
+    EXPECT_EQ(Call(128, 0), 0x20u);
     EXPECT_EQ(Call(128, 0), 0u);
-    EXPECT_EQ(Call(128, 0), 1u);
+    // A fresh full trial is now mandatory. A deep control can end
+    // the next window early, with two samples still outstanding.
+    EXPECT_EQ(Call(128, 0), 0x80u);
     std::vector<TypedValue> Results;
     ASSERT_TRUE(
         LM.RT->callWasmFunction(*LM.Inst, "init", {"832", "9"}, Results));
@@ -1210,6 +1215,45 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
     const int Expected = std::strcmp(Name, "array") == 0 ? 131456 : 9344;
     EXPECT_EQ(Call(128, Expected), 0u);
     EXPECT_EQ(Call(128, Expected), 0u);
+  }
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkResamplesAfterShallowBatches) {
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/../linear_probes/linear_probes.2.wasm");
+  ASSERT_FALSE(Bytes.empty());
+  for (auto *Name : {"array", "probe"}) {
+    auto LM = loadModule(Bytes, Name, true, false, true);
+    auto *Mem = LM.Inst->getDefaultMemoryInst().MemBase;
+    auto Store = [&](unsigned Offset, uint32_t Value) {
+      std::memcpy(Mem + Offset, &Value, sizeof(Value));
+    };
+    for (unsigned I = 0; I < 64; ++I)
+      Store(4 * I, 3);
+    for (unsigned I = 1; I <= 128; ++I)
+      Store(2052 + 8 * I, I == 128 ? 3 : 9);
+
+    // The first query always finds 3 at zero. Move the first 9 between
+    // batches, leaving the same starts and keys across every transition.
+    unsigned Previous = 4;
+    for (unsigned Batch = 0; Batch < 64; ++Batch) {
+      const unsigned Offset = Batch % 16 < 12 ? 4 : 240;
+      Store(Previous, 3);
+      Store(Offset, 9);
+      EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 3 + 127 * (Offset + 9))
+          << Name << " batch " << Batch;
+      Previous = Offset;
+    }
+
+    // After another shallow phase the second query must still trap,
+    // even if the first completed scan leads to a plain continuation.
+    Store(4, 9);
+    for (unsigned I = 0; I < 9; ++I)
+      EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 3 + 127 * 13);
+    Store(2048 + 8 * 127, 65536);
+    std::vector<TypedValue> Results;
+    EXPECT_FALSE(LM.RT->callWasmFunction(*LM.Inst, Name, {"128"}, Results));
+    EXPECT_TRUE(LM.Inst->hasError());
   }
 }
 
