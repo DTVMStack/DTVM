@@ -138,6 +138,10 @@ You can include the `src/zetaengine.h` or `src/zetaengine-c.h` in you projects, 
 
 Refer to the `example/c_api/main.c` file for an example of how to incorporate ZetaEngine into a C project.
 
+The experimental [C++ component loader](docs/modules/action/spec.md#scalar-component-loader)
+can call scalar exports from one self-contained core module. It does not
+provide general `wasm32-wasip2` support or change the CLI.
+
 ## Use as a Rust library
 
 Refer to [rust_crate/README.md](rust_crate/README.md) for more details.

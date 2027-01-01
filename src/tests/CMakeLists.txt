@@ -547,6 +547,9 @@ if(ZEN_ENABLE_SPEC_TEST)
     add_test(NAME wasmOptDiffTests COMMAND wasmOptDiffTests)
 
     add_executable(wasmBoundaryGlobalTests wasm_boundary_and_global_tests.cpp)
+    if(NOT ZEN_ENABLE_DWASM)
+      target_sources(wasmBoundaryGlobalTests PRIVATE component_loader_tests.cpp)
+    endif()
     target_include_directories(
       wasmBoundaryGlobalTests
       PRIVATE ${googletest_SOURCE_DIR}/googletest/include
