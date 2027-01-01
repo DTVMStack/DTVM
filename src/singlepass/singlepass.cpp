@@ -539,6 +539,23 @@ static const uintptr_t Helpers[] = {
     uintptr_t(Instance::tableCopyOnJIT),
 };
 
+uint32_t NativeImage::helperIndex(uintptr_t Address) {
+  auto *It = std::find(std::begin(Helpers), std::end(Helpers), Address);
+  if (It == std::end(Helpers)) {
+    throw getError(ErrorCode::InvalidRawData);
+  }
+  return It - Helpers;
+}
+
+#ifdef ZEN_BUILD_TARGET_AARCH64
+void NativeImage::appendCPUFeatures(std::vector<uint8_t> &Key) {
+  const auto &Features = asmjit::CpuInfo::host().features();
+  auto *Bits = reinterpret_cast<const uint8_t *>(Features.bits());
+  Key.insert(Key.end(), Bits,
+             Bits + Features.bitWordCount() * sizeof(*Features.bits()));
+}
+#endif
+
 uintptr_t NativeImage::resolve(const Module &Mod, uint64_t Word,
                                uintptr_t CodeBase, size_t Size) {
   if (Word - Base < Size) {
@@ -581,11 +598,7 @@ static void captureFixups(NativeImage &Image, asmjit::CodeHolder &Holder,
       uint64_t Word;
       std::memcpy(&Word, Slot, sizeof(Word));
       if (Word - NativeImage::Import >= NumImports) {
-        auto *It = std::find(std::begin(Helpers), std::end(Helpers), Word);
-        if (It == std::end(Helpers)) {
-          throw getError(ErrorCode::InvalidRawData);
-        }
-        Word = It - Helpers;
+        Word = NativeImage::helperIndex(Word);
         std::memcpy(Slot, &Word, sizeof(Word));
       }
       Image.Fixups.push_back(Offset);
@@ -632,6 +645,11 @@ void JITCompiler::compileImpl(Module *Mod, NativeImage *Image) {
       .UseSoftMemCheck = Mod->checkUseSoftLinearMemoryCheck(),
   };
   Ctx.Precompile = Image != nullptr;
+#ifdef ZEN_BUILD_TARGET_AARCH64
+  if (Image) {
+    Ctx.HelperFixups = &Image->Fixups;
+  }
+#endif
   Compiler.initModule(&Ctx);
 
   const uint32_t NumImportFunctions = Mod->getNumImportFunctions();
@@ -657,6 +675,10 @@ void JITCompiler::compileImpl(Module *Mod, NativeImage *Image) {
     size_t RangeSize = 0;
     for (uint32_t Group = Begin; Group < End; ++Group) {
       auto &Holder = CodeHolders[Group];
+#ifdef ZEN_BUILD_TARGET_AARCH64
+      // ARM64 emits one sequential range; assembler offsets are group-local.
+      RangeCtx.ImageOffset = RangeSize;
+#endif
       checkAsmJit(Holder.init(Env));
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT_LOGGING
       Holder.setLogger(&Logger);

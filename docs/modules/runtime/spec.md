@@ -243,10 +243,13 @@ When `Runtime::setWASIDeterministic(true, base_time_ns, seed)` is enabled,
 
 ## Precompiled Wasm
 
-On Linux x86-64 outside SGX, SinglePass exposes explicit precompile, save
-and trusted load APIs (see [user guide](../../user-guide.md#precompiled-wasm)).
+On Linux x86-64, Linux ARM64 and Apple Silicon outside SGX, SinglePass
+exposes explicit precompile, save and trusted load APIs (see the
+[user guide](../../user-guide.md#precompiled-wasm)).
 V1 stores six little-endian u32 fields (DTVM magic, version, Wasm length, code
 length, function count, fixup count), Wasm, the compatibility key, u32 entry
 offsets, u32 fixup offsets, native code and a BLAKE2b-256 checksum covering all
-preceding bytes. Rebuild on incompatibility. Only validated, relocated, RX
+preceding bytes. ARM64 inserts a u32 OS ID (Linux 1, Darwin 2) and the
+AsmJit host feature bitmap immediately after the architecture ID in the key.
+Rebuild on incompatibility. Only validated, relocated, RX
 code is published. This path bypasses the process cache.

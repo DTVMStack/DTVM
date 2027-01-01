@@ -24,6 +24,11 @@ runs:
         wat2wasm tests/wast/multipass/fib_iter_onefn.wat -o build/fib.wasm
         ./build/dtvm --mode singlepass -f fib build/fib.wasm --args 10 | grep -Fx '0x37:i32'
 
+    - name: Verify native SinglePass artifact reload, reproducibility and rejection
+      if: inputs.profile == 'default'
+      shell: bash
+      run: python3 tests/wast/precompiled.py build/dtvm
+
     - name: Run backend regressions with native SinglePass
       if: inputs.profile == 'default'
       shell: bash

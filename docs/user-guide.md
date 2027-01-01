@@ -47,9 +47,12 @@ Explanation:
 
 ### Precompiled Wasm
 
-Version 1 supports Linux x86-64 SinglePass builds outside SGX. It targets the
-current machine, not a cross-compilation target. The input must have at least
-one defined function. Register the required host modules in both processes.
+Version 1 supports native SinglePass on Linux x86-64, Linux ARM64 and
+Apple Silicon (macOS ARM64). Compile on the destination platform: artifacts
+are not portable across architectures, operating systems or incompatible CPU
+features. Cross-compilation, Intel macOS, SGX, hardened macOS MAP_JIT,
+interpreter and MultiPass artifacts are unsupported. The input must have at
+least one defined function. Register the required host modules in both processes.
 
 ```sh
 dtvm app.wasm --precompile app.dtvm
