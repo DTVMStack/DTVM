@@ -6,6 +6,7 @@
 #include "compiler/target/x86/walk_proof_policy.h"
 #include "compiler/target/x86/walk_region.h"
 #include <cstring>
+#include <initializer_list>
 
 namespace COMPILER {
 
@@ -26,7 +27,8 @@ struct LazyWalkGate {
            0;
   }
 
-  // Enter one byte earlier until the first medium batch. Publishing
+  // Fallback when the depth sampler is unavailable. Enter one byte
+  // earlier until the first medium batch. Publishing
   // the adjacent gate records demand without a counter or mutable RX data.
   // With no reuse evidence, budget one full observation window per
   // resident root. A repeat demand needs just the bank's own guard.
@@ -75,6 +77,85 @@ struct LazyWalkGate {
     return Hot;
   }
 
+  // Execute up to two demanded probes per query in cold page slack.
+  // A third probe arms the argument gate for a later invocation. Never
+  // restart the current batch: its stores may already be visible.
+  static uint8_t *sample(uint8_t *Cold, size_t Used, uint8_t *Gate,
+                         uint8_t *Stub, const WalkRegion &R) {
+    auto *Fallback = Gate - 1;
+    // Only conditional link edits with local code and a dedicated
+    // cursor. Keep the locked displacement wholly within one cache line.
+    if (!R.LocalBytes || R.LinkIndex >= 16 || !R.Predicate.Size ||
+        R.Skip >= 16 || R.Cursor == R.Address || R.Cursor == R.Value ||
+        R.InnerOffset >= Used ||
+        (reinterpret_cast<uintptr_t>(Stub + 1) & 63) > 60)
+      return Fallback;
+    const auto Start = (Used + 63) & ~size_t(63);
+    llvm::SmallVector<char, 320> Code;
+    Code.append(Cold, Cold + R.ScanOffset);
+    auto Word = [&](int32_t Value) {
+      auto *P = reinterpret_cast<const char *>(&Value);
+      Code.append(P, P + 4);
+    };
+    auto Branch = [&](unsigned CC) {
+      Code.push_back(0x0f);
+      Code.push_back(char(0x80 + CC));
+      Word(0);
+      return Code.size();
+    };
+    auto Bind = [&](size_t End, size_t Target) {
+      const int32_t Offset = int32_t(Target) - int32_t(End);
+      std::memcpy(Code.data() + End - 4, &Offset, 4);
+    };
+    auto Resume = [&](unsigned Offset) {
+      Code.push_back(char(0xe9));
+      Word(int32_t(Offset) - int32_t(Start + Code.size() + 4));
+    };
+    constexpr unsigned Equal = 4, NotEqual = 5;
+    const auto Loop = Code.size();
+    R.Prefix.appendTo(Code);
+    auto Probe = [&] {
+      R.Read.appendTo(Code);
+      R.Compare.appendTo(Code);
+      auto Hit = Branch(Equal);
+      R.Advance.appendTo(Code);
+      return Hit;
+    };
+    auto First = Probe();
+    auto Empty = Branch(Equal);
+    auto Second = Probe();
+    auto Deep = Branch(NotEqual);
+    for (auto At : {First, Empty, Second})
+      Bind(At, Code.size());
+    R.Predicate.appendTo(Code);
+    auto Skip = Branch(R.Skip);
+    R.Update.appendTo(Code);
+    Bind(Skip, Code.size());
+    R.Latch.appendTo(Code);
+    Bind(Branch(NotEqual), Loop);
+    Resume(R.ExitOffset);
+
+    Bind(Deep, Code.size());
+    // The wide bank proves all vector aliases dead. Preserve the full
+    // GPRs without touching the guest frame. CAS only from this sampler,
+    // so a late observation cannot downgrade a promoted stub.
+    auto Emit = [&](std::initializer_list<uint8_t> Bytes) {
+      Code.append(Bytes.begin(), Bytes.end());
+    };
+    Emit({0x66, 0x48, 0x0f, 0x6e, 0xc0, 0x66, 0x48, 0x0f, 0x6e, 0xc9, 0xb8});
+    Word((Cold - Stub) + int64_t(Start) - 5);
+    Emit({0xb9});
+    Word(Gate - Stub - 5);
+    Emit({0xf0, 0x0f, 0xb1, 0x0d}); // lock cmpxchg [rip+disp32], ecx
+    Word((Stub - Cold) + 1 - int64_t(Start + Code.size() + 4));
+    Emit({0x66, 0x48, 0x0f, 0x7e, 0xc9, 0x66, 0x48, 0x0f, 0x7e, 0xc0});
+    Resume(R.InnerOffset);
+    if (Start + Code.size() > size_t(Fallback - Cold) - R.PackedBytes)
+      return Fallback;
+    std::memcpy(Cold + Start, Code.data(), Code.size());
+    return Cold + Start;
+  }
+
   static uint8_t *emit(uint8_t *Body, size_t Used, size_t Reserved,
                        uint8_t *Stub, const WalkRegion &R) {
     if (Reserved < Used || Reserved - Used < Size + 1 + R.PackedBytes ||
@@ -98,7 +179,7 @@ struct LazyWalkGate {
     std::memcpy(Gate + 10, &ToShort, 4);
     Gate[-1] = 0x90;
     R.store(Gate - 1);
-    return Gate - 1;
+    return sample(Body, Used, Gate, Stub, R);
   }
 };
 

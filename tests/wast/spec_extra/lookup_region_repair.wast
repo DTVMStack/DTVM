@@ -74,6 +74,10 @@
 ;; Keep the lookup bytes identical so only the final add distinguishes it.
 (module
   (memory 1)
+  ;; The warm-up query misses after visiting nodes 0, 1 and 2.
+  (data (i32.const 0) "\01")
+  (data (i32.const 16) "\02")
+  (data (i32.const 4108) "\01")
   (func (export "first") (param $count i32) (result i32)
     (local $sum i32) (local $cursor i32) (local $key i32)
     (local $addr i32) (local $index i32)
