@@ -611,13 +611,16 @@ allocation. These rules are disabled for dWasm.
   For local conditional link walks with a distinct cursor, first
   observe the guest scan in unused cold page space. Run two probes
   per request, including the original shallow exits and updates. A
-  non-null second successor arms the gate for a later batch of at
-  least 127. A batch of 1024 or more requests still enters the resolver
-  before the prologue, bounding lost opportunities on abrupt changes
-  in depth. Continue the sampling batch from the third probe in the
-  original loop. No guest query restarts. The only shared observation
-  is the stub transition, using locked compare-exchange from the
-  sampler address. A stale sampler cannot replace a newer entry.
+  non-null second successor proves demand for a third probe. With
+  fewer than 127 requests left after this one, arm the later batch gate
+  by locked compare-exchange from the sampler and resume at probe three.
+  Otherwise finish this request including its edit and decrement, then
+  resolve under the foreground lock. Preserve the red zone, volatile
+  integer registers and FP environment. Resume at the next request
+  after the prologue using a proven dead probe register. Failure retains
+  the ordinary scan at the same offset. Neither path replays a request.
+  A stale resolver without depth evidence returns the sampler even for
+  large arguments. A stale sampler cannot downgrade a promoted entry.
   If space or eligibility checks fail, including when the displacement
   spans cache lines, retain the original count-only gate.
   In this fallback, for the first batch of 127–1023 requests advance by one
@@ -650,6 +653,11 @@ allocation. These rules are disabled for dWasm.
   eight bytes per entry. Reusing a page earns one eviction credit.
   On insertion, scan from the oldest slot, consuming credits until an
   unprotected slot is found. If all were protected, evict the oldest.
+  After saturation, keep up to 24 additional descriptors in a lazily
+  allocated 192-byte trial history. Fresh misses enter history without
+  disturbing residents. A verified history hit exchanges positions
+  with a replacement victim, earning the same credit as a resident hit.
+  Losing a descriptor never unmaps a page or alters a published stub.
   Four bytes or fewer from the exit can reject a mismatch. Regardless
   of this prefix, to reuse an entry require equal
   packed recipes and equal complete cold bodies of at most 4096 bytes.
