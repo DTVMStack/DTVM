@@ -328,13 +328,14 @@ private:
   std::atomic<uint64_t> LLVMOSREntries{0};
 #elif defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) && \
     !defined(ZEN_ENABLE_DWASM)
-  // Non-owning FIFO protected by ForegroundMutex. Interleaved helpers
-  // often use distinct exits. Bound both metadata and comparison work.
+  // Most recently used first, protected by ForegroundMutex. Pool
+  // offsets leave room for a rejection key without growing the table.
   struct WalkTemplate {
-    uint8_t *Gate;
-    uint8_t *Entry;
+    uint32_t ExitPrefix;
+    uint32_t GateOffset;
+    uint32_t EntryOffset;
   };
-  std::array<WalkTemplate, 4> WalkTemplates{};
+  std::array<WalkTemplate, 5> WalkTemplates{};
 #endif
 };
 
