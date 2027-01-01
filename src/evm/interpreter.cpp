@@ -358,6 +358,11 @@ void InterpreterExecContext::setResource() {
   EVMResource::setMetricsTable(Table);
 }
 
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__)
+// Keep dispatch sites at stable page offsets when unrelated code changes
+// link layout. Alternating DUP/POP loops are sensitive to their placement.
+__attribute__((aligned(4096)))
+#endif
 void BaseInterpreter::interpret() {
   // Always clear TLS execution pointers on function exit so all call sites are
   // covered (including tests/tools that invoke the interpreter directly).
