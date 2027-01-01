@@ -56,9 +56,7 @@ void ModuleLoader::load() {
 
   loadModuleBody();
 
-#ifdef ZEN_ENABLE_SPEC_TEST
-  patchForSpecTest();
-#endif
+  linkHostImports();
 }
 
 WASMSymbol ModuleLoader::readName() {
@@ -104,7 +102,7 @@ ModuleLoader::TableType ModuleLoader::readTableType() {
   if (MinTableSize > PresetMaxTableSize || MaxTableSize > PresetMaxTableSize) {
     throw getError(ErrorCode::TableSizeTooLarge);
   }
-  return {MinTableSize, MaxTableSize};
+  return {MinTableSize, OptMaxTableSize.value_or(UINT32_MAX)};
 }
 
 ModuleLoader::MemoryType ModuleLoader::readMemoryType() {
@@ -114,7 +112,7 @@ ModuleLoader::MemoryType ModuleLoader::readMemoryType() {
       MaxMemPages > PresetMaxMemoryPages) {
     throw getError(ErrorCode::MemorySizeTooLarge);
   }
-  return {MinMemPages, MaxMemPages};
+  return {MinMemPages, OptMaxMemPages.value_or(UINT32_MAX)};
 }
 
 ModuleLoader::GlobalType ModuleLoader::readGlobalType() {
@@ -344,6 +342,9 @@ ModuleLoader::resolveImportFunction(WASMSymbol ModuleName, WASMSymbol FieldName,
     throw getErrorWithExtraMessage(ErrCode, ErrMsg);
   };
 
+  if (RT->resolveHostImport(ModuleName, FieldName)) {
+    ThrowError(ErrorCode::IncompatibleImportType, "expected function");
+  }
   HostModule *HostMod = RT->resolveHostModule(ModuleName);
   if (!HostMod) {
     ThrowError(ErrorCode::UnknownImport, "module not found");
@@ -355,7 +356,7 @@ ModuleLoader::resolveImportFunction(WASMSymbol ModuleName, WASMSymbol FieldName,
 
   // Fast lookup, there is a precondition, which implies function order is
   // same with symbol order.
-  if (FieldName >= HostFuncs[0]->_name &&
+  if (NumHostFuncs && FieldName >= HostFuncs[0]->_name &&
       FieldName <= HostFuncs[NumHostFuncs - 1]->_name) {
     uint32_t NameIdx = FieldName - HostFuncs[0]->_name;
     if (NameIdx < NumHostFuncs && HostFuncs[NameIdx]->_name == FieldName) {
@@ -748,7 +749,6 @@ void ModuleLoader::loadImportSection() {
                                          Type->SmallestTypeIdx, FuncPtr);
         break;
       }
-#ifdef ZEN_ENABLE_SPEC_TEST
       case IMPORT_TABLE: {
         const auto [MinTableSize, MaxTableSize] = readTableType();
         ImportTableTable.emplace_back(ModuleName, FieldName, MinTableSize,
@@ -766,31 +766,21 @@ void ModuleLoader::loadImportSection() {
         if (Mutable && !Mod.getFeatures().MutableGlobals) {
           throw getError(ErrorCode::InvalidMutability);
         }
+        const uint32_t TypeSize = getWASMTypeSize(Type);
+        const uint32_t Offset = ZEN_ALIGN(GlobalOffset, TypeSize);
         ImportGlobalTable.emplace_back(ModuleName, FieldName, Type, Mutable,
-                                       GlobalOffset);
-        uint32_t TypeSize = getWASMTypeSize(Type);
-        if (addOverflow(ZEN_ALIGN(GlobalOffset, TypeSize), TypeSize,
-                        GlobalOffset)) {
+                                       Offset);
+        if (addOverflow(Offset, TypeSize, GlobalOffset)) {
           throw getError(ErrorCode::TooManyGlobals);
         }
         break;
       }
-#else
-      case IMPORT_TABLE:
-      case IMPORT_MEMORY:
-      case IMPORT_GLOBAL:
-        throw getError(ErrorCode::UnsupportedImport);
-#endif
       default:
         throw getError(ErrorCode::InvalidImportKind);
       }
     } catch (const Error &Err) {
       throw Err;
     }
-  }
-
-  for (SymbolWrapper &Symbol : ImportSymbols) {
-    Symbol.release();
   }
 
   Mod.GlobalVarSize = GlobalOffset;
@@ -811,6 +801,10 @@ void ModuleLoader::loadImportSection() {
   }
   if (NumImportGlobals > PresetMaxNumGlobals) {
     throw getError(ErrorCode::TooManyGlobals);
+  }
+
+  for (SymbolWrapper &Symbol : ImportSymbols) {
+    Symbol.release();
   }
 
   ImportFunctionEntry *FuncTable = Mod.initImportFuncTable(NumImportFuncs);
@@ -880,7 +874,7 @@ void ModuleLoader::loadTableSection() {
     const auto [MinTableSize, MaxTableSize] = readTableType();
 
     Entry->InitSize = MinTableSize;
-    Entry->MaxSize = MaxTableSize;
+    Entry->MaxSize = std::min<uint32_t>(MaxTableSize, PresetMaxTableSize);
 
     ++Entry;
   }
@@ -899,7 +893,7 @@ void ModuleLoader::loadMemorySection() {
     const auto [MinMemPages, MaxMemPages] = readMemoryType();
 
     Entry->InitSize = MinMemPages;
-    Entry->MaxSize = MaxMemPages;
+    Entry->MaxSize = std::min<uint32_t>(MaxMemPages, PresetMaxMemoryPages);
 
     ++Entry;
   }
@@ -919,15 +913,14 @@ void ModuleLoader::loadGlobalSection() {
     const auto [Type, Mutable] = readGlobalType();
     const auto [ExprKind, Expr] = readConstExpr(Type);
 
-    Entry->Offset = GlobalOffset;
+    const uint32_t TypeSize = getWASMTypeSize(Type);
+    Entry->Offset = ZEN_ALIGN(GlobalOffset, TypeSize);
     Entry->InitExprKind = ExprKind;
     Entry->InitExprVal = Expr;
     Entry->Type = Type;
     Entry->Mutable = Mutable;
 
-    uint32_t TypeSize = getWASMTypeSize(Type);
-    if (addOverflow(ZEN_ALIGN(GlobalOffset, TypeSize), TypeSize,
-                    GlobalOffset)) {
+    if (addOverflow(Entry->Offset, TypeSize, GlobalOffset)) {
       throw getError(ErrorCode::TooManyGlobals);
     }
 
@@ -1415,28 +1408,80 @@ void ModuleLoader::loadNameSection() {
   HasNameSection = true;
 }
 
-#ifdef ZEN_ENABLE_SPEC_TEST
-void ModuleLoader::patchForSpecTest() {
-  ImportTableEntry *TablEntry = Mod.ImportTableTable;
-  for (uint32_t I = 0; I < Mod.NumImportTables; ++I) {
-    /* (table (export "table") 10 20 funcref) */
-    if (TablEntry->ModuleName == WASM_SYMBOL_spectest) {
-      TablEntry->InitSize = 10;
-      TablEntry->MaxSize = 20;
+// UINT32_MAX distinguishes an absent maximum from an explicit engine limit.
+static bool matchLimits(uint32_t Minimum, uint32_t Maximum, uint32_t Size,
+                        std::optional<uint32_t> HostMax, uint32_t Ceiling) {
+  return Size >= Minimum && Size <= HostMax.value_or(Ceiling) &&
+         HostMax.value_or(Ceiling) <= Ceiling &&
+         HostMax.value_or(UINT32_MAX) <= Maximum;
+}
+
+template <typename T>
+static const T *lookupImport(Runtime &RT, const ImportEntryBase &Entry) {
+  const auto *Value = RT.resolveHostImport(Entry.ModuleName, Entry.FieldName);
+  if (!Value) {
+    if (auto *Host = RT.resolveHostModule(Entry.ModuleName)) {
+      for (const auto *Func : Host->getHostFuntionList()) {
+        if (!Func->_isReserved && Func->_name == Entry.FieldName) {
+          throw getError(ErrorCode::IncompatibleImportType);
+        }
+      }
     }
-    TablEntry++;
+    throw getError(ErrorCode::UnknownImport);
+  }
+  const auto *Result = std::get_if<T>(Value);
+  if (!Result) {
+    throw getError(ErrorCode::IncompatibleImportType);
+  }
+  return Result;
+}
+
+void ModuleLoader::linkHostImports() {
+  Runtime &RT = *Mod.getRuntime();
+  for (uint32_t I = 0; I < Mod.NumImportTables; ++I) {
+    auto &Entry = Mod.ImportTableTable[I];
+    const auto *Host = lookupImport<HostTable>(RT, Entry);
+    if (!matchLimits(Entry.InitSize, Entry.MaxSize, Host->Size, Host->Maximum,
+                     PresetMaxTableSize) ||
+        Host->Elements.size() > Host->Size) {
+      throw getError(ErrorCode::IncompatibleImportType);
+    }
+    for (uint32_t Index : Host->Elements) {
+      if (Index != UINT32_MAX && !Mod.isValidFunc(Index)) {
+        throw getError(ErrorCode::IncompatibleImportType);
+      }
+    }
+    Entry.Host = Host;
+    Entry.InitSize = Host->Size;
+    Entry.MaxSize = Host->Maximum.value_or(PresetMaxTableSize);
   }
 
-  ImportMemoryEntry *MemEntry = Mod.ImportMemoryTable;
   for (uint32_t I = 0; I < Mod.NumImportMemories; ++I) {
-    /* (memory (export "memory") 1 2) */
-    if (MemEntry->ModuleName == WASM_SYMBOL_spectest) {
-      MemEntry->InitPages = 1;
-      MemEntry->MaxPages = 2;
+    auto &Entry = Mod.ImportMemoryTable[I];
+    const auto *Host = lookupImport<HostMemory>(RT, Entry);
+    if (!matchLimits(Entry.InitPages, Entry.MaxPages, Host->Pages,
+                     Host->Maximum, PresetMaxMemoryPages) ||
+        Host->Data.size() > uint64_t(Host->Pages) * DefaultBytesNumPerPage) {
+      throw getError(ErrorCode::IncompatibleImportType);
     }
-    MemEntry++;
+    Entry.Host = Host;
+    Entry.InitPages = Host->Pages;
+    Entry.MaxPages = Host->Maximum.value_or(PresetMaxMemoryPages);
+  }
+
+  std::unordered_map<const HostGlobal *, uint32_t> Offsets;
+  for (uint32_t I = 0; I < Mod.NumImportGlobals; ++I) {
+    auto &Entry = Mod.ImportGlobalTable[I];
+    const auto *Host = lookupImport<HostGlobal>(RT, Entry);
+    if (Host->Value.Type != Entry.Type || Host->Mutable != Entry.Mutable) {
+      throw getError(ErrorCode::IncompatibleImportType);
+    }
+    Entry.Host = Host;
+    // Repeated imports of a mutable global must alias within the instance.
+    if (Entry.Mutable) {
+      Entry.Offset = Offsets.emplace(Host, Entry.Offset).first->second;
+    }
   }
 }
-#endif
 
 } // namespace zen::action

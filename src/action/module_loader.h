@@ -80,9 +80,7 @@ private:
 
   void loadNameSection();
 
-#ifdef ZEN_ENABLE_SPEC_TEST
-  void patchForSpecTest();
-#endif
+  void linkHostImports();
 
   bool HasNameSection = false;
   size_t ModuleSize = 0;

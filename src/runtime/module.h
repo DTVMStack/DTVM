@@ -190,6 +190,7 @@ struct ImportFunctionEntry final : ImportEntryBase {
 };
 
 struct ImportTableEntry final : ImportEntryBase {
+  const HostTable *Host = nullptr;
   uint32_t InitSize;
   uint32_t MaxSize;
   /// \note constructor is required to initialize under C++14
@@ -200,6 +201,7 @@ struct ImportTableEntry final : ImportEntryBase {
 };
 
 struct ImportMemoryEntry final : ImportEntryBase {
+  const HostMemory *Host = nullptr;
   uint32_t InitPages;
   uint32_t MaxPages;
   /// \note constructor is required to initialize under C++14
@@ -210,6 +212,7 @@ struct ImportMemoryEntry final : ImportEntryBase {
 };
 
 struct ImportGlobalEntry final : ImportEntryBase {
+  const HostGlobal *Host = nullptr;
   WASMType Type;
   bool Mutable;
   uint32_t Offset;
