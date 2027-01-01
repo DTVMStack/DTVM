@@ -11,8 +11,8 @@ unproductive history trials on every invocation.
 
 ## Design
 
-Apply the existing summary prices to measured replay lengths. Try
-a suffix when the low bank spills. Treat a profitable contraction
+Apply the existing summary prices to measured replay lengths. Keep the same
+twelve-tag threshold for discovery and feedback. Treat a profitable contraction
 from twelve or more tags to two through eleven as indirect evidence
 of sharing. Extend the trial once, with a bounded return to ordinary
 probing. All tag matches and invalidations are still mandatory.

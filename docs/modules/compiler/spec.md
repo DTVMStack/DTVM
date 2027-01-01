@@ -683,7 +683,7 @@ allocation. These rules are disabled for dWasm.
   This grants one retry without a penalty. If the twelfth tag was
   occupied, prefer the deeper suffix after eight demanded advances
   on the next three profitable low-pressure batches. Within a batch
-  try composition when the ninth tag is present. A profitable drop
+  use the same twelfth-tag threshold for composition. A profitable drop
   from at least twelve tags to two through eleven suggests a smaller
   shared working set. Extend once for twelve batches, then retry
   direct tagging. A single tag receives no extension. Check all the

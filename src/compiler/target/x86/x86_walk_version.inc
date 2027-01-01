@@ -3247,9 +3247,10 @@ struct WalkVersion {
           Shared = SkipBlock(X86::COND_A);
         }
         const auto Extra = Code.size() - Before;
-        // VPEXTRD V, XMM14, 0. Once the first eight slots spill
-        // into the high bank, also try to match the deeper suffix.
-        Bytes({0xc4, 0x63u ^ ((V >> 3) << 5), 0x79, 0x16, 0xf0u | (V & 7), 0});
+        // VPEXTRD V, XMM14, 3. Use the same pressure boundary as
+        // publication. Earlier composition can shrink the working set
+        // before it earns a trial and force repeated full replays.
+        Bytes({0xc4, 0x63u ^ ((V >> 3) << 5), 0x79, 0x16, 0xf0u | (V & 7), 3});
         emitRR(Code, 0, 0, 0x85, V, V, false);
         jump(BankLearn, X86::COND_E);
         if (Meter)
