@@ -189,6 +189,18 @@ dtvm --mode multipass i32.wasm
 ```
 Refer to [docs/user-guide.md](docs/user-guide.md) for command-line arguments.
 
+### Precompiled Wasm
+
+On Linux x86-64, compile once with SinglePass and run the result in a new
+process. **Only load artifacts you trust as native executables.**
+
+```sh
+dtvm i32.wasm --precompile i32.dtvm
+dtvm i32.dtvm --load-precompiled -f add --args 2 3
+```
+
+See [artifact compatibility and the C++ API](docs/user-guide.md#precompiled-wasm).
+
 ## Roadmap
 
 DTVM is continuously evolving to support more instruction sets and provide enhanced functionality. Our upcoming development plans include:

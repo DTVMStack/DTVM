@@ -2119,7 +2119,7 @@ public:
 
           // generate call, emit call or record relocation for patching
           if (Target) {
-            _ call(Target);
+            _ call(Ctx->Precompile ? NativeImage::Import + FuncIdx : Target);
           } else {
             size_t Offset = _ offset();
             _ dw(0);

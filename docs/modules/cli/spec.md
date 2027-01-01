@@ -131,3 +131,10 @@ Multipass exposes `--enable-lazy-private-tiering`, `--lazy-tier-policy`
 `--lazy-tier-budget-ms` and `--lazy-tier-benefit-ratio`. The feature is off by
 default and requires lazy MT with Greedy enabled. Loop heat is inferred after a
 bounded sample; the budget is elapsed compilation time, not a hard deadline.
+
+## Precompiled Wasm
+
+On supported builds, `--precompile OUTPUT` and `--load-precompiled` are
+mutually exclusive. Only explicit load accepts native artifacts; optional
+`--expected-wasm PATH` validates cache freshness. See the
+[user guide](../../user-guide.md#precompiled-wasm) for the trust boundary.

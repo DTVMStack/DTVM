@@ -436,8 +436,12 @@ class Module final : public BaseModule<Module> {
   friend class RuntimeObjectDestroyer;
   friend class action::ModuleLoader;
   friend class action::FunctionLoader;
+  friend class Runtime;
   friend class Instance;
   friend class action::Instantiator;
+
+  static ModuleUniquePtr parseModule(Runtime &RT, CodeHolderUniquePtr Code,
+                                     const std::string &EntryHint);
 
 public:
   enum StatsFlags : uint32_t {
