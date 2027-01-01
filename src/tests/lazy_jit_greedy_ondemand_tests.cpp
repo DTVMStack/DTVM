@@ -30,6 +30,23 @@
 #include <pthread.h>
 #endif
 
+#if !defined(ZEN_ENABLE_DWASM) && defined(LAZY_WALK_SPEC_DIR) &&               \
+    defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
+    !defined(ZEN_ENABLE_SGX) && !defined(ZEN_ENABLE_OCCLUM) &&                 \
+    !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
+    !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
+    !defined(ZEN_ENABLE_DUMP_CALL_STACK) && !defined(ZEN_USE_LLVM_IR) &&       \
+    defined(ZEN_ENABLE_CPU_EXCEPTION)
+namespace COMPILER {
+struct WalkFeedbackTestPeer {
+  // Quiescent calls only. Published code may update the byte.
+  static unsigned hint(const LazyJITCompiler &JIT) {
+    return JIT.NextFeedback ? JIT.WalkFeedback[0] : 255;
+  }
+};
+} // namespace COMPILER
+#endif
+
 using COMPILER::LazyJITCompiler;
 using zen::common::RunMode;
 using zen::common::TypedValue;
@@ -1009,20 +1026,43 @@ TEST(LazyJitGreedyOndemand, SerialWalkFiltersOneOffExits) {
   auto Find = [&](unsigned Id) {
     return Cache.find(1, [=](unsigned Gate) { return Gate == Id; });
   };
-  for (unsigned I = 1; I <= 128; ++I) {
+  // Verify the old capacity boundary as well as every resize.
+  for (unsigned I = 1; I <= 200; ++I) {
     EXPECT_EQ(Find(I), 0u);
     Cache.insert({1, I, I + 64, 0});
+    if (I == 33 || I == 97 || I == 128 || I == 129)
+      for (unsigned J = 1; J <= I; ++J)
+        EXPECT_EQ(Find(J), J + 64);
   }
   for (unsigned Round = 0; Round < 3; ++Round)
-    for (unsigned I = 1; I <= 128; ++I)
+    for (unsigned I = 1; I <= 200; ++I)
       EXPECT_EQ(Find(I), I + 64);
   // A scan larger than the history can lose trials, never the last
   // eight confirmed residents.
-  for (unsigned I = 129; I <= 256; ++I)
+  for (unsigned I = 201; I <= 400; ++I)
     Cache.insert({1, I, I + 64, 0});
-  EXPECT_EQ(Find(129), 0u);
-  EXPECT_EQ(Find(128), 192u);
-  EXPECT_EQ(Find(256), 320u);
+  EXPECT_EQ(Find(201), 0u);
+  EXPECT_EQ(Find(200), 264u);
+  EXPECT_EQ(Find(400), 464u);
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkPreservesWideTemplatePages) {
+  COMPILER::WalkTemplateCache Cache;
+  for (unsigned I = 1; I <= 8; ++I)
+    Cache.insert({1, I, I, 0});
+  // Same low page bits, different extensions. Include a folded tag
+  // collision (0 and 129) and page numbers with zero low bits.
+  Cache.insert({0, 0xffff, 0xffff, 0});
+  Cache.insert({129, 0xfffe, 0xfffe, 0});
+  Cache.insert({0, 0xfffff, 0x7ffff, 0});
+  Cache.insert({0, 0x10000, 0x70000, 0});
+  auto Find = [&](unsigned Prefix, unsigned Id) {
+    return Cache.find(Prefix, [=](unsigned Gate) { return Gate == Id; });
+  };
+  EXPECT_EQ(Find(129, 0xfffe), 0xfffeu);
+  EXPECT_EQ(Find(0, 0xfffff), 0x7ffffu);
+  EXPECT_EQ(Find(0, 0x10000), 0x70000u);
+  EXPECT_EQ(Find(0, 0xffff), 0xffffu);
 }
 
 TEST(LazyJitGreedyOndemand, SerialWalkPricesObservedWork) {
@@ -1144,6 +1184,48 @@ TEST(LazyJitGreedyOndemand, SerialWalkPromotedRegionObservesLinkEdits) {
   ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "init", {"4096"}, Results));
   EXPECT_FALSE(LM.RT->callWasmFunction(*LM.Inst, "lookup", {"256"}, Results));
   EXPECT_TRUE(LM.Inst->hasError());
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkRetriesExpiredTrials) {
+  if (!__builtin_cpu_supports("avx2"))
+    GTEST_SKIP() << "mutable lookup requires AVX2";
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.1.wasm");
+  auto LM = loadModule(Bytes, "walk_retry", true, false, true);
+  auto Call = [&](int32_t Count) {
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "first", Count), 11);
+    return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy);
+  };
+  Call(1);
+  // Index one walks three nodes. The following immediate hits cannot
+  // repay the trial. The remaining 1009 requests are in class nine.
+  ASSERT_EQ(Call(1025), 9u);
+  auto *End = LM.Mod->getJITCodeMemPool().getMemEnd();
+  EXPECT_EQ(Call(1), 9u);
+  EXPECT_EQ(Call(1025), 8u);
+  EXPECT_EQ(Call(1025), 7u);
+  EXPECT_EQ(Call(1025), 9u);
+  // A much larger batch need not wait for the old penalty to decay.
+  EXPECT_EQ(Call(8193), 12u);
+
+  // Replace the short path with deep misses. The same-size batch
+  // eventually retries, renews on shortcuts and stays active. No proof
+  // from these calls may hide the subsequent newly reachable key.
+  auto *Mem = LM.Inst->getDefaultMemoryInst().MemBase;
+  auto Store = [&](unsigned Offset, uint32_t Value) {
+    std::memcpy(Mem + Offset, &Value, sizeof(Value));
+  };
+  for (unsigned I = 0; I < 16; ++I)
+    Store(16 * I, I + 1);
+  for (unsigned I = 0; I < 256; ++I)
+    Store(4100 + 8 * I, 1);
+  EXPECT_EQ(Call(8193), 11u);
+  EXPECT_EQ(Call(8193), 10u);
+  EXPECT_EQ(Call(8193), 0u);
+  EXPECT_EQ(Call(8193), 0u);
+  Store(16 * 16 + 4, 1);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "first", 1025), 11 + 16 * 1025);
+  EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
 }
 
 TEST(LazyJitGreedyOndemand, SerialWalkSharesOnlyEquivalentEntries) {

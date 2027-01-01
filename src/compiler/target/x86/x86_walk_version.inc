@@ -1761,7 +1761,7 @@ struct WalkVersion {
       unsigned V, unsigned K, WalkMemory Memory, const LookupAccess &Access,
       const CgInstruction *Decrement,
       llvm::function_ref<bool(CgInstruction &, SmallVectorImpl<char> &)> Emit,
-      const WalkRegion *Recipe = nullptr) {
+      const WalkRegion *Recipe = nullptr, uint8_t *Hint = nullptr) {
     const auto &Read = Access.Read;
     const auto &Compare = Access.Compare;
     const auto &Advance = Access.Advance;
@@ -2904,6 +2904,59 @@ struct WalkVersion {
       // pay for a trial. Do not charge shallow hits for tracking writes.
       const bool SampleDepth =
           Recipe && TrackLinks && !DirectPatch && D != A && D != V && A != V;
+      // The two probe outputs are dead at the prefix and the cold
+      // backedge. DeadAfterProbe restricts them to caller-saved registers
+      // excluding RSP/RBP/R12/R13 (no SIB or displacement below).
+      // Only a local promoted template owns a hint. A failed trial
+      // records the order of the unserved tail. Suppress retries within
+      // two size classes, halving that estimate after each bypass.
+      // A productive bank renews on actual avoided scans and makes no
+      // per-query updates to shared memory.
+      const bool Feedback = SampleDepth && Hint;
+      auto AddressHint = [&] {
+        Bytes({0x48u | (V >> 3), 0xb8u | (V & 7)});
+        appendU64LE(Code, reinterpret_cast<uintptr_t>(Hint));
+      };
+      auto HintOp = [&](unsigned Op, unsigned Reg) {
+        Bytes({0x40u | ((Reg >> 3) << 2) | (V >> 3), Op,
+               ((Reg & 7) << 3) | (V & 7)});
+      };
+      auto SizeClass = [&] {
+        // BSR A, Trips. The signed entry guard and nonzero backedge
+        // respectively establish that Trips is positive on both paths.
+        emitRR(Code, 0, 0x0f, 0xbd, A, Trips, false);
+      };
+      if (Feedback) {
+        const auto Start = Code.size();
+        AddressHint();
+        HintOp(0x80, 7); // cmp byte [V], 0
+        Code.push_back(0);
+        auto Active = SkipBlock(X86::COND_E);
+        // The smallest eligible batch is large enough that the
+        // difference fits in the low byte and all higher bits are zero.
+        static_assert(WalkProofPolicy::sharedExpiry().Threshold >= 8);
+        SizeClass();
+        emitRR(Code, 0, 0, 0x83, 5, A, false);
+        Code.push_back(2);
+        HintOp(0x38, A); // cmp [V], A.low
+        auto Retry = SkipBlock(X86::COND_B);
+        // Decay by one class. A concurrent retry may have cleared
+        // the cell since CMP. Saturate even in that case.
+        HintOp(0x8a, A); // mov A.low, [V]
+        emitRR(Code, 0, 0, 0x83, 7, A, false);
+        Code.push_back(1);
+        emitRR(Code, 0, 0, 0x83, 2, A, false);
+        Code.push_back(0xff); // adc A, -1
+        HintOp(0x88, A);
+        jump(Slow);
+        Patch(Retry);
+        HintOp(0xc6, 0);
+        Code.push_back(0);
+        // Leave both the ordinary probes and the bank at their
+        // original offsets modulo a cache line.
+        emitX86NopData(Code, (Start - Code.size()) & 63);
+        Patch(Active);
+      }
       if (SampleDepth) {
         Labels[PlainProbe] = Code.size();
         if (!Copy(First))
@@ -3126,6 +3179,11 @@ struct WalkVersion {
       jump(BankReady, X86::COND_NE);
       jump(BankStart);
       Labels[BankRetire] = Code.size();
+      if (Feedback) {
+        SizeClass();
+        AddressHint();
+        HintOp(0x88, A); // mov [V], A.low
+      }
       Bytes({0xc5, 0xf8, 0x77});
       jump(Slow);
       if (DirectPatch) {
@@ -3140,7 +3198,7 @@ struct WalkVersion {
       Labels[BankExit] = Code.size();
       Bytes({0xc5, 0xf8, 0x77});
       Labels[End] = Code.size();
-      return finish(WalkProofPolicy::SharedFilterBytes +
+      return finish(WalkProofPolicy::SharedFilterBytes + (Feedback ? 96 : 0) +
                     (SampleDepth ? WalkProofPolicy::PlainTrialBytes : 0));
     }
     // A tagged query without an aliasing update can scan a different root

@@ -336,6 +336,13 @@ private:
 #elif defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) && \
     !defined(ZEN_ENABLE_DWASM)
   WalkTemplateCache WalkTemplates;
+  friend struct WalkFeedbackTestPeer;
+  // A published template outlives its directory entry. Never recycle a
+  // hint while its code can still execute. Only the foreground lock grows
+  // the cursor. Generated code uses aligned x86 loads/stores on the cells.
+  static constexpr unsigned FeedbackSlots = 256;
+  std::unique_ptr<uint8_t[]> WalkFeedback;
+  unsigned NextFeedback = 0;
 #endif
 };
 

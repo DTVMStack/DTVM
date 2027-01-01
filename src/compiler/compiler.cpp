@@ -1657,7 +1657,15 @@ uint8_t *LazyJITCompiler::resolveFunction(uint8_t *FuncStubCodePtr,
       }
       auto Timer =
           Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
-      auto *Hot = LazyWalkGate::promote(Gate, Pool, Recipe);
+      uint8_t *Hint = nullptr;
+      if (Recipe.LocalBytes && Recipe.LinkIndex < 16 && Recipe.Predicate.Size &&
+          NextFeedback < FeedbackSlots) {
+        if (!WalkFeedback)
+          WalkFeedback.reset(new (std::nothrow) uint8_t[FeedbackSlots]());
+        if (WalkFeedback)
+          Hint = &WalkFeedback[NextFeedback++];
+      }
+      auto *Hot = LazyWalkGate::promote(Gate, Pool, Recipe, Hint);
       Stats.stopRecord(Timer);
       if (Hot != LazyWalkGate::body(Gate)) {
         ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);

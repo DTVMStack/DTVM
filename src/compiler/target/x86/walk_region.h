@@ -83,7 +83,7 @@ struct WalkRegion {
     }
   }
 
-  bool generate(llvm::SmallVectorImpl<char> &Bytes) const;
+  bool generate(llvm::SmallVectorImpl<char> &Bytes, uint8_t *Hint) const;
 };
 static_assert(std::is_standard_layout_v<WalkRegion> &&
               std::is_trivially_copyable_v<WalkRegion>);
