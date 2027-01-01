@@ -1213,6 +1213,45 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
   }
 }
 
+TEST(LazyJitGreedyOndemand, SerialWalkResamplesAfterShallowBatches) {
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/../linear_probes/linear_probes.2.wasm");
+  ASSERT_FALSE(Bytes.empty());
+  for (auto *Name : {"array", "probe"}) {
+    auto LM = loadModule(Bytes, Name, true, false, true);
+    auto *Mem = LM.Inst->getDefaultMemoryInst().MemBase;
+    auto Store = [&](unsigned Offset, uint32_t Value) {
+      std::memcpy(Mem + Offset, &Value, sizeof(Value));
+    };
+    for (unsigned I = 0; I < 64; ++I)
+      Store(4 * I, 3);
+    for (unsigned I = 1; I <= 128; ++I)
+      Store(2052 + 8 * I, I == 128 ? 3 : 9);
+
+    // The first query always finds 3 at zero. Move the first 9 between
+    // batches, leaving the same starts and keys across every transition.
+    unsigned Previous = 4;
+    for (unsigned Batch = 0; Batch < 64; ++Batch) {
+      const unsigned Offset = Batch % 16 < 12 ? 4 : 240;
+      Store(Previous, 3);
+      Store(Offset, 9);
+      EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 3 + 127 * (Offset + 9))
+          << Name << " batch " << Batch;
+      Previous = Offset;
+    }
+
+    // After another shallow phase the second query must still trap,
+    // even if the first completed scan leads to a plain continuation.
+    Store(4, 9);
+    for (unsigned I = 0; I < 9; ++I)
+      EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 3 + 127 * 13);
+    Store(2048 + 8 * 127, 65536);
+    std::vector<TypedValue> Results;
+    EXPECT_FALSE(LM.RT->callWasmFunction(*LM.Inst, Name, {"128"}, Results));
+    EXPECT_TRUE(LM.Inst->hasError());
+  }
+}
+
 TEST(LazyJitGreedyOndemand, SerialWalkPreservesArrayTailValues) {
   auto LM = loadModule(
       loadWasmFile(LAZY_WALK_SPEC_DIR "/../linear_probes/linear_probes.2.wasm"),

@@ -691,10 +691,17 @@ allocation. These rules are disabled for dWasm.
   forgets pressure. Races can affect the preference only.
   Grouped arrays and open-addressed probes can use one distinct
   byte from the same bounded table in the serial resolver. An unpaid
-  history trial biases age on the next eligible call. Complete its
-  first query and classify the measured distance before taking the
-  shallow restart or sampling deep scans. Never carry positions,
-  values or validity bits across calls. Budget one extra cache line
+  history trial requests one unassisted control search at the start
+  of each of up to three subsequent eligible batches. Use the ordinary
+  search distance in strides as a proxy for potential savings. The high
+  three bits of a byte encode outstanding controls. Shift in one only
+  on regular expiry and zero on a control. A deep observation consumes
+  two more bits so deep trials retain one control and deep controls
+  restore ordinary admission. Never carry positions, values or validity
+  bits across calls. Races can only perturb this preference. In the
+  shallow ring restart try two groups of four scalar steps before
+  switching to cold probes. The second group continues at the first
+  unvisited cursor. Budget one cache line and up to 24 additional bytes
   for feedback. A cold array scan may compare two four-word groups
   when both fit inside the initially proven bound. At the exact end,
   replay the final scalar step to recover the last loaded word.

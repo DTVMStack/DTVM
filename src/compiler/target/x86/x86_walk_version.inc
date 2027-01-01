@@ -947,6 +947,8 @@ struct WalkVersion {
         FinishSuffix,
         PriceDepth,
         RetireTrial,
+        ProbeAgain,
+        DeepSample,
         LastGroup,
         LastMiss,
         FinalWord
@@ -1093,33 +1095,31 @@ struct WalkVersion {
         Op(0xef, Upper, Upper);
       if (!Copy(Outer))
         return false;
+      // One bit per control batch. Only the high three bits are live.
+      // The first unassisted search measures ordinary work in strides.
+      // A deep result removes the two extra shallow samples.
+      constexpr unsigned ExtraSamples = 2;
+      constexpr unsigned ControlFloor = 0x80 >> ExtraSamples;
       constexpr unsigned FeedbackBytes = 64;
+      // V is dead on entry and before Reload(Result). Address one hint
+      // byte with a zero disp8 (rbp/r13) and a SIB for r12.
+      auto HintOp = [&](unsigned Opcode, unsigned Extension) {
+        Code.push_back(char(0x48 | (V >> 3)));
+        Code.push_back(char(0xb8 | (V & 7)));
+        appendU64LE(Code, reinterpret_cast<uintptr_t>(Hint));
+        if (V >= 8)
+          Code.push_back(0x41);
+        Code.push_back(char(Opcode));
+        Code.push_back(char(0x40 | (Extension << 3) | (V & 7)));
+        if ((V & 7) == 4)
+          Code.push_back(0x24);
+        Code.push_back(0);
+      };
       if (Feedback) {
-        // V is dead at entry and before Reload(Result). Emit a byte
-        // operand with zero disp8 (rbp/r13) and a SIB for r12.
-        auto HintOp = [&](bool Write) {
-          Code.push_back(char(0x48 | (V >> 3)));
-          Code.push_back(char(0xb8 | (V & 7)));
-          appendU64LE(Code, reinterpret_cast<uintptr_t>(Hint));
-          if (V >= 8)
-            Code.push_back(0x41);
-          if (Write)
-            Code.push_back(0x0f);
-          Code.push_back(char(Write ? 0x92 : 0x80));
-          Code.push_back(char((Write ? 0x40 : 0x78) | (V & 7)));
-          if ((V & 7) == 4)
-            Code.push_back(0x24);
-          Code.push_back(0);
-          if (!Write)
-            Code.push_back(0);
-        };
-
-        // Put both cold decisions in a single cache line before Learn.
-        // A failed trial defers maintenance until the first complete
-        // result of the next batch. It cannot renew its own debt.
         const auto Start = Code.size();
-        HintOp(false);        // cmp byte [V], 0
-        Code.push_back(0x74); // je Learn
+        HintOp(0x80, 7); // cmp byte [V], ControlFloor
+        Code.push_back(ControlFloor);
+        Code.push_back(0x72); // jb Learn
         Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
         emitRR(Code, 0, 0, 0x89, Trips, V, false);
         emitRR(Code, 0, 0, 0x83, 0, V, false);
@@ -1129,13 +1129,14 @@ struct WalkVersion {
         Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
 
         Labels[RetireTrial] = Code.size();
-        // The ordinary expiry arrives at age Trial-1. A deferred
-        // trial starts at Trial and consumes the hint. Unlike older
-        // samples, both can enter the shallow restart.
+        // CMP sets carry on ordinary expiry (age Trial-1) and clears
+        // it on a control (age Trial). RCR shifts that bit in, so a
+        // control can never renew itself. Older samples bypass the hint.
+        // Concurrent byte updates can only change future sampling.
         emitRR(Code, 0, 0, 0x83, 7, V, false);
         Code.push_back(Plan.Trial);
         jump(Expired, X86::COND_A);
-        HintOp(true); // setb byte [V], preserving the comparison
+        HintOp(0xd0, 3); // rcr byte [V], 1
         jump(PriceDepth);
         if (Code.size() > Start + FeedbackBytes)
           return false;
@@ -1234,7 +1235,10 @@ struct WalkVersion {
           emitRR(Code, 0, 0, 0x85, V, V, false);
         }
         jump(GiveUp, X86::COND_E);
-        jump(Expired);
+        if (Feedback)
+          jump(DeepSample);
+        else
+          jump(Expired);
       } else {
         jump(GiveUp, Retire);
       }
@@ -1381,7 +1385,16 @@ struct WalkVersion {
         // Defer all history maintenance until a search would skip
         // more than a whole group. ColdRead continues from the first
         // unvisited cursor and completes without publishing a suffix.
-        for (unsigned I = 0; I < Plan.resumeDepth(); ++I) {
+        // A single deeper collision need not switch the rest of a
+        // shallow batch to wide probes. Reuse one group twice, using
+        // the dead comparison scratch as a one-shot loop flag.
+        const bool Paired = Feedback && RingGroups;
+        if (Paired) {
+          Op(0x76, Tmp, Tmp);
+          Labels[ProbeAgain] = Code.size();
+        }
+        for (unsigned I = 0; I < (Paired ? Plan.Capacity : Plan.resumeDepth());
+             ++I) {
           if (!Copy(Scan))
             return false;
           CommitIfDone();
@@ -1393,6 +1406,13 @@ struct WalkVersion {
           if (!Copy(Step))
             return false;
           CommitIfDone();
+        }
+        if (Paired) {
+          // The next scalar load overwrites V on either edge.
+          Op(0xd7, V, Tmp);
+          Op(0xef, Tmp, Tmp);
+          emitRR(Code, 0, 0, 0x85, V, V, false);
+          jump(ProbeAgain, X86::COND_NE);
         }
         jump(ColdRead);
         if (Code.size() <= Budget + WalkProofPolicy::ProbeResumeBytes) {
@@ -1487,6 +1507,15 @@ struct WalkVersion {
         Op(0x6f, HitWord, Value);
         Reload(Terminal, D);
         jump(Renewed);
+        if (Feedback) {
+          Labels[DeepSample] = Code.size();
+          // Keep one control after a deep ordinary expiry. A deep
+          // control instead restores the full trial on the next call.
+          HintOp(0xc0, 5); // shr byte [V], ExtraSamples
+          Code.push_back(ExtraSamples);
+          jump(Expired);
+          Budget += 24;
+        }
         Budget += WalkProofPolicy::ProbeSuffixBytes;
       }
       Labels[End] = Code.size();
