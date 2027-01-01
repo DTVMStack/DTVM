@@ -696,7 +696,8 @@ allocation. These rules are disabled for dWasm.
   shallow restart or sampling deep scans. Never carry positions,
   values or validity bits across calls. Budget one extra cache line
   for feedback. A cold array scan may compare two four-word groups
-  when both fit strictly below the initially proven bound.
+  when both fit inside the initially proven bound. At the exact end,
+  replay the final scalar step to recover the last loaded word.
   Store only the live bytes of each fragment. The serial compiler
   remembers eight local templates per module in recency order. Page
   indices and a folded 24-bit exit prefix fit with a reuse bit in

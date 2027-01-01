@@ -948,7 +948,8 @@ struct WalkVersion {
         PriceDepth,
         RetireTrial,
         LastGroup,
-        LastMiss
+        LastMiss,
+        FinalWord
       };
       auto Op = [&](unsigned O, unsigned L, unsigned R) {
         emitRR(Code, 0x66, 0x0f, O, L, R, false);
@@ -988,17 +989,17 @@ struct WalkVersion {
           Save(Tmp, K);
           Op(0x70, Tmp, Tmp);
           Code.push_back(0);
-          // Strict D + 16 < Bound leaves exhaustion and its final loaded
+          // The single group leaves exhaustion and its final loaded
           // word to the scalar tail. Test before adding, including at wrap.
           Labels[Group] = Code.size();
           emitRR(Code, 0, 0, 0x81, 7, D, false);
-          // Only the cold scan can borrow HitWord. The strict bound
+          // Only the cold scan can borrow HitWord. The bound
           // covers both unaligned loads and leaves exhaustion scalar.
           // PACKSSDW keeps comparison masks in order, with two bits per
           // word. Undo the intermediate advance and double BSF below.
           const bool Pair = Feedback && Group == ColdGroup && Bound >= 64;
           appendU32LE(Code, Bound - (Pair ? 32 : 16));
-          jump(Pair ? LastGroup : Scalar, X86::COND_AE);
+          jump(Pair ? LastGroup : Scalar, Pair ? X86::COND_A : X86::COND_AE);
           auto CompareGroup = [&](unsigned X) {
             if (!emitMemOp(Code, Load, 1, 0xf3, 0x0f, 0x6f, X, false))
               return false;
@@ -1020,6 +1021,11 @@ struct WalkVersion {
           Op(0xd7, V, Mask);
           emitRR(Code, 0, 0, 0x85, V, V, false);
           jump(Found, X86::COND_NE);
+          if (Pair) {
+            emitRR(Code, 0, 0, 0x81, 7, D, false);
+            appendU32LE(Code, Bound - 16);
+            jump(FinalWord, X86::COND_E);
+          }
           AdvanceGroup();
           jump(Group);
           Labels[Found] = Code.size();
@@ -1033,7 +1039,13 @@ struct WalkVersion {
           emitRR(Code, 0, 0, 0x89, K, V, false);
           jump(Done);
           if (Pair) {
-            // Five to eight remaining words can still use one group.
+            // At exact exhaustion restore the last word as well as
+            // the terminal cursor through the original scalar step.
+            Labels[FinalWord] = Code.size();
+            emitRR(Code, 0, 0, 0x83, 0, D, false);
+            Code.push_back(12);
+            jump(Scalar);
+            // A shorter remainder can still use one group.
             // Keep the last demanded value on exhaustion in scalar code.
             Labels[LastGroup] = Code.size();
             emitRR(Code, 0, 0, 0x81, 7, D, false);
