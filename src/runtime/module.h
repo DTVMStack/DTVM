@@ -461,6 +461,11 @@ public:
 
   // ==================== Number Methods ====================
 
+  bool hasImports() const {
+    return NumImportFunctions || NumImportTables || NumImportMemories ||
+           NumImportGlobals;
+  }
+
   uint32_t getNumImportFunctions() const { return NumImportFunctions; }
 
   uint32_t getNumInternalFunctions() const { return NumInternalFunctions; }

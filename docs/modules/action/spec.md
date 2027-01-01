@@ -47,6 +47,38 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
 - **Validation hot paths**. The loader decodes one-byte LEB128 operands directly and uses the validating decoder for longer encodings. Branch and block type checks read the operand stack suffix in place.
 - **EVMModuleLoader**: Copies raw EVM bytecode by length; supports empty bytecode (retains non-null code pointer).
 
+### Scalar component loader
+
+`action/component_loader.h` exposes a separate internal C++ entry point for
+Component Model version 0x0d, layer 1. For example, with a live Wasm runtime
+`RT` and the increment fixture from `src/tests/component_loader_tests.cpp`:
+
+```cpp
+auto instance = zen::action::ComponentInstance::load(RT, data, size);
+auto result = instance->call("increment", {uint32_t{41}});
+assert(std::get<uint32_t>(result) == 42);
+```
+
+- Set `RuntimeConfig::DisableWASI = true` in built-in WASI builds. The caller
+  keeps the runtime alive; the input bytes may be discarded after loading.
+  An optional fourth argument passes a gas limit to core instantiation.
+- The loader accepts custom sections, at most one embedded core module
+  (no imports or start), one argument-free instantiation, core function
+  export aliases, synchronous function types, option-free `canon lift` and
+  unannotated function exports. It checks indices in declaration order,
+  including across repeated sections, before creating a private isolation.
+  The embedded module follows the runtime's core validation profile.
+- Function and parameter labels use lowercase kebab-case. The direct
+  Canonical ABI subset supports up to 16 parameters and zero or one result
+  of type `bool`, `s32`, `u32`, `s64` or `u64`. Pass the exact corresponding
+  C++ type. No result maps to `std::monostate`. The component is limited to
+  `PresetMaxModuleSize`, names to `PresetMaxNameLength` and vector sections
+  to 65,536 definitions in total.
+- Validation and call failures throw `common::Error`. Unsupported forms
+  such as imports, nested components, `canon lower`, memory-backed types and
+  resources are rejected, not executed as core Wasm. Neither the CLI nor
+  `Runtime::loadModule` dispatches to this loader.
+
 ### 2. Interpretation Execution Model
 
 - **InterpStack**: Interpreter value stack (`Bottom`/`Top`/`TopBoundary`), holds locals, frames, control stack, and value stack.
