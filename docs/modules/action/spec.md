@@ -65,8 +65,9 @@ assert(std::get<uint32_t>(result) == 42);
 - The loader accepts custom sections, at most one embedded core module
   (no imports or start), one argument-free instantiation, core function and default
   memory export aliases, synchronous function types, `canon lift` and
-  unannotated function exports. It checks indices in declaration order,
-  including across repeated sections, before creating a private isolation.
+  unannotated function and record/variant type exports. It checks indices
+  in declaration order, including across repeated sections, before creating
+  a private isolation.
   The embedded module follows the runtime's core validation profile.
 - Function and parameter labels use lowercase kebab-case. The Canonical ABI
   subset supports up to 16 flattened parameter slots and zero or one result.
@@ -86,10 +87,27 @@ assert(std::get<uint32_t>(result) == 42);
   little-endian u32s (address, byte length). The loader checks both ranges
   and returns an owning copy. The guest manages its memory, including reuse
   of return storage. Guest side effects are not rolled back on failure.
+- Records have 1–16 `u32` fields. Pass `ComponentRecord{{42, 7}}` in
+  declaration order, one i32 per field. Variants have 1–16 cases, each
+  empty or carrying one `u32`. Pass a zero-based case index and optional
+  payload, for example `ComponentVariant{0, std::nullopt}` or
+  `ComponentVariant{1, UINT32_MAX}`. The payload must match the selected
+  case. The i32 tag is followed by one i32 if **any** case has a payload;
+  the loader supplies zero in that slot for an empty case.
+- Member labels must be unique lowercase kebab-case within their type.
+  Export the aggregate type before using its **new** type index in an
+  exported function signature. Type and function export names cannot collide.
+- A one-field record or payload-free variant returns one i32 directly.
+  Other aggregate results require a memory alias but not realloc: the core
+  result points to four-byte-aligned storage containing consecutive
+  little-endian u32 fields or an eight-byte variant (byte tag, three padding
+  bytes, little-endian u32 payload). The loader checks the entire range and
+  tag, ignores inactive payloads, and returns an owning value.
 - Validation and call failures throw `common::Error`. Unsupported forms
   such as imports, nested components, WIT world/interface bindings,
-  `canon lower`, post-return, other encodings or list elements, records,
-  variants and resources are rejected, not executed as core Wasm.
+  `canon lower`, post-return, other encodings or list elements, nested or
+  non-u32 aggregate members, case refinements, indirect parameters and
+  resources are rejected, not executed as core Wasm.
   Neither the CLI nor
   `Runtime::loadModule` dispatches to this loader.
 

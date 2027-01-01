@@ -6,6 +6,7 @@
 
 #include "common/errors.h"
 #include "runtime/destroyer.h"
+#include <bitset>
 #include <map>
 #include <optional>
 #include <string>
@@ -18,9 +19,33 @@ class Runtime;
 
 namespace zen::action {
 
+struct ComponentRecord {
+  std::vector<uint32_t> Fields;
+
+  bool operator==(const ComponentRecord &Other) const {
+    return Fields == Other.Fields;
+  }
+  bool operator!=(const ComponentRecord &Other) const {
+    return !(*this == Other);
+  }
+};
+
+struct ComponentVariant {
+  uint32_t Tag = 0;
+  std::optional<uint32_t> Payload;
+
+  bool operator==(const ComponentVariant &Other) const {
+    return Tag == Other.Tag && Payload == Other.Payload;
+  }
+  bool operator!=(const ComponentVariant &Other) const {
+    return !(*this == Other);
+  }
+};
+
 using ComponentValue =
     std::variant<std::monostate, bool, int32_t, uint32_t, int64_t, uint64_t,
-                 std::string, std::vector<uint8_t>>;
+                 std::string, std::vector<uint8_t>, ComponentRecord,
+                 ComponentVariant>;
 
 // Closed components with synchronous lifts only. RT must outlive this object.
 // Loading and calling throw common::Error on validation or execution failure.
@@ -49,16 +74,38 @@ private:
     S64 = 0x78,
     U64 = 0x77,
     String = 0x73,
-    ByteList = 0x70
+    ByteList = 0x70,
+    Record = 0x72,
+    Variant = 0x71
   };
   static bool isBuffer(ValueType Type) {
     return Type == ValueType::String || Type == ValueType::ByteList;
   }
 
-  struct Signature {
-    std::vector<ValueType> Params;
-    ValueType Result = ValueType::Void;
+  struct ValueDesc {
+    ValueType Kind;
+    uint32_t Count = 0;
+    std::bitset<16> Payloads{};
+    bool Exported = false;
+
+    bool aggregate() const {
+      return Kind == ValueType::Record || Kind == ValueType::Variant;
+    }
+    uint32_t slots() const {
+      if (Kind == ValueType::Void) {
+        return 0;
+      }
+      if (Kind == ValueType::Record) {
+        return Count;
+      }
+      return isBuffer(Kind) || Payloads.any() ? 2 : 1;
+    }
   };
+  struct Signature {
+    std::vector<ValueDesc> Params;
+    ValueDesc Result{ValueType::Void};
+  };
+  ComponentValue liftAggregate(const ValueDesc &Type, uint32_t Raw) const;
   struct Lift {
     uint32_t FuncIdx;
     uint32_t TypeIdx;
@@ -68,7 +115,7 @@ private:
   runtime::ModuleUniquePtr Module;
   runtime::IsolationUniquePtr Isolation;
   runtime::Instance *Core = nullptr;
-  using TypeDef = std::variant<Signature, ValueType>;
+  using TypeDef = std::variant<Signature, ValueDesc>;
   std::vector<TypeDef> Types;
   std::map<std::string, Lift> Exports;
 };
