@@ -523,7 +523,7 @@ private:
 
     _ cmp(asmjit::x86::dword_ptr(ABI.getModuleInstReg(), ExceptionOffset), 0);
     _ jne(asmjit::Label(CurFuncState.ExceptionExitLabel));
-    if (Layout.getNumReturns() > 0) {
+    if (Layout.getNumReturns() == 1) {
       emitEpilog(getReturnRegOperand(Layout.getReturnType(0)));
     } else {
       emitEpilog(Operand());
@@ -711,8 +711,7 @@ private:
     _ sub(StackCostAddr, Ctx->Func->JITStackCost);
 #endif
 
-    if (Layout.getNumReturns() > 0) {
-      ZEN_ASSERT(Layout.getNumReturns() == 1);
+    if (Layout.getNumReturns() == 1) {
       ZEN_ASSERT(Layout.getReturnType(0) == Op.getType());
       switch (Op.getType()) {
       case WASMType::I32:

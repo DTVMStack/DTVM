@@ -41,13 +41,10 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
   printf("Testing unit name: %s/%s\n", CategoryName, UnitName);
   RuntimeConfig Config = T.getConfig();
 #ifndef ZEN_ENABLE_DWASM
-  // core/type.wast:52-59 and core/binary.wast:761 assert WebAssembly 1.0 MVP
-  // validation errors ("invalid result arity" and "invalid value type" on
-  // trailing `0x02 0x0b`); run them under Wasm1_0 while CommunityDefault
-  // multi-value block types and Phase 1 multi-return function rejections are
-  // tested in proposals/multi-value-blocks.wast.
+  // These MVP cases require rejection of multi-value types.
   if (UnitPair.first == "core" &&
-      (UnitPair.second == "type" || UnitPair.second == "binary")) {
+      (UnitPair.second == "type" || UnitPair.second == "binary" ||
+       UnitPair.second == "func")) {
     Config.Features = WasmFeatures::wasm1_0();
   }
 #endif

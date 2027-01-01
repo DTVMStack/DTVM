@@ -37,7 +37,12 @@ void Module::InstanceLayout::compute() {
       ZEN_ALIGN(sizeof(FunctionInstance) * NumFunctions, Alignment);
   GlobalInstancesSize =
       ZEN_ALIGN(sizeof(GlobalInstance) * NumGlobals, Alignment);
-  GlobalVarSize = ZEN_ALIGN(Mod.GlobalVarSize, Alignment);
+  ResultSlotsOffset = ZEN_ALIGN(Mod.GlobalVarSize, Alignment);
+  uint16_t MaxResults = 0;
+  for (uint32_t I = 0; I < Mod.NumTypes; ++I) {
+    MaxResults = std::max(MaxResults, Mod.TypeTable[I].NumReturns);
+  }
+  GlobalVarSize = resultOffset(MaxResults > 1 ? MaxResults : 0);
   TableInstancesSize = ZEN_ALIGN(sizeof(TableInstance) * NumTables, Alignment);
   TableElemsSize = 0;
   for (size_t I = 0; I < Mod.NumImportTables; ++I) {

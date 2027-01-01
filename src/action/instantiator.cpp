@@ -193,10 +193,7 @@ void Instantiator::instantiateFunctions(Instance &Inst) {
     TypeEntry &Type = Mod.TypeTable[TypeIdx];
     FuncInst.NumParams = Type.NumParams;
     FuncInst.NumParamCells = Type.NumParamCells;
-    FuncInst.NumReturns = Type.NumReturns;
     FuncInst.NumReturnCells = Type.NumReturnCells;
-    std::memcpy(FuncInst.ReturnTypes, Type.ReturnTypes,
-                sizeof(FuncInst.ReturnTypes));
     FuncInst.ParamTypes = Type.ParamTypes;
     FuncInst.FuncType = &Type;
 

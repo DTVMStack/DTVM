@@ -323,8 +323,7 @@ private:
     _ str(StackCostReg, StackCostAddr);
 #endif
 
-    if (Layout.getNumReturns() > 0) {
-      ZEN_ASSERT(Layout.getNumReturns() == 1);
+    if (Layout.getNumReturns() == 1) {
       ZEN_ASSERT(Layout.getReturnType(0) == Op.getType());
       switch (Op.getType()) {
       case WASMType::I32:

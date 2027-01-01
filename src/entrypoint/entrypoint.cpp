@@ -129,8 +129,13 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
     Instance->getRuntime()->startCPUTracing();
   }
 
-  if (Results.empty()) {
+  if (Results.size() != 1) {
     callNative_Void(FuncPtr, ArgvNative, NumStackArgs, SkipInstanceProcessing);
+    for (size_t I = 0; I < Results.size(); ++I) {
+      std::memcpy(&Results[I].Value,
+                  Instance->getResultSlots() + I * sizeof(UntypedValue),
+                  getWASMTypeSize(Results[I].Type));
+    }
   } else {
     UntypedValue &Value = Results[0].Value;
     switch (Results[0].Type) {

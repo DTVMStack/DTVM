@@ -28,9 +28,7 @@ struct WasmFeatures {
   bool MutableGlobals = false;
   bool ExtendedConst = false;
   bool TypedSelect = false;
-  // Phase 1 covers multi-value `block`/`loop`/`if` block types (`s33 >= 0`);
-  // multi-return function signatures (`NumReturns > 1`) remain rejected in
-  // `module_loader.cpp` until calling-convention Phase 2.
+  // Multi-value block types and function signatures.
   bool MultiValue = false;
 
   static constexpr WasmFeatures dwasmStrict() {
