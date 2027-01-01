@@ -1,6 +1,5 @@
 ;; WebAssembly mutable-globals proposal tests (gated by WasmFeatures::MutableGlobals).
-;; Note: DTVM does not yet perform cross-module runtime global linking, so
-;; imported global slots are zero-initialized per instance. This suite covers
+;; The test host registers zero-valued globals for this suite. It covers
 ;; mutable global exports, mutable global import loading, global.get/global.set
 ;; on imported globals inside function bodies, immutable-imported-global
 ;; const-expr initialization (including GlobalIdx >= NumInternalGlobals), and

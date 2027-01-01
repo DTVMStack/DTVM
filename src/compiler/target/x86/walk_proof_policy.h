@@ -47,6 +47,8 @@ struct WalkProofPolicy {
 
   // Optional cold tier for competing, deep read-only chains.
   static constexpr unsigned SharedFilterBytes = 1312;
+  // Two scalar probes, the original update and latch, and trial setup.
+  static constexpr unsigned PlainTrialBytes = 192;
 
   // A shared filter amortizes a full walk over more than one pair of
   // roots. Allow two observation windows between successful skips.

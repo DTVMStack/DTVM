@@ -466,7 +466,8 @@ bool CodeCacheConfigKey::operator==(const CodeCacheConfigKey &Other) const {
          DisableAutoGreedyScalarAVX == Other.DisableAutoGreedyScalarAVX &&
          HasCheckedArithmeticImports == Other.HasCheckedArithmeticImports &&
          Reserved == Other.Reserved && GasFuncIdx == Other.GasFuncIdx &&
-         HostCPUFeatureDigest == Other.HostCPUFeatureDigest;
+         HostCPUFeatureDigest == Other.HostCPUFeatureDigest &&
+         TableElemsSize == Other.TableElemsSize;
 }
 
 ModuleCodeCache::ModuleCodeCache(size_t MaxEntries, size_t MaxCodeBytes)
@@ -516,6 +517,8 @@ ModuleCodeCache::buildConfigKey(const Module &Mod,
                                 const RuntimeConfig &Config) {
   CodeCacheConfigKey Key;
   Key.FormatVersion = 1;
+  // The host table size shifts subsequent fields accessed by generated code.
+  Key.TableElemsSize = Mod.getLayout().TableElemsSize;
   Key.TargetArch = getTargetArchId();
   Key.BuildFlags = getCompileBuildFlags();
   Key.Mode = static_cast<uint8_t>(Config.Mode);
@@ -579,6 +582,7 @@ ModuleCodeCache::buildLookupKey(const Module &Mod,
   Hasher.updateU64(Key.ConfigKey.HostCPUFeatureDigest);
   Hasher.updateU64(static_cast<uint64_t>(Key.BytecodeSize));
   hashBytecodeInto(Hasher, Key.Bytecode, Key.BytecodeSize);
+  Hasher.updateU64(Key.ConfigKey.TableElemsSize);
   Hasher.updateU32(NumImports);
   for (uintptr_t Ptr : Key.ImportFuncPtrs) {
     Hasher.updateU64(static_cast<uint64_t>(Ptr));

@@ -36,6 +36,80 @@ static SpecTest T(filesystem::u8path(findExecutableDir().append("/wast"sv)));
 class SpecUnitTest
     : public testing::TestWithParam<std::pair<std::string, std::string>> {};
 
+// Mirror the auxiliary "test" module from core/imports.wast using the host
+// API. The spec runner's register command aliases actions, not Wasm exports.
+struct ImportFixture {
+  WASMType I32[2] = {WASMType::I32, WASMType::I32};
+  WASMType I64[2] = {WASMType::I64, WASMType::I64};
+  WASMType F32[1] = {WASMType::F32};
+  NativeFuncDesc Functions[7]{};
+  BuiltinModuleDesc Desc{};
+
+  void install(Runtime &RT) {
+    uint32_t Count = 0;
+    auto Add = [&](const char *Name, auto Fn, uint32_t Params, uint32_t Returns,
+                   WASMType *Types) {
+      Functions[Count++] = {RT.newSymbol(Name, std::strlen(Name)),
+                            reinterpret_cast<void *>(Fn),
+                            Params,
+                            Returns,
+                            Types,
+                            false};
+    };
+    Add(
+        "func", +[](Instance *) {}, 0, 0, nullptr);
+    Add(
+        "func-i32", +[](Instance *, int32_t) {}, 1, 0, I32);
+    Add(
+        "func-f32", +[](Instance *, float) {}, 1, 0, F32);
+    Add(
+        "func->i32", +[](Instance *) { return 22; }, 0, 1, I32);
+    Add(
+        "func->f32", +[](Instance *) { return 11.0f; }, 0, 1, F32);
+    Add(
+        "func-i32->i32", +[](Instance *, int32_t X) { return X; }, 1, 1, I32);
+    Add(
+        "func-i64->i64", +[](Instance *, int64_t X) { return X; }, 1, 1, I64);
+    Desc._name = "test";
+    Desc.Functions = Functions;
+    Desc.NumFunctions = Count;
+    Desc._unload_func = [](VNMIEnv *Env, NativeFuncDesc *Funcs) {
+      for (unsigned I = 0; I < 7; ++I) {
+        Env->freeSymbol(Funcs[I]._name);
+      }
+    };
+    ASSERT_NE(RT.loadHostModule(Desc), nullptr);
+    ASSERT_TRUE(RT.registerHostImport("test", "global-i32",
+                                      HostGlobal{{55, WASMType::I32}}));
+    ASSERT_TRUE(RT.registerHostImport("test", "global-f32",
+                                      HostGlobal{{44.0f, WASMType::F32}}));
+    ASSERT_TRUE(RT.registerHostImport("test", "table-10-inf",
+                                      HostTable{10, std::nullopt, {}}));
+    ASSERT_TRUE(RT.registerHostImport("test", "memory-2-inf",
+                                      HostMemory{2, std::nullopt, {}}));
+  }
+};
+
+static void installSpecImports(Runtime &RT) {
+  ASSERT_TRUE(
+      RT.registerHostImport("spectest", "table", HostTable{10, 20, {}}));
+  ASSERT_TRUE(
+      RT.registerHostImport("spectest", "memory", HostMemory{1, 2, {}}));
+  auto Global = [&](const char *Name, const char *Index, TypedValue Value) {
+    ASSERT_TRUE(RT.registerHostImport("spectest", std::string("global_") + Name,
+                                      HostGlobal{Value}));
+    const HostGlobal Zero{{UntypedValue{}, Value.Type}};
+    ASSERT_TRUE(RT.registerHostImport("env", Index, Zero));
+    ASSERT_TRUE(RT.registerHostImport("env", std::string("imm_") + Name, Zero));
+    ASSERT_TRUE(RT.registerHostImport("env", std::string("mut_") + Name,
+                                      HostGlobal{Zero.Value, true}));
+  };
+  Global("i32", "g0", {666, WASMType::I32});
+  Global("i64", "g1", {int64_t{666}, WASMType::I64});
+  Global("f32", "g2", {666.6f, WASMType::F32});
+  Global("f64", "g3", {666.6, WASMType::F64});
+}
+
 void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
   const char *CategoryName = UnitPair.first.c_str();
   const char *UnitName = UnitPair.second.c_str();
@@ -52,6 +126,7 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
     Config.Features = WasmFeatures::wasm1_0();
   }
 #endif
+  ImportFixture Fixture;
   std::unique_ptr<Runtime> Runtime = Runtime::newRuntime(Config);
   ASSERT_NE(Runtime, nullptr);
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
@@ -68,6 +143,19 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
 #endif
   LOAD_HOST_MODULE(Runtime, host, wasi_snapshot_preview1);
   LOAD_HOST_MODULE(Runtime, host, spectest);
+  installSpecImports(*Runtime);
+  if (UnitPair.first == "core" && UnitPair.second == "imports") {
+    Fixture.install(*Runtime);
+  } else if (UnitPair.second == "host-imports") {
+    ASSERT_TRUE(Runtime->registerHostImport("env", "offset",
+                                            HostGlobal{{1, WASMType::I32}}));
+    ASSERT_TRUE(Runtime->registerHostImport(
+        "env", "counter", HostGlobal{{7, WASMType::I32}, true}));
+    ASSERT_TRUE(Runtime->registerHostImport("env", "bytes",
+                                            HostMemory{2, 3, {42, 55}}));
+    ASSERT_TRUE(Runtime->registerHostImport("env", "functions",
+                                            HostTable{2, 3, {0, 0}}));
+  }
   std::unordered_map<std::string, Instance *> InstanceMap;
   T.OnInstantiate = [&](const std::string ModuleName,
                         const std::string Filename) -> std::string {

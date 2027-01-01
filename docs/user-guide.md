@@ -45,6 +45,49 @@ Explanation:
 | --enable-multipass-lazy | Compile Wasm functions on demand with `--mode multipass`; EVM remains eager | false |
 | -repl | (REPL mode) type: bool | false |
 
+### Precompiled Wasm
+
+Version 1 supports Linux x86-64 SinglePass builds outside SGX. It targets the
+current machine, not a cross-compilation target. The input must have at least
+one defined function. Register the required host modules in both processes.
+
+```sh
+dtvm app.wasm --precompile app.dtvm
+dtvm app.dtvm --load-precompiled -f run
+# For cache use, additionally check the source before execution:
+dtvm app.dtvm --load-precompiled --expected-wasm app.wasm -f run
+```
+
+Compilation writes a new file without instantiation or execution. Reload
+revalidates the embedded Wasm, resolves imports and loads native code without
+JIT compilation. It does not need the source unless you pass `--expected-wasm`.
+The execution and compilation repeat-count options are not supported here.
+Without these artifact flags, the CLI continues to expect ordinary Wasm.
+
+**Trust boundary:** treat the file like an executable. The checksum detects
+accidental damage; neither it nor a source comparison authenticates native
+code. Never load artifacts from untrusted writers. Protect your cache directory.
+
+Rebuild on format, compiler/runtime fingerprint, CPU feature, build flag,
+memory-check or Wasm feature mismatch. A mismatch or damaged artifact fails
+rather than silently recompiling. The full file is limited to 512 MiB.
+
+The C++ API uses a SinglePass `zen::runtime::Runtime`:
+
+```cpp
+std::vector<uint8_t> bytes;
+auto error = rt->precompileModule("app.wasm", bytes);
+if (error.isEmpty())
+  error = zen::runtime::Runtime::savePrecompiledModule("app.dtvm", bytes);
+```
+
+Check `error.isEmpty()` before using the output. Save atomically replaces the
+destination; the CLI requests a fresh path. In the consuming process,
+`auto result = rt->loadPrecompiledModule("app.dtvm", "app.wasm");` returns
+the same module result type as `loadModule`. Omit the optional second argument
+for standalone execution. On success instantiate `*result` normally. Unload
+the module before reusing its name. The compile and load APIs are not thread-safe.
+
 <a name="AcMiv"></a>
 ### Commands for `dtvmTest`
 | Command | Description | Default Value |
