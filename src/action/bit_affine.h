@@ -275,8 +275,8 @@ private:
                                  Scan &State, const runtime::Module *Mod,
                                  const Word *Args = nullptr) {
     const bool Exact = Mod || Args;
-    if (Exact &&
-        (Type.NumReturns != 1 || Type.getReturnType() != common::WASMType::I32))
+    if (Exact && (Type.NumReturns != 1 ||
+                  Type.getNativeReturnType() != common::WASMType::I32))
       return nullptr;
     unsigned Params = Type.NumParams;
     if (!Params || Params > 2 || Params + F.NumLocals > MaxLocals)

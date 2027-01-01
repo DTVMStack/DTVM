@@ -108,7 +108,7 @@ private:
     };
     if (F.CodeSize > InlineState::MaxBodyBytes || F.CodeSize > In.Budget ||
         F.NumLocals || !Type.NumParams || Type.NumParams > In.MaxArgs ||
-        Type.NumReturns != 1 || !IsInteger(Type.getReturnType()))
+        Type.NumReturns != 1 || !IsInteger(Type.getNativeReturnType()))
       return false;
     // Bound failed scans as well as successful expansions.
     In.Budget -= F.CodeSize;
@@ -1415,10 +1415,24 @@ private:
   void handleReturn() {
     const TypeEntry &Type = Ctx->getWasmFuncType();
     ZEN_ASSERT(Stack.getSize() >= Type.NumReturns);
-    if (Type.NumReturns > 0 && Stack.getSize() > 0) {
+    if (Type.NumReturns == 1) {
       Builder.handleReturn(pop());
-    } else if (Type.NumReturns == 0) {
-      Builder.handleReturn(Operand());
+      return;
+    }
+    for (uint32_t I = Type.NumReturns; I > 0; --I) {
+      Builder.storeResult(I - 1, pop());
+    }
+    Builder.handleReturn(Operand());
+  }
+
+  void pushCallResults(const TypeEntry &Type, Operand Result) {
+    if (Type.NumReturns == 1) {
+      push(Result);
+      return;
+    }
+    // Snapshot each slot before another call can overwrite the tuple.
+    for (uint32_t I = 0; I < Type.NumReturns; ++I) {
+      push(Builder.loadResult(I, Type.getReturnTypes()[I]));
     }
   }
 
@@ -1443,9 +1457,7 @@ private:
 
     Operand Result =
         Builder.handleCall(FuncIdx, Target, IsImport, FarCall, ArgInfo, Args);
-    if (Type->NumReturns > 0) {
-      push(Result);
-    }
+    pushCallResults(*Type, Result);
   }
 
   void handleCallIndirect(uint32_t TypeIdx, uint32_t TableIdx) {
@@ -1462,10 +1474,7 @@ private:
     Operand Result = Builder.handleCallIndirect(TypeIdx, IndirectFuncIdx,
                                                 TableIdx, ArgInfo, Args);
 
-    if (Type->NumReturns > 0) {
-      ZEN_ASSERT(Type->NumReturns == 1);
-      push(Result);
-    }
+    pushCallResults(*Type, Result);
   }
 
   // ==================== Parametric Instruction Handlers ====================

@@ -127,6 +127,11 @@ struct RuntimeConfig {
   size_t RingBufferCapacity = 100;
 #endif // ZEN_ENABLE_MULTIPASS_JIT
 
+  // Inclusive Wasm limits. Zero permits only empty resources / no instances.
+  uint32_t MaxWasmMemoryPages = UINT32_MAX;
+  uint32_t MaxWasmTableElements = UINT32_MAX;
+  uint32_t MaxWasmInstancesPerIsolation = UINT32_MAX;
+
   // Each instance gets its own budget but shares the cancellation flag.
   std::optional<uint64_t> WasmFuel;
   std::shared_ptr<std::atomic<bool>> WasmInterrupt;

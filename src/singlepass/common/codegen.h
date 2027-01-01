@@ -46,9 +46,8 @@ public:
 
   ArgumentInfo(TypeEntry *Type) {
     ZEN_ASSERT(Type);
-    ZEN_ASSERT(Type->NumReturns <= 1);
     uint32_t ArgNum = Type->NumParams;
-    RetType = Type->getReturnType();
+    RetType = Type->getNativeReturnType();
     uint32_t GpNum = 0;
     uint32_t FpNum = 0;
     uint32_t StkSize = OnePassABI::ActualStackOffset;
@@ -329,7 +328,17 @@ public:
 
     ZEN_ASSERT(Stack.size() == 0);
 
-    WASMType RetType = Type->getReturnType();
+    if (Type->NumReturns > 1) {
+      std::vector<Operand> Results;
+      for (uint32_t I = 0; I < Type->NumReturns; ++I) {
+        Results.push_back(getTempStackOperand(Type->getReturnTypes()[I]));
+      }
+      Stack.emplace_back(CtrlBlockKind::FUNC_ENTRY, std::vector<Operand>{},
+                         std::move(Results), std::vector<Operand>{},
+                         createLabel(), 0);
+      return;
+    }
+    WASMType RetType = Type->getNativeReturnType();
     // Use stack operand instead of register operand, as return values of
     // function/block have relatively long lifetime and may hold registers
     // for too long.
@@ -385,7 +394,7 @@ public:
       mov<I64>(ABI.template getParamRegNum<I64, 0>(), ABI.getModuleInst());
       self().callAbsolute(uintptr_t(Instance::throwInstanceExceptionOnJIT));
 #else
-      if (Layout.getNumReturns() > 0) {
+      if (Layout.getNumReturns() == 1) {
         self().emitEpilog(getReturnRegOperand(Layout.getReturnType(0)));
       } else {
         self().emitEpilog(Operand());
@@ -755,6 +764,22 @@ public:
     for (int32_t I = static_cast<int32_t>(Staging.size()) - 1; I >= 0; --I) {
       releaseOperand(Staging[I]);
     }
+  }
+
+  Operand resultSlot(uint32_t Index, WASMType Type) {
+    return Operand(Type, ABI.getGlobalDataBase(),
+                   Ctx->Mod->getLayout().resultOffset(Index),
+                   Operand::FLAG_NONE);
+  }
+
+  Operand loadResult(uint32_t Index, WASMType Type) {
+    Operand Ret = getTempOperand(Type);
+    makeAssignment(Type, Ret, resultSlot(Index, Type));
+    return Ret;
+  }
+
+  void storeResult(uint32_t Index, Operand Value) {
+    makeAssignment(Value.getType(), resultSlot(Index, Value.getType()), Value);
   }
 
   void handleReturn(Operand Opnd) { self().handleReturnImpl(Opnd); }

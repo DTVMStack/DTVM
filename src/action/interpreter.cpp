@@ -1391,11 +1391,11 @@ bool BaseInterpreterImpl::callFuncInst(FunctionInstance *Callee,
     }
 
     // Prepare slots to receive the return values.
-    size_t ReturnCount = Callee->NumReturns;
+    size_t ReturnCount = Callee->FuncType->NumReturns;
     auto &Result = NativeResults;
     Result.resize(ReturnCount);
     for (size_t I = 0; I < ReturnCount; ++I) {
-      Result[I].Type = Callee->ReturnTypes[I];
+      Result[I].Type = Callee->FuncType->getReturnTypes()[I];
     }
 
     Instance *Inst = Context.getInstance();

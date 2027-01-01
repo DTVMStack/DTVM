@@ -50,6 +50,7 @@ pub struct ZenHostModuleExtern {
 }
 
 #[repr(C)]
+#[derive(Clone, Default)]
 pub struct ZenValueExtern {
     pub value_type: cty::c_int, // enum ZenType, 0: i32, 1: i64, 2: f32, 3: f64
     pub value: cty::int64_t,    // union of i32/i64/f32/f64
@@ -156,6 +157,23 @@ extern "C" {
         in_args: *const *const cty::c_char,
         num_in_args: cty::uint32_t,
         out_results: *mut ZenValueExtern,
+        out_num_results: *mut cty::uint32_t,
+    ) -> cty::int8_t;
+
+    pub fn ZenGetWasmResultCount(
+        inst: *mut ZenInstanceExtern,
+        func_name: *const cty::c_char,
+    ) -> cty::uint32_t;
+
+    // return bool
+    pub fn ZenCallWasmFuncByNameWithCapacity(
+        rt: *mut ZenRuntimeExtern,
+        inst: *mut ZenInstanceExtern,
+        func_name: *const cty::c_char,
+        in_args: *const *const cty::c_char,
+        num_in_args: cty::uint32_t,
+        out_results: *mut ZenValueExtern,
+        capacity: cty::uint32_t,
         out_num_results: *mut cty::uint32_t,
     ) -> cty::int8_t;
 

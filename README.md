@@ -61,6 +61,14 @@ This selects the interpreter even when a JIT was requested. C++ embedders can
 also [cancel execution from another thread](docs/modules/runtime/spec.md#wasm-execution-controls).
 Additionally, it offers native support for Intel SGX enclaves, ensuring secure execution in trusted environments.
 
+With the community Wasm feature profile, functions can return multiple numeric
+values in declaration order in all three modes. C callers can query the arity
+with `ZenGetWasmResultCount` and use `ZenCallWasmFuncByNameWithCapacity` or
+`ZenCallWasmFuncByIdxWithCapacity`. The original one-slot calls reject larger
+results before execution. A multi-result host callback returns `void` and calls
+`ZenSetWasmResults` after any nested calls, passing its registered address and
+typed values. See the [host callback example](src/tests/c_api_tests.cpp).
+
 <a name="teEUv"></a>
 ## Build
 <a name="fj3o5"></a>
@@ -147,6 +155,23 @@ Refer to the `example/c_api/main.c` file for an example of how to incorporate Ze
 The experimental [C++ component loader](docs/modules/action/spec.md#scalar-component-loader)
 can call scalar exports from one self-contained core module. It does not
 provide general `wasm32-wasip2` support or change the CLI.
+
+### Wasm resource limits (C++)
+
+Set inclusive limits before creating the runtime:
+
+```cpp
+zen::runtime::RuntimeConfig config;
+config.MaxWasmMemoryPages = 64;         // 4 MiB per linear memory
+config.MaxWasmTableElements = 1024;     // per table
+config.MaxWasmInstancesPerIsolation = 8;
+auto runtime = zen::runtime::Runtime::newRuntime(config);
+```
+
+Each field defaults to `UINT32_MAX` (no additional restriction). Zero is
+a real limit. Oversized minima or a full isolation fail instantiation;
+denied `memory.grow` returns -1 without changing memory. See the
+[runtime contract](docs/modules/runtime/spec.md#wasm-resource-limits).
 
 ## Use as a Rust library
 

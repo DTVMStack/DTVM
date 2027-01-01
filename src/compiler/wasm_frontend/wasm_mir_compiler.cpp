@@ -83,8 +83,8 @@ void buildAllMIRFuncTypes(WasmFrontendContext &Context, MModule &MMod,
     for (uint32_t J = 0; J < FuncType->NumParams; ++J) {
       MParamTypes[J + 1] = Context.getMIRTypeFromWASMType(ParamTypes[J]);
     }
-    MType *MRetType = Context.getMIRTypeFromWASMType(
-        FuncType->NumReturns > 0 ? FuncType->ReturnTypes[0] : WASMType::VOID);
+    MType *MRetType =
+        Context.getMIRTypeFromWASMType(FuncType->getNativeReturnType());
     MMod.addFuncType(MFunctionType::create(Context, *MRetType, MParamTypes));
   }
 }
@@ -203,7 +203,6 @@ void FunctionMirBuilder::initFunction(
     [[maybe_unused]] CompilerContext *Context) {
   const runtime::TypeEntry &Type = Ctx.getWasmFuncType();
   const runtime::CodeEntry &Code = Ctx.getWasmFuncCode();
-  WASMType RetType = Type.getReturnType();
 
   // Create and enter the entry basic block
   MBasicBlock *EntryBB = createBasicBlock();
@@ -224,7 +223,7 @@ void FunctionMirBuilder::initFunction(
     }
 
     MBasicBlock *ReturnBB = createBasicBlock();
-    enterBlock(CtrlBlockKind::FUNC_ENTRY, RetType, 0, ReturnBB);
+    enterBlock(CtrlBlockKind::FUNC_ENTRY, &Type, {}, 0, ReturnBB);
 
     loadWASMInstanceAttr();
 
@@ -273,7 +272,7 @@ void FunctionMirBuilder::initFunction(
   }
 
   MBasicBlock *ReturnBB = createBasicBlock();
-  enterBlock(CtrlBlockKind::FUNC_ENTRY, RetType, 0, ReturnBB);
+  enterBlock(CtrlBlockKind::FUNC_ENTRY, &Type, {}, 0, ReturnBB);
 
   loadWASMInstanceAttr();
 }
@@ -404,8 +403,7 @@ void FunctionMirBuilder::finalizeFunctionBase() {
 
   auto ReturnZero = [&]() {
     Operand Ret;
-    WASMType WType =
-        static_cast<WASMType>(Ctx.getWasmFuncType().ReturnTypes[0]);
+    WASMType WType = Ctx.getWasmFuncType().getNativeReturnType();
     switch (WType) {
     case WASMType::I32:
       Ret = handleConst<WASMType::I32>(0);
@@ -545,7 +543,8 @@ void FunctionMirBuilder::enterBlock(CtrlBlockKind Kind, const TypeEntry *Type,
                                     BrIfInstruction *BranchInst) {
   llvm::SmallVector<Operand, 2> ParamVars;
   llvm::SmallVector<Operand, 2> ResultVars;
-  const uint32_t NumParams = Type->NumParams;
+  const uint32_t NumParams =
+      Kind == CtrlBlockKind::FUNC_ENTRY ? 0 : Type->NumParams;
   const WASMType *ParamTypes = Type->getParamTypes();
   ParamVars.reserve(NumParams);
   for (uint32_t I = 0; I < NumParams; ++I) {
@@ -895,6 +894,22 @@ void FunctionMirBuilder::handleBranchTable(
   }
 }
 
+FunctionMirBuilder::Operand FunctionMirBuilder::loadResult(uint32_t Index,
+                                                           WASMType Type) {
+  const auto &Layout = Ctx.getWasmMod().getLayout();
+  MType *Ty = Ctx.getMIRTypeFromWASMType(Type);
+  auto *Value = getInstanceElement(Ty, Layout.GlobalVarBaseOffset +
+                                           Layout.resultOffset(Index));
+  return Operand(protectUnsafeValue(Value, Ty), Type);
+}
+
+void FunctionMirBuilder::storeResult(uint32_t Index, Operand Value) {
+  const auto &Layout = Ctx.getWasmMod().getLayout();
+  setInstanceElement(Ctx.getMIRTypeFromWASMType(Value.getType()),
+                     extractOperand(Value),
+                     Layout.GlobalVarBaseOffset + Layout.resultOffset(Index));
+}
+
 void FunctionMirBuilder::handleReturn(Operand Opnd) {
 #ifdef ZEN_ENABLE_DWASM
   if (!IsOSR) {
@@ -976,7 +991,7 @@ bool FunctionMirBuilder::tryInlineCall(uint32_t ModuleFuncIdx,
   const runtime::CodeEntry *CalleeCode = Mod.getCodeEntry(ModuleFuncIdx);
   ZEN_ASSERT(CalleeType && CalleeCode);
   ZEN_ASSERT(Args.size() == CalleeType->NumParams);
-  ZEN_ASSERT(ArgInfo.getReturnType() == CalleeType->getReturnType());
+  ZEN_ASSERT(ArgInfo.getReturnType() == CalleeType->getNativeReturnType());
 
   const uint32_t TotalCalleeVars =
       CalleeType->NumParams + CalleeCode->NumLocals;
@@ -1035,7 +1050,7 @@ bool FunctionMirBuilder::tryInlineCall(uint32_t ModuleFuncIdx,
   Variable *ResultVar = nullptr;
   bool HasResult = false;
   const bool Ok = WasmInliner::emitInlineBody(*this, ModuleFuncIdx, CalleeVars,
-                                              CalleeType->getReturnType(),
+                                              CalleeType->getNativeReturnType(),
                                               ResultVar, HasResult);
   ZEN_ASSERT(Ok);
   (void)Ok;
@@ -1046,7 +1061,7 @@ bool FunctionMirBuilder::tryInlineCall(uint32_t ModuleFuncIdx,
 
   if (HasResult) {
     ZEN_ASSERT(ResultVar != nullptr);
-    OutResult = Operand(ResultVar, CalleeType->getReturnType());
+    OutResult = Operand(ResultVar, CalleeType->getNativeReturnType());
   } else {
     OutResult = Operand();
   }

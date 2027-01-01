@@ -27,16 +27,25 @@ Isolation::createInstance(Module &Mod, uint64_t GasLimit) noexcept {
   //}
 #endif
 
+  const auto Limit = getRuntime()->getConfig().MaxWasmInstancesPerIsolation;
+  if (InstancePool.size() + PendingInstances >= Limit) {
+    return common::getError(ErrorCode::WasmInstanceLimitExceeded);
+  }
+
   InstanceUniquePtr Inst;
 
   auto &Stats = getRuntime()->getStatistics();
   auto Timer = Stats.startRecord(utils::StatisticPhase::Instantiation);
+  // A start function can reenter createInstance through a host call.
+  ++PendingInstances;
   try {
     Inst = Instance::newInstance(*this, Mod, GasLimit);
   } catch (const Error &Err) {
+    --PendingInstances;
     Stats.clearAllTimers();
     return Err;
   }
+  --PendingInstances;
   Stats.stopRecord(Timer);
   ZEN_ASSERT(Inst);
 

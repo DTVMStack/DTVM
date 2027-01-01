@@ -228,15 +228,72 @@ bool ZenCallWasmMainFunc(ZenRuntimeRef Runtime, ZenInstanceRef Instance,
   return Ret;
 }
 
+uint32_t ZenGetWasmResultCount(ZenInstanceRef Instance, const char *FuncName) {
+  const auto *Mod = unwrap(Instance)->getModule();
+  uint32_t Index;
+  return Mod->getExportFunc(FuncName, Index)
+             ? Mod->getFunctionType(Index)->NumReturns
+             : 0;
+}
+
+bool ZenSetWasmResults(ZenInstanceRef Instance, const void *Callback,
+                       const ZenValue Results[], uint32_t Count) {
+  if (!Instance || !Callback || !Results || Count < 2) {
+    return false;
+  }
+  auto *Inst = unwrap(Instance);
+  const auto *Mod = Inst->getModule();
+  for (uint32_t F = 0; F < Mod->getNumImportFunctions(); ++F) {
+    if (Mod->getImportFunction(F).FuncPtr != Callback) {
+      continue;
+    }
+    const auto *Type = Mod->getFunctionType(F);
+    if (Count != Type->NumReturns) {
+      return false;
+    }
+    const auto *Types = Type->getReturnTypes();
+    for (uint32_t I = 0; I < Count; ++I) {
+      if (Results[I].Type != getZenType(Types[I])) {
+        return false;
+      }
+    }
+    for (uint32_t I = 0; I < Count; ++I) {
+      std::memcpy(Inst->getResultSlots() +
+                      I * sizeof(zen::common::UntypedValue),
+                  &Results[I].Value, zen::common::getWASMTypeSize(Types[I]));
+    }
+    return true;
+  }
+  return false;
+}
+
 bool ZenCallWasmFuncByName(ZenRuntimeRef Runtime, ZenInstanceRef Instance,
                            const char *FuncName, const char *InArgs[],
                            uint32_t NumInArgs, ZenValue OutResults[],
                            uint32_t *NumOutResults) {
+  return ZenCallWasmFuncByNameWithCapacity(Runtime, Instance, FuncName, InArgs,
+                                           NumInArgs, OutResults, 1,
+                                           NumOutResults);
+}
+
+bool ZenCallWasmFuncByNameWithCapacity(ZenRuntimeRef Runtime,
+                                       ZenInstanceRef Instance,
+                                       const char *FuncName,
+                                       const char *InArgs[], uint32_t NumInArgs,
+                                       ZenValue OutResults[], uint32_t Capacity,
+                                       uint32_t *NumOutResults) {
   ZEN_ASSERT(Runtime);
   ZEN_ASSERT(Instance);
   zen::runtime::Runtime *RT = unwrap(Runtime);
   zen::runtime::Instance *Inst = unwrap(Instance);
 
+  if (!NumOutResults) {
+    return false;
+  }
+  *NumOutResults = ZenGetWasmResultCount(Instance, FuncName);
+  if (*NumOutResults > Capacity || (*NumOutResults && !OutResults)) {
+    return false;
+  }
   std::vector<std::string> Args;
   for (uint32_t I = 0; I < NumInArgs; ++I) {
     Args.emplace_back(InArgs[I]);
@@ -244,28 +301,52 @@ bool ZenCallWasmFuncByName(ZenRuntimeRef Runtime, ZenInstanceRef Instance,
 
   std::vector<zen::common::TypedValue> Results;
   bool Ret = RT->callWasmFunction(*Inst, FuncName, Args, Results);
-  ZEN_ASSERT(NumOutResults);
+  if (!Ret) {
+    *NumOutResults = 0;
+    return false;
+  }
   copyResultsOut(Results, OutResults, NumOutResults);
-  return Ret;
+  return true;
 }
 
 bool ZenCallWasmFuncByIdx(ZenRuntimeRef Runtime, ZenInstanceRef Instance,
                           uint32_t FuncIdx, const ZenValue InArgs[],
                           uint32_t NumInArgs, ZenValue OutResults[],
                           uint32_t *NumOutResults) {
+  return ZenCallWasmFuncByIdxWithCapacity(Runtime, Instance, FuncIdx, InArgs,
+                                          NumInArgs, OutResults, 1,
+                                          NumOutResults);
+}
+
+bool ZenCallWasmFuncByIdxWithCapacity(ZenRuntimeRef Runtime,
+                                      ZenInstanceRef Instance, uint32_t FuncIdx,
+                                      const ZenValue InArgs[],
+                                      uint32_t NumInArgs, ZenValue OutResults[],
+                                      uint32_t Capacity,
+                                      uint32_t *NumOutResults) {
   ZEN_ASSERT(Runtime);
   ZEN_ASSERT(Instance);
   zen::runtime::Runtime *RT = unwrap(Runtime);
   zen::runtime::Instance *Inst = unwrap(Instance);
 
+  if (!NumOutResults || !Inst->getModule()->isValidFunc(FuncIdx)) {
+    return false;
+  }
+  *NumOutResults = Inst->getModule()->getFunctionType(FuncIdx)->NumReturns;
+  if (*NumOutResults > Capacity || (*NumOutResults && !OutResults)) {
+    return false;
+  }
   std::vector<zen::common::TypedValue> Args;
   copyArgsIn(InArgs, NumInArgs, Args);
 
   std::vector<zen::common::TypedValue> Results;
   bool Ret = RT->callWasmFunction(*Inst, FuncIdx, Args, Results);
-  ZEN_ASSERT(NumOutResults);
+  if (!Ret) {
+    *NumOutResults = 0;
+    return false;
+  }
   copyResultsOut(Results, OutResults, NumOutResults);
-  return Ret;
+  return true;
 }
 
 // ==================== Host Module ====================
@@ -300,7 +381,8 @@ ZenCreateHostModuleDesc(ZenRuntimeRef Runtime, const char *HostModName,
     FuncDesc._param_count = HostFuncDesc.NumArgs;
     FuncDesc._ret_count = HostFuncDesc.NumReturns;
     FuncDesc._func_type = reinterpret_cast<zen::common::WASMType *>(
-        std::malloc(sizeof(zen::common::WASMType) * HostFuncDesc.NumArgs));
+        std::malloc(sizeof(zen::common::WASMType) *
+                    (size_t(HostFuncDesc.NumArgs) + HostFuncDesc.NumReturns)));
     if (!FuncDesc._func_type) {
       ZEN_ABORT();
     }

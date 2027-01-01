@@ -2138,7 +2138,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     case RETURN: {
       int32_t NumReturns = static_cast<int32_t>(FuncTypeEntry.NumReturns);
       for (int32_t I = NumReturns - 1; I >= 0; --I) {
-        popValueType(FuncTypeEntry.ReturnTypes[I]);
+        popValueType(FuncTypeEntry.getReturnTypes()[I]);
       }
       resetStack();
       setStackPolymorphic(true);
@@ -2160,7 +2160,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         popValueType(ParamTypes[I - 1]);
       }
       for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
-        pushValueType(CalleeFuncType->ReturnTypes[I]);
+        pushValueType(CalleeFuncType->getReturnTypes()[I]);
       }
       // Only earlier internal functions have finalized summaries. Imports,
       // recursion and forward references remain unknown.
@@ -2203,11 +2203,6 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       popValueType(WASMType::I32);
 
       TypeEntry *CalleeFuncType = Mod.getDeclaredType(TypeIdx);
-      // Phase 1 keeps function/indirect-call signatures single-return until
-      // calling-convention Phase 2 (guards bytecode_visitor.h:1031 assert).
-      if (CalleeFuncType->NumReturns > PresetMaxNumReturns) {
-        throw getError(ErrorCode::TooManyReturns);
-      }
 
       int32_t NumParams = static_cast<int32_t>(CalleeFuncType->NumParams);
       for (int32_t I = NumParams; I > 0; --I) {
@@ -2216,7 +2211,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
 
       for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
-        pushValueType(CalleeFuncType->ReturnTypes[I]);
+        pushValueType(CalleeFuncType->getReturnTypes()[I]);
       }
       FuncCodeEntry.Stats |= Module::SF_table;
       if (SummaryReachable) {

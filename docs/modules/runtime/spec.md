@@ -40,6 +40,22 @@ also clears the trace. Native frame walking is not used for LLVM bodies.
 - **Instance**: Instantiated Module; function table, tables, memory, globals, etc.
 - **EVMInstance**: EVM-specific instance; EVM stack, memory, message stack, execution cache, etc.
 
+### Wasm resource limits
+
+- `RuntimeConfig::MaxWasmMemoryPages` counts 64 KiB pages per memory;
+  `MaxWasmTableElements` counts entries per fixed-size table. Imported and
+  internal minima are checked before allocating the instance layout.
+  The effective maxima at instantiation cannot exceed module or VM limits.
+  Denied growth returns false to the host and -1 to Wasm, without mutation.
+- `MaxWasmInstancesPerIsolation` counts live Wasm instances across modules
+  and pending starts in one isolation. Failed creation and deletion free
+  capacity. Serialize access to an isolation as before.
+- All three limits are inclusive and default to `UINT32_MAX`. Admission
+  checks instance capacity, then tables, then memories. Failures return
+  `WasmInstanceLimitExceeded`, `WasmTableLimitExceeded` or
+  `WasmMemoryLimitExceeded` in the instantiation phase. These limits do not
+  cover module loading, virtual address reservations, host memory or EVM.
+
 ### Isolation
 
 - **Managed**: `createManagedIsolation` / `deleteManagedIsolation`; lifecycle owned by Runtime
@@ -88,6 +104,12 @@ also clears the trace. Native frame walking is not used for LLVM bodies.
 - **Trap-safe argument buffer cleanup**: `callNativeGeneral` keeps up to 23 arguments on the stack; larger argument lists heap-allocate `ArgvNative` from `SysMemPool` and register it on `CallThreadState` (`setPendingNativeArgv` / `clearPendingNativeArgv` with an inline single slot plus overflow vector for nested calls). On `siglongjmp` unwinding, `~CallThreadState()` runs `releasePendingNativeArgv()` after `stopHandler()` to release pending buffers deterministically.
 
 ## External Contracts
+
+- **Wasm results**: With `WasmFeatures::MultiValue`, the module's `TypeEntry`
+  owns the full result vector. The interpreter copies packed cells. For two or
+  more results, compiled functions and native imports return void and publish
+  one eight-byte slot per value after instance globals. Callers copy slots in
+  declaration order before another call. Void and scalar native ABIs are unchanged.
 
 ### Dependencies
 
