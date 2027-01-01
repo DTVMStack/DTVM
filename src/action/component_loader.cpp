@@ -164,7 +164,8 @@ class ComponentLoader {
     auto *Core = Instance.Module->getFunctionType(CoreFuncs[Index]);
     if (Sig.Params.size() != Core->NumParams ||
         Core->NumReturns != (Sig.Result != Scalar::Void) ||
-        (Core->NumReturns && flatten(Sig.Result) != Core->getReturnType())) {
+        (Core->NumReturns &&
+         flatten(Sig.Result) != Core->getReturnTypes()[0])) {
       throw getError(ErrorCode::TypeMismatch);
     }
     for (size_t I = 0; I < Sig.Params.size(); ++I) {

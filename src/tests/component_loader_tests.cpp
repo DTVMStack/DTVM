@@ -165,6 +165,22 @@ TEST_F(ComponentTest, ChecksFramingAndCustomNames) {
   reject(Data, ErrorCode::UnexpectedEnd);
 }
 
+TEST_F(ComponentTest, RejectsMultiResultCoreFunctionForScalarLift) {
+  // The first result matches the lift, but the second cannot be discarded.
+  Bytes Core = CoreHeader;
+  section(Core, 1, {1, 0x60, 0, 2, 0x7f, 0x7f});
+  section(Core, 3, {1, 0});
+  section(Core, 7, {1, 1, 'f', 0, 0});
+  section(Core, 10, {1, 6, 0, 0x41, 1, 0x41, 2, 0x0b});
+  Bytes Data = Header;
+  section(Data, 1, Core);
+  section(Data, 2, {1, 0, 0, 0});
+  section(Data, 6, {1, 0, 0, 1, 0, 1, 'f'});
+  section(Data, 7, {1, 0x40, 0, 0, 0x79});
+  section(Data, 8, {1, 0, 0, 0, 0, 0});
+  reject(Data, ErrorCode::TypeMismatch);
+}
+
 TEST_F(ComponentTest, RejectsBadReferencesSignaturesAndUnsupportedForms) {
   reject(increment(0x77), ErrorCode::TypeMismatch);
   reject(increment(0x79, 0x78), ErrorCode::TypeMismatch);
