@@ -614,9 +614,17 @@ allocation. These rules are disabled for dWasm.
   non-null second successor proves demand for a third probe. With
   fewer than 127 requests left after this one, arm the later batch gate
   by locked compare-exchange from the sampler and resume at probe three.
-  Otherwise finish this request including its edit and decrement, then
-  resolve under the foreground lock. Preserve the red zone, volatile
-  integer registers and FP environment. Resume at the next request
+  Otherwise count demanded probes in a dead SIMD lane. Finish this
+  request including its edit and decrement. If fewer than eight links
+  led to another probe, continue in the ordinary scan for this batch.
+  Require two qualifying scans at most one initial bank trial (16
+  requests) apart, with at least 127 requests remaining after the
+  second. A distant qualifying scan starts a fresh observation. No
+  clocks, per-node guest checks or shared counters enter this decision.
+  Resolve under the foreground lock through one shared SysV bridge.
+  Each call site supplies an immutable record relative to its return
+  address. Preserve the red zone, volatile integer registers and FP
+  environment. Resume at the next request
   after the prologue using a proven dead probe register. Failure retains
   the ordinary scan at the same offset. Neither path replays a request.
   A stale resolver without depth evidence returns the sampler even for
@@ -653,8 +661,12 @@ allocation. These rules are disabled for dWasm.
   eight bytes per entry. Reusing a page earns one eviction credit.
   On insertion, scan from the oldest slot, consuming credits until an
   unprotected slot is found. If all were protected, evict the oldest.
-  After saturation, keep up to 24 additional descriptors in a lazily
-  allocated 192-byte trial history. Fresh misses enter history without
+  After saturation, allocate 24 trial descriptors on demand. Grow to
+  56 and then 120 trials on overflow, covering 32, 64 and 128 shapes
+  including residents. Keep the old ring if allocation fails. At
+  capacity, overwrite pairs from the end, lower slot first within
+  each pair. This avoids evicting in the same order as a sequential
+  scan in either direction. Fresh misses enter history without
   disturbing residents. A verified history hit exchanges positions
   with a replacement victim, earning the same credit as a resident hit.
   Losing a descriptor never unmaps a page or alters a published stub.

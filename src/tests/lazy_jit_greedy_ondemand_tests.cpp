@@ -1009,20 +1009,50 @@ TEST(LazyJitGreedyOndemand, SerialWalkFiltersOneOffExits) {
   auto Find = [&](unsigned Id) {
     return Cache.find(1, [=](unsigned Gate) { return Gate == Id; });
   };
-  for (unsigned I = 1; I <= 32; ++I) {
+  for (unsigned I = 1; I <= 128; ++I) {
     EXPECT_EQ(Find(I), 0u);
     Cache.insert({1, I, I + 64, 0});
   }
   for (unsigned Round = 0; Round < 3; ++Round)
-    for (unsigned I = 1; I <= 32; ++I)
+    for (unsigned I = 1; I <= 128; ++I)
       EXPECT_EQ(Find(I), I + 64);
   // A scan larger than the history can lose trials, never the last
   // eight confirmed residents.
-  for (unsigned I = 33; I <= 64; ++I)
+  for (unsigned I = 129; I <= 256; ++I)
     Cache.insert({1, I, I + 64, 0});
-  EXPECT_EQ(Find(33), 0u);
-  EXPECT_EQ(Find(32), 96u);
-  EXPECT_EQ(Find(64), 128u);
+  EXPECT_EQ(Find(129), 0u);
+  EXPECT_EQ(Find(128), 192u);
+  EXPECT_EQ(Find(256), 320u);
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkPricesObservedWork) {
+  if (!__builtin_cpu_supports("avx2"))
+    GTEST_SKIP() << "mutable lookup requires AVX2";
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.0.wasm");
+  // All 256 requests start at node 100. Only queries 256 and
+  // 256-Distance search for the deeper key. Keep the toggle masks zero.
+  auto Check = [&](unsigned Depth, unsigned Distance, bool Promote) {
+    auto LM = loadModule(Bytes, "walk_work", true, false, true);
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 1), 0);
+    auto *Base =
+        reinterpret_cast<uint8_t *>(LM.Inst->getDefaultMemoryInst().MemBase);
+    for (unsigned I = 1; I < Depth; ++I)
+      Base[16 * (99 + I)] = 100 + I;
+    Base[16 * (99 + Depth) + 4] = 1;
+    for (unsigned I = 0; I < 256; ++I)
+      Base[4096 + 8 * I] = 100;
+    Base[4100] = 1;
+    Base[4100 + 8 * (256 - Distance)] = 1;
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 256),
+              25600u + 2 * (Depth - 1));
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 1u + Promote);
+  };
+  Check(3, 1, false);
+  Check(8, 1, false);
+  Check(9, 1, true);
+  Check(64, 16, true);
+  Check(64, 17, false);
 }
 
 TEST(LazyJitGreedyOndemand, SerialWalkCountsOnlyRemainingTrips) {
@@ -1030,25 +1060,26 @@ TEST(LazyJitGreedyOndemand, SerialWalkCountsOnlyRemainingTrips) {
     GTEST_SKIP() << "mutable lookup requires AVX2";
   const auto Bytes =
       loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.0.wasm");
-  for (int Count : {127, 128, 129, 131, 256}) {
+  for (int Count : {127, 128, 129, 131, 132, 256}) {
     auto LM = loadModule(Bytes, "walk_resume", true, false, true);
     EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 1), 0);
     std::vector<TypedValue> Results;
     ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "init", {"200"}, Results));
     // Make the triggering edit toggle the link to node 200. Replaying
     // or skipping it changes the sum for queries 130..67 and 2..1.
-    if (Count == 131)
+    if (Count == 131 || Count == 132)
       reinterpret_cast<uint8_t *>(
           LM.Inst->getDefaultMemoryInst().MemBase)[6668] = 120;
     if (Count == 256)
       ASSERT_TRUE(
           LM.RT->callWasmFunction(*LM.Inst, "shallow_prefix", {}, Results));
     const auto Before = LM.Lazy->getForegroundCompileCount();
-    // 131 writes in the query which triggers the transition. 256
+    // 132 triggers the transition on the edit at countdown 131. 256
     // includes two shallow hits whose contributions must survive it.
     EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", Count),
-              Count == 256 ? 13002 : (Count == 131 ? 13200 : 12800));
-    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), Before + (Count > 127));
+              Count == 256 ? 13002
+                           : (Count == 131 || Count == 132 ? 13200 : 12800));
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), Before + (Count > 128));
   }
 }
 
