@@ -91,7 +91,9 @@ assert(std::get<uint32_t>(result) == 42);
 
 ### 3. Instantiation Flow
 
-**Instantiator::instantiate** order:
+After [Wasm resource admission](../runtime/spec.md#wasm-resource-limits),
+`Instantiator::instantiate` applies the configured ceilings to instance
+maxima without changing module declarations. Order:
 
 1. `instantiateGlobals`: Copy import/internal globals, initialize per `InitExpr`.
 2. `instantiateFunctions`: Fill `FunctionInstance` (Native uses FuncPtr, ByteCode uses CodePtr).

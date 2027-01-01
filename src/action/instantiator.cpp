@@ -6,6 +6,7 @@
 #include "common/enums.h"
 #include "common/type.h"
 #include "runtime/instance.h"
+#include "runtime/isolation.h"
 #include "utils/math.h"
 #include "utils/wasm.h"
 #include <algorithm>
@@ -252,6 +253,9 @@ void Instantiator::instantiateTables(Instance &Inst) {
       TableInst.MaxSize = Table.MaxSize;
     }
 
+    TableInst.MaxSize =
+        std::min(TableInst.MaxSize,
+                 Inst.Iso->getRuntime()->getConfig().MaxWasmTableElements);
     std::memset(TableElemStart, -1, TableInst.CurSize * sizeof(uint32_t));
     if (I < Mod.NumImportTables) {
       const auto &Elements = Mod.ImportTableTable[I].Host->Elements;
@@ -398,6 +402,9 @@ void Instantiator::instantiateMemories(Instance &Inst) {
       }
     }
 
+    MemInst.MaxPages =
+        std::min(MemInst.MaxPages,
+                 Inst.Iso->getRuntime()->getConfig().MaxWasmMemoryPages);
     uint64_t TotalMemSize =
         MemInst.CurPages * uint64_t(common::DefaultBytesNumPerPage);
     // WebAssembly Linear Memory spec allows declaring up to 65536 pages

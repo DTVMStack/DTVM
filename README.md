@@ -152,6 +152,23 @@ The experimental [C++ component loader](docs/modules/action/spec.md#scalar-compo
 can call scalar exports from one self-contained core module. It does not
 provide general `wasm32-wasip2` support or change the CLI.
 
+### Wasm resource limits (C++)
+
+Set inclusive limits before creating the runtime:
+
+```cpp
+zen::runtime::RuntimeConfig config;
+config.MaxWasmMemoryPages = 64;         // 4 MiB per linear memory
+config.MaxWasmTableElements = 1024;     // per table
+config.MaxWasmInstancesPerIsolation = 8;
+auto runtime = zen::runtime::Runtime::newRuntime(config);
+```
+
+Each field defaults to `UINT32_MAX` (no additional restriction). Zero is
+a real limit. Oversized minima or a full isolation fail instantiation;
+denied `memory.grow` returns -1 without changing memory. See the
+[runtime contract](docs/modules/runtime/spec.md#wasm-resource-limits).
+
 ## Use as a Rust library
 
 Refer to [rust_crate/README.md](rust_crate/README.md) for more details.

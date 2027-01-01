@@ -51,6 +51,7 @@ private:
   WNIEnvInternal WniEnv;
 
   std::unordered_map<Instance *, InstanceUniquePtr> InstancePool;
+  size_t PendingInstances = 0;
 #ifdef ZEN_ENABLE_EVM
   std::unordered_map<EVMInstance *, EVMInstanceUniquePtr> EVMInstancePool;
 #endif // ZEN_ENABLE_EVM
