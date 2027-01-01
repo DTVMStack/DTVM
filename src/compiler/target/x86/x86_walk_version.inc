@@ -898,6 +898,7 @@ struct WalkVersion {
     // The low lane always carries the newest complete result. Keep the
     // adjacent-only version when scratch is live or the wider clone grows
     // past its budget. Neither version borrows stack or guest storage.
+    uint8_t *Hint = nullptr;
     auto Build = [&](bool History, bool RingGroups) {
       enum {
         Tag,
@@ -943,7 +944,11 @@ struct WalkVersion {
         GiveUp,
         Suffix,
         Renewed,
-        FinishSuffix
+        FinishSuffix,
+        PriceDepth,
+        RetireTrial,
+        LastGroup,
+        LastMiss
       };
       auto Op = [&](unsigned O, unsigned L, unsigned R) {
         emitRR(Code, 0x66, 0x0f, O, L, R, false);
@@ -973,6 +978,10 @@ struct WalkVersion {
           Offset >= 0 && Offset <= INT32_MAX &&
           uint64_t(Bound) + Offset <= (uint64_t(Memory.InitialPages) << 16);
       const bool ReuseSuffix = Groups || RingGroups;
+      if (ReuseSuffix && !Hint && Memory.DeferredWalk &&
+          Memory.DeferredWalk->ProbeFeedback)
+        Hint = Memory.DeferredWalk->ProbeFeedback->take();
+      const bool Feedback = ReuseSuffix && Hint;
       auto Search = [&](unsigned Scalar, unsigned Done, unsigned Group,
                         unsigned Found) {
         if (Groups) {
@@ -983,24 +992,65 @@ struct WalkVersion {
           // word to the scalar tail. Test before adding, including at wrap.
           Labels[Group] = Code.size();
           emitRR(Code, 0, 0, 0x81, 7, D, false);
-          appendU32LE(Code, Bound - 16);
-          jump(Scalar, X86::COND_AE);
-          if (!emitMemOp(Code, Load, 1, 0xf3, 0x0f, 0x6f, Mask, false))
+          // Only the cold scan can borrow HitWord. The strict bound
+          // covers both unaligned loads and leaves exhaustion scalar.
+          // PACKSSDW keeps comparison masks in order, with two bits per
+          // word. Undo the intermediate advance and double BSF below.
+          const bool Pair = Feedback && Group == ColdGroup && Bound >= 64;
+          appendU32LE(Code, Bound - (Pair ? 32 : 16));
+          jump(Pair ? LastGroup : Scalar, X86::COND_AE);
+          auto CompareGroup = [&](unsigned X) {
+            if (!emitMemOp(Code, Load, 1, 0xf3, 0x0f, 0x6f, X, false))
+              return false;
+            Op(0x76, X, Tmp);
+            return true;
+          };
+          auto AdvanceGroup = [&] {
+            emitRR(Code, 0, 0, 0x83, 0, D, false);
+            Code.push_back(16);
+          };
+          if (!CompareGroup(Mask))
             return false;
-          // MOVDQU permits unaligned starts. PCMPEQD and PMOVMSKB set four
-          // bits per equal word, so BSF gives the first matching byte offset.
-          Op(0x76, Mask, Tmp);
+          if (Pair) {
+            AdvanceGroup();
+            if (!CompareGroup(HitWord))
+              return false;
+            Op(0x6b, Mask, HitWord);
+          }
           Op(0xd7, V, Mask);
           emitRR(Code, 0, 0, 0x85, V, V, false);
           jump(Found, X86::COND_NE);
-          emitRR(Code, 0, 0, 0x83, 0, D, false);
-          Code.push_back(16);
+          AdvanceGroup();
           jump(Group);
           Labels[Found] = Code.size();
           emitRR(Code, 0, 0x0f, 0xbc, V, V, false);
+          if (Pair) {
+            emitRR(Code, 0, 0, 0x83, 5, D, false);
+            Code.push_back(16);
+            emitRR(Code, 0, 0, 0x01, V, D, false);
+          }
           emitRR(Code, 0, 0, 0x01, V, D, false);
           emitRR(Code, 0, 0, 0x89, K, V, false);
           jump(Done);
+          if (Pair) {
+            // Five to eight remaining words can still use one group.
+            // Keep the last demanded value on exhaustion in scalar code.
+            Labels[LastGroup] = Code.size();
+            emitRR(Code, 0, 0, 0x81, 7, D, false);
+            appendU32LE(Code, Bound - 16);
+            jump(Scalar, X86::COND_AE);
+            if (!CompareGroup(Mask))
+              return false;
+            Op(0xd7, V, Mask);
+            emitRR(Code, 0, 0, 0x85, V, V, false);
+            jump(LastMiss, X86::COND_E);
+            emitRR(Code, 0, 0x0f, 0xbc, V, V, false);
+            emitRR(Code, 0, 0, 0x01, V, D, false);
+            emitRR(Code, 0, 0, 0x89, K, V, false);
+            jump(Done);
+            Labels[LastMiss] = Code.size();
+            AdvanceGroup();
+          }
         }
         Labels[Scalar] = Code.size();
         if (!Copy(Scan))
@@ -1031,6 +1081,54 @@ struct WalkVersion {
         Op(0xef, Upper, Upper);
       if (!Copy(Outer))
         return false;
+      constexpr unsigned FeedbackBytes = 64;
+      if (Feedback) {
+        // V is dead at entry and before Reload(Result). Emit a byte
+        // operand with zero disp8 (rbp/r13) and a SIB for r12.
+        auto HintOp = [&](bool Write) {
+          Code.push_back(char(0x48 | (V >> 3)));
+          Code.push_back(char(0xb8 | (V & 7)));
+          appendU64LE(Code, reinterpret_cast<uintptr_t>(Hint));
+          if (V >= 8)
+            Code.push_back(0x41);
+          if (Write)
+            Code.push_back(0x0f);
+          Code.push_back(char(Write ? 0x92 : 0x80));
+          Code.push_back(char((Write ? 0x40 : 0x78) | (V & 7)));
+          if ((V & 7) == 4)
+            Code.push_back(0x24);
+          Code.push_back(0);
+          if (!Write)
+            Code.push_back(0);
+        };
+
+        // Put both cold decisions in a single cache line before Learn.
+        // A failed trial defers maintenance until the first complete
+        // result of the next batch. It cannot renew its own debt.
+        const auto Start = Code.size();
+        HintOp(false);        // cmp byte [V], 0
+        Code.push_back(0x74); // je Learn
+        Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
+        emitRR(Code, 0, 0, 0x89, Trips, V, false);
+        emitRR(Code, 0, 0, 0x83, 0, V, false);
+        Code.push_back(Plan.Trial);
+        Save(Origin, V);
+        Code.push_back(char(0xeb)); // jmp Learn
+        Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
+
+        Labels[RetireTrial] = Code.size();
+        // The ordinary expiry arrives at age Trial-1. A deferred
+        // trial starts at Trial and consumes the hint. Unlike older
+        // samples, both can enter the shallow restart.
+        emitRR(Code, 0, 0, 0x83, 7, V, false);
+        Code.push_back(Plan.Trial);
+        jump(Expired, X86::COND_A);
+        HintOp(true); // setb byte [V], preserving the comparison
+        jump(PriceDepth);
+        if (Code.size() > Start + FeedbackBytes)
+          return false;
+        emitX86NopData(Code, Start + FeedbackBytes - Code.size());
+      }
       Labels[Learn] = Code.size();
       Push(Tag, D);
       Push(Query, K);
@@ -1087,7 +1185,11 @@ struct WalkVersion {
       const auto Retire = checkProofAge(Origin, Trips, V, Plan.expire(true));
       if (History) {
         jump(Commit, X86::COND_B);
-        jump(Expired, X86::COND_A);
+        if (Feedback) {
+          jump(RetireTrial, X86::COND_AE);
+          Labels[PriceDepth] = Code.size();
+        } else
+          jump(Expired, X86::COND_A);
         if (RingGroups) {
           // A bit above the low nibble means at least one cursor
           // advanced four strides, counting wrap. Cost estimate only.
@@ -1239,6 +1341,8 @@ struct WalkVersion {
       }
       unsigned Budget = History ? WalkProofPolicy::ProbeHistoryBytes
                                 : WalkProofPolicy::ProbeBytes;
+      if (Feedback)
+        Budget += FeedbackBytes + (Groups && Bound >= 64 ? 64 : 0);
       if (Groups || RingGroups) {
         // The optional restart must not displace an otherwise viable
         // grouped version. Redirect the exit only after the suffix fits.
@@ -2161,7 +2265,8 @@ struct WalkVersion {
     }
     // The serial resolver observed a short i32 parameter. Only defer
     // when the countdown is that parameter, through entry copies.
-    if (PatchBank && Memory.DeferredWalk && First == 1) {
+    if (PatchBank && Memory.DeferredWalk && Memory.DeferredWalk->CanDefer &&
+        First == 1) {
       const auto &Entry = *F->getCgBasicBlock(0);
       unsigned Source = Trips;
       for (auto I = Entry.end(); I != Entry.begin();) {
@@ -2928,8 +3033,11 @@ struct WalkVersion {
       constexpr unsigned Net = 11;
       constexpr unsigned Credit = 0x80;
       constexpr unsigned Pressure = Credit + 3;
+      constexpr unsigned Extension = 12;
       constexpr unsigned DepthLimit = 65535;
-      static_assert(2048 * DepthLimit <= INT32_MAX);
+      constexpr auto Price = LoopProofPolicy::summaries().Price;
+      static_assert(Price.usesToRepay(true) == 1 && Price.usesToRepay() == 2);
+      static_assert(2048 * Price.usesToRepay() * DepthLimit <= INT32_MAX);
       const unsigned EpochMask = DirectPatch ? 511 : 2047;
       auto StartTrial = [&] {
         if (Meter)
@@ -3127,9 +3235,9 @@ struct WalkVersion {
           Shared = SkipBlock(X86::COND_A);
         }
         const auto Extra = Code.size() - Before;
-        // VPEXTRD V, XMM14, 3. A nonzero twelfth tag also
-        // demonstrates pressure within this batch.
-        Bytes({0xc4, 0x63u ^ ((V >> 3) << 5), 0x79, 0x16, 0xf0u | (V & 7), 3});
+        // VPEXTRD V, XMM14, 0. Once the first eight slots spill
+        // into the high bank, also try to match the deeper suffix.
+        Bytes({0xc4, 0x63u ^ ((V >> 3) << 5), 0x79, 0x16, 0xf0u | (V & 7), 0});
         emitRR(Code, 0, 0, 0x85, V, V, false);
         jump(BankLearn, X86::COND_E);
         if (Meter)
@@ -3190,6 +3298,16 @@ struct WalkVersion {
         emitRR(Code, 0, 0, 0x39, V, A, false);
         emitRR(Code, 0, 0x0f, 0x47, A, V, false);
         emitRR(Code, 0, 0, 0x29, A, Net, false);
+        // VEXTRACTI128 XMM10,YMM14,1 followed by VPEXTRD lane 3.
+        // A full queue displaces a live tag. Charge an extra replay
+        // only in that case, leaving the depth credit unchanged.
+        static_assert(High == 14 && Scratch == 10);
+        Bytes({0xc4, 0x43, 0x7d, 0x39, 0xf2, 1});
+        Bytes({0xc4, 0x63u ^ ((V >> 3) << 5), 0x79, 0x16, 0xd0u | (V & 7), 3});
+        emitRR(Code, 0, 0, 0x85, V, V, false);
+        auto Free = SkipBlock(X86::COND_E);
+        emitRR(Code, 0, 0, 0x29, A, Net, false);
+        Patch(Free);
         // All registered suffixes are at least this long. Eviction
         // and quarantine may leave a conservative underestimate.
         Depth();
@@ -3351,23 +3469,49 @@ struct WalkVersion {
         Patch(Profitable);
         Bytes({0xc4, 0x63u ^ ((A >> 3) << 5), 0x79, 0x16, 0xf0u | (A & 7), 3});
         emitRR(Code, 0, 0, 0x85, A, A, false);
-        auto Small = SkipBlock(X86::COND_E);
-        HintOp(0xc6, 0);
-        Code.push_back(Pressure);
-        auto Complete = SkipBlock();
-        Patch(Small);
+        // Twelve live tags start a short trial. If the next paid
+        // batch contracts to 2..11, allow one extended trial. This
+        // is evidence of potential sharing, never an alias proof.
+        // At Pressure + 1 return to direct probing without crossing
+        // Pressure again. A single remaining tag decays normally.
+        auto Busy = SkipBlock(X86::COND_NE);
+        emitRR(Code, 0, 0, 0x31, A, A, false);
         HintOp(0x8a, A);
         emitRR(Code, 0, 0, 0x81, 7, A, false);
         appendU32LE(Code, Credit);
         auto Fresh = SkipBlock(X86::COND_BE);
+        emitRR(Code, 0, 0, 0x81, 7, A, false);
+        appendU32LE(Code, Pressure);
+        auto Decay = SkipBlock(X86::COND_NE);
+        Bytes({0xc4, 0x63u ^ ((A >> 3) << 5), 0x79, 0x16, 0xe8u | (A & 7), 1});
+        emitRR(Code, 0, 0, 0x85, A, A, false);
+        auto Single = SkipBlock(X86::COND_E);
+        HintOp(0xc6, 0);
+        Code.push_back(Pressure + Extension);
+        auto Extended = SkipBlock();
+        Patch(Single);
+        HintOp(0xc6, 0);
+        Code.push_back(Pressure - 1);
+        auto Migrated = SkipBlock();
+        Patch(Busy);
+        HintOp(0xc6, 0);
+        Code.push_back(Pressure);
+        auto Complete = SkipBlock();
+        Patch(Decay);
+        emitRR(Code, 0, 0, 0x81, 7, A, false);
+        appendU32LE(Code, Pressure + 1);
+        auto Restart = SkipBlock(X86::COND_E);
         emitRR(Code, 0, 0, 0xff, 1, A, false);
         HintOp(0x88, A);
         auto CompleteSmall = SkipBlock();
+        Patch(Restart);
         Patch(Fresh);
         HintOp(0xc6, 0);
         Code.push_back(Credit);
         Patch(Complete);
         Patch(CompleteSmall);
+        Patch(Extended);
+        Patch(Migrated);
         Patch(NoProfit);
         // Recreate the original countdown test at the exit.
         emitRR(Code, 0, 0, 0x85, Trips, Trips, false);

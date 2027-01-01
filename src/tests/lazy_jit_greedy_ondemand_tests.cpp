@@ -1186,6 +1186,33 @@ TEST(LazyJitGreedyOndemand, SerialWalkPromotedRegionObservesLinkEdits) {
   EXPECT_TRUE(LM.Inst->hasError());
 }
 
+TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/../linear_probes/linear_probes.2.wasm");
+  ASSERT_FALSE(Bytes.empty());
+  for (auto *Name : {"array", "probe"}) {
+    auto LM = loadModule(Bytes, Name, true, false, true);
+    auto Call = [&](int Count, int Expected) {
+      EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
+      return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy);
+    };
+    // All requests initially match the first word. Short calls do not
+    // consume feedback. A deferred batch cannot extend its own debt.
+    EXPECT_EQ(Call(128, 0), 1u);
+    EXPECT_EQ(Call(1, 0), 1u);
+    EXPECT_EQ(Call(128, 0), 0u);
+    EXPECT_EQ(Call(128, 0), 1u);
+    std::vector<TypedValue> Results;
+    ASSERT_TRUE(
+        LM.RT->callWasmFunction(*LM.Inst, "init", {"832", "9"}, Results));
+    // The first deferred search must observe the new table. Subsequent
+    // requests can requalify using a newly measured interval.
+    const int Expected = std::strcmp(Name, "array") == 0 ? 131456 : 9344;
+    EXPECT_EQ(Call(128, Expected), 0u);
+    EXPECT_EQ(Call(128, Expected), 0u);
+  }
+}
+
 TEST(LazyJitGreedyOndemand, SerialWalkRetriesExpiredTrials) {
   if (!__builtin_cpu_supports("avx2"))
     GTEST_SKIP() << "mutable lookup requires AVX2";
@@ -1260,6 +1287,17 @@ TEST(LazyJitGreedyOndemand, SerialWalkForgetsPressureAfterMigration) {
     Store(4096 + 8 * I, 1);
   for (auto Hint : {0x82u, 0x81u, 0x80u, 0x80u})
     EXPECT_EQ(Call(2048), Hint);
+
+  // A profitable contraction to two tags is evidence for sharing.
+  // A bounded extension must eventually try direct tags again.
+  for (unsigned I = 0; I < 256; ++I)
+    Store(4096 + 8 * I, 1 + 16 * (I % 12));
+  ASSERT_EQ(Call(2048), 0x83u);
+  for (unsigned I = 0; I < 256; ++I)
+    Store(4096 + 8 * I, 1 + 16 * (I % 2));
+  for (unsigned Hint = 0x8f; Hint >= 0x84; --Hint)
+    EXPECT_EQ(Call(2048), Hint);
+  EXPECT_EQ(Call(2048), 0x80u);
 }
 
 TEST(LazyJitGreedyOndemand, SerialWalkSharesOnlyEquivalentEntries) {

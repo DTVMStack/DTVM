@@ -672,7 +672,8 @@ allocation. These rules are disabled for dWasm.
   key repair does not need the pending root's high word, allow a total
   of 384 bytes for metered feedback in place of the 96-byte allowance.
   Count each completed replay in nodes, capped at 65535. Charge the
-  measured depth and credit only actual avoided suffix scans at the
+  measured depth once for a free slot and twice for replacement.
+  Credit only actual avoided suffix scans at the
   minimum observed depth. Both operations count a key and a link load
   per node. An evicted minimum can understate savings. This is a load
   estimate, not a cycle measurement. Every 2048 requests preserve the
@@ -681,9 +682,21 @@ allocation. These rules are disabled for dWasm.
   A positive final epoch sets the sign bit in the existing hint byte.
   This grants one retry without a penalty. If the twelfth tag was
   occupied, prefer the deeper suffix after eight demanded advances
-  on the next three profitable low-pressure batches. Check all the
+  on the next three profitable low-pressure batches. Within a batch
+  try composition when the ninth tag is present. A profitable drop
+  from at least twelve tags to two through eleven suggests a smaller
+  shared working set. Extend once for twelve batches, then retry
+  direct tagging. A single tag receives no extension. Check all the
   usual candidate, fingerprint and write guards. Negative completion
   forgets pressure. Races can affect the preference only.
+  Grouped arrays and open-addressed probes can use one distinct
+  byte from the same bounded table in the serial resolver. An unpaid
+  history trial biases age on the next eligible call. Complete its
+  first query and classify the measured distance before taking the
+  shallow restart or sampling deep scans. Never carry positions,
+  values or validity bits across calls. Budget one extra cache line
+  for feedback. A cold array scan may compare two four-word groups
+  when both fit strictly below the initially proven bound.
   Store only the live bytes of each fragment. The serial compiler
   remembers eight local templates per module in recency order. Page
   indices and a folded 24-bit exit prefix fit with a reuse bit in
