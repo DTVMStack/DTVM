@@ -7,6 +7,8 @@
 #include "common/errors.h"
 #include "runtime/destroyer.h"
 #include <map>
+#include <optional>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -17,9 +19,10 @@ class Runtime;
 namespace zen::action {
 
 using ComponentValue =
-    std::variant<std::monostate, bool, int32_t, uint32_t, int64_t, uint64_t>;
+    std::variant<std::monostate, bool, int32_t, uint32_t, int64_t, uint64_t,
+                 std::string, std::vector<uint8_t>>;
 
-// Closed components with direct scalar lifts only. RT must outlive this object.
+// Closed components with synchronous lifts only. RT must outlive this object.
 // Loading and calling throw common::Error on validation or execution failure.
 class ComponentInstance final {
 public:
@@ -38,27 +41,35 @@ private:
   ComponentInstance &operator=(const ComponentInstance &) = delete;
   friend class ComponentLoader;
 
-  enum class Scalar : uint8_t {
+  enum class ValueType : uint8_t {
     Void = 0,
     Bool = 0x7f,
     S32 = 0x7a,
     U32 = 0x79,
     S64 = 0x78,
-    U64 = 0x77
+    U64 = 0x77,
+    String = 0x73,
+    ByteList = 0x70
   };
+  static bool isBuffer(ValueType Type) {
+    return Type == ValueType::String || Type == ValueType::ByteList;
+  }
+
   struct Signature {
-    std::vector<Scalar> Params;
-    Scalar Result = Scalar::Void;
+    std::vector<ValueType> Params;
+    ValueType Result = ValueType::Void;
   };
   struct Lift {
     uint32_t FuncIdx;
     uint32_t TypeIdx;
+    std::optional<uint32_t> Realloc;
   };
 
   runtime::ModuleUniquePtr Module;
   runtime::IsolationUniquePtr Isolation;
   runtime::Instance *Core = nullptr;
-  std::vector<Signature> Types;
+  using TypeDef = std::variant<Signature, ValueType>;
+  std::vector<TypeDef> Types;
   std::map<std::string, Lift> Exports;
 };
 
