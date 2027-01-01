@@ -285,7 +285,7 @@ int main(int argc, char *argv[]) {
     CLIParser->add_option("--env", Envs, "Environment variables");
     CLIParser->add_option("--dir", Dirs, "Work directories");
     CLIParser->add_option("--gas-limit", GasLimit,
-                          "Gas limit (Wasm: interpreter fuel, disables JIT)");
+                          "Gas limit (Wasm: also sets execution fuel)");
     CLIParser->add_option("--log-level", LogLevel, "Log level")
         ->transform(CLI::CheckedTransformer(LogMap, CLI::ignore_case));
     CLIParser->add_option("--save-state", SaveStateFile,

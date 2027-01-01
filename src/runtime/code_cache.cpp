@@ -480,7 +480,8 @@ ModuleCodeCache &ModuleCodeCache::global() {
 
 bool ModuleCodeCache::isEligible(const Module &Mod,
                                  const RuntimeConfig &Config) {
-  if (!Config.EnableModuleCodeCache) {
+  // Cached artifacts do not distinguish instrumented code from unchecked code.
+  if (!Config.EnableModuleCodeCache || Mod.hasJITExecutionControls()) {
     return false;
   }
 #ifdef ZEN_ENABLE_SGX

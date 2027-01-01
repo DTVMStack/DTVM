@@ -381,6 +381,7 @@ public:
 
   Operand handleMemorySize();
 
+  void handleExecutionControls();
   Operand handleMemoryGrow(Operand Opnd);
 
   void handleMemoryInit(uint32_t DataIdx, Operand Dst, Operand Src,
@@ -393,9 +394,9 @@ public:
   void handleElemDrop(uint32_t ElemIdx);
   void handleTableCopy(uint32_t DstTableIdx, uint32_t SrcTableIdx, Operand Dst,
                        Operand Src, Operand Len);
-  void emitBulkMemoryVoidCall(uint64_t FuncAddr,
-                              std::initializer_list<MInstruction *> ExtraArgs,
-                              bool CanTrap);
+  void emitRuntimeVoidCall(uint64_t FuncAddr,
+                           std::initializer_list<MInstruction *> ExtraArgs,
+                           bool CanTrap);
 
   // ==================== Numeric Instruction Handlers ====================
 

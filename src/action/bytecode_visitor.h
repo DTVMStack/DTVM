@@ -295,6 +295,9 @@ private:
     while (Ip < IpEnd) {
       auto &CurBlock = Builder.getCurrentBlockInfo();
       uint8_t Opcode = *Ip++;
+      if (CurMod->hasJITExecutionControls() && CurBlock.reachable()) {
+        Builder.handleExecutionControls();
+      }
 
       switch (Opcode) {
       case Opcode::UNREACHABLE:
@@ -1688,8 +1691,8 @@ private:
       return Ip;
     }
 
-    // check opportunity for macro-fusion
-    if (Ip >= End) {
+    // A fused consumer would skip its own fuel check.
+    if (Ip >= End || CurMod->hasJITExecutionControls()) {
       auto Result = Builder.template handleCompareOp<Type, Opr>(CmpLHS, CmpRHS);
       push(Result);
       return Ip;

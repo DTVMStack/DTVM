@@ -57,7 +57,7 @@ C++ embedders can register [host globals, memories and funcref tables](docs/modu
 ZetaEngine provides comprehensive programming interfaces in C++, C, and Rust, enabling seamless integration as both a library and a command-line tool for Wasm execution.
 
 To bound unmodified Wasm, use `dtvm module.wasm -f run --gas-limit 100000`.
-This selects the interpreter even when a JIT was requested. C++ embedders can
+This keeps the requested interpreter or JIT mode. C++ embedders can
 also [cancel execution from another thread](docs/modules/runtime/spec.md#wasm-execution-controls).
 Additionally, it offers native support for Intel SGX enclaves, ensuring secure execution in trusted environments.
 

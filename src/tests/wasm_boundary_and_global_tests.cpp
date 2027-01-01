@@ -67,6 +67,7 @@ constexpr uint8_t kOpLoop = 0x03;
 constexpr uint8_t kOpEnd = 0x0b;
 constexpr uint8_t kOpBr = 0x0c;
 constexpr uint8_t kOpBrIf = 0x0d;
+constexpr uint8_t kOpBrTable = 0x0e;
 constexpr uint8_t kOpCall = 0x10;
 constexpr uint8_t kOpDrop = 0x1a;
 constexpr uint8_t kOpLocalGet = 0x20;
@@ -216,8 +217,7 @@ std::vector<EngineSpec> getEngineMatrix() {
   return Engines;
 }
 
-std::unique_ptr<Runtime> makeRuntime(const EngineSpec &Spec,
-                                     bool EnableMutableGlobals = false) {
+RuntimeConfig makeConfig(const EngineSpec &Spec, bool EnableMutableGlobals) {
   RuntimeConfig Cfg;
   Cfg.Mode = Spec.Mode;
   Cfg.DisableWasmMemoryMap = Spec.DisableMemoryMap;
@@ -241,7 +241,12 @@ std::unique_ptr<Runtime> makeRuntime(const EngineSpec &Spec,
 #else
   (void)EnableMutableGlobals;
 #endif
-  return Runtime::newRuntime(Cfg);
+  return Cfg;
+}
+
+std::unique_ptr<Runtime> makeRuntime(const EngineSpec &Spec,
+                                     bool EnableMutableGlobals = false) {
+  return Runtime::newRuntime(makeConfig(Spec, EnableMutableGlobals));
 }
 
 // Module importing 4 globals (i32, i64, f32, f64), optional mutability, plus
@@ -463,10 +468,10 @@ Bytes buildMemoryModule(uint32_t InitPages, bool HasMax, uint32_t MaxPages) {
   return Mod;
 }
 
-class WasmExecutionControlTest : public testing::Test {
+class WasmExecutionControlTest : public testing::TestWithParam<EngineSpec> {
 protected:
   Bytes Wasm;
-  RuntimeConfig Config;
+  RuntimeConfig Config = makeConfig(GetParam(), false);
   std::unique_ptr<Runtime> RT;
   Isolation *Iso = nullptr;
   Module *Mod = nullptr;
@@ -482,25 +487,33 @@ protected:
       appendSection(Wasm, 8, {0});
     }
     Bytes Code{2};
-    addCodeBody(Code, {}, Body);
+    addCodeBody(Code, {{1, kI32}}, Body);
     addCodeBody(Code, {}, {});
     appendSection(Wasm, kSecCode, Code);
 
-#ifdef ZEN_ENABLE_BUILTIN_WASI
-    Config.DisableWASI = true;
-#endif
+    instantiateRuntime();
+  }
+
+  void instantiateRuntime() {
+    Config.EnableModuleCodeCache = true;
     RT = Runtime::newRuntime(Config);
     ASSERT_NE(RT, nullptr);
-    ASSERT_EQ(RT->getConfig().Mode, RunMode::InterpMode);
+    ASSERT_EQ(RT->getConfig().Mode, GetParam().Mode);
     auto Loaded = RT->loadModule("controlled", Wasm.data(), Wasm.size());
     ASSERT_TRUE(bool(Loaded));
     Mod = *Loaded;
+#ifdef ZEN_ENABLE_JIT
+    if (GetParam().Mode != RunMode::InterpMode) {
+      ASSERT_NE(Mod->getCodeEntry(0)->JITCodePtr, nullptr);
+      EXPECT_FALSE(Mod->getCachedJITArtifact());
+    }
+#endif
     Iso = RT->createManagedIsolation();
     ASSERT_NE(Iso, nullptr);
   }
 };
 
-TEST_F(WasmExecutionControlTest, ExactBudgetAcrossCallsAndInstances) {
+TEST_P(WasmExecutionControlTest, ExactBudgetAcrossCallsAndInstances) {
   Config.WasmFuel = 3; // call, callee end, caller end
   ASSERT_NO_FATAL_FAILURE(load({kOpCall, 1}));
   auto First = Iso->createInstance(*Mod, 42);
@@ -513,23 +526,93 @@ TEST_F(WasmExecutionControlTest, ExactBudgetAcrossCallsAndInstances) {
   EXPECT_EQ((*First)->getError().getCode(),
             getError(ErrorCode::GasLimitExceeded).getCode());
   EXPECT_EQ((*First)->getRemainingFuel(), 0u);
+  EXPECT_EQ((*First)->getGas(), 42u);
   EXPECT_EQ((*Second)->getRemainingFuel(), 3u);
 }
 
-TEST_F(WasmExecutionControlTest, CannotSwitchControlledInstanceToJIT) {
+TEST_P(WasmExecutionControlTest, CannotEnableControlsAfterLoading) {
+  Wasm = buildMemoryModule(1, true, 1);
+  RT = Runtime::newRuntime(Config);
+  ASSERT_NE(RT, nullptr);
+  auto Loaded = RT->loadModule("unchecked", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(bool(Loaded));
+  Config.WasmFuel = 1;
+  RT->setConfig(Config);
+  Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto Created = Iso->createInstance(**Loaded);
+  ASSERT_TRUE(bool(Created));
+  EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
+  EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::InvalidArgument);
+}
+
+TEST_P(WasmExecutionControlTest, CannotSwitchControlledEngine) {
   Config.WasmFuel = 1;
   ASSERT_NO_FATAL_FAILURE(load({}));
   auto Created = Iso->createInstance(*Mod);
   ASSERT_TRUE(bool(Created));
-  Config.Mode = RunMode::SinglepassMode;
+  Config.Mode = GetParam().Mode == RunMode::SinglepassMode
+                    ? RunMode::MultipassMode
+                    : RunMode::SinglepassMode;
   RT->setConfig(Config);
   EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
   EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::InvalidArgument);
   EXPECT_EQ((*Created)->getRemainingFuel(), 1u);
 }
 
-TEST_F(WasmExecutionControlTest, StartLoopCannotEscapeBudget) {
-  Config.Mode = RunMode::MultipassMode;
+TEST_P(WasmExecutionControlTest, FusedCandidatesCostOnePerOperator) {
+  // local.get/set can fuse in the interpreter and compare/br_if in the JIT.
+  // Exit the block on the first iteration, skipping both nested ends.
+  Config.WasmFuel = 9;
+  ASSERT_NO_FATAL_FAILURE(load({kOpBlock, kVoid, kOpLoop, kVoid, kOpLocalGet, 0,
+                                kOpLocalSet, 0, kOpI32Const, 1, kOpI32Const, 0,
+                                kOpI32GeU, kOpBrIf, 1, kOpEnd, kOpEnd}));
+  auto Exact = Iso->createInstance(*Mod);
+  auto Short = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Exact) && bool(Short));
+  EXPECT_TRUE(RT->callWasmFunction(**Exact, 0, {}, Results));
+  EXPECT_EQ((*Exact)->getRemainingFuel(), 0u);
+  ASSERT_TRUE(RT->callWasmFunction(**Short, 1, {}, Results));
+  EXPECT_FALSE(RT->callWasmFunction(**Short, 0, {}, Results));
+  EXPECT_EQ((*Short)->getError().getCode(),
+            getError(ErrorCode::GasLimitExceeded).getCode());
+  EXPECT_EQ((*Short)->getRemainingFuel(), 0u);
+}
+
+TEST_P(WasmExecutionControlTest, ExhaustionPrecedesStore) {
+  Wasm = buildMemoryModule(1, true, 1);
+  Config.WasmFuel = 2;
+  ASSERT_NO_FATAL_FAILURE(instantiateRuntime());
+  auto Before = Iso->createInstance(*Mod);
+  Config.WasmFuel = 3;
+  RT->setConfig(Config);
+  auto After = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Before) && bool(After));
+  const std::vector<TypedValue> Args{TypedValue(4, WASMType::I32),
+                                     TypedValue(42, WASMType::I32)};
+  for (auto *Inst : {*Before, *After}) {
+    EXPECT_FALSE(RT->callWasmFunction(*Inst, 2, Args, Results));
+    EXPECT_EQ(Inst->getError().getCode(),
+              getError(ErrorCode::GasLimitExceeded).getCode());
+    EXPECT_EQ(Inst->getRemainingFuel(), 0u);
+  }
+  EXPECT_EQ((*Before)->getDefaultMemoryInst().MemBase[4], 0);
+  EXPECT_EQ((*After)->getDefaultMemoryInst().MemBase[4], 42);
+}
+
+TEST_P(WasmExecutionControlTest, BranchTableBackedgeExhaustsFuel) {
+  Config.WasmFuel = 101;
+  ASSERT_NO_FATAL_FAILURE(
+      load({kOpLoop, kVoid, kOpI32Const, 0, kOpBrTable, 0, 0, kOpEnd}));
+  auto Created = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Created));
+  EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
+  EXPECT_EQ((*Created)->getError().getCode(),
+            getError(ErrorCode::GasLimitExceeded).getCode());
+  EXPECT_EQ((*Created)->getRemainingFuel(), 0u);
+}
+
+TEST_P(WasmExecutionControlTest, StartLoopCannotEscapeBudget) {
   Config.WasmFuel = 100;
   ASSERT_NO_FATAL_FAILURE(load({kOpLoop, kVoid, kOpBr, 0, kOpEnd}, true));
   auto Created = Iso->createInstance(*Mod);
@@ -538,7 +621,7 @@ TEST_F(WasmExecutionControlTest, StartLoopCannotEscapeBudget) {
             getError(ErrorCode::GasLimitExceeded).getCode());
 }
 
-TEST_F(WasmExecutionControlTest, InterruptPrecedesZeroFuel) {
+TEST_P(WasmExecutionControlTest, InterruptPrecedesZeroFuel) {
   Config.WasmFuel = 0;
   Config.WasmInterrupt = std::make_shared<std::atomic<bool>>(true);
   ASSERT_NO_FATAL_FAILURE(load({}));
@@ -553,7 +636,7 @@ TEST_F(WasmExecutionControlTest, InterruptPrecedesZeroFuel) {
             getError(ErrorCode::GasLimitExceeded).getCode());
 }
 
-TEST_F(WasmExecutionControlTest, InterruptRawConditionalLoopFromAnotherThread) {
+TEST_P(WasmExecutionControlTest, InterruptRawConditionalLoopFromAnotherThread) {
   Config.WasmInterrupt = std::make_shared<std::atomic<bool>>(false);
   ASSERT_NO_FATAL_FAILURE(
       load({kOpLoop, kVoid, kOpI32Const, 1, kOpBrIf, 0, kOpEnd}));
@@ -569,6 +652,9 @@ TEST_F(WasmExecutionControlTest, InterruptRawConditionalLoopFromAnotherThread) {
   EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::WasmInterrupted);
   EXPECT_FALSE((*Created)->getRemainingFuel().has_value());
 }
+
+INSTANTIATE_TEST_SUITE_P(Engines, WasmExecutionControlTest,
+                         testing::ValuesIn(getEngineMatrix()));
 
 } // namespace
 

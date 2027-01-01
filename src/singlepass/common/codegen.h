@@ -859,6 +859,20 @@ public:
 
   Operand handleMemorySize() { return self().handleMemorySizeImpl(); }
 
+  void handleExecutionControls() {
+    static TypeEntry Sig{};
+    static const ArgumentInfo Args(&Sig);
+    emitCall(
+        Args, {}, [this] { self().saveGasVal(); },
+        [this] {
+          self().callAbsolute(uintptr_t(Instance::checkExecutionControlsOnJIT));
+        },
+        [this] {
+          self().loadGasVal();
+          self().checkCallException(true);
+        });
+  }
+
   Operand handleMemoryGrow(Operand Op) {
     return self().handleMemoryGrowImpl(Op);
   }

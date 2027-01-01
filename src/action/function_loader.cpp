@@ -1360,6 +1360,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
   constexpr size_t MaxPreparedBodySize = 256 * 1024;
   PrepareInterpreter =
       Mod.getRuntime()->getConfig().Mode == RunMode::InterpMode &&
+      Mod.getControlledMode() != RunMode::InterpMode &&
       FuncCodeEntry.CodeSize <= MaxPreparedBodySize &&
       FuncCodeEntry.CodeSize <= InterpreterByteBudget;
 #endif

@@ -1692,7 +1692,14 @@ void BaseInterpreterImpl::interpret() {
   Frame->blockPush(ControlStackPtr, IpEnd - 1, ValStackPtr,
                    FuncInst->NumReturnCells, LABEL_FUNCTION);
 
-  auto CheckDispatch = [ModInst] {
+  // Branches to non-loop labels and ELSE dispatch END for interpreter
+  // bookkeeping. Native branches jump past it, so only charge fallthrough END.
+  bool SkipTargetEnd = false;
+  auto CheckDispatch = [ModInst, &SkipTargetEnd] {
+    if (SkipTargetEnd) {
+      SkipTargetEnd = false;
+      return;
+    }
     ErrorCode Err = ModInst->checkExecutionControls();
     if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
       throwTrap(Err);
@@ -1762,6 +1769,9 @@ void BaseInterpreterImpl::interpret() {
         uint32_t Depth;
         Ip = readFastLEB(Ip, IpEnd, Depth);
         interpBlockPop(ControlStackPtr, ValStackPtr, Ip, Depth, Frame);
+        if constexpr (Controlled) {
+          SkipTargetEnd = (ControlStackPtr - 1)->LabelType != LABEL_LOOP;
+        }
         BREAK;
       }
       CASE(BR_IF) : {
@@ -1770,6 +1780,9 @@ void BaseInterpreterImpl::interpret() {
         uint32_t Cond = Frame->valuePop<int32_t>(ValStackPtr);
         if (Cond) {
           interpBlockPop(ControlStackPtr, ValStackPtr, Ip, Depth, Frame);
+          if constexpr (Controlled) {
+            SkipTargetEnd = (ControlStackPtr - 1)->LabelType != LABEL_LOOP;
+          }
         }
         BREAK;
       }
@@ -1780,6 +1793,9 @@ void BaseInterpreterImpl::interpret() {
         Ip = S.Ip;
         ValStackPtr = S.ValStackPtr;
         ControlStackPtr = S.ControlStackPtr;
+        if constexpr (Controlled) {
+          SkipTargetEnd = (ControlStackPtr - 1)->LabelType != LABEL_LOOP;
+        }
         BREAK;
       }
       CASE(DROP) : {
@@ -1821,6 +1837,9 @@ void BaseInterpreterImpl::interpret() {
         BREAK;
       }
       CASE(ELSE) : {
+        if constexpr (Controlled) {
+          SkipTargetEnd = true;
+        }
         Ip = (ControlStackPtr - 1)->TargetAddr;
         BREAK;
       }

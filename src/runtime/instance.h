@@ -244,6 +244,7 @@ public:
   // ==================== JIT Methods ====================
 
 #ifdef ZEN_ENABLE_JIT
+  static void checkExecutionControlsOnJIT(Instance *Inst);
   static int32_t growInstanceMemoryOnJIT(Instance *Inst,
                                          uint32_t GrowPagesDelta);
   static void memoryInitOnJIT(Instance *Inst, uint32_t DataIdx, uint32_t Dst,

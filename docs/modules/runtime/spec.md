@@ -264,11 +264,14 @@ auto RT = zen::runtime::Runtime::newRuntime(Config);
 // Another thread can request cancellation with Cancel->store(true).
 ```
 
-Either option selects the interpreter during validation, before module loading.
-Native JIT code does not poll. Do not switch execution modes after loading.
+Both options work in the interpreter, SinglePass and Multipass (including
+lazy compilation). Configure them before loading: generated code for an
+uncontrolled module contains no polls. Calling a controlled instance in a
+different mode or on a module loaded without controls returns `InvalidArgument`.
+Controlled JIT modules bypass the shared code cache in both directions.
 Each instance copies the initial budget before its start function. Calls share
 the remaining balance, visible via `Instance::getRemainingFuel()` while idle.
-An unset budget is unlimited; zero traps before the next dispatch with
+An unset budget is unlimited; zero traps before the next [operator](../action/spec.md#controlled-wasm-dispatch) with
 `GasLimitExceeded`. Instrumented gas (`createInstance`'s gas argument) is a
 separate counter: setting it alone does not meter raw Wasm.
 
