@@ -19,8 +19,9 @@ rotating helpers defeat a five-entry template directory.
 
 The cold sampler occupies existing page slack. A demanded third probe
 records one bit of demand through a monotone stub update. Generation
-still requires a later large enough batch. A late transition can leave
-one deep batch running without a proof. Only the admission decision
+on that evidence requires a later batch of at least 127. To bound
+the cost of a late transition, batches of 1024 or more keep the existing
+immediate path, including when the previous invocation stopped early. Only the admission decision
 is shared between instances. No guest memory or proof contents escape.
 
 The directory spends one avoided page allocation to protect an entry

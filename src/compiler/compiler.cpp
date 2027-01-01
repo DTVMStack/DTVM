@@ -1595,7 +1595,12 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
     if (Offset != stub_jmp::kTrampolineRel32) {
       auto *Entry = FuncStubCodePtr + 5 + Offset;
       const bool FirstDemand = LazyWalkGate::installed(Entry + 1);
-      auto *Gate = FirstDemand ? Entry + 1 : Entry;
+      const bool Sampling =
+          LazyWalkGate::installed(Entry + LazyWalkGate::SampleToGate);
+      if (Sampling && FirstArg < LazyWalkGate::Immediate)
+        return Entry;
+      auto *Gate = Sampling ? Entry + LazyWalkGate::SampleToGate
+                            : (FirstDemand ? Entry + 1 : Entry);
       if (!LazyWalkGate::installed(Gate) || FirstArg < LazyWalkGate::Threshold)
         return Entry;
       if (FirstDemand && FirstArg < LazyWalkGate::Immediate) {

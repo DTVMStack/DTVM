@@ -80,6 +80,12 @@ struct LazyWalkGate {
   // Execute up to two demanded probes per query in cold page slack.
   // A third probe arms the argument gate for a later invocation. Never
   // restart the current batch: its stores may already be visible.
+  // Reserve a recognizable entry offset for the sampler. Keep the
+  // 12-byte large-batch guard before the aligned guest prologue.
+  static constexpr size_t SampleTail = 1024 + 12;
+  static constexpr size_t SampleToGate = SampleTail - Size;
+  static_assert(SampleTail < zen::common::CodeMemPool::PageSize);
+
   static uint8_t *sample(uint8_t *Cold, size_t Used, uint8_t *Gate,
                          uint8_t *Stub, const WalkRegion &R) {
     auto *Fallback = Gate - 1;
@@ -90,9 +96,11 @@ struct LazyWalkGate {
         R.InnerOffset >= Used ||
         (reinterpret_cast<uintptr_t>(Stub + 1) & 63) > 60)
       return Fallback;
-    const auto Start = (Used + 63) & ~size_t(63);
+    if (size_t(Gate - Cold) < Used + SampleToGate)
+      return Fallback;
+    const size_t Start = Gate - Cold - SampleToGate;
     llvm::SmallVector<char, 320> Code;
-    Code.append(Cold, Cold + R.ScanOffset);
+
     auto Word = [&](int32_t Value) {
       auto *P = reinterpret_cast<const char *>(&Value);
       Code.append(P, P + 4);
@@ -111,22 +119,27 @@ struct LazyWalkGate {
       Code.push_back(char(0xe9));
       Word(int32_t(Offset) - int32_t(Start + Code.size() + 4));
     };
+    // A few shallow requests cannot predict a whole large batch.
+    // Resolve before entering the frame or executing a guest load.
+    Code.push_back(char(0x81));
+    Code.push_back(char(0xfe)); // cmp esi, Immediate
+    Word(Immediate);
+    Bind(Branch(3), SampleToGate); // jae gate
+    Code.append(Cold, Cold + R.ScanOffset);
     constexpr unsigned Equal = 4, NotEqual = 5;
     const auto Loop = Code.size();
     R.Prefix.appendTo(Code);
-    auto Probe = [&] {
-      R.Read.appendTo(Code);
-      R.Compare.appendTo(Code);
-      auto Hit = Branch(Equal);
-      R.Advance.appendTo(Code);
-      return Hit;
-    };
-    auto First = Probe();
+    R.Read.appendTo(Code);
+    R.Compare.appendTo(Code);
+    auto First = Branch(Equal);
+    R.Advance.appendTo(Code);
     auto Empty = Branch(Equal);
-    auto Second = Probe();
-    auto Deep = Branch(NotEqual);
-    for (auto At : {First, Empty, Second})
-      Bind(At, Code.size());
+    R.Read.appendTo(Code);
+    R.Compare.appendTo(Code);
+    auto Follow = Branch(NotEqual);
+    const auto Join = Code.size();
+    Bind(First, Join);
+    Bind(Empty, Join);
     R.Predicate.appendTo(Code);
     auto Skip = Branch(R.Skip);
     R.Update.appendTo(Code);
@@ -135,7 +148,11 @@ struct LazyWalkGate {
     Bind(Branch(NotEqual), Loop);
     Resume(R.ExitOffset);
 
-    Bind(Deep, Code.size());
+    // Keep the second match on the fallthrough edge. Only a mismatch
+    // demands another link load, and a null link still joins normally.
+    Bind(Follow, Code.size());
+    R.Advance.appendTo(Code);
+    Bind(Branch(Equal), Join);
     // The wide bank proves all vector aliases dead. Preserve the full
     // GPRs without touching the guest frame. CAS only from this sampler,
     // so a late observation cannot downgrade a promoted stub.

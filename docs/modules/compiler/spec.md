@@ -612,7 +612,9 @@ allocation. These rules are disabled for dWasm.
   observe the guest scan in unused cold page space. Run two probes
   per request, including the original shallow exits and updates. A
   non-null second successor arms the gate for a later batch of at
-  least 127. Continue the current batch from the third probe in the
+  least 127. A batch of 1024 or more requests still enters the resolver
+  before the prologue, bounding lost opportunities on abrupt changes
+  in depth. Continue the sampling batch from the third probe in the
   original loop. No guest query restarts. The only shared observation
   is the stub transition, using locked compare-exchange from the
   sampler address. A stale sampler cannot replace a newer entry.

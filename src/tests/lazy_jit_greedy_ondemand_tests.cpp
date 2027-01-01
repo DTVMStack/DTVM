@@ -1026,10 +1026,12 @@ TEST(LazyJitGreedyOndemand, SerialWalkWaitsForDepth) {
       EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
     Call(1);
     Call(127);
-    Call(1024);
+    Call(1023);
     ASSERT_EQ(LM.Lazy->getForegroundCompileCount(), 1u);
     if (StartShort)
       EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
+    Call(1024);
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), StartShort ? 2u : 1u);
   }
 }
 
