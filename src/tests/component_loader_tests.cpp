@@ -90,9 +90,10 @@ protected:
   std::unique_ptr<ComponentInstance> load(const Bytes &Data) {
     return ComponentInstance::load(*RT, Data.data(), Data.size());
   }
-  void reject(const Bytes &Data, ErrorCode Code) {
+  void reject(const Bytes &Data, ErrorCode Code,
+              const ComponentInstance::WitWorld &World = {}) {
     try {
-      load(Data);
+      ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World);
       FAIL() << "accepted invalid component";
     } catch (const Error &Err) {
       EXPECT_EQ(Err.getCode(), Code) << Err.getFormattedMessage();
@@ -149,6 +150,100 @@ const RunMode Engines[] = {
 #endif
 };
 
+// Append to increment() (wasm-tools 1.239.0 parse, validate, component wit):
+//   (instance (export "next" (func 1)))
+//   (export "math" (instance 0))
+//   (export "other" (instance 1))
+void exportInterfaces(Bytes &Data) {
+  section(Data, 5, {1, 1, 1, 0, 4, 'n', 'e', 'x', 't', 1, 1});
+  section(Data, 11, {1, 0, 4, 'm', 'a', 't', 'h', 5, 0, 0});
+  section(Data, 11, {1, 0, 5, 'o', 't', 'h', 'e', 'r', 5, 1, 0});
+}
+
+using Kind = ComponentInstance::ValueType;
+const ComponentInstance::WitFunction Next{{{"x", Kind::U32}}, Kind::U32};
+
+TEST(ComponentLoader, BindsWorldAcrossEngines) {
+  for (auto Mode : Engines) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    auto RT = runtimeFor(Mode);
+    ASSERT_TRUE(RT);
+    auto Data = increment();
+    exportInterfaces(Data);
+    // Same member name, distinct signed signature and function index.
+    section(Data, 7, {1, 0x40, 1, 1, 'x', 0x7a, 0, 0x7a});
+    section(Data, 8, {1, 0, 0, 0, 0, 1});
+    section(Data, 5, {1, 1, 1, 0, 4, 'n', 'e', 'x', 't', 1, 2});
+    section(Data, 11, {1, 0, 1, 's', 5, 3, 0});
+    ComponentInstance::WitWorld World;
+    World.Functions["increment"] = Next;
+    World.Interfaces["math"]["next"] = Next;
+    World.Interfaces["s"]["next"] = {{{"x", Kind::S32}}, Kind::S32};
+    auto Instance =
+        ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World);
+    Bytes{}.swap(Data);
+    EXPECT_EQ(Instance->call("increment", {uint32_t(41)}),
+              ComponentValue(uint32_t(42)));
+    EXPECT_EQ(Instance->callInterface("math", "next", {UINT32_MAX}),
+              ComponentValue(uint32_t(0)));
+    EXPECT_EQ(Instance->callInterface("other", "next", {uint32_t(1)}),
+              ComponentValue(uint32_t(2)));
+    EXPECT_EQ(Instance->callInterface("s", "next", {INT32_MAX}),
+              ComponentValue(INT32_MIN));
+    EXPECT_THROW(Instance->call("next", {uint32_t(1)}), Error);
+    EXPECT_THROW(Instance->callInterface("math", "increment", {uint32_t(1)}),
+                 Error);
+    EXPECT_THROW(Instance->callInterface("missing", "next", {uint32_t(1)}),
+                 Error);
+    EXPECT_THROW(Instance->callInterface("math", "next", {int32_t(1)}), Error);
+
+    Data = echo();
+    exportInterfaces(Data);
+    World = {};
+    World.Interfaces["math"]["next"] = {{{"x", Kind::ByteList}},
+                                        Kind::ByteList};
+    auto Lists =
+        ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World);
+    Bytes Binary{0xff, 0, 0x80};
+    EXPECT_EQ(Lists->callInterface("math", "next", {Binary}),
+              ComponentValue(Binary));
+    World.Interfaces["math"]["next"] = {{{"x", Kind::String}}, Kind::String};
+    EXPECT_THROW(
+        ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World),
+        Error);
+  }
+}
+
+TEST_F(ComponentTest, RejectsWorldMismatches) {
+  auto Data = increment();
+  exportInterfaces(Data);
+  ComponentInstance::WitWorld World;
+  World.Interfaces["missing"] = {};
+  reject(Data, ErrorCode::CannotFindFunction, World);
+  World = {};
+  World.Functions["next"] = Next;
+  reject(Data, ErrorCode::CannotFindFunction, World);
+  World = {};
+  World.Interfaces["math"]["increment"] = Next;
+  reject(Data, ErrorCode::CannotFindFunction, World);
+  World = {};
+  auto &Func = World.Interfaces["math"]["next"];
+  Func = Next;
+  Func.Result = Kind::S32;
+  reject(Data, ErrorCode::TypeMismatch, World);
+  Func = Next;
+  Func.Params.front().first = "y";
+  reject(Data, ErrorCode::TypeMismatch, World);
+  Func = Next;
+  Func.Params.front().second = Kind::Bool;
+  reject(Data, ErrorCode::TypeMismatch, World);
+  Func.Params.clear();
+  reject(Data, ErrorCode::TypeMismatch, World);
+  Func = Next;
+  EXPECT_NO_THROW(
+      ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World));
+}
+
 TEST(ComponentLoader, CopiesStringsAndByteListsAcrossEngines) {
   for (auto Mode : Engines) {
     auto RT = runtimeFor(Mode);
@@ -196,6 +291,38 @@ Bytes aggregate(const Bytes &Param, const Bytes &Result, bool Direct = false,
   }
   section(Data, 11, {1, 0, 1, 'f', 1, 2, 0});
   return Data;
+}
+
+TEST_F(ComponentTest, ValidatesInterfaceDefinitions) {
+  auto Data = increment();
+  section(Data, 5, {1, 1, 2, 0, 1, 'x', 1, 0, 0, 1, 'x', 1, 1});
+  reject(Data, ErrorCode::DuplicateExportName);
+  Data = increment();
+  section(Data, 5, {1, 1, 1, 0, 1, 'x', 1, 2});
+  reject(Data, ErrorCode::UnknownFunction);
+  Data = increment();
+  section(Data, 11, {1, 0, 1, 'x', 5, 0, 0});
+  reject(Data, ErrorCode::InvalidType);
+  Data = increment();
+  exportInterfaces(Data);
+  section(Data, 11, {1, 0, 4, 'm', 'a', 't', 'h', 1, 0, 0});
+  reject(Data, ErrorCode::DuplicateExportName);
+  Data = increment();
+  section(Data, 5, {1, 1, 1, 0, 1, 'x', 1});
+  reject(Data, ErrorCode::UnexpectedEnd);
+  Data = Header;
+  section(Data, 5, {1, 1, 0x80, 0x80, 4});
+  reject(Data, ErrorCode::SectionSizeTooLarge);
+  for (const auto &Payload :
+       {Bytes{1, 0, 0, 0}, Bytes{1, 1, 1, 0, 1, 'x', 5, 0},
+        Bytes{1, 1, 1, 0, 1, '-', 1, 0}}) {
+    Data = increment();
+    section(Data, 5, Payload);
+    reject(Data, ErrorCode::UnsupportedComponentFeature);
+  }
+  Data = aggregate(Pair, Choice);
+  section(Data, 5, {1, 1, 1, 0, 1, 'x', 1, 2});
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
 }
 
 TEST(ComponentLoader, AggregateBoundariesAcrossEngines) {

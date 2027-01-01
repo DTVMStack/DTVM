@@ -156,6 +156,8 @@ The experimental [C++ component loader](docs/modules/action/spec.md#closed-compo
 supports scalars, UTF-8 strings, `list<u8>`, and named records and variants
 in synchronous exports from one self-contained core module. Records have
 1–16 `u32` fields; variants have 1–16 cases with optional `u32` payloads.
+Hosts can check a WIT world export subset and call inline interface functions
+with scalar, string or `list<u8>` signatures via C++ descriptors.
 This does not provide general `wasm32-wasip2` support or change the CLI.
 
 ### Wasm resource limits (C++)
