@@ -1603,6 +1603,7 @@ uint8_t *LazyJITCompiler::resolveFunction(uint8_t *FuncStubCodePtr,
   bool Serialize = CompactReactor || PrivateFunctions;
 #ifdef ZEN_LAZY_WALK_GATE
   WalkRegion Deferred;
+  WalkFeedbackSource Feedback{WalkFeedback, NextFeedback, FeedbackSlots};
   Serialize |= !ThreadPool;
 #endif
   if (Serialize)
@@ -1658,13 +1659,8 @@ uint8_t *LazyJITCompiler::resolveFunction(uint8_t *FuncStubCodePtr,
       auto Timer =
           Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
       uint8_t *Hint = nullptr;
-      if (Recipe.LocalBytes && Recipe.LinkIndex < 16 && Recipe.Predicate.Size &&
-          NextFeedback < FeedbackSlots) {
-        if (!WalkFeedback)
-          WalkFeedback.reset(new (std::nothrow) uint8_t[FeedbackSlots]());
-        if (WalkFeedback)
-          Hint = &WalkFeedback[NextFeedback++];
-      }
+      if (Recipe.LocalBytes && Recipe.LinkIndex < 16 && Recipe.Predicate.Size)
+        Hint = Feedback.take();
       auto *Hot = LazyWalkGate::promote(Gate, Pool, Recipe, Hint);
       Stats.stopRecord(Timer);
       if (Hot != LazyWalkGate::body(Gate)) {
@@ -1677,8 +1673,10 @@ uint8_t *LazyJITCompiler::resolveFunction(uint8_t *FuncStubCodePtr,
       }
       JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Hot);
       return Hot;
-    } else if (FirstArg < LazyWalkGate::Threshold) {
+    } else {
       Deferred.ExitBlock = 0;
+      Deferred.CanDefer = FirstArg < LazyWalkGate::Threshold;
+      Deferred.ProbeFeedback = &Feedback;
       WalkRequest = &Deferred;
     }
   }

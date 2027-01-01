@@ -7,9 +7,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <type_traits>
 
 namespace COMPILER {
+// Only the serialized resolver hands out cells. Generated code may race
+// on one hint but never on allocation, and no live cell is recycled.
+struct WalkFeedbackSource {
+  std::unique_ptr<uint8_t[]> &Storage;
+  unsigned &Next;
+  unsigned Capacity;
+
+  uint8_t *take() {
+    if (Next >= Capacity)
+      return nullptr;
+    if (!Storage)
+      Storage.reset(new (std::nothrow) uint8_t[Capacity]());
+    return Storage ? &Storage[Next++] : nullptr;
+  }
+};
+
 // Immutable recipe for a validated mutable walk. Only relocation-free
 // fragments and physical registers survive disposal of the compiler arena.
 struct WalkRegion {
@@ -40,6 +58,9 @@ struct WalkRegion {
   Fragment Prefix, Predicate, Update, Latch, Read, Compare, Advance;
   // Transient, only used while emitting the cold entry.
   unsigned InnerOffset;
+  // Neither the source nor the initial call policy is serialized.
+  WalkFeedbackSource *ProbeFeedback = nullptr;
+  bool CanDefer = true;
 
   // Store a fixed header immediately below the gate, followed downwards
   // by length-prefixed fragments. The RX copy contains no unused capacity.
