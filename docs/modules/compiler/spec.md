@@ -626,9 +626,16 @@ allocation. These rules are disabled for dWasm.
   tag queue earns a full reuse window. Subsequent renewals require
   an actual shortcut. A conflicting link can clear the queue, but
   extension never clears its quarantine or overrides retirement.
+  For promoted conditional link edits with distinct index, address
+  and scratch registers, run two ordinary comparisons before starting
+  the trial. After a second mismatch, initialize the empty bank with
+  the second cursor and resume before its link check. Shallow writes
+  precede any bank state. Allow 192 additional bytes within the same
+  page for this path.
   Store only the live bytes of each fragment. The serial compiler
-  remembers the last four newly generated local entries per module in
-  FIFO order. To reuse an entry, require equal
+  remembers the five most recently used local templates per module.
+  Four bytes or fewer from the exit can reject a mismatch. Regardless
+  of this prefix, to reuse an entry require equal
   packed recipes and equal complete cold bodies of at most 4096 bytes.
   All fixups must be local branches, excluding even a recursive call.
   This covers the original fallback and return code targeted by the

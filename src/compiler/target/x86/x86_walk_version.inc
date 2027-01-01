@@ -2883,21 +2883,63 @@ struct WalkVersion {
     if (PatchBank) {
 
       const unsigned EpochMask = DirectPatch ? 511 : 2047;
+      auto StartTrial = [&] {
+        // This tier already requires all sixteen vector aliases to be
+        // dead. VZEROALL clears the footprint, keys, tags and quarantine.
+        Bytes({0xc5, 0xfc, 0x77});
+        // Before the first deep miss, budget one root rotation per use
+        // needed to repay an occupied summary. Age is subtracted modulo
+        // i32, so biasing the origin needs no check in the scan or latch.
+        // Only a completed deep scan or proven shortcut earns more time.
+        constexpr unsigned Bias = WalkProofPolicy::sharedExpiry().Threshold -
+                                  WalkProofPolicy::SharedTrial;
+        static_assert(Bias > 0 && Bias <= 127);
+        emitRR(Code, 0, 0, 0x89, Trips, V, false);
+        emitRR(Code, 0, 0, 0x83, 0, V, false);
+        Code.push_back(Bias);
+        SaveBank(Age, V);
+      };
+      // Keep the first two comparisons in ordinary guest order. A
+      // second mismatch is the first evidence that a longer walk may
+      // pay for a trial. Do not charge shallow hits for tracking writes.
+      const bool SampleDepth =
+          Recipe && TrackLinks && !DirectPatch && D != A && D != V && A != V;
+      if (SampleDepth) {
+        Labels[PlainProbe] = Code.size();
+        if (!Copy(First))
+          return false;
+        ProbeNode(PlainBody, PlainBody, false);
+        ReadAndCompare();
+        jump(BankWalk, X86::COND_NE);
+        Labels[PlainBody] = Code.size();
+        if (!Copy(Join))
+          return false;
+        jump(Plain, Skip);
+        if (!CopyBlock(Join + 1))
+          return false;
+        Labels[Plain] = Code.size();
+        if (!Copy(Last))
+          return false;
+        jump(PlainProbe, X86::COND_NE);
+        jump(End);
+        Labels[BankWalk] = Code.size();
+        StartTrial();
+        // Empty tags cannot match D. Reproduce BindSuffix's candidate
+        // and depth counter, then resume before the first link check.
+        // D and the scaled address A survived the second comparison.
+        SaveBank(Scratch, D);
+        VectorRR(0, 0x16, Age, Scratch, false);
+        Vec(0x76, Scratch, Scratch);
+        jump(AfterHead);
+        // Neither edge falls through. Keep the existing learning loop
+        // at the same cache-line offset for long batches.
+        const auto Size = Code.size() - Labels[PlainProbe];
+        if (Size > WalkProofPolicy::PlainTrialBytes)
+          return false;
+        emitX86NopData(Code, (64 - Size % 64) % 64);
+      }
       Labels[BankStart] = Code.size();
-      // This tier already requires all sixteen vector aliases to be
-      // dead. VZEROALL clears the footprint, keys, tags and quarantine.
-      Bytes({0xc5, 0xfc, 0x77});
-      // Before the first deep miss, budget one root rotation per use
-      // needed to repay an occupied summary. Age is subtracted modulo
-      // i32, so biasing the origin needs no check in the scan or latch.
-      // Only a completed deep scan or proven shortcut earns more time.
-      constexpr unsigned Bias = WalkProofPolicy::sharedExpiry().Threshold -
-                                WalkProofPolicy::SharedTrial;
-      static_assert(Bias > 0 && Bias <= 127);
-      emitRR(Code, 0, 0, 0x89, Trips, V, false);
-      emitRR(Code, 0, 0, 0x83, 0, V, false);
-      Code.push_back(Bias);
-      SaveBank(Age, V);
+      StartTrial();
       Labels[BankReady] = Code.size();
       if (!Copy(First))
         return false;
@@ -2940,6 +2982,8 @@ struct WalkVersion {
         }
         ReadAndCompare();
         jump(BankDone, X86::COND_E);
+        if (SampleDepth && !LastInGroup)
+          Labels[AfterHead] = Code.size();
         LoadExcluded(V);
         emitRR(Code, 0, 0, 0x39, V, A, false);
         jump(BankScan, X86::COND_E);
@@ -3096,7 +3140,8 @@ struct WalkVersion {
       Labels[BankExit] = Code.size();
       Bytes({0xc5, 0xf8, 0x77});
       Labels[End] = Code.size();
-      return finish(WalkProofPolicy::SharedFilterBytes);
+      return finish(WalkProofPolicy::SharedFilterBytes +
+                    (SampleDepth ? WalkProofPolicy::PlainTrialBytes : 0));
     }
     // A tagged query without an aliasing update can scan a different root
     // without using any saved fields. Keep this shared pair before the variable

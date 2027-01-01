@@ -52,6 +52,8 @@ ZetaEngine currently supports three execution modes: `lazy-jit` mode (also known
 
 **FLAS Mode**: Function Level Adaptive hot-Switching mode
 
+C++ embedders can register [host globals, memories and funcref tables](docs/modules/runtime/spec.md) with `Runtime::registerHostImport` before loading a Wasm module. Each instance receives its own copy of the host initializers.
+
 ZetaEngine provides comprehensive programming interfaces in C++, C, and Rust, enabling seamless integration as both a library and a command-line tool for Wasm execution.
 
 To bound unmodified Wasm, use `dtvm module.wasm -f run --gas-limit 100000`.
@@ -142,6 +144,10 @@ You can include the `src/zetaengine.h` or `src/zetaengine-c.h` in you projects, 
 
 Refer to the `example/c_api/main.c` file for an example of how to incorporate ZetaEngine into a C project.
 
+The experimental [C++ component loader](docs/modules/action/spec.md#scalar-component-loader)
+can call scalar exports from one self-contained core module. It does not
+provide general `wasm32-wasip2` support or change the CLI.
+
 ## Use as a Rust library
 
 Refer to [rust_crate/README.md](rust_crate/README.md) for more details.
@@ -186,6 +192,18 @@ dtvm --mode multipass i32.wasm
 
 ```
 Refer to [docs/user-guide.md](docs/user-guide.md) for command-line arguments.
+
+### Precompiled Wasm
+
+On Linux x86-64, compile once with SinglePass and run the result in a new
+process. **Only load artifacts you trust as native executables.**
+
+```sh
+dtvm i32.wasm --precompile i32.dtvm
+dtvm i32.dtvm --load-precompiled -f add --args 2 3
+```
+
+See [artifact compatibility and the C++ API](docs/user-guide.md#precompiled-wasm).
 
 ## Roadmap
 

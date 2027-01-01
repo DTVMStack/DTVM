@@ -525,12 +525,90 @@ uint8_t *Tier0SinglepassCompiler::compileFunction(uint32_t) {
 size_t Tier0SinglepassCompiler::getNumOSRSites() const { return 0; }
 #endif
 
-void JITCompiler::compile(Module *Mod) {
+// Order is part of the persistent image ABI.
+static const uintptr_t Helpers[] = {
+    uintptr_t(Instance::triggerInstanceExceptionOnJIT),
+    uintptr_t(Instance::throwInstanceExceptionOnJIT),
+    uintptr_t(Instance::growInstanceMemoryOnJIT),
+    uintptr_t(Instance::memoryInitOnJIT),
+    uintptr_t(Instance::dataDropOnJIT),
+    uintptr_t(Instance::memoryCopyOnJIT),
+    uintptr_t(Instance::memoryFillOnJIT),
+    uintptr_t(Instance::tableInitOnJIT),
+    uintptr_t(Instance::elemDropOnJIT),
+    uintptr_t(Instance::tableCopyOnJIT),
+};
+
+uintptr_t NativeImage::resolve(const Module &Mod, uint64_t Word,
+                               uintptr_t CodeBase, size_t Size) {
+  if (Word - Base < Size) {
+    return CodeBase + (Word - Base);
+  }
+  if (Word - Import < Mod.getNumImportFunctions()) {
+    return uintptr_t(Mod.getImportFunction(Word - Import).FuncPtr);
+  }
+  if (Word < std::size(Helpers)) {
+    return Helpers[Word];
+  }
+  throw getError(ErrorCode::InvalidRawData);
+}
+
+static void captureFixups(NativeImage &Image, asmjit::CodeHolder &Holder,
+                          size_t Start, uint32_t NumImports) {
+  for (const auto *R : Holder.relocEntries()) {
+    switch (R->relocType()) {
+    case asmjit::RelocType::kRelToAbs:
+      // Absolute labels in br_table already contain Base + image offset.
+      if (R->format().valueSize() != sizeof(uint64_t)) {
+        throw getError(ErrorCode::InvalidRawData);
+      }
+      Image.Fixups.push_back(
+          Start + Holder.sectionById(R->sourceSectionId())->offset() +
+          R->sourceOffset() + R->format().valueOffset());
+      break;
+    case asmjit::RelocType::kX64AddressEntry:
+    case asmjit::RelocType::kNone:
+      break;
+    default:
+      throw getError(ErrorCode::InvalidRawData);
+    }
+  }
+
+  if (auto *Table = Holder.addressTableSection()) {
+    for (size_t I = 0; I < Table->bufferSize(); I += sizeof(uint64_t)) {
+      size_t Offset = Start + Table->offset() + I;
+      auto *Slot = Image.Code.data() + Offset;
+      uint64_t Word;
+      std::memcpy(&Word, Slot, sizeof(Word));
+      if (Word - NativeImage::Import >= NumImports) {
+        auto *It = std::find(std::begin(Helpers), std::end(Helpers), Word);
+        if (It == std::end(Helpers)) {
+          throw getError(ErrorCode::InvalidRawData);
+        }
+        Word = It - Helpers;
+        std::memcpy(Slot, &Word, sizeof(Word));
+      }
+      Image.Fixups.push_back(Offset);
+    }
+  }
+}
+
+void JITCompiler::compile(Module *Mod) { compileImpl(Mod, nullptr); }
+
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+NativeImage JITCompiler::precompile(Module *Mod) {
+  NativeImage Image;
+  compileImpl(Mod, &Image);
+  return Image;
+}
+#endif
+
+void JITCompiler::compileImpl(Module *Mod, NativeImage *Image) {
   auto &Stats = Mod->getRuntime()->getStatistics();
   auto Timer = Stats.startRecord(utils::StatisticPhase::JITCompilation);
 
 #ifdef ZEN_SINGLEPASS_LAZY_COMPILE
-  if (Mod->getNumInternalFunctions() >= MinLazySinglepassFunctions &&
+  if (!Image && Mod->getNumInternalFunctions() >= MinLazySinglepassFunctions &&
       !Mod->getRuntime()->getConfig().EnableModuleCodeCache) {
     auto *LazySP = Mod->newLazySinglepassCompiler();
     LazySP->precompileStubs();
@@ -553,6 +631,7 @@ void JITCompiler::compile(Module *Mod) {
       .Mod = Mod,
       .UseSoftMemCheck = Mod->checkUseSoftLinearMemoryCheck(),
   };
+  Ctx.Precompile = Image != nullptr;
   Compiler.initModule(&Ctx);
 
   const uint32_t NumImportFunctions = Mod->getNumImportFunctions();
@@ -631,10 +710,17 @@ void JITCompiler::compile(Module *Mod) {
   size_t CodeSize = CompileRange(Compiler, Ctx, 0, NumGroups);
 #endif
 
-  // allocate an executable memory buffer
-  ZEN_ASSERT(CodeSize <= UINT32_MAX);
-  auto &CodeMemPool = Mod->getJITCodeMemPool();
-  void *JITCode = CodeMemPool.allocate(CodeSize);
+  void *JITCode;
+  if (Image) {
+    if (CodeSize > INT32_MAX) {
+      throw getError(ErrorCode::ModuleSizeTooLarge);
+    }
+    Image->Code.resize(CodeSize);
+    JITCode = Image->Code.data();
+  } else {
+    ZEN_ASSERT(CodeSize <= UINT32_MAX);
+    JITCode = Mod->getJITCodeMemPool().allocate(CodeSize);
+  }
   if (CodeSize > 0 && !JITCode) {
     throw getErrorWithPhase(ErrorCode::MmapFailed, ErrorPhase::Compilation);
   }
@@ -646,12 +732,23 @@ void JITCompiler::compile(Module *Mod) {
     auto *GroupCode = static_cast<uint8_t *>(JITCode) + CodeOffset;
     // Relocation can shrink the address table. Keep the reserved group extent
     // so following groups always start at their original boundaries.
+    const size_t Start = CodeOffset;
     CodeOffset += Holder.codeSize();
-    checkAsmJit(Holder.relocateToBase(reinterpret_cast<uint64_t>(GroupCode)));
+    // A synthetic base forces external calls through the address table,
+    // independent of how close the process maps code to runtime helpers.
+    checkAsmJit(
+        Holder.relocateToBase(Image ? NativeImage::Base + Start
+                                    : reinterpret_cast<uint64_t>(GroupCode)));
     checkAsmJit(
         Holder.copyFlattenedData(GroupCode, Holder.codeSize(),
                                  asmjit::CopySectionFlags::kPadSectionBuffer));
+    if (Image) {
+      captureFixups(*Image, Holder, Start, NumImportFunctions);
+    }
     for (uint32_t I = GroupStarts[Group]; I < GroupStarts[Group + 1]; ++I) {
+      if (Image) {
+        Image->Entries.push_back(Start + FunctionOffsets[I]);
+      }
       auto *Func = Mod->getCodeEntry(I + NumImportFunctions);
       ZEN_ASSERT(Func);
       Func->JITCodePtr = GroupCode + FunctionOffsets[I];
@@ -665,6 +762,12 @@ void JITCompiler::compile(Module *Mod) {
     Worker.finalizeModule();
   }
 #endif
+
+  if (Image) {
+    std::sort(Image->Fixups.begin(), Image->Fixups.end());
+    Stats.stopRecord(Timer);
+    return;
+  }
 
 #ifdef ZEN_ENABLE_LINUX_PERF
   utils::JitDumpWriter DumpWriter;

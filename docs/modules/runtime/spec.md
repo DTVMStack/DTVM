@@ -31,7 +31,8 @@ also clears the trace. Native frame walking is not used for LLVM bodies.
 
 ### Module and Instance
 
-- **Module**: Parsed WASM bytecode; type table, import/export table, code segment, data segment, JIT metadata. `Module::InstanceLayout::getGlobalTypeAndOffset(GlobalIdx)` resolves both imported globals (`GlobalIdx < Mod.getNumImportGlobals()`) and module-defined globals within the unified contiguous `Instance::GlobalVarData` region across Interpreter, Singlepass, and Multipass JITs. Cross-module runtime global linking remains unimplemented (imported global slots are zero-initialized per instance in `Instantiator::instantiateGlobals()`), and `ZEN_ENABLE_DWASM` strictly rejects mutable global imports.
+- **Module**: Parsed WASM bytecode; type table, import/export table, code segment, data segment, JIT metadata. `Module::InstanceLayout::getGlobalTypeAndOffset(GlobalIdx)` resolves both imported globals (`GlobalIdx < Mod.getNumImportGlobals()`) and module-defined globals within the unified contiguous `Instance::GlobalVarData` region across Interpreter, Singlepass, and Multipass JITs. Host globals are copied before evaluating constant expressions; repeated imports of the same mutable global alias within an instance. `ZEN_ENABLE_DWASM` strictly rejects mutable global imports.
+- **Host imports**: `Runtime::registerHostImport` takes a module name, field name and a `HostGlobal`, `HostMemory` or `HostTable` before module loading. Definitions are immutable for the runtime lifetime. Each instance gets independent memory bytes and funcref slots, initialized before active segments. Table entries are module function indices or `UINT32_MAX` for null. Missing maxima use `std::nullopt`; finite guest maxima require finite host maxima no larger than requested. This does not link live Wasm instances.
 - **Export lookup**. At 64 or more exports a module builds a private symbol index in declaration order. Lookup verifies the full symbol and export kind. The index is read-only after loading.
 - **Interpreter bodies**. Modules loaded in interpreter mode may own same-size execution copies of validated bodies. Their lifetimes match the module. Instances read the copies without modifying them. JIT compilation uses the validated code entries.
 - **HostModule**: Native host module; described by `BuiltinModuleDesc`; load/unload functions via VNMI
@@ -183,7 +184,7 @@ limits. Each destroyed instance unmaps its reservation.
 `RuntimeConfig::EnableModuleCodeCache` (default `false`) enables the
 process-wide thread-safe bounded-LRU `ModuleCodeCache` (`src/runtime/code_cache.h`).
 Keys combine a 256-bit BLAKE2b digest and exact byte comparison of the Wasm
-bytecode, resolved import function pointers, compilation mode/flags (SoftMemCheck,
+bytecode, resolved import function pointers, table layout size, compilation mode/flags (SoftMemCheck,
 GreedyRA, multithread, scalar AVX, checked arithmetic, dWasm gas function index),
 build flags, and host CPU feature digest. Cached entries hold an immutable `RX`
 `CodeMemPool` via `std::shared_ptr<const CachedJITArtifact>` so cached modules
@@ -217,6 +218,16 @@ When `Runtime::setWASIDeterministic(true, base_time_ns, seed)` is enabled,
   without advancing virtual time; if no FD is ready, clock-bearing calls fall
   through to deterministic clock advancement and FD-only calls return
   `__WASI_ENOSYS`.
+
+## Precompiled Wasm
+
+On Linux x86-64 outside SGX, SinglePass exposes explicit precompile, save
+and trusted load APIs (see [user guide](../../user-guide.md#precompiled-wasm)).
+V1 stores six little-endian u32 fields (DTVM magic, version, Wasm length, code
+length, function count, fixup count), Wasm, the compatibility key, u32 entry
+offsets, u32 fixup offsets, native code and a BLAKE2b-256 checksum covering all
+preceding bytes. Rebuild on incompatibility. Only validated, relocated, RX
+code is published. This path bypasses the process cache.
 
 ## Wasm execution controls
 

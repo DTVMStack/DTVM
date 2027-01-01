@@ -176,6 +176,11 @@ int main(int argc, char *argv[]) {
   }
 
   std::string Filename;
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+  std::string PrecompileOutput;
+  std::string ExpectedWasm;
+  bool LoadPrecompiled = false;
+#endif
   std::string FuncName;
   std::string EntryHint;
   std::string Calldata;
@@ -255,6 +260,22 @@ int main(int argc, char *argv[]) {
 
   try {
     CLIParser->add_option("INPUT_FILE", Filename, "input filename")->required();
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+    auto *Compile =
+        CLIParser
+            ->add_option("--precompile", PrecompileOutput,
+                         "Save a SinglePass artifact without running it")
+            ->check(CLI::NonexistentPath);
+    auto *Load = CLIParser
+                     ->add_flag("--load-precompiled", LoadPrecompiled,
+                                "Run a trusted native SinglePass artifact")
+                     ->excludes(Compile);
+    CLIParser
+        ->add_option("--expected-wasm", ExpectedWasm,
+                     "Reject artifacts built from different Wasm bytes")
+        ->needs(Load)
+        ->check(CLI::ExistingFile);
+#endif
     CLIParser->add_option("--format", Config.Format, "Input format")
         ->transform(CLI::CheckedTransformer(FormatMap, CLI::ignore_case));
     CLIParser->add_option("-m,--mode", Config.Mode, "Running mode")
@@ -481,6 +502,21 @@ int main(int argc, char *argv[]) {
     ZEN_LOG_ERROR("failed to create logger: %s", E.what());
     return exitMain(EXIT_FAILURE);
   }
+
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+  if (CLIParser->count("--precompile") && PrecompileOutput.empty()) {
+    SIMPLE_LOG_ERROR("missing precompile output path");
+    return exitMain(EXIT_FAILURE);
+  }
+  if ((LoadPrecompiled || !PrecompileOutput.empty()) &&
+      (Config.Format != InputFormat::WASM ||
+       Config.Mode != RunMode::SinglepassMode || NumExtraCompilations ||
+       NumExtraRuntimeRuns || NumExtraExecutions)) {
+    SIMPLE_LOG_ERROR(
+        "precompiled artifacts require Wasm SinglePass without extra runs");
+    return exitMain(EXIT_FAILURE);
+  }
+#endif
 
   /// ================ EVM mode ================
 #ifdef ZEN_ENABLE_EVM
@@ -732,7 +768,26 @@ int main(int argc, char *argv[]) {
   /// ================ Load user's module ================
 
   const auto &ActualEntryHint = !EntryHint.empty() ? EntryHint : FuncName;
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+  if (!PrecompileOutput.empty()) {
+    std::vector<uint8_t> Artifact;
+    auto Err = RT->precompileModule(Filename, Artifact);
+    if (Err.isEmpty()) {
+      Err = Runtime::savePrecompiledModule(PrecompileOutput, Artifact);
+    }
+    if (!Err.isEmpty()) {
+      SIMPLE_LOG_ERROR("failed to precompile: %s",
+                       Err.getFormattedMessage(false).c_str());
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+    return exitMain(EXIT_SUCCESS, RT.get());
+  }
+  MayBe<Module *> ModRet =
+      LoadPrecompiled ? RT->loadPrecompiledModule(Filename, ExpectedWasm)
+                      : RT->loadModule(Filename, ActualEntryHint);
+#else
   MayBe<Module *> ModRet = RT->loadModule(Filename, ActualEntryHint);
+#endif
   if (!ModRet) {
     const Error &Err = ModRet.getError();
     ZEN_ASSERT(!Err.isEmpty());

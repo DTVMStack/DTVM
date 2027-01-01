@@ -117,6 +117,11 @@ void Runtime::cleanRuntime() {
   EVMModulePool.clear();
 #endif // ZEN_ENABLE_EVM
 
+  for (const auto &Entry : HostImports) {
+    freeSymbol(Entry.first.first);
+    freeSymbol(Entry.first.second);
+  }
+  HostImports.clear();
   SymbolPool.destroyPool();
 
 #ifdef ZEN_ENABLE_BUILTIN_WASI
@@ -133,6 +138,37 @@ void Runtime::cleanRuntime() {
   if (_dirs_list)
     deallocate(_dirs_list);
 #endif
+}
+
+bool Runtime::registerHostImport(const std::string &ModuleName,
+                                 const std::string &FieldName,
+                                 HostImport Value) {
+  SymbolWrapper Module(*this, newSymbol(ModuleName.data(), ModuleName.size()));
+  SymbolWrapper Field(*this, newSymbol(FieldName.data(), FieldName.size()));
+  if (Module.get() == WASM_SYMBOL_NULL || Field.get() == WASM_SYMBOL_NULL) {
+    return false;
+  }
+  if (auto *Host = resolveHostModule(Module)) {
+    for (const auto *Func : Host->getHostFuntionList()) {
+      if (Func->_name == Field.get()) {
+        return false;
+      }
+    }
+  }
+  if (!HostImports
+           .emplace(std::make_pair(Module.get(), Field.get()), std::move(Value))
+           .second) {
+    return false;
+  }
+  Module.release();
+  Field.release();
+  return true;
+}
+
+const HostImport *Runtime::resolveHostImport(WASMSymbol ModuleName,
+                                             WASMSymbol FieldName) const {
+  auto It = HostImports.find({ModuleName, FieldName});
+  return It == HostImports.end() ? nullptr : &It->second;
 }
 
 HostModule *Runtime::loadHostModule(BuiltinModuleDesc &ModDesc) noexcept {
@@ -162,6 +198,11 @@ HostModule *Runtime::loadHostModule(BuiltinModuleDesc &ModDesc) noexcept {
 
   HostModule *RawMod = Mod.get();
   RawMod->setName(Name);
+  for (const auto *Func : RawMod->getHostFuntionList()) {
+    if (resolveHostImport(Name, Func->_name)) {
+      return nullptr;
+    }
+  }
 
   auto EmplaceRet =
       HostModulePool.emplace(Name, std::forward<HostModuleUniquePtr>(Mod));
@@ -192,10 +233,17 @@ bool Runtime::mergeHostModule(HostModule *HostMod,
   }
 
   try {
+    for (uint32_t I = 0; I < NumHostFunctions; ++I) {
+      if (resolveHostImport(HostMod->getName(), HostFuncDescs[I]._name)) {
+        throw getError(ErrorCode::DuplicateHostFunction);
+      }
+    }
     HostMod->addFunctions(&OtherHostModDesc, HostFuncDescs, NumHostFunctions);
   } catch (const Error &Err) {
-    OtherHostModDesc._unload_func(HostMod->getVNMIEnv(),
-                                  const_cast<NativeFuncDesc *>(HostFuncDescs));
+    if (OtherHostModDesc._unload_func) {
+      OtherHostModDesc._unload_func(
+          HostMod->getVNMIEnv(), const_cast<NativeFuncDesc *>(HostFuncDescs));
+    }
     const auto &ErrMsg = Err.getFormattedMessage();
     ZEN_LOG_ERROR(ErrMsg.c_str());
     return false;

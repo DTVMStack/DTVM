@@ -46,6 +46,7 @@ using runtime::TypeEntry;
 struct JITCompilerContext {
   Module *Mod = nullptr;
   bool UseSoftMemCheck = true;
+  bool Precompile = false;
   bool SelfContainedABI = false;
   bool EnableLoopOSR = false;
   int64_t OSRThreshold = 2048;
