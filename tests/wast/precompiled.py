@@ -52,8 +52,12 @@ def test(folder):
     load = ['--load-precompiled', *args]
     assert '0x2a:i32' in run(first, *load, '--expected-wasm', wasm)
     # An unchecked image must not run under a fuel budget, even a zero one.
-    run(first, *load, '--gas-limit', '0', reject=True)
-    run(wasm, '--precompile', second, '--gas-limit', '100', reject=True)
+    unsupported = 'do not support Wasm execution controls'
+    assert unsupported in run(first, *load, '--gas-limit', '0', reject=True)
+    controlled = folder / 'controlled.dtvm'
+    assert unsupported in run(wasm, '--precompile', controlled,
+                              '--gas-limit', '100', reject=True)
+    assert not controlled.exists()
     run(first, *load, '--expected-wasm', wat, reject=True)
     wasm.unlink()
     output = run(first, *load, '--enable-statistics')
