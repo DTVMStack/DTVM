@@ -981,9 +981,10 @@ TEST(WasmGuardedMemory, ReleasedReservationsAndFreshImagesStayIndependent) {
   EXPECT_EQ(Call(Inst, "read", {"33619967"}), 0u);
 }
 
-#if defined(LAZY_WALK_SPEC_DIR) && defined(ZEN_BUILD_TARGET_X86_64) &&         \
-    defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_SGX) &&           \
-    !defined(ZEN_ENABLE_OCCLUM) && !defined(ZEN_ENABLE_LINUX_PERF) &&          \
+#if !defined(ZEN_ENABLE_DWASM) && defined(LAZY_WALK_SPEC_DIR) &&               \
+    defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
+    !defined(ZEN_ENABLE_SGX) && !defined(ZEN_ENABLE_OCCLUM) &&                 \
+    !defined(ZEN_ENABLE_LINUX_PERF) &&                                         \
     !defined(ZEN_ENABLE_MULTIPASS_JIT_LOGGING) &&                              \
     !defined(ZEN_ENABLE_DUMP_CALL_STACK) && !defined(ZEN_USE_LLVM_IR) &&       \
     defined(ZEN_ENABLE_CPU_EXCEPTION)
@@ -999,6 +1000,56 @@ TEST(LazyJitGreedyOndemand, SerialWalkSpendsOnlyEarnedCredits) {
   EXPECT_EQ(COMPILER::LoopProofPolicy::replacement(Slots), 7u);
   for (const auto &Slot : Slots)
     EXPECT_FALSE(Slot.Reused);
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkFiltersOneOffExits) {
+  COMPILER::WalkTemplateCache Cache;
+  // Deliberately collide every discriminator. Only the exact match
+  // callback may authorize a transfer into another helper's frame.
+  auto Find = [&](unsigned Id) {
+    return Cache.find(1, [=](unsigned Gate) { return Gate == Id; });
+  };
+  for (unsigned I = 1; I <= 32; ++I) {
+    EXPECT_EQ(Find(I), 0u);
+    Cache.insert({1, I, I + 64, 0});
+  }
+  for (unsigned Round = 0; Round < 3; ++Round)
+    for (unsigned I = 1; I <= 32; ++I)
+      EXPECT_EQ(Find(I), I + 64);
+  // A scan larger than the history can lose trials, never the last
+  // eight confirmed residents.
+  for (unsigned I = 33; I <= 64; ++I)
+    Cache.insert({1, I, I + 64, 0});
+  EXPECT_EQ(Find(33), 0u);
+  EXPECT_EQ(Find(32), 96u);
+  EXPECT_EQ(Find(64), 128u);
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkCountsOnlyRemainingTrips) {
+  if (!__builtin_cpu_supports("avx2"))
+    GTEST_SKIP() << "mutable lookup requires AVX2";
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/lookup_region_repair.0.wasm");
+  for (int Count : {127, 128, 129, 131, 256}) {
+    auto LM = loadModule(Bytes, "walk_resume", true, false, true);
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", 1), 0);
+    std::vector<TypedValue> Results;
+    ASSERT_TRUE(LM.RT->callWasmFunction(*LM.Inst, "init", {"200"}, Results));
+    // Make the triggering edit toggle the link to node 200. Replaying
+    // or skipping it changes the sum for queries 130..67 and 2..1.
+    if (Count == 131)
+      reinterpret_cast<uint8_t *>(
+          LM.Inst->getDefaultMemoryInst().MemBase)[6668] = 120;
+    if (Count == 256)
+      ASSERT_TRUE(
+          LM.RT->callWasmFunction(*LM.Inst, "shallow_prefix", {}, Results));
+    const auto Before = LM.Lazy->getForegroundCompileCount();
+    // 131 writes in the query which triggers the transition. 256
+    // includes two shallow hits whose contributions must survive it.
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "lookup", Count),
+              Count == 256 ? 13002 : (Count == 131 ? 13200 : 12800));
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), Before + (Count > 127));
+  }
 }
 
 TEST(LazyJitGreedyOndemand, SerialWalkWaitsForDepth) {
@@ -1030,8 +1081,15 @@ TEST(LazyJitGreedyOndemand, SerialWalkWaitsForDepth) {
     ASSERT_EQ(LM.Lazy->getForegroundCompileCount(), 1u);
     if (StartShort)
       EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
+    if (StartShort) {
+      auto *Stub = const_cast<uint8_t *>(LM.Mod->getCodeEntry(2)->JITCodePtr);
+      EXPECT_NE(LM.Lazy->compileFunctionOnRequest(Stub, 8192), nullptr);
+    }
     Call(1024);
-    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), StartShort ? 2u : 1u);
+    Call(8192);
+    EXPECT_EQ(LM.Lazy->getForegroundCompileCount(), 1u);
+    if (StartShort)
+      EXPECT_EQ(LM.Mod->getJITCodeMemPool().getMemEnd(), End);
   }
 }
 

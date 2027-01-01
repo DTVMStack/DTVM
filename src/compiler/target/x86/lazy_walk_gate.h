@@ -9,6 +9,7 @@
 #include <initializer_list>
 
 namespace COMPILER {
+class LazyJITCompiler;
 
 // Serial lazy bodies start at a page boundary. Reserve a distinct entry
 // offset in unused page padding for an immutable, argument-only gate.
@@ -78,21 +79,23 @@ struct LazyWalkGate {
   }
 
   // Execute up to two demanded probes per query in cold page slack.
-  // A third probe arms the argument gate for a later invocation. Never
-  // restart the current batch: its stores may already be visible.
-  // Reserve a recognizable entry offset for the sampler. Keep the
-  // 12-byte large-batch guard before the aligned guest prologue.
-  static constexpr size_t SampleTail = 1024 + 12;
+  // Only a third demanded probe can trigger generation. Align the
+  // copied prologue and keep a distinct sampler entry offset.
+  using Resolver = uint8_t *(*)(LazyJITCompiler *, uint8_t *,
+                                uint8_t *) noexcept;
+  static constexpr size_t SampleTail = 1024;
   static constexpr size_t SampleToGate = SampleTail - Size;
   static_assert(SampleTail < zen::common::CodeMemPool::PageSize);
 
   static uint8_t *sample(uint8_t *Cold, size_t Used, uint8_t *Gate,
-                         uint8_t *Stub, const WalkRegion &R) {
+                         uint8_t *Stub, const WalkRegion &R,
+                         LazyJITCompiler *Owner, Resolver ResolveBatch) {
     auto *Fallback = Gate - 1;
     // Only conditional link edits with local code and a dedicated
     // cursor. Keep the locked displacement wholly within one cache line.
     if (!R.LocalBytes || R.LinkIndex >= 16 || !R.Predicate.Size ||
         R.Skip >= 16 || R.Cursor == R.Address || R.Cursor == R.Value ||
+        R.Value == R.Address || R.Value >= 16 || R.Trips >= 16 ||
         R.InnerOffset >= Used ||
         (reinterpret_cast<uintptr_t>(Stub + 1) & 63) > 60)
       return Fallback;
@@ -119,12 +122,6 @@ struct LazyWalkGate {
       Code.push_back(char(0xe9));
       Word(int32_t(Offset) - int32_t(Start + Code.size() + 4));
     };
-    // A few shallow requests cannot predict a whole large batch.
-    // Resolve before entering the frame or executing a guest load.
-    Code.push_back(char(0x81));
-    Code.push_back(char(0xfe)); // cmp esi, Immediate
-    Word(Immediate);
-    Bind(Branch(3), SampleToGate); // jae gate
     Code.append(Cold, Cold + R.ScanOffset);
     constexpr unsigned Equal = 4, NotEqual = 5;
     const auto Loop = Code.size();
@@ -153,12 +150,17 @@ struct LazyWalkGate {
     Bind(Follow, Code.size());
     R.Advance.appendTo(Code);
     Bind(Branch(Equal), Join);
-    // The wide bank proves all vector aliases dead. Preserve the full
-    // GPRs without touching the guest frame. CAS only from this sampler,
-    // so a late observation cannot downgrade a promoted stub.
     auto Emit = [&](std::initializer_list<uint8_t> Bytes) {
       Code.append(Bytes.begin(), Bytes.end());
     };
+    // One trip is still in progress. Require a full window after it.
+    if (R.Trips >= 8)
+      Emit({0x41});
+    Emit({0x83, uint8_t(0xf8 | (R.Trips & 7)), Threshold});
+    auto ResolveNow = Branch(7); // ja
+    // The wide bank proves all vector aliases dead. Preserve the full
+    // GPRs without touching the guest frame. CAS only from this sampler,
+    // so a late observation cannot downgrade a promoted stub.
     Emit({0x66, 0x48, 0x0f, 0x6e, 0xc0, 0x66, 0x48, 0x0f, 0x6e, 0xc9, 0xb8});
     Word((Cold - Stub) + int64_t(Start) - 5);
     Emit({0xb9});
@@ -167,6 +169,56 @@ struct LazyWalkGate {
     Word((Stub - Cold) + 1 - int64_t(Start + Code.size() + 4));
     Emit({0x66, 0x48, 0x0f, 0x7e, 0xc9, 0x66, 0x48, 0x0f, 0x7e, 0xc0});
     Resume(R.InnerOffset);
+
+    // Finish just this request from its third node. All earlier edits
+    // and the countdown are committed before entering the new region.
+    Bind(ResolveNow, Code.size());
+    const auto Third = Code.size();
+    R.Read.appendTo(Code);
+    R.Compare.appendTo(Code);
+    auto Found = Branch(Equal);
+    R.Advance.appendTo(Code);
+    Bind(Branch(NotEqual), Third);
+    Bind(Found, Code.size());
+    R.Predicate.appendTo(Code);
+    auto NoEdit = Branch(R.Skip);
+    R.Update.appendTo(Code);
+    Bind(NoEdit, Code.size());
+    R.Latch.appendTo(Code);
+
+    // SysV bridge. PatchBank proved every vector alias and Value dead
+    // across the latch (Value is distinct from the address). Preserve
+    // the leaf red zone, all volatile GPRs and the FP environment.
+    Emit({0x48, 0x83, 0xc4, 0x80, 0x55, 0x48, 0x89,
+          0xe5}); // add rsp,-128; push rbp; mov rbp,rsp
+    Emit({0x50, 0x51, 0x52, 0x56, 0x57, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52,
+          0x41, 0x53});
+    Emit({0x48, 0x83, 0xe4, 0xf0, 0x48, 0x81, 0xec}); // align; sub rsp,512
+    Word(512);
+    Emit({0x48, 0x0f, 0xae, 0x04, 0x24}); // fxsave64 [rsp]
+    auto Pointer = [&](uint8_t Op, uintptr_t Ptr) {
+      Emit({0x48, Op});
+      const auto *P = reinterpret_cast<const char *>(&Ptr);
+      Code.append(P, P + 8);
+    };
+    Pointer(0xbf, reinterpret_cast<uintptr_t>(Owner));
+    Pointer(0xbe, reinterpret_cast<uintptr_t>(Stub));
+    Pointer(0xba, reinterpret_cast<uintptr_t>(Cold));
+    Pointer(0xb8, reinterpret_cast<uintptr_t>(ResolveBatch));
+    Emit({0xff, 0xd0, 0x48, 0x0f, 0xae, 0x0c,
+          0x24}); // call rax; fxrstor64 [rsp]
+    Emit({0x48, 0x05});
+    Word(R.ScanOffset);
+    Emit({0x66, 0x48, 0x0f, 0x6e, 0xc0}); // movq xmm0,rax
+    Emit({0x48, 0x8d, 0x65, 0xb8});       // lea rsp,[rbp-72]
+    Emit({0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5f, 0x5e, 0x5a,
+          0x59, 0x58, 0x5d});
+    Emit({0x48, 0x83, 0xec, 0x80}); // sub rsp,-128
+    Emit({0x66, uint8_t(R.Value >= 8 ? 0x49 : 0x48), 0x0f, 0x7e,
+          uint8_t(0xc0 | (R.Value & 7))});
+    if (R.Value >= 8)
+      Emit({0x41});
+    Emit({0xff, uint8_t(0xe0 | (R.Value & 7))}); // jmp Value
     if (Start + Code.size() > size_t(Fallback - Cold) - R.PackedBytes)
       return Fallback;
     std::memcpy(Cold + Start, Code.data(), Code.size());
@@ -174,7 +226,8 @@ struct LazyWalkGate {
   }
 
   static uint8_t *emit(uint8_t *Body, size_t Used, size_t Reserved,
-                       uint8_t *Stub, const WalkRegion &R) {
+                       uint8_t *Stub, const WalkRegion &R,
+                       LazyJITCompiler *Owner, Resolver ResolveBatch) {
     if (Reserved < Used || Reserved - Used < Size + 1 + R.PackedBytes ||
         !installed(Body + Reserved - Size))
       return Body;
@@ -196,7 +249,7 @@ struct LazyWalkGate {
     std::memcpy(Gate + 10, &ToShort, 4);
     Gate[-1] = 0x90;
     R.store(Gate - 1);
-    return sample(Body, Used, Gate, Stub, R);
+    return sample(Body, Used, Gate, Stub, R, Owner, ResolveBatch);
   }
 };
 
