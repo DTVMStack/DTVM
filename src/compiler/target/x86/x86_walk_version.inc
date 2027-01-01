@@ -942,7 +942,8 @@ struct WalkVersion {
         ShortScan,
         GiveUp,
         Suffix,
-        Renewed
+        Renewed,
+        FinishSuffix
       };
       auto Op = [&](unsigned O, unsigned L, unsigned R) {
         emitRR(Code, 0x66, 0x0f, O, L, R, false);
@@ -1350,21 +1351,23 @@ struct WalkVersion {
           Code.push_back(0x90); // [old0, old0, old1, old2]
         }
         Slide(Empty);
-        // V is still the proven distance T-D. Grant one request of
-        // history per avoided scalar load, up to a full trial. Bias the
-        // origin by max(Trial - saved, 0) using unsigned wrap. SBB
-        // selects the negative difference only on borrow. No terminal
-        // load is assumed on exhaustion. The exact-hit path is unchanged.
-        static_assert(Plan.Trial <= 127);
+        // V is still the proven distance T-D. A full trial can
+        // use the countdown directly. For shorter intervals, grant
+        // one request per avoided stride by biasing the origin by
+        // Trial - saved. Do not count a terminal load on exhaustion.
+        static_assert(Plan.Trial * 4 <= 128);
+        Save(Origin, Trips);
+        emitRR(Code, 0, 0, 0x83, 7, V, false);
+        Code.push_back(Plan.Trial * 4 - 1);
+        jump(FinishSuffix, X86::COND_A);
         emitRR(Code, 0, 0, 0xc1, 5, V, false);
         Code.push_back(2); // shr V, 2
         emitRR(Code, 0, 0, 0x83, 5, V, false);
         Code.push_back(Plan.Trial);
-        emitRR(Code, 0, 0, 0x19, D, D, false);
-        emitRR(Code, 0, 0, 0x21, D, V, false);
         emitRR(Code, 0, 0, 0x89, Trips, D, false);
         emitRR(Code, 0, 0, 0x29, V, D, false);
         Save(Origin, D);
+        Labels[FinishSuffix] = Code.size();
         Op(0x6f, HitWord, Value);
         Reload(Terminal, D);
         jump(Renewed);
