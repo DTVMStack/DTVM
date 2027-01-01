@@ -1973,8 +1973,8 @@ TEST(X86CgLowering, CrossLoopProofTransitions) {
   EXPECT_TRUE(Positions.expire(false).accepts(32));
   EXPECT_FALSE(Positions.renew(4).accepts(11));
   EXPECT_TRUE(Positions.renew(4).accepts(12));
-  EXPECT_FALSE(Positions.suffix(4).accepts(127));
-  EXPECT_TRUE(Positions.suffix(4).accepts(128));
+  EXPECT_FALSE(Positions.suffix(4).accepts(31));
+  EXPECT_TRUE(Positions.suffix(4).accepts(32));
   EXPECT_EQ(Positions.resumeDepth(), 5u);
   EXPECT_EQ(Positions.sampleMask(), 60u);
 

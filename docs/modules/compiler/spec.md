@@ -274,16 +274,17 @@ allocation. These rules are disabled for dWasm.
     match restore the earliest cursor and its actual word. Consume the
     latch exactly once. Do not retain occupancy across requests.
   - After an exact history miss in either grouped search, allow up to
-    160 additional bytes to check and record a suffix of the newest completed
+    200 additional bytes to check and record a suffix of the newest completed
     search for the same full key. Let S and T be its start and terminal.
     For the new start D, require 0 < T-D < T-S using unsigned wrapping
     distances, with the ring mask applied to both differences for a
     ring. Require D itself in the ring before masking, and T-D divisible
     by four. This places D strictly after the first load and before T,
     including when S entered from outside the ring. A zero span proves
-    nothing. Exhaustion did not load T. Require at least 32 avoided
-    strides to pay for the renewed trial. Restore both the terminal and
-    the last word through the exact path. A failed check learns from D.
+    nothing. Exhaustion did not load T. Require at least eight avoided
+    strides. Give the history one request of credit per avoided scalar
+    advance, capped at 32, without counting the terminal load. Restore
+    the terminal and its last loaded word before committing the latch. A failed check learns from D.
     Record a proven D in lane one while keeping S in lane zero. Copy the
     key, terminal and last word from lane zero, shifting the two older
     entries and evicting the fourth. This preserves the original interval
@@ -643,8 +644,7 @@ allocation. These rules are disabled for dWasm.
   for in-flight calls. No proof contents survive the call. Background
   tiering, OSR and dWasm do not use this gate.
   Use the replacement price and capacity to limit the initial shared
-  proof trial to 16 requests. Without adding per-node instrumentation,
-  the existing eight-advance guard distinguishes a completed deep
+  proof trial to 16 requests. Before replay, the eight-advance guard distinguishes a completed deep
   reduction from shallow hits. The first such reduction into an empty
   tag queue earns a full reuse window. Subsequent renewals require
   an actual shortcut. A conflicting link can clear the queue, but
@@ -657,7 +657,8 @@ allocation. These rules are disabled for dWasm.
   page for this path.
   For a local promoted template, reserve at most one byte in a lazily
   allocated 256-byte module table. Do not recycle slots on eviction.
-  On retirement record the binary order of the remaining work. For
+  On unproductive retirement without credit, record the binary order
+  of the remaining work. For
   subsequent eligible batches use the ordinary scan while the order
   of the new batch is at most two above the hint, decreasing a positive
   hint by one per bypass. On retry clear the hint. A successful trial
@@ -667,6 +668,22 @@ allocation. These rules are disabled for dWasm.
   on x86 and both routes preserve the full guest semantics. Keep the
   prefix alignment and allow 96 bytes for entry and retirement together.
   Absent storage, use the ordinary per-batch policy.
+  When the entire loop leaves R11 untouched, every exit kills it and
+  key repair does not need the pending root's high word, allow a total
+  of 384 bytes for metered feedback in place of the 96-byte allowance.
+  Count each completed replay in nodes, capped at 65535. Charge the
+  measured depth and credit only actual avoided suffix scans at the
+  minimum observed depth. Both operations count a key and a link load
+  per node. An evicted minimum can understate savings. This is a load
+  estimate, not a cycle measurement. Every 2048 requests preserve the
+  bank only for a positive balance. Reset the balance either way.
+  Never delay conflict handling or carry a proof across invocations.
+  A positive final epoch sets the sign bit in the existing hint byte.
+  This grants one retry without a penalty. If the twelfth tag was
+  occupied, prefer the deeper suffix after eight demanded advances
+  on the next three profitable low-pressure batches. Check all the
+  usual candidate, fingerprint and write guards. Negative completion
+  forgets pressure. Races can affect the preference only.
   Store only the live bytes of each fragment. The serial compiler
   remembers eight local templates per module in recency order. Page
   indices and a folded 24-bit exit prefix fit with a reuse bit in
