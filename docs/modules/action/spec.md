@@ -176,6 +176,42 @@ auto value = bound->callInterface("math", "next", {uint32_t{41}});
   versioned interface IDs, interface type members, nested instances,
   component instance aliases or component instantiation are supported.
 
+### WASI 0.2.0 component imports
+
+Pass a non-null configuration to opt into a restricted linker instead of
+the closed-component profile above. Local resource definitions cannot be
+combined with WASI imports. Disable built-in core WASI as above.
+For example, given the bytes of [this component](../../../src/tests/components/wasi-p2.wat):
+
+```cpp
+zen::host::p2::Config options;
+options.Stdin = "abc";
+auto command = zen::action::ComponentInstance::load(RT, data, size, 0, &options);
+auto status = command->runCommand();
+auto output = command->wasiOutput()->Stdout;
+```
+
+The linker accepts selected versioned instance imports, type/function aliases,
+`canon lower`, resource drops and a `wasi:cli/run@0.2.0` instance exporting
+`run: func() -> result`. It checks both interface shapes and flattened core
+signatures. A command returns 0 for success and 1 for failure, including
+explicit CLI exit. Do not reuse an instance after a trap or exit.
+
+The supported layout has one executable guest with no start function.
+Memory-backed calls use a preceding memory-only module exporting one fixed
+64 KiB page as `memory`. Returned lists and strings additionally require
+a standalone import-free, memoryless allocator exporting `cabi_realloc`.
+This does not support general toolchain adapters, arbitrary worlds or dWasm.
+See the [host contract](../host/spec.md#wasi-020-fixtures) for capabilities.
+
+Regenerate the test binary from the repository root with wasm-tools 1.239.0:
+
+```sh
+wasm-tools parse src/tests/components/wasi-p2.wat -o /tmp/p2.wasm
+wasm-tools strip /tmp/p2.wasm -o src/tests/components/wasi-p2.wasm
+wasm-tools validate src/tests/components/wasi-p2.wasm
+```
+
 ### 2. Interpretation Execution Model
 
 - **InterpStack**: Interpreter value stack (`Bottom`/`Top`/`TopBoundary`), holds locals, frames, control stack, and value stack.

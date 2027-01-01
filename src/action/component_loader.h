@@ -6,6 +6,7 @@
 
 #include "common/errors.h"
 #include "common/type.h"
+#include "host/wasi_p2/host.h"
 #include "runtime/destroyer.h"
 #include <bitset>
 #include <map>
@@ -74,12 +75,14 @@ using ComponentValue =
                  std::string, std::vector<uint8_t>, ComponentRecord,
                  ComponentVariant, ComponentResource>;
 
-// Closed components with synchronous lifts only. RT must outlive this object.
-// Loading and calling throw common::Error on validation or execution failure.
+// Synchronous lifts and optional WASI 0.2.0 imports. RT must outlive this
+// object. Loading and calling throw common::Error on validation or execution
+// failure.
 class ComponentInstance final {
 public:
   enum class ValueType : uint8_t {
     Void = 0,
+    CommandResult,
     Bool = 0x7f,
     S32 = 0x7a,
     U32 = 0x79,
@@ -106,12 +109,19 @@ public:
   // Check required scalar and buffer exports before instantiation.
   static std::unique_ptr<ComponentInstance>
   loadWorld(runtime::Runtime &RT, const uint8_t *Data, size_t Size,
-            const WitWorld &Required, uint64_t GasLimit = 0);
+            const WitWorld &Required, uint64_t GasLimit = 0,
+            const host::p2::Config *Wasi = nullptr);
 
-  static std::unique_ptr<ComponentInstance> load(runtime::Runtime &RT,
-                                                 const uint8_t *Data,
-                                                 size_t Size,
-                                                 uint64_t GasLimit = 0);
+  static std::unique_ptr<ComponentInstance>
+  load(runtime::Runtime &RT, const uint8_t *Data, size_t Size,
+       uint64_t GasLimit = 0, const host::p2::Config *Wasi = nullptr);
+
+  const host::p2::Output *wasiOutput() const {
+    return Wasi ? &host::p2::output(*Wasi) : nullptr;
+  }
+
+  // Invoke wasi:cli/run@0.2.0#run. Return 0 for ok or 1 for err.
+  uint32_t runCommand();
 
   // A successful call with no result returns std::monostate.
   ComponentValue call(const std::string &Name,
@@ -181,8 +191,10 @@ private:
   std::shared_ptr<const ComponentResource::Identity> Identity =
       std::make_shared<ComponentResource::Identity>();
   bool BorrowActive = false;
-  runtime::ModuleUniquePtr Module;
+  std::shared_ptr<host::p2::Context> Wasi;
+  runtime::ModuleUniquePtr Module, Allocator;
   runtime::IsolationUniquePtr Isolation;
+  std::optional<uint32_t> Command;
   runtime::Instance *Core = nullptr;
   using TypeDef = std::variant<Signature, ValueDesc, ResourceType>;
   std::vector<TypeDef> Types;

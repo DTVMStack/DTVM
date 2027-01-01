@@ -8,6 +8,8 @@ set(ACTION_SRCS
     module_loader.cpp
     function_loader.cpp
     component_loader.cpp
+    component_imports.cpp
+    ../host/wasi_p2/host.cpp
 )
 
 add_library(action OBJECT ${ACTION_SRCS})

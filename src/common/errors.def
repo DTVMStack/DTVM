@@ -189,6 +189,7 @@ DEFINE_ERROR(Compilation,   None,   EVMDynamicJumpConsistencyFailed, "analyzer a
 #endif // ZEN_ENABLE_EVM
 
 DEFINE_ERROR(Load,          None,   UnsupportedComponentFeature, "unsupported component feature")
+DEFINE_ERROR(Execution,     None,   ComponentTrap,              "component host trap")
 
 DEFINE_ERROR(Instantiation, None,   WasmMemoryLimitExceeded,   "Wasm memory page limit exceeded")
 DEFINE_ERROR(Instantiation, None,   WasmTableLimitExceeded,    "Wasm table element limit exceeded")

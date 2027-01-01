@@ -70,6 +70,22 @@ This module does not include: runtime instance management, JIT compilation, evmc
 | wasmtime_ssp | `fd_table`, `fd_prestats`, `argv_environ_values`, `__wasi_*` types and `wasmtime_ssp_*` functions |
 | ethash | `ethash::keccak256`, `ethash_hash256` |
 
+## WASI 0.2.0 fixtures
+
+The [component linker](../action/spec.md#wasi-020-component-imports) copies
+`host::p2::Config` per instance. No Preview 1 module, environment, filesystem,
+process stdio or network is inherited. Arguments, environment, cwd and stdin
+are supplied as data. Finite streams and their pollables are synchronous.
+`OutputLimit` caps combined stdout, stderr and TCP writes (default 64 KiB).
+At most 1,024 live handles are allowed. Drop children before their parent;
+wrong-kind and stale handles trap.
+
+Each DNS name grants one IPv4 answer, each IPv4 address/port grants a TCP
+connection with canned input, and each exact authority/path-with-query grants
+a GET response status. Permissions are independent and empty by default.
+This is not an OS socket backend, HTTP server, or HTTP body implementation.
+The binding table in `src/host/wasi_p2/host.cpp` lists accepted operations.
+
 ## Invariants and Permissions
 
 - **Address validation**: All pointers/offsets/arrays from Wasm must be validated with `hasMemory()` and `VALIDATE_APP_ADDR(offset, full_size)` with 64-bit overflow checks before access

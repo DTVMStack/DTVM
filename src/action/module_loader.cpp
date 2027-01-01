@@ -712,6 +712,9 @@ void ModuleLoader::loadImportSection() {
       WASMSymbol FieldName = ImportSymbols.back().get();
 
       uint8_t ImportKind = to_underlying(readByte());
+      if (Imports && ImportKind != IMPORT_FUNC && ImportKind != IMPORT_MEMORY) {
+        throw getError(ErrorCode::UnsupportedImport);
+      }
       switch (ImportKind) {
       case IMPORT_FUNC: {
         uint32_t TypeIdx = readU32();
@@ -723,6 +726,12 @@ void ModuleLoader::loadImportSection() {
           throw getError(ErrorCode::UnknownTypeIdx);
         }
 
+        if (Imports) {
+          auto *Target = Imports->function(ModuleName, FieldName, *Type);
+          ImportFunctionTable.emplace_back(ModuleName, FieldName,
+                                           Type->SmallestTypeIdx, Target);
+          break;
+        }
         const void *FuncPtr = nullptr;
 #ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
         if (resolveCheckedArithmeticFunction(
@@ -1443,7 +1452,9 @@ void ModuleLoader::linkHostImports() {
 
   for (uint32_t I = 0; I < Mod.NumImportMemories; ++I) {
     auto &Entry = Mod.ImportMemoryTable[I];
-    const auto *Host = lookupImport<HostMemory>(RT, Entry);
+    const auto *Host = Imports
+                           ? &Imports->memory(Entry.ModuleName, Entry.FieldName)
+                           : lookupImport<HostMemory>(RT, Entry);
     if (!matchLimits(Entry.InitPages, Entry.MaxPages, Host->Pages,
                      Host->Maximum, PresetMaxMemoryPages) ||
         Host->Data.size() > uint64_t(Host->Pages) * DefaultBytesNumPerPage) {
