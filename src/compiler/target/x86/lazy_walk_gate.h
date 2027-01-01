@@ -56,12 +56,12 @@ struct LazyWalkGate {
   }
 
   static uint8_t *promote(uint8_t *Gate, zen::common::CodeMemPool &Pool,
-                          const WalkRegion &R) {
+                          const WalkRegion &R, uint8_t *Hint) {
     auto *Cold = body(Gate);
     llvm::SmallVector<char, 1024> Code;
     constexpr auto Page = zen::common::CodeMemPool::PageSize;
     const size_t Used = Pool.getMemEnd() - Pool.getMemStart();
-    if (!R.generate(Code) || R.ScanOffset + Code.size() + 10 > Page ||
+    if (!R.generate(Code, Hint) || R.ScanOffset + Code.size() + 10 > Page ||
         Used > Pool.MaxCodeSize - 2 * Page)
       return Cold;
     auto *Hot = static_cast<uint8_t *>(Pool.allocate(Page, Page));

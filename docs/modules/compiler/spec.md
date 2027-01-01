@@ -655,6 +655,18 @@ allocation. These rules are disabled for dWasm.
   the second cursor and resume before its link check. Shallow writes
   precede any bank state. Allow 192 additional bytes within the same
   page for this path.
+  For a local promoted template, reserve at most one byte in a lazily
+  allocated 256-byte module table. Do not recycle slots on eviction.
+  On retirement record the binary order of the remaining work. For
+  subsequent eligible batches use the ordinary scan while the order
+  of the new batch is at most two above the hint, decreasing a positive
+  hint by one per bypass. On retry clear the hint. A successful trial
+  stays active until actual bank expiry. No keys, addresses, guest
+  results or proof validity bits cross the boundary. Concurrent calls
+  may lose a hint or delay a retry. Each single-byte access is atomic
+  on x86 and both routes preserve the full guest semantics. Keep the
+  prefix alignment and allow 96 bytes for entry and retirement together.
+  Absent storage, use the ordinary per-batch policy.
   Store only the live bytes of each fragment. The serial compiler
   remembers eight local templates per module in recency order. Page
   indices and a folded 24-bit exit prefix fit with a reuse bit in
@@ -662,8 +674,11 @@ allocation. These rules are disabled for dWasm.
   On insertion, scan from the oldest slot, consuming credits until an
   unprotected slot is found. If all were protected, evict the oldest.
   After saturation, allocate 24 trial descriptors on demand. Grow to
-  56 and then 120 trials on overflow, covering 32, 64 and 128 shapes
-  including residents. Keep the old ring if allocation fails. At
+  88 and then 192 trials on overflow, covering 32, 96 and 200 shapes
+  including residents. Each five-byte trial keeps both page numbers
+  exact. When both fit in 16 bits the extension byte instead holds
+  a tagged seven-bit discriminator. Wide pages always require full
+  verification. Keep the old ring if allocation fails. At
   capacity, overwrite pairs from the end, lower slot first within
   each pair. This avoids evicting in the same order as a sequential
   scan in either direction. Fresh misses enter history without

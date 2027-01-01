@@ -2900,7 +2900,8 @@ static const CgInstruction *tryByteGuard(CgBasicBlock &BB, CgInstruction &Mask,
 } // namespace
 
 #ifndef ZEN_ENABLE_DWASM
-bool WalkRegion::generate(llvm::SmallVectorImpl<char> &Bytes) const {
+bool WalkRegion::generate(llvm::SmallVectorImpl<char> &Bytes,
+                          uint8_t *Hint) const {
   WalkVersion W;
   W.First = 1;
   W.Last = ExitBlock - 1;
@@ -2915,7 +2916,7 @@ bool WalkRegion::generate(llvm::SmallVectorImpl<char> &Bytes) const {
   Advance.appendTo(Access.Advance);
   if (!W.emitLookup(
           nullptr, Join, Trips, Cursor, Value, Key, {}, Access, nullptr,
-          [](auto &, auto &) { return false; }, this))
+          [](auto &, auto &) { return false; }, this, Hint))
     return false;
   Bytes.append(W.Code.begin(), W.Code.end());
   return true;
