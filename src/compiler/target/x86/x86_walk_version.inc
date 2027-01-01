@@ -1389,8 +1389,6 @@ struct WalkVersion {
         const auto OriginalEdges = Jumps.size();
         emitX86NopData(Code, (32 - Code.size() % 32) % 32);
         Labels[Retry] = Code.size();
-        if (RingGroups && Feedback)
-          emitRR(Code, 0x66, 0x0f, 0x7e, Mask, K, true);
         if (!Copy(Latch))
           return false;
         jump(End, X86::COND_E);
@@ -1415,32 +1413,18 @@ struct WalkVersion {
         // the dead comparison scratch as a one-shot loop flag.
         const bool Paired = Feedback && RingGroups;
         if (Paired) {
-          // Preserve the full key across the common exit. Mask is dead
-          // until the cold path recomputes its next comparison.
-          emitRR(Code, 0x66, 0x0f, 0x6e, Mask, K, true);
           Op(0x76, Tmp, Tmp);
           Labels[ProbeAgain] = Code.size();
         }
         for (unsigned I = 0; I < (Paired ? Plan.Capacity : Plan.resumeDepth());
              ++I) {
-          if (Paired) {
-            if (!Emit(Scan.front(), Code) || !Copy(Next))
-              return false;
-            // If the word is zero, compare it with itself. Otherwise
-            // K is unchanged. Both original exits commit at Retry.
-            emitRR(Code, 0, 0x0f, 0x44, K, V, true); // cmovz K, V
-            if (!Emit(*std::next(Scan.begin()), Code))
+          if (!Copy(Scan))
+            return false;
+          CommitIfDone();
+          if (Sentinel) {
+            if (!Copy(Next))
               return false;
             CommitIfDone();
-          } else {
-            if (!Copy(Scan))
-              return false;
-            CommitIfDone();
-            if (Sentinel) {
-              if (!Copy(Next))
-                return false;
-              CommitIfDone();
-            }
           }
           if (!Copy(Step))
             return false;

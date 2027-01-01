@@ -18,9 +18,13 @@ The first query alone is sampled at eight trial lengths or more.
 The plain prefix commits each request in order with the guest's original
 load, sentinel, step and latch. Only the selected lookup enters learning.
 The deep path ages the hint using the current remaining count.
-An isolated key match and a zero sentinel both commit the same probe.
-Use a conditional move to share that exit on the shallow restart, saving
-and restoring the full key for the latch. Array policy is unchanged.
+Array policy is unchanged.
+
+## Rejected alternative
+
+Combining key match and empty exits with a conditional move improved
+sparse windows with many successful searches. It slowed down windows
+dominated by misses. Keep both original branches on the shallow restart.
 
 The estimator samples a bounded prefix. Periodic inputs can still bias it.
 Byte races affect scheduling only. No guest state, timer or additional

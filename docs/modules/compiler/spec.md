@@ -701,9 +701,7 @@ allocation. These rules are disabled for dWasm.
   normally without publishing their results to history. Shift in one
   only on regular expiry and zero on a control. On a deep observation
   consume two extra bits, or four for a small remaining ring batch.
-  The shallow ring restart may share the key and sentinel exit by
-  conditionally substituting a zero key for the comparison. Restore
-  the full original key before the latch. Allow up to 168 additional
+  Allow up to 168 additional
   bytes for the ring control path before alignment.
   Expiry is relative to the budget. A shorter next batch can still
   consume a lower bit. Never carry positions, values or validity
