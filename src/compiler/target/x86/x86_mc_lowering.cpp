@@ -3346,6 +3346,12 @@ bool X86MCLowering::tryEmitDirectText(uint32_t NumFunctions,
     }
   }
   if (auto *R = Memory.DeferredWalk; R && R->ExitBlock) {
+    // Sharing a promoted entry also shares its original fallback and
+    // epilogue. Only internal branches are independent of body placement.
+    if (Bytes.size() <= 4096 &&
+        llvm::all_of(Fixups, [](const TextFixup &F) { return F.isBranch(); }))
+      R->LocalBytes = Bytes.size();
+    R->PackedBytes = R->packedSize();
     R->ScanOffset = FinalBlocks[1];
     R->ExitOffset = FinalBlocks[R->ExitBlock];
   }

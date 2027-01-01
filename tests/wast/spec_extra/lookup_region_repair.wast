@@ -61,3 +61,93 @@
 (assert_return (invoke "lookup" (i32.const 256)) (i32.const 12800))
 (invoke "init" (i32.const 4096))
 (assert_trap (invoke "lookup" (i32.const 256)) "out of bounds memory access")
+
+;; Same mutable loop, two identical functions and one different exit.
+;; Keep the lookup bytes identical so only the final add distinguishes it.
+(module
+  (memory 1)
+  (func (export "first") (param $count i32) (result i32)
+    (local $sum i32) (local $cursor i32) (local $key i32)
+    (local $addr i32) (local $index i32)
+    loop $batch
+      local.get $count i32.const 255 i32.and i32.const 3 i32.shl
+      local.tee $index i32.load offset=4100 local.set $key
+      local.get $index i32.load offset=4096 local.set $cursor
+      block $exit
+        loop $scan
+          local.get $cursor i32.const 4 i32.shl i32.load offset=4
+          local.get $key i32.eq br_if $exit
+          local.get $cursor i32.const 4 i32.shl i32.load
+          local.tee $cursor br_if $scan
+        end
+      end
+      local.get $count i32.const 63 i32.and i32.const 3 i32.eq
+      if
+        local.get $index i32.const 1 i32.shr_u i32.load offset=6144
+        i32.const 4 i32.shl
+        local.tee $addr local.get $addr i32.load
+        local.get $addr i32.load offset=8 i32.xor i32.store
+      end
+      local.get $sum local.get $cursor i32.add local.set $sum
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $batch
+    end
+    local.get $sum i32.const 11 i32.add)
+  (func (export "same") (param $count i32) (result i32)
+    (local $sum i32) (local $cursor i32) (local $key i32)
+    (local $addr i32) (local $index i32)
+    loop $batch
+      local.get $count i32.const 255 i32.and i32.const 3 i32.shl
+      local.tee $index i32.load offset=4100 local.set $key
+      local.get $index i32.load offset=4096 local.set $cursor
+      block $exit
+        loop $scan
+          local.get $cursor i32.const 4 i32.shl i32.load offset=4
+          local.get $key i32.eq br_if $exit
+          local.get $cursor i32.const 4 i32.shl i32.load
+          local.tee $cursor br_if $scan
+        end
+      end
+      local.get $count i32.const 63 i32.and i32.const 3 i32.eq
+      if
+        local.get $index i32.const 1 i32.shr_u i32.load offset=6144
+        i32.const 4 i32.shl
+        local.tee $addr local.get $addr i32.load
+        local.get $addr i32.load offset=8 i32.xor i32.store
+      end
+      local.get $sum local.get $cursor i32.add local.set $sum
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $batch
+    end
+    local.get $sum i32.const 11 i32.add)
+  (func (export "other") (param $count i32) (result i32)
+    (local $sum i32) (local $cursor i32) (local $key i32)
+    (local $addr i32) (local $index i32)
+    loop $batch
+      local.get $count i32.const 255 i32.and i32.const 3 i32.shl
+      local.tee $index i32.load offset=4100 local.set $key
+      local.get $index i32.load offset=4096 local.set $cursor
+      block $exit
+        loop $scan
+          local.get $cursor i32.const 4 i32.shl i32.load offset=4
+          local.get $key i32.eq br_if $exit
+          local.get $cursor i32.const 4 i32.shl i32.load
+          local.tee $cursor br_if $scan
+        end
+      end
+      local.get $count i32.const 63 i32.and i32.const 3 i32.eq
+      if
+        local.get $index i32.const 1 i32.shr_u i32.load offset=6144
+        i32.const 4 i32.shl
+        local.tee $addr local.get $addr i32.load
+        local.get $addr i32.load offset=8 i32.xor i32.store
+      end
+      local.get $sum local.get $cursor i32.add local.set $sum
+      local.get $count i32.const 1 i32.sub local.tee $count br_if $batch
+    end
+    local.get $sum i32.const 17 i32.add)
+)
+(assert_return (invoke "first" (i32.const 1)) (i32.const 11))
+(assert_return (invoke "same" (i32.const 1)) (i32.const 11))
+(assert_return (invoke "other" (i32.const 1)) (i32.const 17))
+(assert_return (invoke "first" (i32.const 1024)) (i32.const 11))
+(assert_return (invoke "same" (i32.const 1024)) (i32.const 11))
+(assert_return (invoke "other" (i32.const 1024)) (i32.const 17))

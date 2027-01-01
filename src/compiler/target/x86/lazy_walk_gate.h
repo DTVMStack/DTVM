@@ -39,9 +39,18 @@ struct LazyWalkGate {
     return Gate + Size + Delta;
   }
 
-  static uint8_t *promote(uint8_t *Gate, zen::common::CodeMemPool &Pool) {
-    WalkRegion R;
-    std::memcpy(&R, Gate - 1 - sizeof(R), sizeof(R));
+  // A template returns to the cold body that owns it. Check the entire
+  // scan and exit, including result constants, before sharing that entry.
+  // Both sides are already RX and belong to this serial module.
+  static bool matches(uint8_t *Gate, uint8_t *Previous, const WalkRegion &R) {
+    const auto Size = R.PackedBytes;
+    return Size == WalkRegion::storedSize(Previous - 1) &&
+           !std::memcmp(Gate - 1 - Size, Previous - 1 - Size, Size) &&
+           !std::memcmp(body(Gate), body(Previous), R.LocalBytes);
+  }
+
+  static uint8_t *promote(uint8_t *Gate, zen::common::CodeMemPool &Pool,
+                          const WalkRegion &R) {
     auto *Cold = body(Gate);
     llvm::SmallVector<char, 1024> Code;
     constexpr auto Page = zen::common::CodeMemPool::PageSize;
@@ -68,7 +77,7 @@ struct LazyWalkGate {
 
   static uint8_t *emit(uint8_t *Body, size_t Used, size_t Reserved,
                        uint8_t *Stub, const WalkRegion &R) {
-    if (Reserved < Used || Reserved - Used < Size + 1 + sizeof(R) ||
+    if (Reserved < Used || Reserved - Used < Size + 1 + R.PackedBytes ||
         !installed(Body + Reserved - Size))
       return Body;
     auto *Gate = Body + Reserved - Size;
@@ -88,7 +97,7 @@ struct LazyWalkGate {
     std::memcpy(Gate + 5, &ToResolver, 4);
     std::memcpy(Gate + 10, &ToShort, 4);
     Gate[-1] = 0x90;
-    std::memcpy(Gate - 1 - sizeof(R), &R, sizeof(R));
+    R.store(Gate - 1);
     return Gate - 1;
   }
 };

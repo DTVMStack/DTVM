@@ -12,6 +12,7 @@
 #include "compiler/stub/stub_builder.h"
 #endif
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -325,6 +326,15 @@ private:
   std::atomic<uint32_t> OSRFailedCount{0};
 #ifdef ZEN_USE_LLVM_IR
   std::atomic<uint64_t> LLVMOSREntries{0};
+#elif defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) && \
+    !defined(ZEN_ENABLE_DWASM)
+  // Non-owning FIFO protected by ForegroundMutex. Interleaved helpers
+  // often use distinct exits. Bound both metadata and comparison work.
+  struct WalkTemplate {
+    uint8_t *Gate;
+    uint8_t *Entry;
+  };
+  std::array<WalkTemplate, 4> WalkTemplates{};
 #endif
 };
 

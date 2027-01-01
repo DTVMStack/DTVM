@@ -58,6 +58,10 @@ struct WalkProofPolicy {
   // A new tag costs a second walk. Allow one full rotation of the
   // eight resident roots per required reuse before either deadline.
   static constexpr unsigned SharedRoots = 8;
+  // Without depth evidence charge the full replacement price. Once a
+  // demanded deep suffix has been reduced, allow the regular reuse window.
+  static constexpr unsigned SharedTrial =
+      SharedRoots * LoopProofPolicy::summaries().Price.usesToRepay();
   static constexpr unsigned ReplayHorizon =
       SharedRoots * LoopProofPolicy::summaries().Price.usesToRepay(true);
   static constexpr LoopProofPolicy::Gate skipReplay() {
