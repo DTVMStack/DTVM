@@ -250,6 +250,8 @@ length, function count, fixup count), Wasm, the compatibility key, u32 entry
 offsets, u32 fixup offsets, native code and a BLAKE2b-256 checksum covering all
 preceding bytes. Rebuild on incompatibility. Only validated, relocated, RX
 code is published. This path bypasses the process cache.
+V1 images do not encode execution controls. Precompilation and loading reject
+fuel or interruption; use the original Wasm for controlled execution.
 
 ## Wasm execution controls
 

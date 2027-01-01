@@ -68,6 +68,8 @@ void checkConfig(const RuntimeConfig &Config) {
   require(Config.Format == InputFormat::WASM &&
               Config.Mode == RunMode::SinglepassMode,
           "precompiled modules require Wasm SinglePass");
+  require(!Config.WasmFuel && !Config.WasmInterrupt,
+          "precompiled modules do not support Wasm execution controls");
 }
 
 Bytes encode(Module &Mod, const RuntimeConfig &Config) {
