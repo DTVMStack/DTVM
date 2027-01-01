@@ -156,3 +156,66 @@
 (assert_return (invoke "loop_trunc_sat_u64" (f64.const 0x1p63) (i64.const 3)) (i64.const 0x8000000000000000))
 (assert_return (invoke "loop_ge_u_with_fc" (f64.const 10.5) (i64.const 5)) (i64.const 50))
 (assert_return (invoke "dead_fc_after_return" (f64.const 1e20)) (i32.const 0x7fffffff))
+
+;; Put constants in the function body so JITs see literal operands, not parameters.
+(module
+  (func (export "i32_f32_s") (result i32)
+    (i32.trunc_sat_f32_s (f32.const -0x1p31)))
+  (func (export "i32_f32_u") (result i32)
+    (i32.trunc_sat_f32_u (f32.const inf)))
+  (func (export "i32_f64_s") (result i32)
+    (i32.trunc_sat_f64_s (f64.const 0x1p31)))
+  (func (export "i32_f64_u") (result i32)
+    (i32.trunc_sat_f64_u (f64.const -42.75)))
+  (func (export "i64_f32_s") (result i64)
+    (i64.trunc_sat_f32_s (f32.const -inf)))
+  (func (export "i64_f32_u") (result i64)
+    (i64.trunc_sat_f32_u (f32.const nan:0x1)))
+  (func (export "i64_f64_s") (result i64)
+    (i64.trunc_sat_f64_s (f64.const 0x1p63)))
+  (func (export "i64_f64_u") (result i64)
+    (i64.trunc_sat_f64_u (f64.const 0x1.fffffffffffffp63)))
+)
+
+(assert_return (invoke "i32_f32_s") (i32.const 0x80000000))
+(assert_return (invoke "i32_f32_u") (i32.const 0xffffffff))
+(assert_return (invoke "i32_f64_s") (i32.const 0x7fffffff))
+(assert_return (invoke "i32_f64_u") (i32.const 0))
+(assert_return (invoke "i64_f32_s") (i64.const 0x8000000000000000))
+(assert_return (invoke "i64_f32_u") (i64.const 0))
+(assert_return (invoke "i64_f64_s") (i64.const 0x7fffffffffffffff))
+(assert_return (invoke "i64_f64_u") (i64.const 0xfffffffffffff800))
+
+;; Non-trapping conversions still require the exact source type.
+(assert_invalid
+  (module (func (result i32) (i32.trunc_sat_f32_s (f64.const 0))))
+  "type mismatch")
+(assert_invalid
+  (module (func (result i32) (i32.trunc_sat_f32_u (f64.const 0))))
+  "type mismatch")
+(assert_invalid
+  (module (func (result i32) (i32.trunc_sat_f64_s (f32.const 0))))
+  "type mismatch")
+(assert_invalid
+  (module (func (result i32) (i32.trunc_sat_f64_u (f32.const 0))))
+  "type mismatch")
+(assert_invalid
+  (module (func (result i64) (i64.trunc_sat_f32_s (f64.const 0))))
+  "type mismatch")
+(assert_invalid
+  (module (func (result i64) (i64.trunc_sat_f32_u (f64.const 0))))
+  "type mismatch")
+(assert_invalid
+  (module (func (result i64) (i64.trunc_sat_f64_s (f32.const 0))))
+  "type mismatch")
+(assert_invalid
+  (module (func (result i64) (i64.trunc_sat_f64_u (f32.const 0))))
+  "type mismatch")
+
+;; No implicit extension or narrowing of the integer result.
+(assert_invalid
+  (module (func (result i64) (i32.trunc_sat_f32_s (f32.const 0))))
+  "type mismatch")
+(assert_invalid
+  (module (func (result i32) (i64.trunc_sat_f64_u (f64.const 0))))
+  "type mismatch")
