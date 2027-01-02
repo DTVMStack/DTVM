@@ -240,6 +240,10 @@ dtvm --mode multipass i32.wasm
 ```
 Refer to [docs/user-guide.md](docs/user-guide.md) for command-line arguments.
 
+To debug a guest trap, run `dtvm --mode interpreter --coredump crash.wasm app.wasm`.
+The [partial Wasm core dump](docs/user-guide.md#wasm-trap-core-dumps) includes
+guest memory. Keep it private.
+
 ### Precompiled Wasm
 
 On Linux x86-64, Linux ARM64 and Apple Silicon, compile once with SinglePass

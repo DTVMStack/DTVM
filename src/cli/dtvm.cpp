@@ -1,6 +1,7 @@
 // Copyright (C) 2021-2025 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "cli/wasm_core.h"
 #include "runtime/codeholder.h"
 #include "utils/logging.h"
 #include "utils/others.h"
@@ -182,6 +183,7 @@ int main(int argc, char *argv[]) {
   bool LoadPrecompiled = false;
 #endif
   std::string FuncName;
+  std::string CoreDumpPath;
   std::string EntryHint;
   std::string Calldata;
   std::vector<std::string> Args;
@@ -284,6 +286,8 @@ int main(int argc, char *argv[]) {
     CLIParser->add_option("-m,--mode", Config.Mode, "Running mode")
         ->transform(CLI::CheckedTransformer(ModeMap, CLI::ignore_case));
     CLIParser->add_option("-f,--function", FuncName, "Entry function name");
+    CLIParser->add_option("--coredump", CoreDumpPath,
+                          "Write a Wasm core dump on trap to a new file");
     CLIParser->add_option("--args", Args, "Entry function args");
     CLIParser->add_option("--env", Envs, "Environment variables");
     CLIParser->add_option("--dir", Dirs, "Work directories");
@@ -528,6 +532,12 @@ int main(int argc, char *argv[]) {
     return exitMain(EXIT_FAILURE);
   }
 #endif
+
+  if (CLIParser->count("--coredump") &&
+      (CoreDumpPath.empty() || Config.Format != InputFormat::WASM)) {
+    SIMPLE_LOG_ERROR("--coredump requires a path and Wasm input");
+    return exitMain(EXIT_FAILURE);
+  }
 
   /// ================ EVM mode ================
 #ifdef ZEN_ENABLE_EVM
@@ -840,29 +850,31 @@ int main(int argc, char *argv[]) {
 
   /// ================ Call function ================
 
+  const auto *Trace =
+      CoreDumpPath.empty() ? nullptr : &RT->enableWasmTrapTrace();
   std::vector<TypedValue> Results;
-  if (!FuncName.empty()) {
-    /// Call the specified function
-    bool CallRet = RT->callWasmFunction(*Inst, FuncName, Args, Results);
-    if (!CallRet) {
-      const Error &Err = Inst->getError();
-      ZEN_ASSERT(!Err.isEmpty());
-      const auto &ErrMsg = Err.getFormattedMessage(false);
+  bool CallRet = FuncName.empty()
+                     ? RT->callWasmMain(*Inst, Results)
+                     : RT->callWasmFunction(*Inst, FuncName, Args, Results);
+  if (!CallRet) {
+    const Error &Err = Inst->getError();
+    ZEN_ASSERT(!Err.isEmpty());
+    const auto &ErrMsg = Err.getFormattedMessage(false);
+    if (!FuncName.empty()) {
       SIMPLE_LOG_ERROR("failed to call function '%s': %s", FuncName.c_str(),
                        ErrMsg.c_str());
-      return exitMain(EXIT_FAILURE, RT.get());
-    }
-    printTypedValueArray(Results);
-  } else {
-    /// Call the main function
-    bool CallRet = RT->callWasmMain(*Inst, Results);
-    if (!CallRet) {
-      const Error &Err = Inst->getError();
-      ZEN_ASSERT(!Err.isEmpty());
-      const auto &ErrMsg = Err.getFormattedMessage(false);
+    } else {
       SIMPLE_LOG_ERROR("failed to call main function: %s", ErrMsg.c_str());
-      return exitMain(EXIT_FAILURE, RT.get());
     }
+    if (Trace && Trace->Count && Err.getPhase() == ErrorPhase::Execution &&
+        !zen::cli::writeWasmCore(CoreDumpPath, Filename, *Inst, *Trace)) {
+      SIMPLE_LOG_ERROR("failed to write Wasm core dump '%s'",
+                       CoreDumpPath.c_str());
+    }
+    return exitMain(EXIT_FAILURE, RT.get());
+  }
+  if (!FuncName.empty()) {
+    printTypedValueArray(Results);
   }
 
   /// ========== Extra compilations and executions for benchmarking ==========
