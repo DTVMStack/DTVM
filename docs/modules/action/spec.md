@@ -50,11 +50,17 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
   Wasm 1.0 and strict dWasm reject the declaration. Memory64 imports, active
   data, bulk memory operations and SIMD instructions are unsupported.
 - **Stack-only GC i31**: CommunityDefault enables `GcI31` (disable with
-  `--disable-gc-i31`). Only `ref.i31`, `i31.get_s` and `i31.get_u` are
-  accepted under prefix 0xfb. The validation type is distinct from i32;
+  `--disable-gc-i31`). This enables `ref.i31`, `i31.get_s` and `i31.get_u`
+  under prefix 0xfb. The validation type is distinct from i32;
   the non-null payload occupies one cell, shifted left by one. No reference
   type encoding, heap or ABI support is implied. Wasm 1.0 and strict dWasm
   reject the prefix; dWasm builds reject enabling this feature.
+- **Stack-only GC structs**: CommunityDefault independently enables
+  `GcStruct` (disable with `--disable-gc-struct`). Only standalone immutable
+  `(struct (field i32))` types, `struct.new` and `struct.get` field zero are
+  supported. They all have the same structural type. The non-null reference
+  occupies its initializer's cell, cannot escape or be selected, and is
+  distinct from i32 and i31. Both restricted profiles reject this extension.
 - **WasmFeatures gating**: `common::WasmFeatures` (`src/common/wasm_features.h`) centralizes profile-based feature checks (`WasmProfile::{DWasmStrict, Wasm1_0, CommunityDefault}`; `defaultForBuild()` selects `DWasmStrict` under `ZEN_ENABLE_DWASM` and `CommunityDefault` otherwise). Beyond `SignExt` (enabled in all profiles), `CommunityDefault` enables `NonTrappingFloatToInt`, `BulkMemory`, `MutableGlobals` (mutable imported/exported globals), `ExtendedConst` (constant expression arithmetic bounded by `MaxExtendedConstOps = 64` and `MaxExtendedConstStack = 64`), and `TypedSelect` (`0x1c`, result arity 1). `ModuleLoader::loadImportSection()` accepts table, memory and global imports in all builds. Mutable imported globals remain gated behind `Features.MutableGlobals` (`InvalidMutability` when disabled; `RuntimeConfig::validate()` forbids enabling `MutableGlobals` under `ZEN_ENABLE_DWASM`).
 - **Validation hot paths**. The loader decodes one-byte LEB128 operands directly and uses the validating decoder for longer encodings. Branch and block type checks read the operand stack suffix in place.
 - **EVMModuleLoader**: Copies raw EVM bytecode by length; supports empty bytecode (retains non-null code pointer).

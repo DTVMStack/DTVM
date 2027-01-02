@@ -638,6 +638,13 @@ void ModuleLoader::loadTypeSection() {
   std::vector<TypeEntry *> RemainingTypes;
   for (uint32_t I = 0; I < NumTypes; ++I) {
     Byte Flag = readByte();
+    if (Flag == Byte(0x5f) && Mod.getFeatures().GcStruct) {
+      if (readU32() != 1 || readByte() != Byte(0x7f) || readByte() != Byte(0))
+        throw getError(ErrorCode::InvalidFuncTypeFlag);
+      Entry->IsI32Struct = true;
+      ++Entry;
+      continue;
+    }
     if (Flag != Byte(0x60)) {
       throw getError(ErrorCode::InvalidFuncTypeFlag);
     }

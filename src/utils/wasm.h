@@ -165,6 +165,21 @@ const uint8_t *skipLEBNumber(const uint8_t *Ip, const uint8_t *End) {
 
 const uint8_t *skipBlockType(const uint8_t *Ip, const uint8_t *End);
 
+// Traverse a validated 0xfb instruction, including padded indices.
+inline common::WasmGCOpcode readGCInstruction(const uint8_t *&Ip,
+                                              const uint8_t *End) {
+  uint32_t Value = 0;
+  Ip = readSafeLEBNumber(Ip, End, Value);
+  const auto Op = static_cast<common::WasmGCOpcode>(Value);
+  if (Op == common::WasmGCOpcode::STRUCT_NEW ||
+      Op == common::WasmGCOpcode::STRUCT_GET) {
+    Ip = readSafeLEBNumber(Ip, End, Value);
+    if (Op == common::WasmGCOpcode::STRUCT_GET)
+      Ip = readSafeLEBNumber(Ip, End, Value);
+  }
+  return Op;
+}
+
 // skip current block for br, br_table, return and unreachable
 const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End);
 

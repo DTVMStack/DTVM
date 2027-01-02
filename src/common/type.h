@@ -31,7 +31,8 @@ enum class WASMType : uint8_t {
   FUNCREF,
   ANY,
   ERROR_TYPE,
-  I31REF, // Non-null, operand stack only.
+  I31REF,    // Non-null, operand stack only.
+  STRUCTREF, // Non-null immutable (struct (field i32)), stack only.
 };
 
 enum class WASMTypeKind { INTEGER, FLOAT, VECTOR };
@@ -248,6 +249,7 @@ static inline uint32_t getWASMTypeSize(WASMType Type) {
     return 2;
   case WASMType::I32:
   case WASMType::I31REF:
+  case WASMType::STRUCTREF:
   case WASMType::F32:
     return 4;
   case WASMType::I64:
@@ -276,6 +278,7 @@ static inline uint32_t getWASMTypeCellNum(WASMType Type) {
   case WASMType::I16:
   case WASMType::I32:
   case WASMType::I31REF:
+  case WASMType::STRUCTREF:
   case WASMType::F32:
     return 1;
   case WASMType::I64:

@@ -52,6 +52,8 @@ enum Opcode {
 }; // Opcode
 
 enum class WasmGCOpcode : uint32_t {
+  STRUCT_NEW = 0x00,
+  STRUCT_GET = 0x02,
   REF_I31 = 0x1c,
   I31_GET_S = 0x1d,
   I31_GET_U = 0x1e,

@@ -106,6 +106,9 @@ also clears the trace. Native frame walking is not used for LLVM bodies.
 
 ## External Contracts
 
+- **Type indices**: A one-field GC struct keeps its declared type-table slot.
+  `Module::isValidType` accepts function signatures only; use
+  `Module::isI32Struct` for the bounded struct instructions.
 - **Wasm results**: With `WasmFeatures::MultiValue`, the module's `TypeEntry`
   owns the full result vector. The interpreter copies packed cells. For two or
   more results, compiled functions and native imports return void and publish

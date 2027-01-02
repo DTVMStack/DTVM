@@ -38,6 +38,7 @@ struct WasmFeatures {
   bool Memory64 = false;
 
   bool GcI31 = false;
+  bool GcStruct = false;
 
   static constexpr WasmFeatures dwasmStrict() {
     return WasmFeatures{true, false, false, false, false, false, false};
@@ -54,6 +55,7 @@ struct WasmFeatures {
 #endif
     Features.Memory64 = true;
     Features.GcI31 = true;
+    Features.GcStruct = true;
     return Features;
   }
 
@@ -88,7 +90,7 @@ struct WasmFeatures {
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
            TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
-           GcI31 == Other.GcI31;
+           GcI31 == Other.GcI31 && GcStruct == Other.GcStruct;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

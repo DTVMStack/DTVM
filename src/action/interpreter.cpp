@@ -721,7 +721,7 @@ private:
         break;
       }
       case PREFIX_FB:
-        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+        readGCInstruction(Ptr, End);
         break;
       case PREFIX_FC: {
         uint32_t SubOp = 0;
@@ -3378,11 +3378,15 @@ void BaseInterpreterImpl::interpret() {
         BREAK;
       }
       CASE(PREFIX_FB) : {
-        uint32_t SubOp = 0;
-        Ip = readFastLEB(Ip, IpEnd, SubOp);
+        const auto Op = readGCInstruction(Ip, IpEnd);
+        // A nonescaping immutable struct occupies its initializer's cell.
+        // Projection consumes that same cell as an i32.
+        if (Op == WasmGCOpcode::STRUCT_NEW || Op == WasmGCOpcode::STRUCT_GET) {
+          BREAK;
+        }
         uint32_t Bits = Frame->valuePop<uint32_t>(ValStackPtr);
         // Left-align the payload so bit 30 becomes the sign bit.
-        switch (static_cast<WasmGCOpcode>(SubOp)) {
+        switch (Op) {
         case WasmGCOpcode::REF_I31:
           Bits <<= 1;
           break;

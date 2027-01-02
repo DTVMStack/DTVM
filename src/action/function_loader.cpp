@@ -2150,7 +2150,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
 
       WASMType Type = Type1 != WASMType::ANY ? Type1 : Type2;
-      if (Type == WASMType::I31REF)
+      if (Type == WASMType::I31REF || Type == WASMType::STRUCTREF)
         throw getError(ErrorCode::TypeMismatch);
       if (Type == WASMType::I64 || Type == WASMType::F64) {
         Byte *OpcodePtr = const_cast<Byte *>(Ptr - 1);
@@ -2273,9 +2273,24 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     }
     case PREFIX_FB: {
       InterpWindowLen = 0;
+      const auto Op = static_cast<WasmGCOpcode>(readU32());
+      if (Op == WasmGCOpcode::STRUCT_NEW || Op == WasmGCOpcode::STRUCT_GET) {
+        if (!Mod.getFeatures().GcStruct)
+          throw getError(ErrorCode::UnsupportedOpcode);
+        if (!Mod.isI32Struct(readU32()))
+          throw getError(ErrorCode::UnknownTypeIdx);
+        if (Op == WasmGCOpcode::STRUCT_NEW) {
+          popAndPushValueType(1, WASMType::I32, WASMType::STRUCTREF);
+        } else {
+          if (readU32() != 0)
+            throw getError(ErrorCode::TypeMismatch);
+          popAndPushValueType(1, WASMType::STRUCTREF, WASMType::I32);
+        }
+        break;
+      }
       if (!Mod.getFeatures().GcI31)
         throw getError(ErrorCode::UnsupportedOpcode);
-      switch (static_cast<WasmGCOpcode>(readU32())) {
+      switch (Op) {
       case WasmGCOpcode::REF_I31:
         popAndPushValueType(1, WASMType::I32, WASMType::I31REF);
         break;

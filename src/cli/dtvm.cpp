@@ -205,6 +205,7 @@ int main(int argc, char *argv[]) {
   bool EnableExtendedConst = false;
   bool DisableExtendedConst = false;
   bool DisableGcI31 = false;
+  bool DisableGcStruct = false;
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool DisableSIMD = false;
 #endif
@@ -459,6 +460,8 @@ int main(int argc, char *argv[]) {
 #endif
     CLIParser->add_flag("--disable-gc-i31", DisableGcI31,
                         "Disable stack-only WebAssembly GC i31 references");
+    CLIParser->add_flag("--disable-gc-struct", DisableGcStruct,
+                        "Disable stack-only WebAssembly GC structs");
     auto *EnableTSOpt =
         CLIParser->add_flag("--enable-typed-select", EnableTypedSelect,
                             "Enable WebAssembly typed select (0x1c)");
@@ -505,6 +508,8 @@ int main(int argc, char *argv[]) {
 #endif
   if (DisableGcI31)
     Config.Features.GcI31 = false;
+  if (DisableGcStruct)
+    Config.Features.GcStruct = false;
   if (EnableTypedSelect) {
     Config.Features.TypedSelect = true;
   }

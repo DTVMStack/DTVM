@@ -150,6 +150,7 @@ struct TypeEntry final {
     WASMType ParamTypesVec[__WORDSIZE / 8];
   };
   uint32_t SmallestTypeIdx;
+  bool IsI32Struct = false;
   // Kept at the end so existing designated initializers in singlepass codegen
   // remain valid and zero-initialize ExtReturnTypes.
   WASMType *ExtReturnTypes;
@@ -532,7 +533,14 @@ public:
 
   // ==================== Validating Methods ====================
 
-  bool isValidType(uint32_t TypeIdx) const { return TypeIdx < NumTypes; }
+  // Signature consumers must never treat a struct as a void function.
+  bool isValidType(uint32_t TypeIdx) const {
+    return TypeIdx < NumTypes && !TypeTable[TypeIdx].IsI32Struct;
+  }
+
+  bool isI32Struct(uint32_t TypeIdx) const {
+    return TypeIdx < NumTypes && TypeTable[TypeIdx].IsI32Struct;
+  }
 
   bool isValidFunc(uint32_t FuncIdx) const {
     return FuncIdx < getNumTotalFunctions();

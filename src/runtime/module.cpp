@@ -111,7 +111,8 @@ ConstStringPool *HostModule::getSymbolPool() {
 
 bool TypeEntry::isEqual(TypeEntry *Type1, TypeEntry *Type2) {
   ZEN_ASSERT(Type1 != nullptr && Type2 != nullptr);
-  if (Type1->NumParams != Type2->NumParams ||
+  if (Type1->IsI32Struct != Type2->IsI32Struct ||
+      Type1->NumParams != Type2->NumParams ||
       Type1->NumReturns != Type2->NumReturns) {
     return false;
   }

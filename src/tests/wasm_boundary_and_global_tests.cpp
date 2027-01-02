@@ -595,6 +595,123 @@ TEST(WasmGcI31, RejectsInvalidTypesAndEncodings) {
 }
 #endif
 
+Bytes buildStructModule(const Bytes &Expr, Bytes Shape = {0x5f, 1, kI32, 0},
+                        uint8_t Signature = 1) {
+  Bytes Mod;
+  appendHeader(Mod);
+  Bytes Types{2};
+  Types.insert(Types.end(), Shape.begin(), Shape.end());
+  addFuncType(Types, {}, {kI32});
+  appendSection(Mod, kSecType, Types);
+  appendSection(Mod, kSecFunction, {1, Signature});
+  Bytes Exports{1};
+  addFuncExport(Exports, "probe", 0);
+  appendSection(Mod, kSecExport, Exports);
+  Bytes Code{1};
+  addCodeBody(Code, {}, Expr);
+  appendSection(Mod, kSecCode, Code);
+  return Mod;
+}
+
+const Bytes StructProbe{kOpI32Const, 42, 0xfb, 0, 0, 0xfb, 2, 0, 0};
+
+TEST(WasmGcStruct, RestrictedProfiles) {
+  const Bytes Wasm = buildStructModule(StructProbe);
+  for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict()}) {
+    RuntimeConfig Config;
+    Config.Mode = RunMode::InterpMode;
+    Config.Features = Features;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    auto Loaded = RT->loadModule("restricted", Wasm.data(), Wasm.size());
+    ASSERT_FALSE(bool(Loaded));
+    EXPECT_EQ(Loaded.getError().getCode(),
+              getError(ErrorCode::InvalidFuncTypeFlag).getCode());
+  }
+#ifdef ZEN_ENABLE_DWASM
+  RuntimeConfig Config;
+  Config.Features.GcStruct = true;
+  EXPECT_FALSE(Config.validate());
+#else
+  auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
+  Config.Features.GcStruct = false;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_NE(RT, nullptr);
+  EXPECT_FALSE(bool(RT->loadModule("disabled", Wasm.data(), Wasm.size())));
+#endif
+}
+
+#ifndef ZEN_ENABLE_DWASM
+TEST(WasmGcStruct, StackAllocationAndProjection) {
+  const std::pair<Bytes, int32_t> Cases[] = {
+      {StructProbe, 42},
+      // Padded subopcodes and indices. Dropping a second object preserves
+      // the first, including the high bit (unlike an i31 payload).
+      {{kOpI32Const, 0x7f,    0xfb, 0x80, 0, 0x80, 0, kOpI32Const, 0, 0xfb, 0,
+        0,           kOpDrop, 0xfb, 0x82, 0, 0x80, 0, 0x80,        0},
+       -1},
+      // Skip over both instructions without interpreting indices as opcodes.
+      {{kOpBlock, kVoid, kOpBr, 0, kOpI32Const, 1, 0xfb, 0, 0, 0xfb, 2, 0, 0,
+        kOpDrop, kOpEnd, kOpI32Const, 9},
+       9},
+  };
+  for (const auto &Spec : getEngineMatrix()) {
+    SCOPED_TRACE(Spec.Label);
+    for (const auto &[Expr, Expected] : Cases) {
+      SCOPED_TRACE(testing::PrintToString(Expr));
+      const Bytes Wasm = buildStructModule(Expr);
+      auto Config = makeConfig(Spec, false);
+      Config.Features.GcI31 = false;
+      auto RT = Runtime::newRuntime(Config);
+      ASSERT_NE(RT, nullptr);
+      auto Loaded = RT->loadModule("struct", Wasm.data(), Wasm.size());
+      ASSERT_TRUE(bool(Loaded));
+      auto *Iso = RT->createManagedIsolation();
+      ASSERT_NE(Iso, nullptr);
+      auto Inst = Iso->createInstance(**Loaded);
+      ASSERT_TRUE(bool(Inst));
+      std::vector<TypedValue> Res;
+      ASSERT_TRUE(callCleared(*RT, **Inst, 0, {}, Res));
+      ASSERT_EQ(Res.size(), 1u);
+      EXPECT_EQ(Res[0].Value.I32, Expected);
+      RT->deleteManagedIsolation(Iso);
+      RT->unloadModule(*Loaded);
+    }
+  }
+}
+
+TEST(WasmGcStruct, RejectsInvalidShapesAndUses) {
+  auto Reject = [](const Bytes &Wasm) {
+    auto RT = makeRuntime({"interp", RunMode::InterpMode});
+    ASSERT_NE(RT, nullptr);
+    EXPECT_FALSE(bool(RT->loadModule("invalid", Wasm.data(), Wasm.size())))
+        << testing::PrintToString(Wasm);
+  };
+  for (const Bytes &Shape : std::vector<Bytes>{{0x5f, 0},
+                                               {0x5f, 1, kI32, 1},
+                                               {0x5f, 1, kI64, 0},
+                                               {0x5f, 2, kI32, 0, kI32, 0}})
+    Reject(buildStructModule({kOpI32Const, 1}, Shape));
+  Reject(buildStructModule({}, {0x5f, 1, kI32, 0}, 0)); // Not a signature.
+  const Bytes Invalid[] = {
+      {kOpI32Const, 1, 0xfb, 0, 1, 0xfb, 2, 0, 0}, // Function type.
+      {kOpI32Const, 1, 0xfb, 0, 0, 0xfb, 2, 2, 0}, // Unknown type.
+      {kOpI32Const, 1, 0xfb, 0, 0, 0xfb, 2, 0, 1}, // Unknown field.
+      {kOpI64Const, 1, 0xfb, 0, 0, 0xfb, 2, 0, 0},
+      {kOpI32Const, 1, 0xfb, 2, 0, 0},             // Raw i32.
+      {kOpI32Const, 1, 0xfb, 0x1c, 0xfb, 2, 0, 0}, // i31.
+      {kOpI32Const, 1, 0xfb, 0, 0},                // Escaping reference.
+      {0xfb, 0, 0, 0xfb, 2, 0, 0},                 // Underflow.
+      {kOpI32Const, 1, 0xfb, 0, 0, kOpI32Const, 2, 0xfb, 0, 0, kOpI32Const, 0,
+       0x1b, 0xfb, 2, 0, 0}, // Untyped select.
+      {0, 0xfb, 2, 0, 1},    // Invalid even in unreachable code.
+      {0, 0xfb, 0, 0x80, 0x80, 0x80, 0x80, 0x10},
+  };
+  for (const auto &Expr : Invalid)
+    Reject(buildStructModule(Expr));
+}
+#endif
+
 class WasmExecutionControlTest : public testing::TestWithParam<EngineSpec> {
 protected:
   Bytes Wasm;
