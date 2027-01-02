@@ -110,6 +110,9 @@ struct GlobalInstance final {
   common::WASMType Type;
   bool Mutable;
   uint32_t Offset;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  uint8_t *Address;
+#endif
 };
 
 /// \warning: not support multi-threading
@@ -203,10 +206,18 @@ public:
 
   // ==================== Global Accessing Methods ====================
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+  bool registerVectorGlobals(const std::string &ModuleName);
+#endif
+
   uint8_t *getGlobalAddr(uint32_t GlobalIdx) {
     ZEN_ASSERT(GlobalIdx < NumTotalGlobals);
     GlobalInstance *Global = Globals + GlobalIdx;
+#ifdef ZEN_ENABLE_WASM_SIMD
+    return Global->Address;
+#else
     return GlobalVarData + Global->Offset;
+#endif
   }
 
   WASMType getGlobalType(uint32_t GlobalIdx) const {

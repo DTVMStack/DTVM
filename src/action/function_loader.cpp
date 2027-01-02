@@ -544,7 +544,8 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   uint32_t NumParams = FuncTypeEntry.NumParams;
   // The overflow has been checked in module loader
   if (LocalIdx >= NumParams + FuncCodeEntry.NumLocals) {
-    throw getError(ErrorCode::UnknownLocal);
+    throw getErrorWithExtraMessage(ErrorCode::UnknownLocal,
+                                   std::to_string(LocalIdx));
   }
   const bool IsParameter = LocalIdx < NumParams;
   const uint32_t Index = LocalIdx - NumParams;

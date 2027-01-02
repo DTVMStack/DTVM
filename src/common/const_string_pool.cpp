@@ -397,7 +397,7 @@ bool ConstStringPool::resizeHashTbl(int32_t NewSize) {
 
   return true;
 }
-const char *ConstStringPool::dumpSymbolString(WASMSymbol Sym) {
+const char *ConstStringPool::dumpSymbolString(WASMSymbol Sym, size_t *Length) {
   if (!StrHashTable)
     return nullptr;
 
@@ -410,7 +410,10 @@ const char *ConstStringPool::dumpSymbolString(WASMSymbol Sym) {
     return nullptr;
   }
 
-  return reinterpret_cast<const char *>(EntriesArray[Sym]->Str8);
+  if (Length) {
+    *Length = P->Len;
+  }
+  return reinterpret_cast<const char *>(P->Str8);
 }
 
 } // namespace zen::common

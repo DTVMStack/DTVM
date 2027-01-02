@@ -37,7 +37,7 @@ class SpecUnitTest
     : public testing::TestWithParam<std::pair<std::string, std::string>> {};
 
 // Mirror the auxiliary "test" module from core/imports.wast using the host
-// API. The spec runner's register command aliases actions, not Wasm exports.
+// API. The spec runner does not link scalar exports.
 struct ImportFixture {
   WASMType I32[2] = {WASMType::I32, WASMType::I32};
   WASMType I64[2] = {WASMType::I64, WASMType::I64};
@@ -159,6 +159,13 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
                                             HostTable{2, 3, {0, 0}}));
   }
   std::unordered_map<std::string, Instance *> InstanceMap;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  Isolation *SuiteIsolation = Runtime->createManagedIsolation();
+  ASSERT_NE(SuiteIsolation, nullptr);
+  T.OnRegister = [&](const std::string &Name, const std::string &Alias) {
+    return InstanceMap.at(Name)->registerVectorGlobals(Alias);
+  };
+#endif
   T.OnInstantiate = [&](const std::string ModuleName,
                         const std::string Filename) -> std::string {
     const auto &ModRet = Runtime->loadModule(Filename);
@@ -168,7 +175,11 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
     } else {
       return ModRet.getError().getFormattedMessage();
     }
+#ifdef ZEN_ENABLE_WASM_SIMD
+    Isolation *Iso = SuiteIsolation;
+#else
     Isolation *Iso = Runtime->createManagedIsolation();
+#endif
     ZEN_ASSERT(Iso);
     const auto &InstRet = Iso->createInstance(*Mod);
     Instance *Inst = nullptr;
@@ -190,7 +201,11 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
     } else {
       return ModRet.getError().getFormattedMessage();
     }
+#ifdef ZEN_ENABLE_WASM_SIMD
+    Isolation *TmpIsolation = SuiteIsolation;
+#else
     IsolationUniquePtr TmpIsolation = Runtime->createUnmanagedIsolation();
+#endif
     ZEN_ASSERT(TmpIsolation);
     const auto &InstRet = TmpIsolation->createInstance(*Mod);
     if (!InstRet) {
@@ -290,6 +305,32 @@ TEST(WasmSIMD, RejectMalformedAndPrivateInstructions) {
   Reject({0xfd, 12, 0});                        // truncated v128.const
   Reject({0xfd, 0x80, 2});                      // relaxed SIMD
   Reject({0xfd, 0x8c, 0x80, 0x80, 0x80, 0x10}); // u32 overflow
+}
+
+TEST(WasmSIMD, RegisteredGlobalsBelongToTheIsolation) {
+  auto RT = Runtime::newRuntime(quotaConfig());
+  ASSERT_TRUE(RT);
+  const auto Prefix =
+      findExecutableDir() + "/wast/simd/registration/registration.";
+  auto Provider = RT->loadModule(Prefix + "0.wasm");
+  ASSERT_TRUE(Provider);
+  auto *Iso = RT->createManagedIsolation();
+  auto Source = Iso->createInstance(**Provider);
+  ASSERT_TRUE(Source);
+  ASSERT_TRUE((*Source)->registerVectorGlobals("vectors"));
+  auto Consumer = RT->loadModule(Prefix + "2.wasm");
+  ASSERT_TRUE(Consumer);
+  auto Other = RT->createManagedIsolation()->createInstance(**Consumer);
+  ASSERT_FALSE(Other);
+  EXPECT_EQ(Other.getError().getCode(), ErrorCode::UnknownImport);
+  ASSERT_TRUE(Iso->deleteInstance(*Source));
+  auto Target = Iso->createInstance(**Consumer);
+  ASSERT_TRUE(Target);
+  std::vector<TypedValue> Results;
+  ASSERT_TRUE(RT->callWasmFunction(**Target, "read", {}, Results));
+  ASSERT_EQ(Results.size(), 1u);
+  EXPECT_EQ(Results[0].Value.Vec.I64x2[0], 1);
+  EXPECT_EQ(Results[0].Value.Vec.I64x2[1], 2);
 }
 
 TEST(WasmSIMD, ScalarProfilesRejectInstructionsWithoutVectorSignatures) {

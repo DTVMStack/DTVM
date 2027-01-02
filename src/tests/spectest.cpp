@@ -15,6 +15,12 @@
 
 #include "tests/test_utils.h"
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+#include <boost/process/args.hpp>
+#include <boost/process/child.hpp>
+#include <boost/process/io.hpp>
+#include <boost/process/pipe.hpp>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -22,7 +28,6 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
-#include <map>
 #include <memory>
 #include <rapidjson/document.h>
 #include <rapidjson/istreamwrapper.h>
@@ -34,40 +39,44 @@ namespace zen::test {
 using namespace common;
 using namespace std::literals;
 
-// Preprocessing for set up aliasing.
-void resolveRegister(std::map<std::string, std::string> &Alias,
-                     rapidjson::Value &CmdArray,
-                     rapidjson::Document::AllocatorType &Allocator) {
-  rapidjson::Value::ValueIterator ItMod = CmdArray.Begin();
-  for (rapidjson::Value::ValueIterator It = CmdArray.Begin();
-       It != CmdArray.End(); ++It) {
-    const auto CmdType = It->GetObject()["type"].Get<std::string>();
-    if (CmdType == "module"sv) {
-      // Record last module in order.
-      ItMod = It;
-    } else if (CmdType == "register"sv) {
-      const auto NewNameStr = It->GetObject()["as"].Get<std::string>();
-      auto OrgName = ItMod->FindMember("name");
-      if (It->GetObject().HasMember("name")) {
-        // Register command records the original name. Set aliasing.
-        Alias.emplace(It->GetObject()["name"].Get<std::string>(), NewNameStr);
-      } else if (OrgName != ItMod->MemberEnd()) {
-        // Register command not records the original name. Get name from
-        // the module.
-        Alias.emplace(OrgName->value.Get<std::string>(), NewNameStr);
-      }
-      if (OrgName != ItMod->MemberEnd()) {
-        // Module has origin name. Replace to aliased one.
-        OrgName->value.SetString(NewNameStr, Allocator);
-      } else {
-        // Module has no origin name. Add the aliased one.
-        rapidjson::Value Text;
-        Text.SetString(NewNameStr, Allocator);
-        ItMod->AddMember("name", Text, Allocator);
-      }
+#ifdef ZEN_ENABLE_WASM_SIMD
+// Quoted modules are WAT, not binary input to the VM. For malformed
+// assertions disable validation so a type error cannot pass as a parse error.
+static void checkQuotedModule(const std::string &Filename,
+                              const std::string &Expected, bool Malformed) {
+  namespace bp = boost::process;
+  std::vector<std::string> Args{Filename, "-o", "/dev/null"};
+  if (Malformed) {
+    Args.emplace_back("--no-check");
+  }
+  bp::ipstream Errors;
+  bp::child Parser(WAT2WASM_PATH, bp::args(Args), bp::std_err > Errors);
+  std::string FirstError;
+  for (std::string Line; std::getline(Errors, Line);) {
+    auto Pos = Line.find(": error: ");
+    if (Pos != std::string::npos && FirstError.empty()) {
+      FirstError = Line.substr(Pos + 9);
     }
   }
+  Parser.wait();
+  ASSERT_EQ(Parser.exit_code(), 1) << Filename;
+  ASSERT_FALSE(FirstError.empty()) << Filename;
+  if (Malformed) {
+    // The spec calls an unrecognized instruction or immediate an
+    // "unknown operator"; WABT reports the offending token instead.
+    if (Expected == "unknown operator") {
+      EXPECT_TRUE(FirstError.find("unexpected token") == 0 ||
+                  FirstError.find("unknown operator") == 0)
+          << FirstError;
+    }
+    return;
+  }
+  if (FirstError == "offset must be less than or equal to 0xffffffff") {
+    FirstError = "offset out of range";
+  }
+  EXPECT_EQ(FirstError, Expected);
 }
+#endif
 
 SpecTest::CommandID resolveCommand(std::string_view Name) {
   static const std::unordered_map<std::string_view, SpecTest::CommandID>
@@ -379,7 +388,6 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
   }
   rapidjson::IStreamWrapper JSONISWrapper(JSONIS);
   rapidjson::Document Doc;
-  auto &Allocator = Doc.GetAllocator();
   Doc.ParseStream(JSONISWrapper);
   ASSERT_FALSE(Doc.HasParseError()) << UnitPath;
   ASSERT_TRUE(Doc.IsObject() && Doc.HasMember("commands") &&
@@ -391,20 +399,13 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
   constexpr bool Strict = false;
 #endif
 
-  std::map<std::string, std::string> Alias;
   std::string LastModName;
 
   // Helper function to get module name.
   auto GetModuleName = [&](const rapidjson::Value &Action) -> std::string {
     if (const auto &Module = Action.FindMember("module"s);
         Module != Action.MemberEnd()) {
-      // Get the module name.
-      auto ModName = Module->value.Get<std::string>();
-      if (auto It = Alias.find(ModName); It != Alias.end()) {
-        // If module name is aliased, use the aliased name.
-        return It->second;
-      }
-      return ModName;
+      return Module->value.Get<std::string>();
     }
     return LastModName;
   };
@@ -535,7 +536,11 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
         return;
       }
       case CommandID::Register: {
-        // Preprocessed. Ignore this.
+#ifdef ZEN_ENABLE_WASM_SIMD
+        const auto Name = Cmd.HasMember("name") ? Cmd["name"].Get<std::string>()
+                                                : LastModName;
+        ASSERT_TRUE(OnRegister(Name, Cmd["as"].Get<std::string>()));
+#endif
         return;
       }
       case CommandID::AssertReturn: {
@@ -579,7 +584,11 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
         const auto &ModType = Cmd["module_type"s].Get<std::string>();
         if (ModType == "text") {
           ASSERT_FALSE(Strict) << "Unsupported text malformed assertion";
-          // just skip text malformed
+#ifdef ZEN_ENABLE_WASM_SIMD
+          checkQuotedModule(findFilePath(CategoryName, UnitName,
+                                         Cmd["filename"].Get<std::string>()),
+                            Cmd["text"].Get<std::string>(), true);
+#endif
           return;
         }
         if (ModType == "binary") {
@@ -592,6 +601,16 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
         ZEN_ASSERT_TODO();
       }
       case CommandID::AssertInvalid:
+#ifdef ZEN_ENABLE_WASM_SIMD
+        if (Cmd.HasMember("module_type") &&
+            Cmd["module_type"].Get<std::string>() == "text") {
+          checkQuotedModule(findFilePath(CategoryName, UnitName,
+                                         Cmd["filename"].Get<std::string>()),
+                            Cmd["text"].Get<std::string>(), false);
+          return;
+        }
+        [[fallthrough]];
+#endif
       case CommandID::AssertUnlinkable:
       case CommandID::AssertUninstantiable: {
         const auto Filename = findFilePath(CategoryName, UnitName,
@@ -618,7 +637,6 @@ void SpecTest::run(const std::pair<std::string, std::string> &UnitPair) {
         std::string_view(Cmd["type"].GetString()).find("assert_") == 0;
   }
   ASSERT_TRUE(!Strict || HasAssertion) << "No assertions in " << UnitPath;
-  resolveRegister(Alias, Commands, Allocator);
   for (const auto &Cmd : Commands.GetArray()) {
     SCOPED_TRACE(UnitName + ".wast:" + std::to_string(Cmd["line"].GetUint64()));
     RunCommand(Cmd);
