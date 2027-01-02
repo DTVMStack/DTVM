@@ -2259,7 +2259,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       uint32_t TableIdx = Opcode == RETURN_CALL_INDIRECT
                               ? readU32()
                               : to_underlying(readByte());
-      if (TableIdx != 0) {
+      if (Opcode == CALL_INDIRECT && TableIdx != 0) {
         throw getError(ErrorCode::ZeroFlagExpected);
       }
       if (!Mod.isValidTable(TableIdx)) {

@@ -85,13 +85,9 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
       break;
 
     case RETURN_CALL_INDIRECT:
-      Ip = skipLEBNumber<uint32_t>(Ip, End);
-      Ip = skipLEBNumber<uint32_t>(Ip, End);
-      break;
-
     case CALL_INDIRECT:
       Ip = skipLEBNumber<uint32_t>(Ip, End); // skip type_idx
-      ++Ip;                                  // skip tbl_idx
+      Ip = skipLEBNumber<uint32_t>(Ip, End); // skip tbl_idx
       break;
 
     case DROP:

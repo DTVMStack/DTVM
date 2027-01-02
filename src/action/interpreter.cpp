@@ -716,12 +716,9 @@ private:
         break;
       }
       case RETURN_CALL_INDIRECT:
-        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
-        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
-        break;
       case CALL_INDIRECT: {
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
-        Ptr++;
+        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
         break;
       }
       case PREFIX_FC: {
@@ -774,7 +771,7 @@ private:
                                       InterpState &S);
 
   [[gnu::noinline]] uint32_t resolveIndirect(InterpState &S, const Module *Mod,
-                                             Instance *ModInst, bool Tail);
+                                             Instance *ModInst);
   [[gnu::noinline]] void replaceFrame(FunctionInstance *Callee, InterpState &S);
 
   [[gnu::noinline]] void handleBrTable(InterpState &S);
@@ -1480,14 +1477,10 @@ void BaseInterpreterImpl::replaceFrame(FunctionInstance *Callee,
 }
 
 uint32_t BaseInterpreterImpl::resolveIndirect(InterpState &S, const Module *Mod,
-                                              Instance *ModInst, bool Tail) {
+                                              Instance *ModInst) {
   uint32_t TypeIdx = 0, TableIdx = 0;
   S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, TypeIdx);
-  if (Tail) {
-    S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, TableIdx);
-  } else {
-    ++S.Ip;
-  }
+  S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, TableIdx);
   auto *ExpectedFuncType = Mod->getDeclaredType(TypeIdx);
 
   int32_t IndirectFuncIdx = S.Frame->valuePop<int32_t>(S.ValStackPtr);
@@ -1638,6 +1631,10 @@ template <bool Controlled>
 __attribute__((optimize("no-reorder-blocks-and-partition")))
 #endif
 void BaseInterpreterImpl::interpret() {
+#define DEFINE_INTERP_OPCODE(Name, Value)                                      \
+  static_assert(Value != RETURN_CALL && Value != RETURN_CALL_INDIRECT);
+#include "action/interp_opcode.def"
+#undef DEFINE_INTERP_OPCODE
 #ifdef ZEN_THREADED_WASM_INTERPRETER
   static_assert(static_cast<uint8_t>(I64_GE_U_BR_IF) ==
                 static_cast<uint8_t>(UNUSED_0x27));
@@ -3249,7 +3246,7 @@ void BaseInterpreterImpl::interpret() {
                       LocalPtr, FuncInst};
         uint32_t FuncIdx;
         if (Op == RETURN_CALL_INDIRECT) {
-          FuncIdx = resolveIndirect(S, Mod, ModInst, true);
+          FuncIdx = resolveIndirect(S, Mod, ModInst);
         } else {
           S.Ip = readFastLEB(Ip, IpEnd, FuncIdx);
         }
@@ -3310,7 +3307,7 @@ void BaseInterpreterImpl::interpret() {
       CASE(CALL_INDIRECT) : {
         InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
                       LocalPtr, FuncInst};
-        uint32_t Idx = resolveIndirect(S, Mod, ModInst, false);
+        uint32_t Idx = resolveIndirect(S, Mod, ModInst);
         bool WasNative = callFuncInst(ModInst->getFunctionInst(Idx), S);
         Ip = S.Ip;
         IpEnd = S.IpEnd;
