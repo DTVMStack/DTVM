@@ -118,6 +118,13 @@ uses local count instead of measured spills and changes only future calls.
 
 ### Other Modes
 
+Experimental Core memory64 is available with `-m interpreter --wasm-profile community`.
+One module-defined memory can use i64 addresses, scalar loads/stores and i64
+`memory.size`/`memory.grow`. The existing allocation limits still apply:
+declarations cannot exceed 65,536 pages and growth to 4 GiB fails. Memory64
+imports, active data segments, bulk memory operations and SIMD instructions
+are not supported. Both JITs, Wasm 1.0 and strict dWasm reject memory64.
+
 The community profile enables [Core Wasm wide arithmetic](docs/user-guide.md#core-wasm-wide-arithmetic).
 Modules using these instructions run in the interpreter even in a JIT mode.
 Wasm 1.0 and strict dWasm reject them.
