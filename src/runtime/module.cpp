@@ -147,6 +147,9 @@ Module::InstanceLayout::getGlobalTypeAndOffset(uint32_t GlobalIdx) const {
 Module::Module(Runtime *RT)
     : BaseModule(RT, ModuleType::WASM), Layout(*this),
       Features(RT->getConfig().Features) {
+#ifdef ZEN_ENABLE_DWASM
+  Features.ReferenceTypes = false;
+#endif
   const auto &Config = RT->getConfig();
   if (Config.WasmFuel || Config.WasmInterrupt) {
     ControlledMode = Config.Mode;

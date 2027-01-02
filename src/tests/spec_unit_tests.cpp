@@ -116,6 +116,10 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
   printf("Testing unit name: %s/%s\n", CategoryName, UnitName);
   RuntimeConfig Config = T.getConfig();
 #ifndef ZEN_ENABLE_DWASM
+  // The MVP imports suite explicitly requires rejection of multiple tables.
+  if (UnitPair.first == "core" && UnitPair.second == "imports") {
+    Config.Features.ReferenceTypes = false;
+  }
   // These MVP cases require rejection of multi-value types.
   if (UnitPair.first == "core" &&
       (UnitPair.second == "type" || UnitPair.second == "binary" ||
@@ -217,6 +221,7 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
 
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
     if (Config.Mode == RunMode::SinglepassMode &&
+        !Inst.getModule()->usesReferenceTypes() &&
         FuncIdx >= Inst.getModule()->getNumImportFunctions()) {
       auto *Func = Inst.getFunctionInst(FuncIdx);
       EXPECT_TRUE(Func && Func->JITCodePtr) << MethodName;
@@ -224,6 +229,7 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
 #endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
     if (Config.Mode == RunMode::MultipassMode &&
+        !Inst.getModule()->usesReferenceTypes() &&
         FuncIdx >= Inst.getModule()->getNumImportFunctions()) {
       auto *Func = Inst.getFunctionInst(FuncIdx);
       EXPECT_TRUE(Func && Func->JITCodePtr) << MethodName;

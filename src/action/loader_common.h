@@ -111,7 +111,10 @@ protected:
   }
 
   WASMType readValType() {
-    return readTypeBase(common::getWASMValTypeFromOpcode);
+    auto Type = readTypeBase(common::getWASMValTypeFromOpcode);
+    if (common::isReferenceType(Type))
+      Mod.requireReferenceTypes();
+    return Type;
   }
 
   struct BlockTypeDesc {
@@ -165,6 +168,8 @@ protected:
     WASMType Type = common::getWASMBlockTypeFromOpcode(First);
     if (Type != WASMType::ERROR_TYPE) {
       ++Ptr;
+      if (common::isReferenceType(Type))
+        Mod.requireReferenceTypes();
       return BlockTypeDesc{Type, nullptr};
     }
     if (!Mod.getFeatures().MultiValue) {
@@ -183,7 +188,10 @@ protected:
   }
 
   WASMType readRefType() {
-    return readTypeBase(common::getWASMRefTypeFromOpcode);
+    auto Type = readTypeBase(common::getWASMRefTypeFromOpcode);
+    if (Type == WASMType::EXTERNREF)
+      Mod.requireReferenceTypes();
+    return Type;
   }
 
   runtime::Module &Mod;

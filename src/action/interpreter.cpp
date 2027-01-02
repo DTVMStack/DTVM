@@ -701,13 +701,19 @@ private:
         break;
       case RETURN:
         break;
+      case REF_IS_NULL:
+        break;
+      case REF_NULL:
+      case REF_FUNC:
+      case TABLE_GET:
+      case TABLE_SET:
       case CALL: {
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
         break;
       }
       case CALL_INDIRECT: {
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
-        Ptr++;
+        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
         break;
       }
       case PREFIX_FC: {
@@ -732,6 +738,9 @@ private:
           break;
         case WasmFCOpcode::DATA_DROP:
         case WasmFCOpcode::MEMORY_FILL:
+        case WasmFCOpcode::TABLE_SIZE:
+        case WasmFCOpcode::TABLE_GROW:
+        case WasmFCOpcode::TABLE_FILL:
         case WasmFCOpcode::ELEM_DROP:
           Ptr = skipLEBNumber<uint32_t>(Ptr, End);
           break;
@@ -1450,8 +1459,7 @@ bool BaseInterpreterImpl::handleCallIndirect(InterpState &S, const Module *Mod,
                                              Instance *ModInst) {
   uint32_t TypeIdx = 0, TableIdx = 0;
   S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, TypeIdx);
-  // Skip the fixed byte for `table 0`
-  ++S.Ip;
+  S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, TableIdx);
   auto *ExpectedFuncType = Mod->getDeclaredType(TypeIdx);
 
   int32_t IndirectFuncIdx = S.Frame->valuePop<int32_t>(S.ValStackPtr);
@@ -1519,7 +1527,7 @@ readBlockCellPack(const uint8_t *&Ip, const uint8_t *IpEnd, const Module *Mod) {
     ++Ip;
     return 0;
   }
-  if (First == 0x7fu || First == 0x7du) {
+  if (First == 0x7fu || First == 0x7du || First == 0x70 || First == 0x6f) {
     ++Ip;
     return 1;
   }
@@ -1619,21 +1627,24 @@ void BaseInterpreterImpl::interpret() {
   }());
   const auto *Invalid = static_cast<const char *>(&&InvalidOpcode);
   // opcode.def lists bytes in order. Reserved bytes land on InvalidOpcode
-  // except slot 0x12, which holds prepared opcode I64_GE_U_BR_IF so raw 0xfc
+  // except slots 0x12-0x15, which hold prepared operations so raw 0xfc
   // dispatches to PREFIX_FC. Relative offsets need no relocations.
   static const int32_t OpcodeOffsets[256] = {
 #define DEFINE_INTERP_OPCODE(Name, Value)                                      \
   static_cast<int32_t>(static_cast<const char *>(&&Handle_##Name) -            \
                        static_cast<const char *>(&&InvalidOpcode)),
 #define DEFINE_WASM_OPCODE(Name, Value, Text) DEFINE_INTERP_OPCODE(Name, Value)
+#define PREPARED_SLOT(Value, Name)                                             \
+  (static_cast<uint8_t>(Value) == static_cast<uint8_t>(Name)                   \
+       ? static_cast<int32_t>(static_cast<const char *>(&&Handle_##Name) -     \
+                              static_cast<const char *>(&&InvalidOpcode))      \
+       : 0)
 #define DEFINE_WASM_RESERVED_OPCODE(Name, Value, Text)                         \
-  (static_cast<uint8_t>(Value) == static_cast<uint8_t>(I64_GE_U_BR_IF)         \
-       ? static_cast<int32_t>(                                                 \
-             static_cast<const char *>(&&Handle_I64_GE_U_BR_IF) -              \
-             static_cast<const char *>(&&InvalidOpcode))                       \
-       : 0),
+  (PREPARED_SLOT(Value, I64_GE_U_BR_IF) + PREPARED_SLOT(Value, LOCAL_LOAD64) + \
+   PREPARED_SLOT(Value, LOCAL_COPY32) + PREPARED_SLOT(Value, LOCAL_COPY64)),
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_RESERVED_OPCODE
+#undef PREPARED_SLOT
 #undef DEFINE_WASM_OPCODE
 #define ZEN_INTERP_OPCODE_TABLE_ONLY
 #include "action/interp_opcode.def"
@@ -2375,6 +2386,8 @@ void BaseInterpreterImpl::interpret() {
 
         switch (LocalType) {
         case WASMType::F32:
+        case WASMType::FUNCREF:
+        case WASMType::EXTERNREF:
         case WASMType::I32:
           Frame->valuePush<int32_t>(
               ValStackPtr,
@@ -2400,6 +2413,8 @@ void BaseInterpreterImpl::interpret() {
 
         switch (LocalType) {
         case WASMType::F32:
+        case WASMType::FUNCREF:
+        case WASMType::EXTERNREF:
         case WASMType::I32:
           Frame->valueSet<int32_t>(ValStackPtr, LocalPtr + LocalOffset,
                                    Frame->valuePop<int32_t>(ValStackPtr));
@@ -2422,6 +2437,8 @@ void BaseInterpreterImpl::interpret() {
 
         switch (LocalType) {
         case WASMType::F32:
+        case WASMType::FUNCREF:
+        case WASMType::EXTERNREF:
         case WASMType::I32:
           Frame->valueSet<int32_t>(ValStackPtr, LocalPtr + LocalOffset,
                                    Frame->valuePeek<int32_t>(ValStackPtr));
@@ -2442,6 +2459,8 @@ void BaseInterpreterImpl::interpret() {
         uint8_t *GlobalAddr = ModInst->getGlobalAddr(GlobalIdx);
         WASMType GlobalType = ModInst->getGlobalType(GlobalIdx);
         switch (GlobalType) {
+        case WASMType::FUNCREF:
+        case WASMType::EXTERNREF:
         case WASMType::I32:
         case WASMType::F32: {
           int32_t Val;
@@ -2467,6 +2486,8 @@ void BaseInterpreterImpl::interpret() {
         uint8_t *GlobalAddr = ModInst->getGlobalAddr(GlobalIdx);
         WASMType GlobalType = ModInst->getGlobalType(GlobalIdx);
         switch (GlobalType) {
+        case WASMType::FUNCREF:
+        case WASMType::EXTERNREF:
         case WASMType::I32:
         case WASMType::F32: {
           int32_t Val = Frame->valuePop<int32_t>(ValStackPtr);
@@ -3203,6 +3224,45 @@ void BaseInterpreterImpl::interpret() {
 #endif
         BREAK;
       }
+      // References use zero for null on the stack and in locals/globals.
+      // Tables retain raw indices with UINT32_MAX for null.
+      CASE(REF_NULL) : {
+        ++Ip;
+        Frame->valuePush<uint32_t>(ValStackPtr, 0);
+        BREAK;
+      }
+      CASE(REF_FUNC) : {
+        uint32_t Index;
+        Ip = readFastLEB(Ip, IpEnd, Index);
+        Frame->valuePush<uint32_t>(ValStackPtr, Index + 1);
+        BREAK;
+      }
+      CASE(REF_IS_NULL) : {
+        auto Value = Frame->valuePop<uint32_t>(ValStackPtr);
+        Frame->valuePush<uint32_t>(ValStackPtr, Value == 0);
+        BREAK;
+      }
+      CASE(TABLE_GET) : {
+        uint32_t Index;
+        Ip = readFastLEB(Ip, IpEnd, Index);
+        auto *Table = ModInst->getTableInst(Index);
+        uint32_t Offset = Frame->valuePop<uint32_t>(ValStackPtr);
+        if (Offset >= Table->CurSize)
+          throwTrap(ErrorCode::UndefinedElement);
+        Frame->valuePush<uint32_t>(ValStackPtr, Table->Elements[Offset] + 1);
+        BREAK;
+      }
+      CASE(TABLE_SET) : {
+        uint32_t Index;
+        Ip = readFastLEB(Ip, IpEnd, Index);
+        auto *Table = ModInst->getTableInst(Index);
+        uint32_t Value = Frame->valuePop<uint32_t>(ValStackPtr);
+        uint32_t Offset = Frame->valuePop<uint32_t>(ValStackPtr);
+        if (Offset >= Table->CurSize)
+          throwTrap(ErrorCode::UndefinedElement);
+        Table->Elements[Offset] = Value - 1;
+        BREAK;
+      }
       CASE(CALL_INDIRECT) : {
         InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
                       LocalPtr, FuncInst};
@@ -3344,6 +3404,34 @@ void BaseInterpreterImpl::interpret() {
           uint32_t ElemIdx = 0;
           Ip = readFastLEB(Ip, IpEnd, ElemIdx);
           ModInst->elemDrop(ElemIdx);
+          break;
+        }
+        case WasmFCOpcode::TABLE_SIZE: {
+          uint32_t Index;
+          Ip = readFastLEB(Ip, IpEnd, Index);
+          Frame->valuePush<uint32_t>(ValStackPtr,
+                                     ModInst->getTableInst(Index)->CurSize);
+          break;
+        }
+        case WasmFCOpcode::TABLE_GROW: {
+          uint32_t Index;
+          Ip = readFastLEB(Ip, IpEnd, Index);
+          uint32_t Delta = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Value = Frame->valuePop<uint32_t>(ValStackPtr);
+          Frame->valuePush<uint32_t>(
+              ValStackPtr, ModInst->tableGrow(Index, Delta, Value - 1));
+          break;
+        }
+        case WasmFCOpcode::TABLE_FILL: {
+          uint32_t Index;
+          Ip = readFastLEB(Ip, IpEnd, Index);
+          auto *Table = ModInst->getTableInst(Index);
+          uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Value = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
+          if (uint64_t(Dst) + Len > Table->CurSize)
+            throwTrap(ErrorCode::UndefinedElement);
+          std::fill_n(Table->Elements + Dst, Len, Value - 1);
           break;
         }
         case WasmFCOpcode::TABLE_COPY: {

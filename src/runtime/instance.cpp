@@ -52,6 +52,8 @@ void Module::InstanceLayout::compute() {
   for (size_t I = 0; I < Mod.NumInternalTables; ++I) {
     TableElemsSize += Mod.InternalTableTable[I].InitSize * sizeof(uint32_t);
   }
+  if (TableElemsSize > PresetMaxTableSize * sizeof(uint32_t))
+    throw getError(ErrorCode::TableSizeTooLarge);
   TableElemsSize = ZEN_ALIGN(TableElemsSize, Alignment);
   // at least malloc one memory instance after Instance object
   // because callNative.S will visit Instance::MemoryInstance::_memory_base
@@ -360,6 +362,35 @@ ErrorCode Instance::memoryFill(uint32_t Dst, uint32_t Val, uint32_t Len) {
   return ErrorCode::NoError;
 }
 
+uint32_t Instance::tableGrow(uint32_t Index, uint32_t Delta, uint32_t Value) {
+  auto &Table = *getTableInst(Index);
+  uint32_t Old = Table.CurSize;
+  if (!Delta)
+    return Old;
+  if (Delta > Table.MaxSize - Old)
+    return UINT32_MAX;
+  uint64_t Total = Delta;
+  for (uint32_t I = 0; I < NumTotalTables; ++I)
+    Total += Tables[I].CurSize;
+  if (Total > PresetMaxTableSize)
+    return UINT32_MAX;
+  // Keep the initial inline allocation intact for legacy JIT layouts.
+  try {
+    if (GrownTables.empty())
+      GrownTables.resize(NumTotalTables);
+    auto &Storage = GrownTables[Index];
+    bool FirstGrowth = Storage.empty();
+    Storage.resize(Old + Delta, Value);
+    if (FirstGrowth)
+      std::copy_n(Table.Elements, Old, Storage.data());
+    Table.Elements = Storage.data();
+    Table.CurSize = Old + Delta;
+    return Old;
+  } catch (const std::bad_alloc &) {
+    return UINT32_MAX;
+  }
+}
+
 ErrorCode Instance::tableInit(uint32_t TableIdx, uint32_t ElemIdx, uint32_t Dst,
                               uint32_t Src, uint32_t Len) {
   ZEN_ASSERT(TableIdx < NumTotalTables);
@@ -419,6 +450,8 @@ void Instance::setExecutionError(const Error &NewErr, uint32_t IgnoredDepth,
   }
 
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
+  if (Mod->usesReferenceTypes())
+    return;
   auto Mode = getRuntime()->getConfig().Mode;
   using common::RunMode;
 #ifdef ZEN_USE_LLVM_IR

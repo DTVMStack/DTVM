@@ -30,6 +30,7 @@ struct WasmFeatures {
   bool TypedSelect = false;
   // Multi-value block types and function signatures.
   bool MultiValue = false;
+  bool ReferenceTypes = false;
 
   static constexpr WasmFeatures dwasmStrict() {
     return WasmFeatures{true, false, false, false, false, false, false};
@@ -40,7 +41,7 @@ struct WasmFeatures {
   }
 
   static constexpr WasmFeatures communityDefault() {
-    return WasmFeatures{true, true, true, true, true, true, true};
+    return WasmFeatures{true, true, true, true, true, true, true, true};
   }
 
   static constexpr WasmFeatures defaultForBuild() {
@@ -69,7 +70,8 @@ struct WasmFeatures {
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
-           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue;
+           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
+           ReferenceTypes == Other.ReferenceTypes;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

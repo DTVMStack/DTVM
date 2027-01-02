@@ -576,6 +576,14 @@ bool Runtime::callWasmFunction(Instance &Inst, const std::string &FuncName,
     UntypedValue &Val = NumericArgs[I].Value;
     try {
       switch (Type) {
+      case WASMType::FUNCREF:
+      case WASMType::EXTERNREF:
+        if (Args[I] != "null") {
+          Inst.setError(common::getError(ErrorCode::InvalidArgument));
+          return false;
+        }
+        Val.I32 = 0;
+        break;
       case WASMType::I32: {
         int64_t I32 = static_cast<int64_t>(std::stoul(Args[I], nullptr, 0));
         if (I32 > UINT_MAX) {
@@ -630,7 +638,8 @@ static void callWasmFuncFromVirtualStack(VirtualStackInfo *StackInfo) {
 void Runtime::callWasmFunctionOnPhysStack(
     Instance &Inst, uint32_t FuncIdx, const std::vector<TypedValue> &Args,
     std::vector<common::TypedValue> &Results) noexcept {
-  if (getConfig().Mode == RunMode::InterpMode) {
+  if (getConfig().Mode == RunMode::InterpMode ||
+      Inst.getModule()->usesReferenceTypes()) {
     callWasmFunctionInInterpMode(Inst, FuncIdx, Args, Results);
   } else {
 #ifdef ZEN_ENABLE_JIT
@@ -679,7 +688,10 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
     return false;
   }
   for (uint32_t I = 0; I < Func->NumParams; ++I) {
-    if (Args[I].Type != Func->getLocalType(I)) {
+    if (Args[I].Type != Func->getLocalType(I) ||
+        (Args[I].Type == WASMType::FUNCREF &&
+         static_cast<uint32_t>(Args[I].Value.I32) >
+             Inst.getModule()->getNumTotalFunctions())) {
       Inst.setError(common::getError(ErrorCode::UnexpectedArgType));
       ZEN_LOG_ERROR("unexpected argument type for function %u", FuncIdx);
       return false;
@@ -712,8 +724,9 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
       Inst.clearError();
     } else {
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
-      if (Config.Mode == RunMode::SinglepassMode ||
-          Config.Mode == RunMode::MultipassMode) {
+      if (!Inst.getModule()->usesReferenceTypes() &&
+          (Config.Mode == RunMode::SinglepassMode ||
+           Config.Mode == RunMode::MultipassMode)) {
         Inst.dumpCallStackOnJIT();
       }
 #endif
@@ -743,6 +756,8 @@ void Runtime::callWasmFunctionInInterpMode(Instance &Inst, uint32_t FuncIdx,
   for (const TypedValue &Arg : Args) {
     const UntypedValue &Val = Arg.Value;
     switch (Arg.Type) {
+    case WASMType::FUNCREF:
+    case WASMType::EXTERNREF:
     case WASMType::I32: {
       Stack->push<int32_t>(Val.I32);
       break;

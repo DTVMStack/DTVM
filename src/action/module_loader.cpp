@@ -57,6 +57,11 @@ void ModuleLoader::load() {
   loadModuleBody();
 
   linkHostImports();
+  for (auto [Slot, Index] : ElementGlobals) {
+    *Slot = static_cast<uint32_t>(
+                Mod.ImportGlobalTable[Index].Host->Value.Value.I32) -
+            1;
+  }
 }
 
 WASMSymbol ModuleLoader::readName() {
@@ -96,13 +101,13 @@ ModuleLoader::Limits ModuleLoader::readLimits() {
 }
 
 ModuleLoader::TableType ModuleLoader::readTableType() {
-  [[maybe_unused]] WASMType RefType = readRefType();
+  WASMType RefType = readRefType();
   const auto &[MinTableSize, OptMaxTableSize] = readLimits();
   uint32_t MaxTableSize = OptMaxTableSize.value_or(PresetMaxTableSize);
   if (MinTableSize > PresetMaxTableSize || MaxTableSize > PresetMaxTableSize) {
     throw getError(ErrorCode::TableSizeTooLarge);
   }
-  return {MinTableSize, OptMaxTableSize.value_or(UINT32_MAX)};
+  return {MinTableSize, OptMaxTableSize.value_or(UINT32_MAX), RefType};
 }
 
 ModuleLoader::MemoryType ModuleLoader::readMemoryType() {
@@ -141,11 +146,24 @@ static uint8_t getConstOpcodeForType(WASMType Type) {
 
 std::pair<uint8_t, runtime::InitExpr>
 ModuleLoader::readConstExpr(WASMType Type) {
-  if (!Mod.getFeatures().ExtendedConst) {
+  if (isReferenceType(Type) || !Mod.getFeatures().ExtendedConst) {
     uint8_t Opcode = to_underlying(readByte());
     WASMType ActualType;
     InitExpr ConstExpr{};
     switch (Opcode) {
+    case REF_NULL:
+      Mod.requireReferenceTypes();
+      ActualType = readRefType();
+      ConstExpr.I32 = 0;
+      break;
+    case REF_FUNC: {
+      Mod.requireReferenceTypes();
+      ActualType = WASMType::FUNCREF;
+      uint32_t Index = readU32();
+      declareFunction(Index);
+      ConstExpr.I32 = Index + 1;
+      break;
+    }
     case I32_CONST:
       ActualType = WASMType::I32;
       ConstExpr.I32 = readI32();
@@ -726,6 +744,13 @@ void ModuleLoader::loadImportSection() {
           throw getError(ErrorCode::UnknownTypeIdx);
         }
 
+        // The native import ABI only accepts numeric signatures.
+        for (uint32_t J = 0; J < Type->NumParams; ++J)
+          if (isReferenceType(Type->getParamTypes()[J]))
+            throw getError(ErrorCode::UnsupportedImport);
+        for (uint32_t J = 0; J < Type->NumReturns; ++J)
+          if (isReferenceType(Type->getReturnTypes()[J]))
+            throw getError(ErrorCode::UnsupportedImport);
         if (Imports) {
           auto *Target = Imports->function(ModuleName, FieldName, *Type);
           ImportFunctionTable.emplace_back(ModuleName, FieldName,
@@ -749,9 +774,10 @@ void ModuleLoader::loadImportSection() {
         break;
       }
       case IMPORT_TABLE: {
-        const auto [MinTableSize, MaxTableSize] = readTableType();
+        const auto [MinTableSize, MaxTableSize, RefType] = readTableType();
         ImportTableTable.emplace_back(ModuleName, FieldName, MinTableSize,
                                       MaxTableSize);
+        ImportTableTable.back().ElementType = RefType;
         break;
       }
       case IMPORT_MEMORY: {
@@ -792,7 +818,7 @@ void ModuleLoader::loadImportSection() {
   if (NumImportFuncs > PresetMaxNumFunctions) {
     throw getError(ErrorCode::TooManyFunctions);
   }
-  if (NumImportTables > PresetMaxNumTables) {
+  if (NumImportTables > tableLimit()) {
     throw getError(ErrorCode::TooManyTables);
   }
   if (NumImportMemories > PresetMaxNumMemories) {
@@ -822,6 +848,8 @@ void ModuleLoader::loadImportSection() {
 
   Mod.NumImportFunctions = NumImportFuncs;
   Mod.NumImportTables = NumImportTables;
+  if (NumImportTables > 1)
+    Mod.requireReferenceTypes();
   Mod.NumImportMemories = NumImportMemories;
   Mod.NumImportGlobals = NumImportGlobals;
 }
@@ -859,14 +887,17 @@ void ModuleLoader::loadTableSection() {
   uint32_t NumTables = readU32();
   uint32_t TotalNumTables;
   if (addOverflow(NumTables, Mod.NumImportTables, TotalNumTables) ||
-      TotalNumTables > PresetMaxNumTables) {
+      TotalNumTables > tableLimit()) {
     throw getError(ErrorCode::TooManyTables);
   }
 
+  if (TotalNumTables > 1)
+    Mod.requireReferenceTypes();
   TableEntry *Entry = Mod.initTableTable(NumTables);
   for (uint32_t I = 0; I < NumTables; ++I) {
-    const auto [MinTableSize, MaxTableSize] = readTableType();
+    const auto [MinTableSize, MaxTableSize, RefType] = readTableType();
 
+    Entry->ElementType = RefType;
     Entry->InitSize = MinTableSize;
     Entry->MaxSize = std::min<uint32_t>(MaxTableSize, PresetMaxTableSize);
 
@@ -952,6 +983,7 @@ void ModuleLoader::loadExportSection() {
       if (!Mod.isValidFunc(ExportIdx)) {
         throw getError(ErrorCode::UnknownFunction);
       }
+      declareFunction(ExportIdx);
       if (Name == WASM_SYMBOL_func_gas) {
         TypeEntry *GasFuncType = Mod.getFunctionType(ExportIdx);
         if (GasFuncType->NumParams == 1 && GasFuncType->NumReturns == 0 &&
@@ -1020,6 +1052,16 @@ void ModuleLoader::loadStartSection() {
   Mod.StartFuncIdx = StartFuncIdx;
 }
 
+void ModuleLoader::declareFunction(uint32_t Index) {
+  if (!Mod.isValidFunc(Index))
+    throw getError(ErrorCode::UnknownFunction);
+  if (!Mod.getFeatures().ReferenceTypes)
+    return;
+  if (Mod.DeclaredFunctions.empty())
+    Mod.DeclaredFunctions.resize(Mod.getNumTotalFunctions());
+  Mod.DeclaredFunctions[Index] = true;
+}
+
 void ModuleLoader::loadElementSection() {
   uint32_t NumElemSegments = readU32();
   if (NumElemSegments > PresetMaxNumElemSegments) {
@@ -1030,58 +1072,51 @@ void ModuleLoader::loadElementSection() {
   ElemEntry *Entry = Mod.initElemTable(NumElemSegments);
   for (uint32_t I = 0; I < NumElemSegments; ++I) {
     uint32_t Flag = readU32();
-    if (Flag != 0 && !BulkMemory) {
+    if (Flag > 7)
+      throw getError(ErrorCode::InvalidType);
+    const bool Expressions = Flag & 4;
+    if (Expressions)
+      Mod.requireReferenceTypes();
+    if (Flag != 0 && !BulkMemory && !Expressions) {
       throw getError(ErrorCode::UnknownTable);
     }
-
-    uint32_t TableIdx = 0;
+    const bool IsPassive = Flag & 1;
+    const bool IsDeclarative = (Flag & 3) == 3;
+    uint32_t TableIdx = (Flag & 3) == 2 ? readU32() : 0;
     uint8_t ExprKind = 0;
     InitExpr Expr{};
-    bool IsPassive = false;
-    bool IsDeclarative = false;
-
-    if (Flag == 0) {
-      if (!Mod.isValidTable(0)) {
+    if (!IsPassive) {
+      if (!Mod.isValidTable(TableIdx))
         throw getError(ErrorCode::UnknownTable);
-      }
       std::tie(ExprKind, Expr) = readConstExpr(WASMType::I32);
-    } else if (Flag == 1) {
-      IsPassive = true;
-      uint8_t ElemKind = to_underlying(readByte());
-      if (ElemKind != 0x00) {
-        throw getError(ErrorCode::InvalidType);
-      }
-    } else if (Flag == 2) {
-      TableIdx = readU32();
-      if (!Mod.isValidTable(TableIdx)) {
-        throw getError(ErrorCode::UnknownTable);
-      }
-      std::tie(ExprKind, Expr) = readConstExpr(WASMType::I32);
-      uint8_t ElemKind = to_underlying(readByte());
-      if (ElemKind != 0x00) {
-        throw getError(ErrorCode::InvalidType);
-      }
-    } else if (Flag == 3) {
-      IsPassive = true;
-      IsDeclarative = true;
-      uint8_t ElemKind = to_underlying(readByte());
-      if (ElemKind != 0x00) {
-        throw getError(ErrorCode::InvalidType);
-      }
-    } else {
-      throw getErrorWithExtraMessage(ErrorCode::InvalidType,
-                                     "unsupported elem segment flag");
     }
-
+    auto Type = WASMType::FUNCREF;
+    if (Flag & 3) {
+      if (Expressions)
+        Type = readRefType();
+      else if (readByte() != Byte(0))
+        throw getError(ErrorCode::InvalidType);
+    }
+    if (!IsPassive && Type != Mod.getTableType(TableIdx)) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+    Entry->ElementType = Type;
     uint32_t NumFuncIdxs = readU32();
-    // Set the field `NumFuncIdxs` and `FuncIdxs` implicitly
+    if (NumFuncIdxs > static_cast<size_t>(End - Ptr))
+      throw getError(ErrorCode::UnexpectedEnd);
     uint32_t *FuncIdxs = Mod.initFuncIdxTable(NumFuncIdxs, Entry);
     for (uint32_t J = 0; J < NumFuncIdxs; ++J) {
-      uint32_t FuncIdx = readU32();
-      if (!Mod.isValidFunc(FuncIdx)) {
-        throw getError(ErrorCode::UnknownFunction);
+      if (!Expressions) {
+        FuncIdxs[J] = readU32();
+        declareFunction(FuncIdxs[J]);
+        continue;
       }
-      FuncIdxs[J] = FuncIdx;
+      auto [Kind, Value] = readConstExpr(Type);
+      if (Kind == GET_GLOBAL) {
+        ElementGlobals.emplace_back(&FuncIdxs[J], Value.GlobalIdx);
+      } else {
+        FuncIdxs[J] = static_cast<uint32_t>(Value.I32) - 1;
+      }
     }
 
     Entry->TableIdx = TableIdx;
@@ -1435,13 +1470,15 @@ void ModuleLoader::linkHostImports() {
   for (uint32_t I = 0; I < Mod.NumImportTables; ++I) {
     auto &Entry = Mod.ImportTableTable[I];
     const auto *Host = lookupImport<HostTable>(RT, Entry);
-    if (!matchLimits(Entry.InitSize, Entry.MaxSize, Host->Size, Host->Maximum,
+    if (Host->ElementType != Entry.ElementType ||
+        !matchLimits(Entry.InitSize, Entry.MaxSize, Host->Size, Host->Maximum,
                      PresetMaxTableSize) ||
         Host->Elements.size() > Host->Size) {
       throw getError(ErrorCode::IncompatibleImportType);
     }
     for (uint32_t Index : Host->Elements) {
-      if (Index != UINT32_MAX && !Mod.isValidFunc(Index)) {
+      if (Entry.ElementType == WASMType::FUNCREF && Index != UINT32_MAX &&
+          !Mod.isValidFunc(Index)) {
         throw getError(ErrorCode::IncompatibleImportType);
       }
     }
@@ -1469,7 +1506,10 @@ void ModuleLoader::linkHostImports() {
   for (uint32_t I = 0; I < Mod.NumImportGlobals; ++I) {
     auto &Entry = Mod.ImportGlobalTable[I];
     const auto *Host = lookupImport<HostGlobal>(RT, Entry);
-    if (Host->Value.Type != Entry.Type || Host->Mutable != Entry.Mutable) {
+    if (Host->Value.Type != Entry.Type || Host->Mutable != Entry.Mutable ||
+        (Entry.Type == WASMType::FUNCREF &&
+         static_cast<uint32_t>(Host->Value.Value.I32) >
+             Mod.getNumTotalFunctions())) {
       throw getError(ErrorCode::IncompatibleImportType);
     }
     Entry.Host = Host;

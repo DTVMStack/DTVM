@@ -37,8 +37,12 @@ class ModuleLoader final : public LoaderCommon {
   // {Min, Max?}
   typedef std::pair<uint32_t, common::Optional<uint32_t>> Limits;
 
-  // {MinTableSize, MaxTableSize}
-  typedef std::pair<uint32_t, uint32_t> TableType;
+  using TableType = std::tuple<uint32_t, uint32_t, WASMType>;
+  std::vector<std::pair<uint32_t *, uint32_t>> ElementGlobals;
+  void declareFunction(uint32_t Index);
+  uint32_t tableLimit() const {
+    return Mod.getFeatures().ReferenceTypes ? 1024 : common::PresetMaxNumTables;
+  }
   // {MinMemPages, MaxMemPages}
   typedef std::pair<uint32_t, uint32_t> MemoryType;
   // {Type, Mutable}

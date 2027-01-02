@@ -64,7 +64,8 @@ Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   append(Out, Key.HasCheckedArithmeticImports);
   append(Out, F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
                   F.MutableGlobals << 3 | F.ExtendedConst << 4 |
-                  F.TypedSelect << 5 | F.MultiValue << 6);
+                  F.TypedSelect << 5 | F.MultiValue << 6 |
+                  F.ReferenceTypes << 7);
   append(Out, sizeof(Instance));
   append(Out, sizeof(Module));
   constexpr char ABI[] = ZEN_IMAGE_ABI;
@@ -207,6 +208,7 @@ Error Runtime::precompileModule(const std::string &Filename, Bytes &Artifact) {
     require(!Filename.empty(), "missing Wasm file");
     auto Mod = Module::parseModule(
         *this, CodeHolder::newFileCodeHolder(*this, Filename), "");
+    require(!Mod->usesReferenceTypes(), "reference types require interpreter");
     Artifact = encode(*Mod, Config);
     return getError(ErrorCode::NoError);
   } catch (const Error &Err) {
@@ -261,6 +263,7 @@ Runtime::loadPrecompiledModule(const std::string &Filename,
     }
     auto Mod = Module::parseModule(
         *this, CodeHolder::newRawDataCodeHolder(*this, Wasm, WasmSize), "");
+    require(!Mod->usesReferenceTypes(), "reference types require interpreter");
     install(*Mod, Data, Config);
     Mod->getMemoryAllocator();
     Mod->setName(Name->release());

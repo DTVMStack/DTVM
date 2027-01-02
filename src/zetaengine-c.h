@@ -17,6 +17,9 @@ typedef enum {
   ZenTypeI64 = 1,
   ZenTypeF32 = 2,
   ZenTypeF64 = 3,
+  // Value.I32: zero is null; function index + 1 or opaque host handle.
+  ZenTypeFuncRef = 4,
+  ZenTypeExternRef = 5,
 } ZenType;
 
 typedef struct ZenValue {

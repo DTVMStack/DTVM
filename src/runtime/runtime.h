@@ -55,6 +55,7 @@ struct HostTable {
   std::optional<uint32_t> Maximum;
   // Function indices in the importing module; UINT32_MAX denotes null.
   std::vector<uint32_t> Elements;
+  common::WASMType ElementType = common::WASMType::FUNCREF;
 };
 
 using HostImport = std::variant<HostGlobal, HostMemory, HostTable>;

@@ -79,13 +79,19 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
     case RETURN:
       break;
 
+    case REF_IS_NULL:
+      break;
+    case REF_NULL:
+    case REF_FUNC:
+    case TABLE_SET:
+    case TABLE_GET:
     case CALL:
       Ip = skipLEBNumber<uint32_t>(Ip, End); // skip func_idx
       break;
 
     case CALL_INDIRECT:
       Ip = skipLEBNumber<uint32_t>(Ip, End); // skip type_idx
-      ++Ip;                                  // skip tbl_idx
+      Ip = skipLEBNumber<uint32_t>(Ip, End); // skip tbl_idx
       break;
 
     case DROP:
@@ -341,6 +347,9 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
         break;
       case WasmFCOpcode::DATA_DROP:
       case WasmFCOpcode::MEMORY_FILL:
+      case WasmFCOpcode::TABLE_GROW:
+      case WasmFCOpcode::TABLE_SIZE:
+      case WasmFCOpcode::TABLE_FILL:
       case WasmFCOpcode::ELEM_DROP:
         Ip = skipLEBNumber<uint32_t>(Ip, End);
         break;
@@ -385,6 +394,12 @@ const char *getOpcodeString(uint8_t Opcode) {
     return TEXT;
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+  case REF_NULL:
+    return "ref.null";
+  case REF_IS_NULL:
+    return "ref.is_null";
+  case REF_FUNC:
+    return "ref.func";
   case PREFIX_FC:
     return "prefix_fc";
   default:

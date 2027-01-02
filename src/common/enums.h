@@ -44,6 +44,9 @@ enum Opcode {
 #define DEFINE_WASM_OPCODE(NAME, OPCODE, TEXT) NAME = OPCODE,
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+  REF_NULL = 0xd0,
+  REF_IS_NULL = 0xd1,
+  REF_FUNC = 0xd2,
   PREFIX_FC = 0xfc,
 }; // Opcode
 

@@ -192,6 +192,7 @@ struct ImportFunctionEntry final : ImportEntryBase {
 };
 
 struct ImportTableEntry final : ImportEntryBase {
+  WASMType ElementType;
   const HostTable *Host = nullptr;
   uint32_t InitSize;
   uint32_t MaxSize;
@@ -232,6 +233,7 @@ struct FuncEntry final {
 };
 
 struct TableEntry final {
+  WASMType ElementType;
   uint32_t InitSize;
   uint32_t MaxSize;
 };
@@ -273,6 +275,7 @@ struct ExportEntry {
 };
 
 struct ElemEntry {
+  WASMType ElementType;
   uint32_t TableIdx;
   uint8_t InitExprKind;
   bool IsPassive;
@@ -520,6 +523,21 @@ public:
   }
   common::RunMode getControlledMode() const { return ControlledMode; }
 
+  bool usesReferenceTypes() const { return UsesReferenceTypes; }
+  void requireReferenceTypes() {
+    if (!Features.ReferenceTypes) {
+      throw common::getError(common::ErrorCode::UnsupportedOpcode);
+    }
+    UsesReferenceTypes = true;
+  }
+  WASMType getTableType(uint32_t Index) const {
+    if (!isValidTable(Index)) {
+      throw common::getError(common::ErrorCode::UnknownTable);
+    }
+    return Index < NumImportTables
+               ? ImportTableTable[Index].ElementType
+               : InternalTableTable[Index - NumImportTables].ElementType;
+  }
   const common::WasmFeatures &getFeatures() const { return Features; }
 
   // ==================== Validating Methods ====================
@@ -912,6 +930,8 @@ private:
   // ==================== Platform Feature Members ====================
 
   common::RunMode ControlledMode = common::RunMode::UnknownMode;
+  bool UsesReferenceTypes = false;
+  std::vector<bool> DeclaredFunctions;
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
 
   uint32_t GasFuncIdx = -1u;

@@ -148,6 +148,8 @@ public:
     return Tables + TableIdx;
   }
 
+  uint32_t tableGrow(uint32_t Index, uint32_t Delta, uint32_t Value);
+
   // ==================== Memory Accessing Methods ====================
 
   bool hasMemory() const { return NumTotalMemories > 0; }
@@ -428,6 +430,7 @@ private:
   bool DataSegsInited = false;
   uint8_t *DataSegDropped = nullptr;
   uint8_t *ElemSegDropped = nullptr;
+  std::vector<std::vector<uint32_t>> GrownTables;
 
 #ifdef ZEN_ENABLE_VIRTUAL_STACK
   // one instance maybe called by hostapi( instanceA -> hostapi -> instanceA )
