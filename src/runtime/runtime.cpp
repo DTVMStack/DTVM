@@ -630,7 +630,8 @@ static void callWasmFuncFromVirtualStack(VirtualStackInfo *StackInfo) {
 void Runtime::callWasmFunctionOnPhysStack(
     Instance &Inst, uint32_t FuncIdx, const std::vector<TypedValue> &Args,
     std::vector<common::TypedValue> &Results) noexcept {
-  if (getConfig().Mode == RunMode::InterpMode) {
+  if (getConfig().Mode == RunMode::InterpMode ||
+      Inst.getModule()->hasTailCalls()) {
     callWasmFunctionInInterpMode(Inst, FuncIdx, Args, Results);
   } else {
 #ifdef ZEN_ENABLE_JIT

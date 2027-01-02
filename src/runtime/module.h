@@ -520,6 +520,7 @@ public:
   }
   common::RunMode getControlledMode() const { return ControlledMode; }
 
+  bool hasTailCalls() const { return HasTailCalls; }
   const common::WasmFeatures &getFeatures() const { return Features; }
 
   // ==================== Validating Methods ====================
@@ -912,6 +913,7 @@ private:
   // ==================== Platform Feature Members ====================
 
   common::RunMode ControlledMode = common::RunMode::UnknownMode;
+  bool HasTailCalls = false;
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
 
   uint32_t GasFuncIdx = -1u;

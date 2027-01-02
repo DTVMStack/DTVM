@@ -118,9 +118,9 @@ static void hostTriple(ZenInstanceRef Instance, int32_t Input) {
   EXPECT_TRUE(ZenSetWasmResults(Instance, Callback, Results, 3));
 }
 
-TEST(C_API, MultiValue) {
+static void checkMultiValue(bool Tail) {
   // Re-export env.triple and invoke it directly and through table slot 0.
-  static uint8_t Buffer[] = {
+  uint8_t Buffer[] = {
       0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x01, 0x60,
       0x01, 0x7f, 0x03, 0x7f, 0x7e, 0x7c, 0x02, 0x0e, 0x01, 0x03, 0x65, 0x6e,
       0x76, 0x06, 0x74, 0x72, 0x69, 0x70, 0x6c, 0x65, 0x00, 0x00, 0x03, 0x03,
@@ -130,6 +130,13 @@ TEST(C_API, MultiValue) {
       0x74, 0x00, 0x02, 0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00,
       0x0a, 0x12, 0x02, 0x06, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0b, 0x09, 0x00,
       0x20, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b};
+  if (Tail) {
+    // Use return_call and return_call_indirect with the same host signature.
+    ASSERT_EQ(Buffer[sizeof(Buffer) - 13], 0x10);
+    ASSERT_EQ(Buffer[sizeof(Buffer) - 4], 0x11);
+    Buffer[sizeof(Buffer) - 13] = 0x12;
+    Buffer[sizeof(Buffer) - 4] = 0x13;
+  }
   for (ZenRunMode Mode : {
            ZenModeInterp,
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
@@ -201,6 +208,10 @@ TEST(C_API, MultiValue) {
     ZenDeleteRuntime(Runtime);
   }
 }
+TEST(C_API, MultiValue) { checkMultiValue(false); }
+
+TEST(C_API, MultiValueTailCalls) { checkMultiValue(true); }
+
 #endif
 
 TEST(C_API, LoadError) {

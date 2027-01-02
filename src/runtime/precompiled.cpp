@@ -64,7 +64,7 @@ Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   append(Out, Key.HasCheckedArithmeticImports);
   append(Out, F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
                   F.MutableGlobals << 3 | F.ExtendedConst << 4 |
-                  F.TypedSelect << 5 | F.MultiValue << 6);
+                  F.TypedSelect << 5 | F.MultiValue << 6 | F.TailCall << 7);
   append(Out, sizeof(Instance));
   append(Out, sizeof(Module));
   constexpr char ABI[] = ZEN_IMAGE_ABI;
@@ -81,6 +81,7 @@ void checkConfig(const RuntimeConfig &Config) {
 }
 
 Bytes encode(Module &Mod, const RuntimeConfig &Config) {
+  require(!Mod.hasTailCalls(), "native images do not support tail calls");
   require(Mod.getNumInternalFunctions() != 0, "no functions to compile");
   auto Image = singlepass::JITCompiler::precompile(&Mod);
   Bytes Key = compatibility(Mod, Config);
@@ -136,6 +137,7 @@ Bytes readArtifact(const std::string &Path) {
 }
 
 void install(Module &Mod, const Bytes &Data, const RuntimeConfig &Config) {
+  require(!Mod.hasTailCalls(), "native images do not support tail calls");
   const size_t CodeSize = readWord(Data.data() + 12);
   const size_t Count = readWord(Data.data() + 16);
   const size_t Fixups = readWord(Data.data() + 20);

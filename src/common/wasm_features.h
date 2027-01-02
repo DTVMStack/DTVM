@@ -30,17 +30,26 @@ struct WasmFeatures {
   bool TypedSelect = false;
   // Multi-value block types and function signatures.
   bool MultiValue = false;
+  bool TailCall = false;
+
+  constexpr bool allowsTailCall() const {
+#ifdef ZEN_ENABLE_DWASM
+    return false;
+#else
+    return TailCall;
+#endif
+  }
 
   static constexpr WasmFeatures dwasmStrict() {
-    return WasmFeatures{true, false, false, false, false, false, false};
+    return WasmFeatures{true, false, false, false, false, false, false, false};
   }
 
   static constexpr WasmFeatures wasm1_0() {
-    return WasmFeatures{true, false, false, false, false, false, false};
+    return WasmFeatures{true, false, false, false, false, false, false, false};
   }
 
   static constexpr WasmFeatures communityDefault() {
-    return WasmFeatures{true, true, true, true, true, true, true};
+    return WasmFeatures{true, true, true, true, true, true, true, true};
   }
 
   static constexpr WasmFeatures defaultForBuild() {
@@ -69,7 +78,8 @@ struct WasmFeatures {
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
-           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue;
+           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
+           TailCall == Other.TailCall;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

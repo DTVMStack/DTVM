@@ -1416,6 +1416,30 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
   uint32_t SummaryIntArith = 0;
   const Byte *SingleLoopStart = nullptr;
 
+  auto ValidateCall = [&](const TypeEntry &Type, bool Tail) {
+    for (uint32_t I = Type.NumParams; I > 0; --I) {
+      popValueType(Type.getParamTypes()[I - 1]);
+    }
+    if (Tail) {
+      if (Type.NumReturns != FuncTypeEntry.NumReturns ||
+          !std::equal(Type.getReturnTypes(),
+                      Type.getReturnTypes() + Type.NumReturns,
+                      FuncTypeEntry.getReturnTypes())) {
+        throw getError(ErrorCode::TypeMismatch);
+      }
+      Mod.HasTailCalls = true;
+      // Native results are materialized on the operand stack before return.
+      MaxStackSize =
+          std::max(MaxStackSize, StackSize + 4u * Type.NumReturnCells);
+      resetStack();
+      setStackPolymorphic(true);
+      return;
+    }
+    for (uint32_t I = 0; I < Type.NumReturns; ++I) {
+      pushValueType(Type.getReturnTypes()[I]);
+    }
+  };
+
   pushBlock(LABEL_FUNCTION, ControlBlockType(&FuncTypeEntry), Ptr, 0);
 #ifdef ZEN_ENABLE_DWASM
   uint32_t NumOpcodes = 0;
@@ -2145,6 +2169,12 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       setStackPolymorphic(true);
       break;
     }
+    case RETURN_CALL:
+      if (!Mod.getFeatures().allowsTailCall()) {
+        throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                       getOpcodeHexString(Opcode));
+      }
+      [[fallthrough]];
     case CALL: {
       uint32_t CalleeIdx = readU32();
       if (!Mod.isValidFunc(CalleeIdx)) {
@@ -2155,14 +2185,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         ShouldCommitPrepared = true;
       }
       const TypeEntry *CalleeFuncType = Mod.getFunctionType(CalleeIdx);
-      int32_t NumParams = static_cast<int32_t>(CalleeFuncType->NumParams);
-      for (int32_t I = NumParams; I > 0; --I) {
-        const WASMType *ParamTypes = CalleeFuncType->getParamTypes();
-        popValueType(ParamTypes[I - 1]);
-      }
-      for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
-        pushValueType(CalleeFuncType->getReturnTypes()[I]);
-      }
+      ValidateCall(*CalleeFuncType, Opcode == RETURN_CALL);
       // Only earlier internal functions have finalized summaries. Imports,
       // recursion and forward references remain unknown.
       if (PreservesMemoryLayout &&
@@ -2186,6 +2209,12 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
       break;
     }
+    case RETURN_CALL_INDIRECT:
+      if (!Mod.getFeatures().allowsTailCall()) {
+        throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                       getOpcodeHexString(Opcode));
+      }
+      [[fallthrough]];
     case CALL_INDIRECT: {
       PreservesMemoryLayout = false;
       uint32_t TypeIdx = readU32();
@@ -2193,7 +2222,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getError(ErrorCode::UnknownTypeIdx);
       }
 
-      uint8_t TableIdx = to_underlying(readByte());
+      uint32_t TableIdx = Opcode == RETURN_CALL_INDIRECT
+                              ? readU32()
+                              : to_underlying(readByte());
       if (TableIdx != 0) {
         throw getError(ErrorCode::ZeroFlagExpected);
       }
@@ -2205,15 +2236,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
 
       TypeEntry *CalleeFuncType = Mod.getDeclaredType(TypeIdx);
 
-      int32_t NumParams = static_cast<int32_t>(CalleeFuncType->NumParams);
-      for (int32_t I = NumParams; I > 0; --I) {
-        const WASMType *ParamTypes = CalleeFuncType->getParamTypes();
-        popValueType(ParamTypes[I - 1]);
-      }
-
-      for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
-        pushValueType(CalleeFuncType->getReturnTypes()[I]);
-      }
+      ValidateCall(*CalleeFuncType, Opcode == RETURN_CALL_INDIRECT);
       FuncCodeEntry.Stats |= Module::SF_table;
       if (SummaryReachable) {
         SummaryFlags |= FunctionSummary::FS_has_indirect_call;

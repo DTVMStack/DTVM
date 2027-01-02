@@ -45,6 +45,17 @@ Explanation:
 | --enable-multipass-lazy | Compile Wasm functions on demand with `--mode multipass`; EVM remains eager | false |
 | -repl | (REPL mode) type: bool | false |
 
+### Core Wasm tail calls
+
+The community profile enables `return_call` and `return_call_indirect`.
+Use `--disable-tail-call` or set `RuntimeConfig::Features.TailCall` to false
+to disable them. The `wasm-1.0` and `dwasm-strict` profiles disable them by
+default. A dWasm build rejects `--enable-tail-call`.
+
+DTVM interprets the entire module if it contains either instruction, even
+when a JIT mode is selected. Tail calls replace the current Wasm frame rather
+than growing the stack. These modules cannot be precompiled.
+
 ### Precompiled Wasm
 
 Version 1 supports native SinglePass on Linux x86-64, Linux ARM64 and

@@ -78,6 +78,8 @@ constexpr uint8_t kOpBrTable = 0x0e;
 constexpr uint8_t kOpReturn = 0x0f;
 constexpr uint8_t kOpCall = 0x10;
 constexpr uint8_t kOpCallIndirect = 0x11;
+constexpr uint8_t kOpReturnCall = 0x12;
+constexpr uint8_t kOpReturnCallIndirect = 0x13;
 constexpr uint8_t kOpDrop = 0x1a;
 constexpr uint8_t kOpSelect = 0x1b;
 constexpr uint8_t kOpLocalGet = 0x20;
@@ -3422,6 +3424,19 @@ buildWasm2FeatureProbeModules() {
   using namespace wasm_gen;
   std::vector<std::pair<std::string, Bytes>> Out;
 
+  {
+    ModuleBuilder M;
+    M.addFunc({"run", {}, {}, {}, {kOpReturnCall, 1}});
+    Out.emplace_back("return_call", M.finish());
+  }
+  {
+    ModuleBuilder M;
+    M.HasTable = true;
+    M.TableInitSize = M.TableMaxSize = 1;
+    M.addFunc(
+        {"run", {}, {}, {}, {kOpI32Const, 0, kOpReturnCallIndirect, 1, 0}});
+    Out.emplace_back("return_call_indirect", M.finish());
+  }
   // 1. trunc_sat (0xFC 0x00)
   {
     ModuleBuilder M;
@@ -4195,6 +4210,94 @@ TEST(WasmOptDiff, Wasm2BulkMemoryParity) {
   }
 }
 
+TEST(WasmOptDiff, TailCallFrameReplacement) {
+  using namespace wasm_gen;
+  ModuleBuilder M;
+  M.HasTable = true;
+  M.TableInitSize = M.TableMaxSize = 3;
+  M.Elements = {{0, {1, 2}}};
+  // Alternate direct and indirect transfers, growing and shrinking the
+  // parameter area. The non-tail caller keeps a live value below the call.
+  M.addFunc({"small",
+             {kI32},
+             {kI32},
+             {},
+             {kOpLocalGet, 0, kOpI32Eqz, kOpIf, kVoid, kOpI32Const, 40,
+              kOpReturn, kOpEnd, kOpLocalGet, 0, kOpI32Const, 1, kOpI32Sub,
+              kOpI64Const, 7, kOpReturnCall, 2, kOpUnreachable}});
+  M.addFunc(
+      {"wide",
+       {kI32, kI64},
+       {kI32},
+       {{4, kI64}},
+       {kOpLocalGet, 0, kOpI32Const, 0, kOpReturnCallIndirect, 1, 0x80, 0}});
+  M.addFunc({"run",
+             {kI32},
+             {kI32},
+             {},
+             {kOpI32Const, 2, kOpLocalGet, 0, kOpCall, 1, kOpI32Add}});
+  M.addFunc({"dispatch",
+             {kI32},
+             {kI32},
+             {},
+             {kOpI32Const, 0, kOpLocalGet, 0, kOpReturnCallIndirect, 1, 0}});
+  M.addFunc({"pair", {}, {kI32, kI64}, {}, {kOpI32Const, 3, kOpI64Const, 4}});
+  M.addFunc({"forward", {}, {kI32, kI64}, {}, {kOpReturnCall, 5}});
+  M.addFunc({"first", {}, {kI32}, {}, {kOpCall, 6, kOpDrop}});
+  const auto Wasm = M.finish();
+  auto Arg = [](int32_t V) {
+    return TypedValue(UntypedValue(V), WASMType::I32);
+  };
+  for (auto &Engine : buildAllEngineSlots()) {
+    SCOPED_TRACE(Engine->Label);
+    const auto Results = runBatchOnEngine(*Engine, "tail", Wasm,
+                                          {{"run", {Arg(100000)}, false, 0},
+                                           {"small", {Arg(1)}, false, 0},
+                                           {"dispatch", {Arg(1)}, false, 0},
+                                           {"dispatch", {Arg(2)}, false, 0},
+                                           {"dispatch", {Arg(3)}, false, 0},
+                                           {"first", {}, false, 0}});
+    ASSERT_EQ(Results.size(), 6u);
+    EXPECT_EQ(Results[0].RetBits, 42u);
+    EXPECT_EQ(Results[1].RetBits, 40u);
+    EXPECT_EQ(Results[2].Err, ErrorCode::IndirectCallTypeMismatch);
+    EXPECT_EQ(Results[3].Err, ErrorCode::UninitializedElement);
+    EXPECT_EQ(Results[4].Err, ErrorCode::UndefinedElement);
+    EXPECT_EQ(Results[5].RetBits, 3u);
+  }
+  RuntimeConfig Cfg;
+  Cfg.Mode = RunMode::InterpMode;
+  Cfg.WasmFuel = 100;
+  EngineSlot Controlled("fuel", Cfg);
+  EXPECT_EQ(runModuleOnEngine(Controlled, "tail", Wasm, "run", {Arg(100000)}, 0,
+                              false)
+                .Err,
+            ErrorCode::GasLimitExceeded);
+}
+
+TEST(WasmOptDiff, TailCallValidation) {
+  using namespace wasm_gen;
+  RuntimeConfig Cfg;
+  Cfg.Mode = RunMode::InterpMode;
+  EngineSlot Engine("validation", Cfg);
+  for (const auto &Body :
+       std::vector<Bytes>{{kOpReturnCall, 1}, // missing argument
+                          {kOpReturnCall, 9}, // unknown function
+                          {kOpUnreachable, kOpReturnCall,
+                           2}, // mismatched results even in dead code
+                          {kOpI32Const, 0, kOpReturnCallIndirect, 2, 0},
+                          {kOpI32Const, 0, kOpReturnCallIndirect, 3, 1}}) {
+    ModuleBuilder M;
+    M.HasTable = true;
+    M.TableInitSize = M.TableMaxSize = 1;
+    M.addFunc({"identity", {kI32}, {kI32}, {}, {kOpLocalGet, 0}});
+    M.addFunc({"other", {}, {kI64}, {}, {kOpI64Const, 1}});
+    M.addFunc({"bad", {}, {kI32}, {}, Body});
+    const auto Bytes = M.finish();
+    EXPECT_FALSE(Engine.RT->loadModule("invalid", Bytes.data(), Bytes.size()));
+  }
+}
+
 // Verifies WasmFeatures::wasm1_0() and dwasmStrict() reject 0xFC, passive and
 // declarative segments, and DataCount while communityDefault() accepts them.
 TEST(WasmOptDiff, Wasm2FeatureGatingParity) {
@@ -4248,6 +4351,10 @@ TEST(WasmOptDiff, DWasmRejectsWasm2Proposals) {
   RuntimeConfig CommunityCfg;
   CommunityCfg.Features = WasmFeatures::communityDefault();
   EXPECT_FALSE(CommunityCfg.validate());
+
+  RuntimeConfig TailCfg;
+  TailCfg.Features.TailCall = true;
+  EXPECT_FALSE(TailCfg.validate());
 
   RuntimeConfig BulkCfg;
   BulkCfg.Features.BulkMemory = true;

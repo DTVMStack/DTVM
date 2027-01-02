@@ -21,6 +21,20 @@ def run(*args, reject=False):
 
 
 def test(folder):
+    tail = folder / 'tail.wasm'
+    source = folder / 'tail.wat'
+    source.write_text('''(module
+        (func $answer (result i32) i32.const 42)
+        (func (export "run") (result i32) return_call $answer))''')
+    subprocess.run(['wat2wasm', '--enable-tail-call', source, '-o', tail],
+                   check=True)
+    assert '0x2a:i32' in run(tail, '-f', 'run')
+    run(tail, '-f', 'run', '--disable-tail-call', reject=True)
+    for profile in ['wasm-1.0', 'dwasm-strict']:
+        run(tail, '-f', 'run', '--wasm-profile', profile, reject=True)
+    assert 'do not support tail calls' in run(
+        tail, '--precompile', folder / 'tail.dtvm', reject=True)
+
     # Cross the x86 lazy threshold and exercise internal calls, imports and
     # absolute br_table labels. No main function: compile must not execute.
     wat = folder / "input.wat"

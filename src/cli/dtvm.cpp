@@ -206,6 +206,8 @@ int main(int argc, char *argv[]) {
   bool DisableExtendedConst = false;
   bool EnableTypedSelect = false;
   bool DisableTypedSelect = false;
+  bool EnableTailCall = false;
+  bool DisableTailCall = false;
   bool EnableBenchmark = false;
   bool DeployMode = false;
   std::string ContractAddress;
@@ -456,6 +458,12 @@ int main(int argc, char *argv[]) {
         ->add_flag("--disable-typed-select", DisableTypedSelect,
                    "Disable WebAssembly typed select (0x1c)")
         ->excludes(EnableTSOpt);
+    auto *EnableTailOpt = CLIParser->add_flag(
+        "--enable-tail-call", EnableTailCall, "Enable WebAssembly tail calls");
+    CLIParser
+        ->add_flag("--disable-tail-call", DisableTailCall,
+                   "Disable WebAssembly tail calls")
+        ->excludes(EnableTailOpt);
     CLI11_PARSE(*CLIParser, argc, argv);
   } catch (const std::exception &E) {
     printf("failed to parse command line arguments: %s\n", E.what());
@@ -494,6 +502,9 @@ int main(int argc, char *argv[]) {
   }
   if (DisableTypedSelect) {
     Config.Features.TypedSelect = false;
+  }
+  if (EnableTailCall || DisableTailCall) {
+    Config.Features.TailCall = EnableTailCall;
   }
 
   try {
