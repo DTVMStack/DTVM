@@ -29,9 +29,14 @@ def test(folder):
     subprocess.run(['wat2wasm', '--enable-tail-call', source, '-o', tail],
                    check=True)
     assert '0x2a:i32' in run(tail, '-f', 'run')
+    assert '0x2a:i32' in run(tail, '-f', 'run', '--wasm-profile', 'community',
+                             '--enable-tail-call')
     run(tail, '-f', 'run', '--disable-tail-call', reject=True)
     for profile in ['wasm-1.0', 'dwasm-strict']:
         run(tail, '-f', 'run', '--wasm-profile', profile, reject=True)
+        assert 'tail calls require the community Wasm profile' in run(
+            tail, '-f', 'run', '--wasm-profile', profile, '--enable-tail-call',
+            reject=True)
     assert 'do not support tail calls' in run(
         tail, '--precompile', folder / 'tail.dtvm', reject=True)
 

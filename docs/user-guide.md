@@ -52,8 +52,8 @@ Explanation:
 
 The community profile enables `return_call` and `return_call_indirect`.
 Use `--disable-tail-call` or set `RuntimeConfig::Features.TailCall` to false
-to disable them. The `wasm-1.0` and `dwasm-strict` profiles disable them by
-default. A dWasm build rejects `--enable-tail-call`.
+to disable them. The `wasm-1.0` and `dwasm-strict` profiles reject
+`--enable-tail-call` and explicit C++ tail-call overrides, as does a dWasm build.
 
 DTVM interprets the entire module if it contains either instruction, even
 when a JIT mode is selected. Tail calls replace the current Wasm frame rather

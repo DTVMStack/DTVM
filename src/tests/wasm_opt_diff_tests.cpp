@@ -4275,6 +4275,21 @@ TEST(WasmOptDiff, TailCallFrameReplacement) {
             ErrorCode::GasLimitExceeded);
 }
 
+TEST(WasmOptDiff, TailCallPresetOverrides) {
+  RuntimeConfig Cfg;
+  Cfg.Mode = RunMode::InterpMode;
+  for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict()}) {
+    Cfg.Features = Features;
+    EXPECT_TRUE(Cfg.validate());
+    Cfg.Features.TailCall = true;
+    EXPECT_FALSE(Cfg.Features.allowsTailCall());
+    EXPECT_FALSE(Cfg.validate());
+  }
+  Cfg.Features = WasmFeatures::communityDefault();
+  EXPECT_TRUE(Cfg.Features.allowsTailCall());
+  EXPECT_TRUE(Cfg.validate());
+}
+
 TEST(WasmOptDiff, TailCallValidation) {
   using namespace wasm_gen;
   RuntimeConfig Cfg;

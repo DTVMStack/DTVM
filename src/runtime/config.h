@@ -152,6 +152,10 @@ struct RuntimeConfig {
       return false;
     }
 #endif
+    if (Features.TailCall && !Features.allowsTailCall()) {
+      ZEN_LOG_ERROR("tail calls require the community Wasm profile");
+      return false;
+    }
     // some cli options have relations
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
     if (EnableGdbTracingHook && !DisableMultipassMultithread) {

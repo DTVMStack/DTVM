@@ -36,7 +36,7 @@ struct WasmFeatures {
 #ifdef ZEN_ENABLE_DWASM
     return false;
 #else
-    return TailCall;
+    return TailCall && !StrictPreset;
 #endif
   }
 
@@ -45,13 +45,15 @@ struct WasmFeatures {
 
 #endif
   bool Memory64 = false;
+  // Keep the preset constraint even when individual flags are overridden.
+  bool StrictPreset = false;
 
-  static constexpr WasmFeatures dwasmStrict() {
-    return WasmFeatures{true, false, false, false, false, false, false, false};
-  }
+  static constexpr WasmFeatures dwasmStrict() { return wasm1_0(); }
 
   static constexpr WasmFeatures wasm1_0() {
-    return WasmFeatures{true, false, false, false, false, false, false, false};
+    WasmFeatures Features{};
+    Features.StrictPreset = true;
+    return Features;
   }
 
   static constexpr WasmFeatures communityDefault() {
@@ -94,7 +96,7 @@ struct WasmFeatures {
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
            TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
-           TailCall == Other.TailCall;
+           TailCall == Other.TailCall && StrictPreset == Other.StrictPreset;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {
