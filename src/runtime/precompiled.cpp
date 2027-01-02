@@ -62,9 +62,14 @@ Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   append(Out, Key.Mode);
   append(Out, Key.UseSoftLinearMemoryCheck);
   append(Out, Key.HasCheckedArithmeticImports);
-  append(Out, F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
-                  F.MutableGlobals << 3 | F.ExtendedConst << 4 |
-                  F.TypedSelect << 5 | F.MultiValue << 6);
+  uint32_t Features = F.SignExt | F.NonTrappingFloatToInt << 1 |
+                      F.BulkMemory << 2 | F.MutableGlobals << 3 |
+                      F.ExtendedConst << 4 | F.TypedSelect << 5 |
+                      F.MultiValue << 6;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  Features |= F.SIMD << 11;
+#endif
+  append(Out, Features);
   append(Out, sizeof(Instance));
   append(Out, sizeof(Module));
   constexpr char ABI[] = ZEN_IMAGE_ABI;

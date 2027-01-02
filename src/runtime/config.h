@@ -19,7 +19,7 @@ struct RuntimeConfig {
   // Run time Format
   common::InputFormat Format = common::InputFormat::WASM;
   // Run mode
-#ifdef ZEN_ENABLE_WASM_SIMD
+#if defined(ZEN_ENABLE_WASM_SIMD) && !defined(ZEN_ENABLE_SINGLEPASS_JIT)
   common::RunMode Mode = common::RunMode::InterpMode;
 #else
   common::RunMode Mode = common::RunMode::SinglepassMode;
