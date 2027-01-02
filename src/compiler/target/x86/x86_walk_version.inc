@@ -778,8 +778,8 @@ struct WalkVersion {
       return J.getOpcode() == X86::JCC_1 && J.getOperand(0).getMBB() == &To &&
              J.getOperand(1).getImm() == CC;
     };
-    const auto &Load = Scan.front();
-    const auto &Cmp = *std::next(Scan.begin());
+    auto &Load = Scan.front();
+    auto &Cmp = *std::next(Scan.begin());
     if (Load.getOpcode() != X86::MOV32rm || Load.getOperand(2).getImm() != 1 ||
         !Load.getOperand(4).isImm() || Load.getOperand(5).getReg() ||
         Cmp.getOpcode() != X86::CMP32rr ||
@@ -941,6 +941,10 @@ struct WalkVersion {
         Found,
         Retry,
         ShortScan,
+        Direct,
+        HeadRead,
+        EmptyRun,
+        FirstMiss,
         GiveUp,
         Suffix,
         Renewed,
@@ -953,6 +957,7 @@ struct WalkVersion {
         Control,
         MarkUnpaid,
         CheckDebt,
+        Scheduled,
         ColdStart,
         RestoreLatch,
         PaidEnd,
@@ -1102,11 +1107,16 @@ struct WalkVersion {
         Op(0xef, Upper, Upper);
       if (!Copy(Outer))
         return false;
-      // Bit zero records an unpaid trial. Advance the high six bits
+      // Unpaid sets both low bits. A compact recovery clears bit
+      // zero, leaving a provisional trial. A full admission clears
+      // both. No state can validate a match. Advance the high six bits
       // independently on each eligible batch. Adding 16 modulo 63
       // with end-around carry visits every phase before repeating.
       // This avoids locking onto the same power-of-two replay window.
       constexpr unsigned Unpaid = 1;
+      constexpr unsigned Provisional = 2;
+      constexpr unsigned StateMask = Unpaid | Provisional;
+      static_assert(Plan.Capacity < Plan.Trial && Plan.Trial <= 127);
       constexpr unsigned PhaseUnit = 1 << 2;
       constexpr unsigned PhaseStep = 16 * PhaseUnit;
       constexpr unsigned SkipMask = (0x30 | 1) * PhaseUnit;
@@ -1153,7 +1163,7 @@ struct WalkVersion {
         Labels[RetireTrial] = Code.size();
         // CMP sets carry on ordinary expiry (age Trial-1) and clears
         // it on a control (age Trial). Arrays shift it into the hint.
-        // Only full ring trials update debt. Skip older samples.
+        // Only expired ring trials set debt. Skip older samples.
         // Concurrent byte updates can only change future sampling.
         emitRR(Code, 0, 0, 0x83, 7, V, false);
         Code.push_back(Plan.Trial);
@@ -1398,63 +1408,129 @@ struct WalkVersion {
         // grouped version. Redirect the exit only after the suffix fits.
         const auto OriginalSize = Code.size();
         const auto OriginalEdges = Jumps.size();
-        emitX86NopData(Code, (32 - Code.size() % 32) % 32);
-        Labels[Retry] = Code.size();
-        if (!Copy(Latch))
-          return false;
-        jump(End, X86::COND_E);
-        Labels[ShortScan] = Code.size();
-        if (!Copy(Outer))
-          return false;
-        // Match, empty and bound all complete exactly one query.
-        // Retry points to the copied latch, never to the prefix.
-        auto CommitIfDone = [&] {
-          const auto Rel = int64_t(Labels[Retry]) - int64_t(Code.size()) - 2;
-          if (llvm::isInt<8>(Rel)) {
-            Code.push_back(char(0x74));
-            Code.push_back(char(Rel));
-          } else
-            jump(Retry, X86::COND_E);
-        };
-        // Defer all history maintenance until a search would skip
-        // more than a whole group. ColdRead continues from the first
-        // unvisited cursor and completes without publishing a suffix.
-        // A single deeper collision need not switch the rest of a
-        // shallow batch to wide probes. Reuse one group twice, using
-        // the dead comparison scratch as a one-shot loop flag.
         const bool Paired = Feedback && RingGroups;
-        if (Paired) {
-          Op(0x76, Tmp, Tmp);
-          Labels[ProbeAgain] = Code.size();
-        }
-        for (unsigned I = 0; I < (Paired ? Plan.Capacity : Plan.resumeDepth());
-             ++I) {
-          if (!Copy(Scan))
+        // A 32-bit latch definition kills the entire key register.
+        // If it also ignores its incoming value, fold key and sentinel
+        // into one branch without saving or restoring any scratch.
+        bool FoldExit = Paired && !Latch.empty() &&
+                        Latch.front().getOpcode() == X86::LEA64_32r &&
+                        Latch.front().getOperand(0).getReg() ==
+                            Cmp.getOperand(1).getReg() &&
+                        !Latch.front().readsRegister(GPR[K], TRI);
+        // Retry the original scalar restart if copying two more
+        // latches and prefixes would exceed the extension budget.
+        for (;;) {
+          emitX86NopData(Code, (32 - Code.size() % 32) % 32);
+          Labels[Retry] = Code.size();
+          if (!Copy(Latch))
             return false;
-          CommitIfDone();
-          if (Sentinel) {
-            if (!Copy(Next))
+          jump(End, X86::COND_E);
+          Labels[ShortScan] = Code.size();
+          if (!Copy(Outer))
+            return false;
+          // Match, empty and bound all complete exactly one query.
+          // Each backward target points to a copied latch.
+          auto CommitIfDone = [&](unsigned Target = Retry) {
+            const auto Rel = int64_t(Labels[Target]) - int64_t(Code.size()) - 2;
+            if (llvm::isInt<8>(Rel)) {
+              Code.push_back(char(0x74));
+              Code.push_back(char(Rel));
+            } else
+              jump(Target, X86::COND_E);
+          };
+          // Defer all history maintenance until a search would skip
+          // more than a whole group. ColdRead continues from the first
+          // unvisited cursor and completes without publishing a suffix.
+          // A single deeper collision need not switch the rest of a
+          // shallow batch to wide probes. Reuse one group twice, using
+          // the dead comparison scratch as a one-shot loop flag.
+          if (Paired) {
+            Op(0x76, Tmp, Tmp);
+            Labels[ProbeAgain] = Code.size();
+          }
+          for (unsigned I = 0;
+               I < (Paired ? Plan.Capacity : Plan.resumeDepth()); ++I) {
+            if (FoldExit && I == 0) {
+              if (!Emit(Load, Code) || !Copy(Next))
+                return false;
+              // Preserve the full key on failure. A zero word always
+              // commits and can replace the key before the comparison.
+              emitRR(Code, 0, 0x0f, 0x44, K, V, true);
+              if (!Emit(Cmp, Code))
+                return false;
+            } else {
+              if (!Copy(Scan))
+                return false;
+              if (Sentinel) {
+                CommitIfDone();
+                if (!Copy(Next))
+                  return false;
+              }
+            }
+            CommitIfDone();
+            if (!Copy(Step))
               return false;
             CommitIfDone();
           }
-          if (!Copy(Step))
-            return false;
-          CommitIfDone();
-        }
-        if (Paired) {
-          // The next scalar load overwrites V on either edge.
-          Op(0xd7, V, Tmp);
-          Op(0xef, Tmp, Tmp);
-          emitRR(Code, 0, 0, 0x85, V, V, false);
-          jump(ProbeAgain, X86::COND_NE);
-        }
-        jump(ColdRead);
-        if (Code.size() <= Budget + WalkProofPolicy::ProbeResumeBytes) {
-          Budget += WalkProofPolicy::ProbeResumeBytes;
-          Jumps[RetirementEdge].second = ShortScan;
-        } else {
+          if (Paired) {
+            // The next scalar load overwrites V on either edge.
+            Op(0xd7, V, Tmp);
+            Op(0xef, Tmp, Tmp);
+            emitRR(Code, 0, 0, 0x85, V, V, false);
+            jump(ProbeAgain, X86::COND_NE);
+          }
+          jump(ColdRead);
+          // Do not serialize predictable exits through a conditional move.
+          // First consume a run of direct matches. Then keep a scalar
+          // path for empty slots until a key match shows mixed outcomes.
+          if (FoldExit) {
+            Labels[Direct] = Code.size();
+            if (!Copy(Latch))
+              return false;
+            jump(End, X86::COND_E);
+            Labels[HeadRead] = Code.size();
+            if (!Copy(Outer) || !Copy(Scan))
+              return false;
+            CommitIfDone(Direct);
+            jump(FirstMiss);
+            Labels[EmptyRun] = Code.size();
+            if (!Copy(Latch))
+              return false;
+            jump(End, X86::COND_E);
+            if (!Copy(Outer))
+              return false;
+            for (unsigned I = 0; I < Plan.Capacity; ++I) {
+              if (!Emit(Load, Code))
+                return false;
+              if (I == 0)
+                Labels[FirstMiss] = Code.size();
+              if (!Copy(Next))
+                return false;
+              CommitIfDone(EmptyRun);
+              if (!Emit(Cmp, Code))
+                return false;
+              jump(Retry, X86::COND_E);
+              if (!Copy(Step))
+                return false;
+              CommitIfDone(EmptyRun);
+            }
+            // Exactly one group remains before ColdRead. Continue at
+            // the unvisited cursor with a cleared repeat flag.
+            Op(0xef, Tmp, Tmp);
+            jump(ProbeAgain);
+          }
+          const unsigned Resume =
+              WalkProofPolicy::ProbeResumeBytes * (FoldExit ? 2 : 1);
+          if (Code.size() <= Budget + Resume) {
+            Budget += Resume;
+            Jumps[RetirementEdge].second = FoldExit ? HeadRead : ShortScan;
+            break;
+          }
           Code.resize(OriginalSize);
           Jumps.resize(OriginalEdges);
+          if (!FoldExit)
+            break;
+          FoldExit = false;
         }
       }
       // Keep the extra check off the exact-hit paths. Appending it here
@@ -1544,12 +1620,12 @@ struct WalkVersion {
         if (Feedback) {
           Labels[DeepSample] = Code.size();
           if (RingGroups) {
-            // Both full and control probes use depth locally. Only
-            // expiry of a full trial can defer a future admission.
+            // Both trials and controls use depth locally. Only
+            // an expired trial can defer a future admission.
             jump(Expired);
             Labels[MarkUnpaid] = Code.size();
-            HintOp(0x80, 1, V); // or byte [V], Unpaid
-            Code.push_back(Unpaid);
+            HintOp(0x80, 1, V); // or byte [V], StateMask
+            Code.push_back(StateMask);
             jump(PriceDepth);
 
             // Entry ADD left the cell address in V and carry in CF.
@@ -1560,19 +1636,31 @@ struct WalkVersion {
             HintOp(0x80, 0, V, true);
             Code.push_back(PhaseUnit);
             Labels[CheckDebt] = Code.size();
-            HintOp(0xf6, 0, V, true); // test byte [V], Unpaid
-            Code.push_back(Unpaid);
+            HintOp(0xf6, 0, V, true); // test byte [V], StateMask
+            Code.push_back(StateMask);
             jump(Learn, X86::COND_E);
-            // Retry unpaid trials at even phases in the first quarter.
-            // Clear debt before the trial so a productive batch keeps
-            // its next admission. Never resample the shrinking trip count.
+            // Independent retries always get a complete trial.
             HintOp(0xf6, 0, V, true);
             Code.push_back(SkipMask);
+            jump(Scheduled, X86::COND_E);
+            HintOp(0xf6, 0, V, true);
+            Code.push_back(Unpaid);
             jump(Control, X86::COND_NE);
-            HintOp(0x80, 4, V, true); // and byte [V], ~Unpaid
-            Code.push_back(uint8_t(~Unpaid));
+            // A compact sample earns one bank of requests. Reuse in
+            // the new batch renews the usual trial. An immediate change
+            // in working set pays for only the provisional window.
+            HintOp(0x80, 4, V, true);
+            Code.push_back(uint8_t(~StateMask));
+            emitRR(Code, 0, 0, 0x89, Trips, V, false);
+            emitRR(Code, 0, 0, 0x83, 0, V, false);
+            Code.push_back(Plan.Trial - Plan.Capacity);
+            Save(Origin, V);
             jump(Learn);
-            Budget += 80;
+            Labels[Scheduled] = Code.size();
+            HintOp(0x80, 4, V, true);
+            Code.push_back(uint8_t(~StateMask));
+            jump(Learn);
+            Budget += 120;
           } else {
             HintOp(0xc0, 5, V); // shr byte [V], ExtraSamples
             Code.push_back(ExtraSamples);
