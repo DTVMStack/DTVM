@@ -317,10 +317,9 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
       break;
 
     case PREFIX_FB: {
-      uint32_t SubOp = 0;
-      Ip = readSafeLEBNumber(Ip, End, SubOp);
-      if (!Ip || SubOp < static_cast<uint32_t>(WasmGCOpcode::REF_I31) ||
-          SubOp > static_cast<uint32_t>(WasmGCOpcode::I31_GET_U))
+      const auto Op = readGCInstruction(Ip, End);
+      if (Op != WasmGCOpcode::STRUCT_NEW && Op != WasmGCOpcode::STRUCT_GET &&
+          (Op < WasmGCOpcode::REF_I31 || Op > WasmGCOpcode::I31_GET_U))
         return nullptr;
       break;
     }
@@ -378,6 +377,8 @@ const char *getWASMTypeString(WASMType Type) {
 #undef DEFINE_VALUE_TYPE
   case WASMType::I31REF:
     return "(ref i31)";
+  case WASMType::STRUCTREF:
+    return "(ref (struct (field i32)))";
   case WASMType::ANY:
     return "any";
   case WASMType::ERROR_TYPE:

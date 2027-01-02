@@ -45,7 +45,8 @@ uint32_t readWord(const uint8_t *P) {
 constexpr uint32_t wasmFeatureBits(const WasmFeatures &F) {
   return F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
          F.MutableGlobals << 3 | F.ExtendedConst << 4 | F.TypedSelect << 5 |
-         F.MultiValue << 6 | F.Memory64 << 10 | F.GcI31 << 12;
+         F.MultiValue << 6 | F.Memory64 << 10 | F.GcI31 << 12 |
+         F.GcStruct << 16;
 }
 
 static_assert(
@@ -67,6 +68,16 @@ static_assert(
       return (Without ^ wasmFeatureBits(Features)) == (1u << 12);
     }(),
     "GC i31 must have a distinct precompiled compatibility bit");
+
+static_assert(
+    [] {
+      auto Features = WasmFeatures::communityDefault();
+      Features.GcStruct = false;
+      const auto Without = wasmFeatureBits(Features);
+      Features.GcStruct = true;
+      return (Without ^ wasmFeatureBits(Features)) == (1u << 16);
+    }(),
+    "GC structs must have a distinct precompiled compatibility bit");
 
 Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   auto Key = ModuleCodeCache::buildConfigKey(Mod, Config);

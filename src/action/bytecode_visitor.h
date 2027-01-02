@@ -1073,10 +1073,13 @@ private:
         break;
 
       case Opcode::PREFIX_FB: {
-        uint32_t SubOp = 0;
-        Ip = readSafeLEBNumber(Ip, IpEnd, SubOp);
+        const auto Op = utils::readGCInstruction(Ip, IpEnd);
+        // Scalar replacement: the only field is the entire object.
+        if (Op == common::WasmGCOpcode::STRUCT_NEW ||
+            Op == common::WasmGCOpcode::STRUCT_GET)
+          break;
         handleConst<WASMType::I32>(1);
-        switch (static_cast<common::WasmGCOpcode>(SubOp)) {
+        switch (Op) {
         case common::WasmGCOpcode::REF_I31:
           handleShift<WASMType::I32, BinaryOperator::BO_SHL>();
           break;

@@ -67,6 +67,7 @@ def test(folder):
     run(first, *args, reject=True)
     run(first, *load, '-m', 'interpreter', reject=True)
     assert 'incompatible target' in run(first, *load, '--disable-gc-i31', reject=True)
+    assert 'incompatible target' in run(first, *load, '--disable-gc-struct', reject=True)
     run(first, *load, '--disable-bulk-memory', reject=True)
 
     for bad in (data[:10], data[:-1], data + b'x', data[:-33] + bytes([data[-33] ^ 1]) + data[-32:]):
