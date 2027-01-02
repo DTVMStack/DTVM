@@ -198,18 +198,33 @@ void streamResult(uint8_t *Ret, bool Closed) {
     Ret[4] = 1;
   }
 }
-void write(Context &C, Memory M, U Id, U Ptr, U Size, U Result) {
+constexpr size_t WriteChunk = 4096;
+
+template <bool Blocking>
+void writeBytes(Context &C, Memory M, U Id, std::string_view Data, U Result) {
   auto &R = C.get(Id, Kind::Output);
-  R.Permit = 0;
-  auto &Out = *R.Sink;
-  auto Data = M.bytes(Ptr, Size);
+  if constexpr (!Blocking) {
+    require(R.Permit && Data.size() <= R.Permit);
+  }
   auto *Ret = M.range(Result, 12, 4);
-  bool Closed = Size > C.Options.OutputLimit - C.Written;
+  R.Permit = 0;
+  bool Closed = Data.size() > C.Options.OutputLimit - C.Written;
   if (!Closed) {
-    Out.append(Data);
-    C.Written += Size;
+    R.Sink->append(Data);
+    C.Written += Data.size();
   }
   streamResult(Ret, Closed);
+}
+template <bool Blocking>
+void write(Context &C, Memory M, U Id, U Ptr, U Size, U Result) {
+  require(Size <= WriteChunk);
+  writeBytes<Blocking>(C, M, Id, M.bytes(Ptr, Size), Result);
+}
+template <bool Blocking>
+void writeZeroes(Context &C, Memory M, U Id, Wide Len, U Result) {
+  static constexpr char Zeroes[WriteChunk] = {};
+  require(Len <= WriteChunk);
+  writeBytes<Blocking>(C, M, Id, {Zeroes, static_cast<size_t>(Len)}, Result);
 }
 // The allocator is a separate, import-free module without linear memory.
 // Only the caller's page is writable. Check every returned pointer before use.
@@ -325,18 +340,13 @@ void poll(Context &C, Memory M, U Ptr, U Count, U Result) {
 void checkWrite(Context &C, Memory M, U Id, U Result) {
   auto &R = C.get(Id, Kind::Output);
   auto *Ret = M.range(Result, 16, 8);
-  R.Permit = C.Options.OutputLimit - C.Written;
+  R.Permit = std::min(WriteChunk, C.Options.OutputLimit - C.Written);
   Ret[0] = !R.Permit;
   if (R.Permit) {
     store(Ret + 8, R.Permit, 8);
   } else {
     Ret[8] = 1;
   }
-}
-void permittedWrite(Context &C, Memory M, U Id, U Ptr, U Size, U Result) {
-  auto &R = C.get(Id, Kind::Output);
-  require(R.Permit && Size <= R.Permit);
-  write(C, M, Id, Ptr, Size, Result);
 }
 void flush(Context &C, Memory M, U Id, U Result) {
   C.get(Id, Kind::Output).Permit = 0;
@@ -352,7 +362,9 @@ void consume(Context &C, Memory M, U Destination, U Source, Wide Len,
   Wide Count = std::min<Wide>(Len, Data.size());
   bool Closed = Data.empty();
   if constexpr (Splice) {
-    auto &Out = *C.get(Destination, Kind::Output).Sink;
+    auto &Stream = C.get(Destination, Kind::Output);
+    Stream.Permit = 0;
+    auto &Out = *Stream.Sink;
     Count = std::min<Wide>(Count, C.Options.OutputLimit - C.Written);
     Closed |= C.Written == C.Options.OutputLimit;
     if (!Closed) {
@@ -607,8 +619,16 @@ const FunctionExport Functions[] = {
      bind<checkWrite>("(self:&output-stream)->result<u64,stream-error>",
                       CanonicalOptions::Memory)},
     {Streams, "[method]output-stream.write",
-     bind<permittedWrite>(
+     bind<write<false>>(
          "(self:&output-stream,contents:list<u8>)->result<_,stream-error>",
+         CanonicalOptions::Memory)},
+    {Streams, "[method]output-stream.write-zeroes",
+     bind<writeZeroes<false>>(
+         "(self:&output-stream,len:u64)->result<_,stream-error>",
+         CanonicalOptions::Memory)},
+    {Streams, "[method]output-stream.blocking-write-zeroes-and-flush",
+     bind<writeZeroes<true>>(
+         "(self:&output-stream,len:u64)->result<_,stream-error>",
          CanonicalOptions::Memory)},
     {Streams, "[method]output-stream.flush",
      bind<flush>("(self:&output-stream)->result<_,stream-error>",
@@ -628,7 +648,7 @@ const FunctionExport Functions[] = {
     {"wasi:cli/stderr@0.2.0", "get-stderr",
      bind<getOutput<true>>("()->+output-stream")},
     {Streams, "[method]output-stream.blocking-write-and-flush",
-     bind<write>(
+     bind<write<true>>(
          "(self:&output-stream,contents:list<u8>)->result<_,stream-error>",
          CanonicalOptions::Memory)},
     {Streams, "[method]output-stream.blocking-splice",

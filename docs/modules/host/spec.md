@@ -83,6 +83,13 @@ return none unless configured via `StdinIsTerminal`, `StdoutIsTerminal` or
 `StderrIsTerminal`; each successful call owns a new typed handle. Neither
 timers nor terminal detection access the OS.
 `OutputLimit` caps combined stdout, stderr and TCP writes (default 64 KiB).
+Each `check-write` grants up to 4096 bytes on that handle, limited by the
+remaining budget. A nonblocking `write` or `write-zeroes` requires a live
+permit and traps on overdraft. Writes, flushes and splices consume the
+permit. Blocking byte and zero-fill writes with flush need no permit and
+trap above 4096 bytes. Writes that no longer fit the shared budget return
+`closed` without appending a partial result. These are in-memory sinks,
+not asynchronous OS streams; there is no real backpressure or I/O failure.
 At most 1,024 live handles are allowed. Drop children before their parent;
 wrong-kind and stale handles trap.
 

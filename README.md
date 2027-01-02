@@ -176,6 +176,8 @@ direct creation and drop, and synchronous borrows into the defining instance.
 An opt-in [WASI 0.2.0 subset](docs/modules/action/spec.md#wasi-020-component-imports)
 adds CLI, streams, polling, virtual duration timers, opt-in terminal handles
 and deterministic DNS, TCP and HTTP fixtures.
+Finite [stdio streams](docs/modules/host/spec.md#wasi-020-fixtures) support
+bounded byte and zero-fill writes without inheriting process descriptors.
 This does not provide general `wasm32-wasip2` support or change the CLI.
 
 ### Wasm resource limits (C++)
