@@ -173,8 +173,13 @@ auto value = bound->callInterface("math", "next", {uint32_t{41}});
 - Only the scalar and buffer types above are supported in contracts and
   interface functions. Named aggregates remain available via flat calls
   without a contract. No WIT source/package resolution, qualified or
-  versioned interface IDs, interface type members, nested instances,
-  component instance aliases or component instantiation are supported.
+  versioned interface IDs or interface type members are supported here.
+- Outside dWasm, a [stateless nested component](../../../src/tests/components/forward.wat)
+  may import functions supplied by local lifts, re-export them by name and
+  expose those functions through instance aliases. Only one nesting level
+  is supported, with up to 256 forwarders and the shared definition budget.
+  This does not enable external imports, executable nested modules or
+  general component graphs.
 
 ### Explicit component linking
 

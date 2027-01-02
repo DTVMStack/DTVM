@@ -3,6 +3,8 @@
 
 #ifdef ZEN_ENABLE_DWASM
 #include "action/component_linker.h"
+#include <filesystem>
+#include <fstream>
 #endif
 #include "common/defines.h"
 #include "common/errors.h"
@@ -58,6 +60,17 @@ TEST(DWasm, RejectsComponentLinker) {
   try {
     zen::action::ComponentLinker{}.instantiate(*RT, Empty.data(), Empty.size());
     FAIL() << "enabled component linker in dWasm";
+  } catch (const zen::common::Error &E) {
+    EXPECT_EQ(E.getCode(), ErrorCode::UnsupportedComponentFeature);
+  }
+  auto Path = std::filesystem::path(__FILE__).parent_path() / "components" /
+              "forward.wasm";
+  std::ifstream File(Path, std::ios::binary);
+  Bytes Nested{std::istreambuf_iterator<char>(File), {}};
+  ASSERT_FALSE(Nested.empty());
+  try {
+    zen::action::ComponentInstance::load(*RT, Nested.data(), Nested.size());
+    FAIL() << "enabled nested components in dWasm";
   } catch (const zen::common::Error &E) {
     EXPECT_EQ(E.getCode(), ErrorCode::UnsupportedComponentFeature);
   }

@@ -926,6 +926,38 @@ TEST_F(ComponentTest, RejectsMissingAndIncompatibleBindings) {
   EXPECT_NO_THROW(Link());
 }
 
+TEST(ComponentLinking, ForwardsClosedLiftWithWasmOneProfile) {
+  RuntimeConfig Config;
+  Config.Mode = RunMode::InterpMode;
+  Config.Features = zen::common::WasmFeatures::wasm1_0();
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Config.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  auto Data = fixture("forward.wasm");
+  ASSERT_FALSE(Data.empty());
+  auto Plain = ComponentInstance::load(*RT, Data.data(), Data.size());
+  auto Explicit = ComponentLinker{}.instantiate(*RT, Data.data(), Data.size());
+  EXPECT_EQ(Plain->call("run", {}), ComponentValue(uint32_t(42)));
+  EXPECT_EQ(Explicit->call("run", {}), ComponentValue(uint32_t(42)));
+}
+
+TEST_F(ComponentTest, RejectsCodeAndMissingArgumentsInClosedForwarders) {
+  auto Data = increment();
+  section(Data, 4, increment());
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
+
+  Bytes Inner = Header;
+  section(Inner, 7, {1, 0x40, 1, 1, 'x', 0x79, 0, 0x79});
+  section(Inner, 10, {1, 0, 1, 'f', 1, 0});
+  section(Inner, 11, {1, 0, 1, 'g', 1, 0, 0});
+  Data = increment();
+  section(Data, 4, Inner);
+  section(Data, 5, {1, 0, 0, 0});
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
+}
+
 TEST_F(ComponentTest, ChecksWasiDurationAliasShapeAndOwner) {
   auto Clock = [](uint8_t Type, const std::string &Interface) {
     Bytes Data = Header;

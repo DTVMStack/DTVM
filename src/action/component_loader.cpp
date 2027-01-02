@@ -287,11 +287,12 @@ class ComponentLoader {
 
   void alias(Reader &R) {
     auto Kind = R.byte();
-    if (Linker && Kind == 1) {
+    if ((Linker || !ForwardedInstances.empty()) && Kind == 1) {
       R.expect(0);
       auto Index = R.u32();
       auto Name = R.label();
-      if (Index >= Instances.size()) {
+      if (Index >= Instances.size() ||
+          (!Linker && !ForwardedInstances.count(Instances[Index].get()))) {
         throw getError(ErrorCode::UnknownImport);
       }
       if (auto &Local = Instances[Index]) {
@@ -797,6 +798,7 @@ class ComponentLoader {
     std::map<std::string_view, std::string_view> Exports;
   };
   std::vector<Forwarder> Components;
+  std::set<const Functions *> ForwardedInstances;
 
   void forwarder(Reader Input) {
     if (Components.size() >= 256 ||
@@ -869,6 +871,9 @@ class ComponentLoader {
         throw getError(ErrorCode::SectionSizeMismath);
       }
     }
+    if (F.Exports.empty()) {
+      unsupported("empty forwarding component");
+    }
   }
 
   void instantiateComponent(Reader &R) {
@@ -909,6 +914,9 @@ class ComponentLoader {
       }
       RunExport = Members->at("run").Func.Index;
     } else {
+      if (!Linker) {
+        ForwardedInstances.insert(Members.get());
+      }
       Instances.push_back(std::move(Members));
     }
   }
@@ -919,7 +927,7 @@ class ComponentLoader {
       instantiate(RT, R);
       break;
     case 5: { // (instance (export "run" (func ...)))
-      if ((Linker || Instance.Wasi) && R.peek() == 0) {
+      if (!Components.empty() && R.peek() == 0) {
         instantiateComponent(R);
         break;
       }
@@ -1080,10 +1088,12 @@ public:
         R.name();
         continue;
       }
-      if (Id == 4 && (Linker || Instance.Wasi)) {
+#ifndef ZEN_ENABLE_DWASM
+      if (Id == 4) {
         forwarder(R);
         continue;
       }
+#endif
       if (Id == 1) {
         if (Instance.Module || !GuestCode.empty()) {
           unsupported("multiple core modules");
