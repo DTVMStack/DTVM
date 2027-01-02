@@ -693,6 +693,10 @@ private:
           _ mov(Local.getMem<X64::I32>(), 0);
         } else {
           _ mov(Local.getMem<X64::I64>(), 0);
+#ifdef ZEN_ENABLE_WASM_SIMD
+          if (Local.getType() == WASMType::V128)
+            _ mov(Local.getMem<X64::I64>().cloneAdjusted(8), 0);
+#endif
         }
       }
     }
@@ -724,6 +728,11 @@ private:
       case WASMType::F32:
         mov<X64::F32>(ABI.getRetRegNum<X64::F32>(), Op);
         break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case WASMType::V128:
+        mov<X64::V128>(ABI.getRetRegNum<X64::V128>(), Op);
+        break;
+#endif
       case WASMType::F64:
         mov<X64::F64>(ABI.getRetRegNum<X64::F64>(), Op);
         break;
@@ -1723,6 +1732,10 @@ public:
       return selectWithCMovOnFlags<WASMType::I64, Opr>(LHS, RHS, Exchanged);
     case WASMType::F32:
       return fusedCompareSelectWithIf<WASMType::F32, Opr>(LHS, RHS, Exchanged);
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case WASMType::V128:
+      return fusedCompareSelectWithIf<WASMType::V128, Opr>(LHS, RHS, Exchanged);
+#endif
     case WASMType::F64:
       return fusedCompareSelectWithIf<WASMType::F64, Opr>(LHS, RHS, Exchanged);
     default:
@@ -2544,6 +2557,10 @@ public:
       return selectWithCMov<WASMType::I64>(Cond, LHS, RHS);
     case WASMType::F32:
       return selectWithIf<WASMType::F32>(Cond, LHS, RHS);
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case WASMType::V128:
+      return selectWithIf<WASMType::V128>(Cond, LHS, RHS);
+#endif
     case WASMType::F64:
       return selectWithIf<WASMType::F64>(Cond, LHS, RHS);
     default:

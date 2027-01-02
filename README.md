@@ -119,8 +119,8 @@ uses local count instead of measured spills and changes only future calls.
 ### Other Modes
 
 Fixed-width Core Wasm SIMD is experimental. Configure with
-`-DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=OFF` for the
-community interpreter. Both JITs and dWasm must be off. The Wasm 1.0 and
+`-DZEN_ENABLE_WASM_SIMD=ON` for the
+community interpreter and SinglePass. MultiPass and dWasm must be off. The Wasm 1.0 and
 dWasm strict profiles reject SIMD even in this build. See the
 [build options](docs/user-guide.md) for embedding requirements.
 

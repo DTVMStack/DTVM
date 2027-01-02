@@ -537,6 +537,9 @@ static const uintptr_t Helpers[] = {
     uintptr_t(Instance::tableInitOnJIT),
     uintptr_t(Instance::elemDropOnJIT),
     uintptr_t(Instance::tableCopyOnJIT),
+#ifdef ZEN_ENABLE_WASM_SIMD
+    uintptr_t(action::simd::runHelper),
+#endif
 };
 
 uint32_t NativeImage::helperIndex(uintptr_t Address) {

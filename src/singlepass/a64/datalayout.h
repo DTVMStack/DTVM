@@ -104,6 +104,11 @@ public:
       case WASMType::F32:
         layoutParam<WASMType::F32>(FpParamCnt, StackTop, UpStackOffset);
         break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case WASMType::V128:
+        layoutParam<WASMType::V128>(FpParamCnt, StackTop, UpStackOffset);
+        break;
+#endif
       case WASMType::F64:
         layoutParam<WASMType::F64>(FpParamCnt, StackTop, UpStackOffset);
         break;
@@ -142,6 +147,11 @@ public:
       case WASMType::F32:
         layoutLocal<WASMType::F32>(StackTop);
         break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case WASMType::V128:
+        layoutLocal<WASMType::V128>(StackTop);
+        break;
+#endif
       case WASMType::F64:
         layoutLocal<WASMType::F64>(StackTop);
         break;
@@ -271,6 +281,9 @@ public:
         VmState.markAvailReg<A64::I32>((A64::GP)Reg);
         break;
       case WASMType::F32:
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case WASMType::V128:
+#endif
       case WASMType::F64:
         ZEN_ASSERT(A64OnePassABI::isTempReg<A64::F32>(Reg));
         VmState.markAvailReg<A64::F32>((A64::FP)Reg);

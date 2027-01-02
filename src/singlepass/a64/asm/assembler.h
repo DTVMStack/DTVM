@@ -230,7 +230,7 @@ DECL_RR_OP_SPEC(cmp,  F64, Asm.fcmp ) \
 DECL_RR_OP_TMPL(mov,  __,  Asm.mov  ) \
 DECL_RR_OP_SPEC(mov,  F32, Asm.fmov ) \
 DECL_RR_OP_SPEC(mov,  F64, Asm.fmov ) \
-DECL_RR_OP_SPEC(mov,  V128,Asm.fmov ) \
+DECL_RR_OP_SPEC(mov,  V128,MOV_VECTOR ) \
 DECL_RR_OP_TMPL(neg,  __,  Asm.neg  ) \
 DECL_RR_OP_SPEC(neg,  F32, Asm.fneg ) \
 DECL_RR_OP_SPEC(neg,  F64, Asm.fneg ) \
@@ -496,7 +496,9 @@ public:
 #define TODO(Res, Opnd) rr_op_todo(Res, Opnd)
 // define NA to rr_op_abort
 #define NA(Res, Opnd) rr_op_abort(Res, Opnd)
+#define MOV_VECTOR(Dst, Src) Asm.orr(Dst.b16(), Src.b16(), Src.b16())
   DECL_ALL_RR_OP()
+#undef MOV_VECTOR
 #undef NA
 #undef TODO
 #undef DECL_RR_OP_SPEC

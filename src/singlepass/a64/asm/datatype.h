@@ -33,7 +33,7 @@ enum Type {
 } // namespace A64
 
 template <WASMType type> constexpr A64::Type getA64TypeFromWASMType() {
-  ZEN_STATIC_ASSERT(WASMType::I8 <= type && type <= WASMType::F64);
+  ZEN_STATIC_ASSERT(WASMType::I8 <= type && type < WASMType::FUNCREF);
   switch (type) {
   case WASMType::I8:
     return A64::I8;
@@ -43,6 +43,10 @@ template <WASMType type> constexpr A64::Type getA64TypeFromWASMType() {
     return A64::I32;
   case WASMType::I64:
     return A64::I64;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return A64::V128;
+#endif
   case WASMType::F32:
     return A64::F32;
   default: // WASMType::F64
@@ -60,6 +64,10 @@ constexpr A64::Type getA64TypeFromWASMType(WASMType Type) {
     return A64::I32;
   case WASMType::I64:
     return A64::I64;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return A64::V128;
+#endif
   case WASMType::F32:
     return A64::F32;
   case WASMType::F64:
@@ -80,6 +88,10 @@ template <A64::Type type> const WASMType getWASMTypeFromA64Type() {
     return WASMType::I32;
   case A64::I64:
     return WASMType::I64;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case A64::V128:
+    return WASMType::V128;
+#endif
   case A64::F32:
     return WASMType::F32;
   case A64::F64:

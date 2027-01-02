@@ -1,6 +1,9 @@
 // Copyright (C) 2021-2023 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+#include "action/simd.h"
+#endif
 #include "utils/wasm.h"
 
 #include "common/enums.h"
@@ -88,6 +91,13 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
       ++Ip;                                  // skip tbl_idx
       break;
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case SIMD_PREFIX:
+      action::simd::decode(Ip, End);
+      break;
+    case DROP_128:
+    case SELECT_128:
+#endif
     case DROP:
     case DROP_64:
     case SELECT:

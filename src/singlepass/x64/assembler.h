@@ -505,7 +505,7 @@ public:
   DECL_LOADOP_IMPL(F32, F32, false, movss, movss)                              \
   DECL_LOADOP_IMPL(F64, F64, true, movsd, movsd)                               \
   DECL_LOADOP_IMPL(F64, F64, false, movsd, movsd)                              \
-  DECL_LOADOP_IMPL(V128, V128, false, movdqa, movdqa)
+  DECL_LOADOP_IMPL(V128, V128, false, movdqu, movdqu)
 
 // ============================================================================
 // LoadOperatorImpl

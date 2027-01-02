@@ -420,3 +420,16 @@ fail compilation.
 On ARM64, imports and internal calls use the instance function table. Helper
 calls load inline symbolic slots with PC-relative addressing. Relocate these
 slots and absolute branch table labels before flushing the instruction cache.
+
+### Opt-in fixed-width SIMD
+
+With `ZEN_ENABLE_WASM_SIMD`, the visitor consumes the same validated
+immediates as the loader. Vector parameters use the FP register sequence,
+then 16-byte aligned slots. Single returns use XMM0 or Q0; multiple
+results use instance slots. Unaligned globals must use unaligned-safe moves.
+
+Packed integer arithmetic, comparisons and logic use SSE2 or NEON.
+Other operations pass up to three operands in 16-byte slots to a native
+helper sharing the scalar lane semantics, including deterministic floating
+point and widened memory checks. This is not a transfer to the interpreter.
+Neither relaxed SIMD nor the dWasm and Wasm 1.0 profiles are enabled by this.

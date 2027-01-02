@@ -36,6 +36,11 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
   uint64_t *ArgvNative = ArgvBuf;
 
   size_t ArgcNative = MaxIntRegs + MaxFloatRegs * 2 + Args.size();
+#ifdef ZEN_ENABLE_WASM_SIMD
+  for (const auto &Arg : Args)
+    if (Arg.Type == WASMType::V128)
+      ArgcNative += 2; // Extra word and potential alignment padding.
+#endif
   bool HeapArgv = ArgcNative > sizeof(ArgvBuf) / sizeof(uint64_t);
   if (HeapArgv) {
     ArgvNative =
@@ -57,7 +62,7 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
     // Darwin packs spilled arguments at their natural size and alignment.
     constexpr size_t Slot = sizeof(V);
 #else
-    constexpr size_t Slot = sizeof(uint64_t);
+    constexpr size_t Slot = std::max(sizeof(uint64_t), sizeof(V));
 #endif
     StackBytes = ZEN_ALIGN(StackBytes, Slot);
     std::memcpy(reinterpret_cast<uint8_t *>(Stacks) + StackBytes, &V,
@@ -102,6 +107,14 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
       }
       break;
     }
+#if defined(ZEN_ENABLE_WASM_SIMD) && defined(ZEN_ENABLE_SINGLEPASS_JIT)
+    case WASMType::V128:
+      if (NumFpArgs < MaxFloatRegs)
+        std::memcpy(Fps + NumFpArgs++, &Value.Vec, sizeof(V128));
+      else
+        PushStack(Value.Vec);
+      break;
+#endif
     case WASMType::F64: {
       if (NumFpArgs < MaxFloatRegs) {
         std::memcpy(Fps + NumFpArgs, &Value.F64, sizeof(double));
@@ -151,6 +164,18 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
       Value.F32 = callNativeFloat32(FuncPtr, ArgvNative, NumStackArgs,
                                     SkipInstanceProcessing);
       break;
+#if defined(ZEN_ENABLE_WASM_SIMD) && defined(ZEN_ENABLE_SINGLEPASS_JIT)
+    case WASMType::V128: {
+      using NativeVector = uint8_t __attribute__((vector_size(16)));
+      using VectorFunc =
+          NativeVector (*)(GenericFunctionPointer, uint64_t *, uint64_t, bool);
+      static volatile VectorFunc CallVector = (VectorFunc)(uintptr_t)callNative;
+      auto Result =
+          CallVector(FuncPtr, ArgvNative, NumStackArgs, SkipInstanceProcessing);
+      std::memcpy(&Value.Vec, &Result, sizeof(Result));
+      break;
+    }
+#endif
     case WASMType::F64:
       Value.F64 = callNativeFloat64(FuncPtr, ArgvNative, NumStackArgs,
                                     SkipInstanceProcessing);
