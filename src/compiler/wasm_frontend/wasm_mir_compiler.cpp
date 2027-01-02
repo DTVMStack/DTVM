@@ -1491,34 +1491,6 @@ static void writeVectorGlobal(Instance *Inst, uint32_t Index) {
 }
 #endif
 
-#ifdef ZEN_ENABLE_WASM_SIMD
-// Resolve the global at execution time: a linked mutable global may refer
-// to a cell outside the instance's inline globals.
-static void readVectorGlobal(Instance *Inst, uint32_t Index) {
-  std::memcpy(Inst->getResultSlots(), Inst->getGlobalAddr(Index),
-              sizeof(common::V128));
-}
-
-static void writeVectorGlobal(Instance *Inst, uint32_t Index) {
-  std::memcpy(Inst->getGlobalAddr(Index), Inst->getResultSlots(),
-              sizeof(common::V128));
-}
-#endif
-
-#ifdef ZEN_ENABLE_WASM_SIMD
-// Resolve the global at execution time: a linked mutable global may refer
-// to a cell outside the instance's inline globals.
-static void readVectorGlobal(Instance *Inst, uint32_t Index) {
-  std::memcpy(Inst->getResultSlots(), Inst->getGlobalAddr(Index),
-              sizeof(common::V128));
-}
-
-static void writeVectorGlobal(Instance *Inst, uint32_t Index) {
-  std::memcpy(Inst->getGlobalAddr(Index), Inst->getResultSlots(),
-              sizeof(common::V128));
-}
-#endif
-
 FunctionMirBuilder::Operand
 FunctionMirBuilder::handleGetGlobal(uint32_t GlobalIdx) {
   const auto [WType, Offset] =
