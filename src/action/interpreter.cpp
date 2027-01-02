@@ -1640,7 +1640,7 @@ __attribute__((optimize("no-reorder-blocks-and-partition")))
 void BaseInterpreterImpl::interpret() {
 #ifdef ZEN_THREADED_WASM_INTERPRETER
   static_assert(static_cast<uint8_t>(I64_GE_U_BR_IF) ==
-                static_cast<uint8_t>(UNUSED_0x16));
+                static_cast<uint8_t>(UNUSED_0x27));
   static_assert(PREFIX_FC == 0xfc);
   static_assert([] {
     constexpr uint8_t Values[] = {
@@ -1661,7 +1661,7 @@ void BaseInterpreterImpl::interpret() {
   }());
   const auto *Invalid = static_cast<const char *>(&&InvalidOpcode);
   // opcode.def lists bytes in order. Reserved bytes land on InvalidOpcode
-  // except slot 0x16, which holds prepared opcode I64_GE_U_BR_IF so raw 0xfc
+  // except slot 0x27, which holds prepared opcode I64_GE_U_BR_IF so raw 0xfc
   // dispatches to PREFIX_FC. Relative offsets need no relocations.
   static const int32_t OpcodeOffsets[256] = {
 #define DEFINE_INTERP_OPCODE(Name, Value)                                      \
