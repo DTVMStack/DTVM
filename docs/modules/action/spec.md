@@ -193,8 +193,11 @@ auto output = command->wasiOutput()->Stdout;
 
 The linker accepts selected versioned instance imports, type/function aliases,
 `canon lower`, resource drops and a `wasi:cli/run@0.2.0` instance exporting
-`run: func() -> result`. It checks both interface shapes and flattened core
-signatures. A command returns 0 for success and 1 for failure, including
+`run: func() -> result`. For imports only, stable `@0.2.PATCH` names (canonical
+unsigned 64-bit decimal, no suffix) resolve to the 0.2.0 binding table.
+Importing the same interface twice, even at different patches, is rejected.
+Both interface shapes and flattened core signatures must still match.
+A command returns 0 for success and 1 for failure, including
 explicit CLI exit. Do not reuse an instance after a trap or exit.
 
 The supported layout has one executable guest with no start function.

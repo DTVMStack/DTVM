@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "action/component_imports.h"
+#include <charconv>
 
 namespace zen::action::component {
 namespace {
@@ -9,6 +10,21 @@ void check(bool Ok) {
   if (!Ok) {
     throw getError(ErrorCode::TypeMismatch);
   }
+}
+
+// A patch release can add fields, but only the exact shapes registered by
+// the host may be imported. Keep one resource identity per interface.
+std::string bindingName(std::string_view Name) {
+  constexpr std::string_view Version = "@0.2.";
+  auto At = Name.find('@');
+  check(At != Name.npos && Name.substr(At, Version.size()) == Version);
+  auto Patch = Name.substr(At + Version.size());
+  check(!Patch.empty() && (Patch.size() == 1 || Patch.front() != '0'));
+  uint64_t Number;
+  auto End = Patch.data() + Patch.size();
+  auto Parsed = std::from_chars(Patch.data(), End, Number);
+  check(Parsed.ec == std::errc{} && Parsed.ptr == End);
+  return std::string(Name.substr(0, At)) + "@0.2.0";
 }
 
 // Normalize only the supported WIT types. Labels cannot contain punctuation,
@@ -244,10 +260,11 @@ void Interfaces::define(Reader &R, uint32_t Index) {
 
 void Interfaces::importInstance(Reader &R) {
   R.expect(0);
-  auto Name = R.name();
+  auto [BindingIt, Inserted] = Names.insert(bindingName(R.name()));
+  const auto &Name = *BindingIt;
   R.expect(5);
   auto It = Definitions.find(R.u32());
-  check(It != Definitions.end() && Names.insert(Name).second);
+  check(It != Definitions.end() && Inserted);
   const auto &Def = It->second;
   check(!Def.Functions.empty() || !Def.Resources.empty());
   for (auto &[Field, T] : Def.Types) {

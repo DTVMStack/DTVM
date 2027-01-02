@@ -25,7 +25,8 @@ class Interfaces {
   std::map<uint32_t, Interface> Definitions;
   std::map<uint32_t, InterfaceType> Aliases;
   std::vector<std::pair<std::string_view, const Interface *>> Imports;
-  std::set<std::string_view> Names;
+  std::set<std::string>
+      Names; // Owns the canonical names referenced by Imports.
 
 public:
   size_t size() const { return Imports.size(); }
