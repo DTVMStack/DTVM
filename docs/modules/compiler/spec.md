@@ -705,6 +705,9 @@ allocation. These rules are disabled for dWasm.
   its first query. It cannot by itself renew debt. A later productive
   reuse can start another full trial. At normal completion through
   a still-active trial, clear debt if a history lane remains empty.
+  In cold grouped scans skip the final partial sampling window
+  (fewer remaining requests than lanes). It cannot provide a
+  full bank of new observations.
   The unrenewed trial expires by the final request. A spare lane
   bounds insertions since entry, including suffix copies. A full
   bank leaves the existing debt bit untouched. This filter cannot

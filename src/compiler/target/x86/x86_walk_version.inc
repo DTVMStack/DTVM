@@ -953,6 +953,7 @@ struct WalkVersion {
         Control,
         MarkUnpaid,
         CheckDebt,
+        ColdStart,
         RestoreLatch,
         PaidEnd,
         LastGroup,
@@ -1327,7 +1328,16 @@ struct WalkVersion {
           return false;
         emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
         appendU32LE(Code, Plan.sampleMask());
-        jump(Older, X86::COND_E);
+        if (Feedback && RingGroups) {
+          // The final partial sample cannot fill a complete history
+          // bank. Its spare lanes would overstate locality by construction.
+          jump(ColdStart, X86::COND_NE);
+          emitRR(Code, 0, 0, 0x83, 7, Trips, false);
+          Code.push_back(Plan.Capacity);
+          jump(Older, X86::COND_AE);
+          Labels[ColdStart] = Code.size();
+        } else
+          jump(Older, X86::COND_E);
         if (RingGroups) {
           // This cold path can borrow Upper until the next trial reset.
           // The first cursor can equal Bound: the stop test is post-step.

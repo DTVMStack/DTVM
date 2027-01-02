@@ -1280,6 +1280,9 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
     const unsigned Counts[] = {64, 127, 128, 129, 255, 256};
     unsigned Count = Counts[I % 6];
     unsigned Phase = 1 + ((Hint() >> 2) + 15) % 63;
+    // With only 64 requests, a control has no full sampling window.
+    bool Scheduled = Phase < 16 && Phase % 2 == 0;
+    bool CanRenew = Count > 64 || Scheduled || !(Hint() & 1);
     bool Productive = I % 5 != 0;
     unsigned Prefix = I % 3;
     if (Productive)
@@ -1287,20 +1290,21 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
         Store(2052 + 8 * ((Count - J) & 255), 9);
     int Expected = Productive ? Prefix * 3 + (Count - Prefix) * 249 : Count * 3;
     EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
-    EXPECT_EQ(Hint(), (Phase << 2) | unsigned(!Productive)) << I;
+    EXPECT_EQ(Hint(), (Phase << 2) | unsigned(!(CanRenew && Productive))) << I;
     if (Productive)
       for (unsigned J = Prefix; J < Count; ++J)
         Store(2052 + 8 * ((Count - J) & 255), 3);
   }
-  // Fill all four positions with distinct misses on the cold sample,
-  // then finish with three identical deep hits. A lucky late match
-  // under pressure must not pay for another batch.
+  // Fill the bank with a deep control and three distinct misses.
+  // The last sampled key repeats a deep miss, then keeps paying to
+  // the end. A full history must still leave the debt unchanged.
   EXPECT_EQ(Call(128), 73u);
-  for (unsigned I = 64; I <= 67; ++I)
+  Store(2052 + 8 * 128, 100);
+  for (unsigned I = 65; I <= 67; ++I)
     Store(2052 + 8 * I, 10 + I);
-  for (unsigned I = 1; I <= 3; ++I)
-    Store(2052 + 8 * I, 9);
-  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 121 * 3 + 4 * 244 + 3 * 249);
+  for (unsigned I = 1; I <= 64; ++I)
+    Store(2052 + 8 * I, 75);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 60 * 3 + 68 * 244);
   EXPECT_EQ(Hint(), 137u);
   for (unsigned I = 1; I <= 128; ++I)
     Store(2052 + 8 * I, 3);

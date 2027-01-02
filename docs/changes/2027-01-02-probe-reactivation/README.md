@@ -13,7 +13,9 @@ to finish on this edge. Occupancy bounds the number of insertions.
 
 Adding a new observation window slowed dense short batches. Rewarding
 all active exits also paid for late matches in a churning history.
-The exit-only filter keeps the scan and independent schedule intact.
+Skip the last incomplete sample on cold scans. With only three
+requests left, spare capacity is weak evidence of a stable set.
+Keep the independent schedule intact.
 
 ## Motivation
 
