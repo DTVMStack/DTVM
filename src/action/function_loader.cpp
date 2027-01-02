@@ -2107,10 +2107,11 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     }
 #ifdef ZEN_ENABLE_WASM_SIMD
     case SIMD_PREFIX: {
-      if (!Mod.getFeatures().SIMD || Mod.isMemory64())
+      if (!Mod.getFeatures().SIMD)
         throw getError(ErrorCode::UnsupportedOpcode);
       auto *Ip = reinterpret_cast<const uint8_t *>(Ptr);
-      auto Inst = simd::decode(Ip, reinterpret_cast<const uint8_t *>(End));
+      auto Inst = simd::decode(Ip, reinterpret_cast<const uint8_t *>(End),
+                               Mod.isMemory64());
       Ptr = reinterpret_cast<const Byte *>(Ip);
       if (Inst.Width) {
         if (!hasMemory())
@@ -2356,7 +2357,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         break;
       }
       case WasmFCOpcode::MEMORY_COPY: {
-        if (!Features.BulkMemory || Mod.isMemory64()) {
+        if (!Features.BulkMemory) {
           throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                          "0xfc:memory.copy");
         }
@@ -2368,9 +2369,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         if (!hasMemory()) {
           throw getError(ErrorCode::UnknownMemory);
         }
-        popValueType(WASMType::I32);
-        popValueType(WASMType::I32);
-        popValueType(WASMType::I32);
+        popValueType(AddressType);
+        popValueType(AddressType);
+        popValueType(AddressType);
         FuncCodeEntry.Stats |= Module::SF_memory;
         SummaryMemCounters[2] += SummaryReachable;
         if (SummaryReachable) {
@@ -2380,7 +2381,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         break;
       }
       case WasmFCOpcode::MEMORY_FILL: {
-        if (!Features.BulkMemory || Mod.isMemory64()) {
+        if (!Features.BulkMemory) {
           throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                          "0xfc:memory.fill");
         }
@@ -2391,9 +2392,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         if (!hasMemory()) {
           throw getError(ErrorCode::UnknownMemory);
         }
+        popValueType(AddressType);
         popValueType(WASMType::I32);
-        popValueType(WASMType::I32);
-        popValueType(WASMType::I32);
+        popValueType(AddressType);
         FuncCodeEntry.Stats |= Module::SF_memory;
         SummaryMemCounters[2] += SummaryReachable;
         if (SummaryReachable) {

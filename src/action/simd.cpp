@@ -34,7 +34,7 @@ Instruction signature(uint32_t Code) {
 }
 } // namespace
 
-Instruction decode(const uint8_t *&Ip, const uint8_t *End) {
+Instruction decode(const uint8_t *&Ip, const uint8_t *End, bool Memory64) {
   auto readU32 = [&]() {
     if (Ip == End)
       throw getError(ErrorCode::UnexpectedEnd);
@@ -50,7 +50,14 @@ Instruction decode(const uint8_t *&Ip, const uint8_t *End) {
     uint32_t Align = readU32();
     if (Align > 4 || (1u << Align) > Inst.Width)
       throw getError(ErrorCode::AlignMustLargerThanNatural);
-    Inst.Offset = readU32();
+    if (Memory64) {
+      Inst.Args[0] = WASMType::I64;
+      if (Ip == End)
+        throw getError(ErrorCode::UnexpectedEnd);
+      Ip = utils::readLEBNumber(Ip, End, Inst.Offset);
+    } else {
+      Inst.Offset = readU32();
+    }
   }
   if (Inst.Lanes) {
     if (Ip == End)
@@ -164,10 +171,12 @@ template <typename T> T nearest(T X) {
 
 Vector memoryOp(const Instruction &Inst, Vector Address, Vector Value,
                 uint8_t *Memory, uint64_t Size) {
-  const uint64_t Start = uint64_t(Address.get<uint32_t>()) + Inst.Offset;
-  if (Start + Inst.Width > Size)
+  const uint64_t Base = Inst.Args[0] == WASMType::I64 ? Address.get<uint64_t>()
+                                                      : Address.get<uint32_t>();
+  if (Base > Size || Inst.Offset > Size - Base ||
+      Inst.Width > Size - Base - Inst.Offset)
     throw getError(ErrorCode::OutOfBoundsMemory);
-  auto *Ptr = Memory + Start;
+  auto *Ptr = Memory + Base + Inst.Offset;
   auto *Lane = Value.Data + Inst.Lane * Inst.Width;
   if (Inst.Result == WASMType::VOID) {
     std::memcpy(Ptr, Lane, Inst.Width);
