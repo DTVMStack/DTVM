@@ -1664,7 +1664,7 @@ void BaseInterpreterImpl::interpret() {
   static_assert(static_cast<uint8_t>(LOCAL_LOAD64) ==
                 static_cast<uint8_t>(UNUSED_0x06));
   static_assert(static_cast<uint8_t>(LOCAL_COPY32) ==
-                static_cast<uint8_t>(UNUSED_0x19));
+                static_cast<uint8_t>(UNUSED_0x07));
   static_assert(static_cast<uint8_t>(LOCAL_COPY64) ==
                 static_cast<uint8_t>(UNUSED_0x15));
   static_assert(static_cast<uint8_t>(I64_GE_U_BR_IF) ==

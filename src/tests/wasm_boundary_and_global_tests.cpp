@@ -1333,7 +1333,12 @@ Bytes callRefModule(const Bytes &Caller) {
   appendSection(Wasm, kSecFunction, {2, 0, 2});
   appendSection(Wasm, 9, {1, 3, 0, 1, 0});
   Bytes Code{2};
-  addCodeBody(Code, {}, {0x20, 0, 0x41, 1, 0x6a});
+  // Exercise both prepared local.copy32 and i64.ne + br_if in the callee.
+  addCodeBody(Code, {{1, kI32}},
+              {kOpBlock,    kVoid,   kOpLoop,     kVoid, kOpLocalGet, 0,
+               kOpLocalSet, 1,       kOpI64Const, 0,     kOpI64Const, 1,
+               0x52,        kOpBrIf, 1,           0x00,  kOpEnd,      kOpEnd,
+               kOpLocalGet, 1,       kOpI32Const, 1,     kOpI32Add});
   addCodeBody(Code, {}, Caller);
   appendSection(Wasm, kSecCode, Code);
   return Wasm;
