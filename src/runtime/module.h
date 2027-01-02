@@ -150,7 +150,7 @@ struct TypeEntry final {
     WASMType ParamTypesVec[__WORDSIZE / 8];
   };
   uint32_t SmallestTypeIdx;
-  bool IsI32Struct;
+  bool IsI32Struct = false;
   // Kept at the end so existing designated initializers in singlepass codegen
   // remain valid and zero-initialize ExtReturnTypes.
   WASMType *ExtReturnTypes;
