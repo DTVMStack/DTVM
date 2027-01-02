@@ -37,7 +37,7 @@ bool Instance::registerVectorGlobals(const std::string &ModuleName) {
     Exports.push_back(&Export);
   }
 
-  std::unordered_map<uint32_t, V128 *> ImportedCells;
+  std::unordered_map<uint32_t, uint8_t *> Cells;
   for (const auto *Entry : Exports) {
     const auto &Export = *Entry;
     auto &Global = Globals[Export.ItemIdx];
@@ -52,22 +52,21 @@ bool Instance::registerVectorGlobals(const std::string &ModuleName) {
     }
     const auto *Import = RT.resolveHostImport(
         probeSymbol(ModuleName.data(), ModuleName.size()), Export.Name);
-    if (!Global.Linked && Export.ItemIdx < Mod->NumImportGlobals) {
+    if (Global.Address == GlobalVarData + Global.Offset) {
       // The loader assigns the same offset to repeated mutable imports.
-      auto &Cell = ImportedCells[Global.Offset];
+      auto &Cell = Cells[Global.Offset];
       if (!Cell) {
-        Cell = &Iso->VectorCells.emplace_back(Host.Value.Value.Vec);
+        Cell = reinterpret_cast<uint8_t *>(
+            &Iso->VectorCells.emplace_back(Host.Value.Value.Vec));
       }
-      Global.Linked = Cell;
-    } else if (!Global.Linked) {
-      Global.Linked = &Iso->VectorCells.emplace_back(Host.Value.Value.Vec);
+      Global.Address = Cell;
     }
-    Iso->LinkedGlobals.emplace(&std::get<HostGlobal>(*Import), Global.Linked);
+    Iso->LinkedGlobals.emplace(&std::get<HostGlobal>(*Import), Global.Address);
   }
   for (uint32_t I = 0; I < Mod->NumImportGlobals; ++I) {
-    auto It = ImportedCells.find(Globals[I].Offset);
-    if (It != ImportedCells.end()) {
-      Globals[I].Linked = It->second;
+    auto It = Cells.find(Globals[I].Offset);
+    if (It != Cells.end()) {
+      Globals[I].Address = It->second;
     }
   }
   return true;

@@ -111,7 +111,7 @@ struct GlobalInstance final {
   bool Mutable;
   uint32_t Offset;
 #ifdef ZEN_ENABLE_WASM_SIMD
-  common::V128 *Linked;
+  uint8_t *Address;
 #endif
 };
 
@@ -204,11 +204,10 @@ public:
     ZEN_ASSERT(GlobalIdx < NumTotalGlobals);
     GlobalInstance *Global = Globals + GlobalIdx;
 #ifdef ZEN_ENABLE_WASM_SIMD
-    if (Global->Linked) {
-      return reinterpret_cast<uint8_t *>(Global->Linked);
-    }
-#endif
+    return Global->Address;
+#else
     return GlobalVarData + Global->Offset;
+#endif
   }
 
   WASMType getGlobalType(uint32_t GlobalIdx) const {

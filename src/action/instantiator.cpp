@@ -134,7 +134,7 @@ void Instantiator::instantiateGlobals(Instance &Inst) {
     GlobalInst.Mutable = Global.Mutable;
     GlobalInst.Type = Global.Type;
 #ifdef ZEN_ENABLE_WASM_SIMD
-    GlobalInst.Linked = nullptr;
+    GlobalInst.Address = Inst.GlobalVarData + Offset;
     if (Global.Host->Linked) {
       const auto &Bindings = Inst.Iso->LinkedGlobals;
       auto It = Bindings.find(Global.Host);
@@ -142,7 +142,7 @@ void Instantiator::instantiateGlobals(Instance &Inst) {
         throw getErrorWithPhase(ErrorCode::UnknownImport,
                                 ErrorPhase::Instantiation);
       }
-      GlobalInst.Linked = It->second;
+      GlobalInst.Address = It->second;
     }
 #endif
     ++Idx;
@@ -158,7 +158,7 @@ void Instantiator::instantiateGlobals(Instance &Inst) {
     GlobalInst.Mutable = Global.Mutable;
     GlobalInst.Type = Global.Type;
 #ifdef ZEN_ENABLE_WASM_SIMD
-    GlobalInst.Linked = nullptr;
+    GlobalInst.Address = Inst.GlobalVarData + Offset;
 #endif
 
     uint8_t *GlobalPtr = Inst.GlobalVarData + Offset;

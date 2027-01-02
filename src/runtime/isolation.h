@@ -62,7 +62,7 @@ private:
   friend class action::Instantiator;
   // Cells survive deletion of the exporting instance, but not the isolation.
   std::deque<common::V128> VectorCells;
-  std::unordered_map<const HostGlobal *, common::V128 *> LinkedGlobals;
+  std::unordered_map<const HostGlobal *, uint8_t *> LinkedGlobals;
 #endif
   std::unordered_map<Instance *, InstanceUniquePtr> InstancePool;
   size_t PendingInstances = 0;
