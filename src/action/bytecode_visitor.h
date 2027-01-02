@@ -424,10 +424,41 @@ private:
         break;
       }
 
-      case Opcode::CALL_INDIRECT:
+      case Opcode::CALL_INDIRECT: {
+        uint32_t TableIdx;
         Ip = readSafeLEBNumber(Ip, IpEnd, U32);
-        Ip++; // Skip table index(0)
-        handleCallIndirect(U32, 0);
+        Ip = readSafeLEBNumber(Ip, IpEnd, TableIdx);
+        handleCallIndirect(U32, TableIdx);
+        break;
+      }
+      case Opcode::REF_NULL:
+        if constexpr (SinglePass)
+          push(Builder.handleRefNull(getWASMBlockTypeFromOpcode(*Ip++)));
+        else
+          ZEN_UNREACHABLE();
+        break;
+      case Opcode::REF_IS_NULL:
+        if constexpr (SinglePass)
+          push(Builder.handleRefIsNull(pop()));
+        else
+          ZEN_UNREACHABLE();
+        break;
+      case Opcode::REF_FUNC:
+      case Opcode::TABLE_GET:
+      case Opcode::TABLE_SET:
+        if constexpr (SinglePass) {
+          Ip = readSafeLEBNumber(Ip, IpEnd, U32);
+          if (Opcode == Opcode::REF_FUNC)
+            push(Builder.handleRefFunc(U32));
+          else if (Opcode == Opcode::TABLE_GET)
+            push(Builder.handleTableGet(U32, pop()));
+          else {
+            Operand Value = pop();
+            Builder.handleTableSet(U32, pop(), Value);
+          }
+        } else {
+          ZEN_UNREACHABLE();
+        }
         break;
 
       case Opcode::DROP:
@@ -1075,7 +1106,8 @@ private:
       case Opcode::PREFIX_FC: {
         uint32_t SubOp = 0;
         Ip = readSafeLEBNumber(Ip, IpEnd, SubOp);
-        switch (static_cast<common::WasmFCOpcode>(SubOp)) {
+        const auto Op = static_cast<common::WasmFCOpcode>(SubOp);
+        switch (Op) {
         case common::WasmFCOpcode::I32_TRUNC_SAT_F32_S:
           handleFloatToIntSat<WASMType::I32, WASMType::F32, true>();
           break;
@@ -1121,6 +1153,27 @@ private:
         case common::WasmFCOpcode::MEMORY_FILL: {
           Ip++; // memidx (0x00)
           handleMemoryFill();
+          break;
+        }
+        case common::WasmFCOpcode::TABLE_SIZE:
+        case common::WasmFCOpcode::TABLE_GROW:
+        case common::WasmFCOpcode::TABLE_FILL: {
+          if constexpr (SinglePass) {
+            uint32_t TableIdx;
+            Ip = readSafeLEBNumber(Ip, IpEnd, TableIdx);
+            if (Op == common::WasmFCOpcode::TABLE_SIZE) {
+              push(Builder.handleTableSize(TableIdx));
+            } else if (Op == common::WasmFCOpcode::TABLE_GROW) {
+              Operand Delta = pop();
+              push(Builder.handleTableGrow(TableIdx, pop(), Delta));
+            } else {
+              Operand Len = pop();
+              Operand Value = pop();
+              Builder.handleTableFill(TableIdx, pop(), Value, Len);
+            }
+          } else {
+            ZEN_UNREACHABLE();
+          }
           break;
         }
         case common::WasmFCOpcode::TABLE_INIT: {

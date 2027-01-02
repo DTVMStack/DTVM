@@ -34,7 +34,8 @@ runs:
       shell: bash
       run: |
         cmake -S . -B build -DZEN_ENABLE_SPEC_TEST=ON
-        cmake --build build --target specUnitTests --parallel 3
+        cmake --build build --target specUnitTests wasmBoundaryGlobalTests --parallel 3
+        ./build/wasmBoundaryGlobalTests --gtest_filter='WasmReferenceTypes.*'
         bash .ci/run_native_wasm_specs.sh build singlepass
 
     - name: Build all MultiPass targets and checks

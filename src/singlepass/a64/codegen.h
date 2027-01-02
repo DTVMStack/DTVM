@@ -361,56 +361,22 @@ private:
     _ ret(ABI.getLinkAddressReg());
   } // EmitEpilog
 
-  template <uint32_t AddrRegIndex, uint32_t SizeRegIndex, uint32_t CmpRegIndex>
-  void emitGetTableAddress(uint32_t TblIdx, Operand EntryIdx) {
-    ZEN_ASSERT(EntryIdx.getType() == WASMType::I32);
-    // load table address into ScopedTempReg1
-    asmjit::a64::Mem TableAddr(ABI.getModuleInstReg(),
-                               TablesOffset + sizeof(TableInstance) * TblIdx);
-    auto AddrReg = Layout.getScopedTempReg<A64::I64, AddrRegIndex>();
-    _ ldr(AddrReg, TableAddr);
-    // load table size into ScopedTempReg0 for oob check
-    auto SizeReg = Layout.getScopedTempReg<A64::I32, SizeRegIndex>();
-    ZEN_STATIC_ASSERT(sizeof(TableInstance::CurSize) == sizeof(uint32_t));
-    asmjit::a64::Mem SizeAddr(AddrReg, TableSizeOffset);
-    _ ldr(SizeReg, SizeAddr);
-    // compare entry_idx with sizeReg
-
-    bool Exchanged;
-    cmp<A64::I32, CmpRegIndex, CmpRegIndex>(
-        Operand(WASMType::I32, Layout.getScopedTemp<A64::I32, SizeRegIndex>(),
-                Operand::FLAG_NONE),
-        EntryIdx, Exchanged);
-    uint32_t ChkOk = createLabel();
-    jmpcc<CompareOperator::CO_GT_U, true>(ChkOk);
-    emitRuntimeError(ErrorCode::UndefinedElement);
-    bindLabel(ChkOk);
-  }
-
   void emitTableGet(uint32_t TblIdx, Operand Elem, A64::GP ResRegNum) {
-    // place table[TblIdx] to ScopedTempReg1
-    emitGetTableAddress<ScopedTempReg1, ScopedTempReg0, ScopedTempReg2>(TblIdx,
-                                                                        Elem);
-    auto AddrReg = Layout.getScopedTempReg<A64::I64, ScopedTempReg1>();
-    // reuse addrReg(ScopedTempReg1) to load element start addr
-    _ ldr(AddrReg, asmjit::a64::ptr(AddrReg, TableBaseOffset));
-    auto ResReg = A64Reg::getRegRef<A64::I32>(ResRegNum);
-    constexpr uint32_t Shift = 2;
-    // load table[TblIdx].functions[Elem] into register
-    if (Elem.isReg()) {
-      _ ldr(ResReg, asmjit::a64::ptr(AddrReg, Elem.getRegRef<A64::I32>(),
-                                     asmjit::a64::lsl(Shift)));
-    } else if (Elem.isMem()) {
-      // Elem  is on stack, load it and save to ScopedTempReg0
-      auto ElemRegNum = Layout.getScopedTemp<A64::I32, ScopedTempReg0>();
-      auto ElemReg = A64Reg::getRegRef<A64::I32>(ElemRegNum);
-      loadRegFromMem<A64::I32>(ElemRegNum, Elem.getMem<A64::I32>());
-      _ ldr(ResReg,
-            asmjit::a64::ptr(AddrReg, ElemReg, asmjit::a64::lsl(Shift)));
-    } else if (Elem.isImm()) {
-      auto Offset = Elem.getImm() * sizeof(uint32_t);
-      loadRegFromMem<A64::I32>(ResRegNum, asmjit::a64::ptr(AddrReg, Offset));
-    }
+    ZEN_ASSERT(Elem.getType() == WASMType::I32);
+    auto Tables = Layout.getScopedTempReg<A64::I64, ScopedTempReg1>();
+    auto Size = Layout.getScopedTempReg<A64::I32, ScopedTempReg2>();
+    auto Index = A64Reg::getRegRef<A64::I32>(ResRegNum);
+    const uint32_t Offset = sizeof(TableInstance) * TblIdx;
+    _ ldr(Tables, asmjit::a64::ptr(ABI.getModuleInstReg(), TablesOffset));
+    mov<A64::I32>(ResRegNum, Elem);
+    _ ldr(Size, asmjit::a64::ptr(Tables, Offset + TableSizeOffset));
+    _ cmp(Index, Size);
+    auto InBounds = createLabel();
+    jmpcc<CompareOperator::CO_LT_U, true>(InBounds);
+    emitRuntimeError(ErrorCode::UndefinedElement);
+    bindLabel(InBounds);
+    _ ldr(Tables, asmjit::a64::ptr(Tables, Offset + TableBaseOffset));
+    _ ldr(Index, asmjit::a64::ptr(Tables, Index, asmjit::a64::lsl(2)));
   }
 
   void emitRuntimeError(ErrorCode Id) { _ b(getExceptLabel(Id)); };

@@ -256,6 +256,13 @@ public:
                               uint32_t Len);
   static void memoryFillOnJIT(Instance *Inst, uint32_t Dst, uint32_t Val,
                               uint32_t Len);
+  static uint32_t tableGetOnJIT(Instance *Inst, uint32_t TableIdx,
+                                uint32_t Index);
+  static uint32_t tableSizeOnJIT(Instance *Inst, uint32_t TableIdx);
+  static uint32_t tableGrowOnJIT(Instance *Inst, uint32_t TableIdx,
+                                 uint32_t Value, uint32_t Delta);
+  static void tableFillOnJIT(Instance *Inst, uint32_t TableIdx, uint32_t Dst,
+                             uint32_t Value, uint32_t Len);
   static void tableInitOnJIT(Instance *Inst, uint32_t TableIdx,
                              uint32_t ElemIdx, uint32_t Dst, uint32_t Src,
                              uint32_t Len);

@@ -43,6 +43,12 @@ using runtime::Module;
 using runtime::TableInstance;
 using runtime::TypeEntry;
 
+// Validation and indirect signature checks retain the declared types.
+// Only the machine ABI treats nullable handles as i32 values.
+constexpr WASMType machineType(WASMType Type) {
+  return common::isReferenceType(Type) ? WASMType::I32 : Type;
+}
+
 struct JITCompilerContext {
   Module *Mod = nullptr;
   bool UseSoftMemCheck = true;

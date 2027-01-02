@@ -58,7 +58,7 @@ protected:
 
   public:
     GlobalInfo(WASMType Type, bool Mutable, uint32_t Offset)
-        : Type(Type), Mutable(Mutable), Offset(Offset) {
+        : Type(machineType(Type)), Mutable(Mutable), Offset(Offset) {
       ZEN_ASSERT(common::to_underlying(Type) < (1 << 4));
       ZEN_ASSERT(Offset < (1 << 27));
     }
@@ -179,7 +179,7 @@ public:
 
   WASMType getReturnType(uint32_t Index) {
     ZEN_ASSERT(Index < getNumReturns());
-    return static_cast<WASMType>(Ctx->FuncType->getReturnTypes()[Index]);
+    return machineType(Ctx->FuncType->getReturnTypes()[Index]);
   }
 
   uint32_t getIntPresSavedCount() const {

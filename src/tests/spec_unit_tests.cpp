@@ -226,7 +226,6 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
 
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
     if (Config.Mode == RunMode::SinglepassMode &&
-        !Inst.getModule()->usesReferenceTypes() &&
         FuncIdx >= Inst.getModule()->getNumImportFunctions()) {
       auto *Func = Inst.getFunctionInst(FuncIdx);
       EXPECT_TRUE(Func && Func->JITCodePtr) << MethodName;
