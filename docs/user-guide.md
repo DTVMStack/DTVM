@@ -15,7 +15,7 @@ The current features of `ZetaEngine` are controlled using macros. The main macro
 | ZEN_ENABLE_CHECKED_ARITHMETIC | Enable overflow checks | OFF |
 | ZEN_ENABLE_VIRTUAL_STACK | Enable virtual stack | OFF |
 | ZEN_ENABLE_SPEC_TEST | Enable spec tests | OFF |
-| ZEN_ENABLE_WASM_SIMD | Interpreter-only fixed-width SIMD (requires both JITs and dWasm OFF) | OFF |
+| ZEN_ENABLE_WASM_SIMD | Fixed-width SIMD for interpreter and MultiPass (requires SinglePass and dWasm OFF) | OFF |
 | ZEN_ENABLE_DWASM | Enable DWASM functionality | OFF |
 | ZEN_ENABLE_ASSEMBLYSCRIPT_TEST | Enable AssemblyScript tests | OFF |
 | ZEN_ENABLE_PROFILER | Enable profiler functionality | OFF |

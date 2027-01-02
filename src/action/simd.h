@@ -5,7 +5,16 @@
 
 #include "common/type.h"
 
+namespace zen::runtime {
+class Instance;
+}
+
 namespace zen::action::simd {
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+void runCompiled(runtime::Instance *Instance, uint32_t Opcode, uint32_t Offset,
+                 uint32_t Lane);
+#endif
+
 struct Instruction {
   uint32_t Opcode;
   common::WASMType Result;

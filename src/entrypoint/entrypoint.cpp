@@ -36,6 +36,11 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
   uint64_t *ArgvNative = ArgvBuf;
 
   size_t ArgcNative = MaxIntRegs + MaxFloatRegs * 2 + Args.size();
+#ifdef ZEN_ENABLE_WASM_SIMD
+  for (const auto &Arg : Args)
+    if (Arg.Type == WASMType::V128)
+      ArgcNative += 2; // Extra word and potential alignment padding.
+#endif
   bool HeapArgv = ArgcNative > sizeof(ArgvBuf) / sizeof(uint64_t);
   if (HeapArgv) {
     ArgvNative =
@@ -75,6 +80,16 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
   for (size_t I = 0; I < Args.size(); ++I) {
     const auto &Value = Args[I].Value;
     switch (Args[I].Type) {
+#if defined(ZEN_ENABLE_WASM_SIMD) && defined(ZEN_ENABLE_MULTIPASS_JIT)
+    case WASMType::V128:
+      for (auto Word : Value.Vec.I64x2) {
+        if (NumIntArgs < MaxIntRegs)
+          Ints[NumIntArgs++] = Word;
+        else
+          PushStack(Word);
+      }
+      break;
+#endif
     case WASMType::I32: {
       if (NumIntArgs < MaxIntRegs) {
         std::memcpy(Ints + NumIntArgs, &Value.I32, sizeof(int32_t));
@@ -129,7 +144,11 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
     Instance->getRuntime()->startCPUTracing();
   }
 
-  if (Results.size() != 1) {
+  bool UseSlots = Results.size() != 1;
+#if defined(ZEN_ENABLE_WASM_SIMD) && defined(ZEN_ENABLE_MULTIPASS_JIT)
+  UseSlots = UseSlots || Results[0].Type == WASMType::V128;
+#endif
+  if (UseSlots) {
     callNative_Void(FuncPtr, ArgvNative, NumStackArgs, SkipInstanceProcessing);
     for (size_t I = 0; I < Results.size(); ++I) {
       std::memcpy(&Results[I].Value,

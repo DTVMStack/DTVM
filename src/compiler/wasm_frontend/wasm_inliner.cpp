@@ -88,6 +88,16 @@ WasmInliner::analyzeCallee(const runtime::Module &Mod, uint32_t ModuleFuncIdx,
   if (!FuncType || !FuncCode || !FuncCode->CodePtr) {
     return Info;
   }
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (FuncType->NumReturns == 1 && FuncType->ReturnTypes[0] == WASMType::V128)
+    return Info;
+  for (uint32_t I = 0; I < FuncType->NumParams; ++I)
+    if (FuncType->getParamTypes()[I] == WASMType::V128)
+      return Info;
+  for (uint32_t I = 0; I < FuncCode->NumLocals; ++I)
+    if (static_cast<WASMType>(FuncCode->LocalTypes[I]) == WASMType::V128)
+      return Info;
+#endif
   if (FuncType->NumReturns > 1) {
     return Info;
   }

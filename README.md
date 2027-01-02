@@ -120,7 +120,8 @@ uses local count instead of measured spills and changes only future calls.
 
 Fixed-width Core Wasm SIMD is experimental. Configure with
 `-DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=OFF` for the
-community interpreter. Both JITs and dWasm must be off. The Wasm 1.0 and
+community interpreter. Add `-DZEN_ENABLE_MULTIPASS_JIT=ON` with LLVM 15 for
+native x86-64 or ARM64 execution. Keep dWasm off. The Wasm 1.0 and
 dWasm strict profiles reject SIMD even in this build. See the
 [build options](docs/user-guide.md) for embedding requirements.
 
