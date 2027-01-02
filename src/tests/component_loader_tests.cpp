@@ -795,9 +795,9 @@ TEST_F(ComponentTest, ValidatesEmbeddedCoreAndRejectsImports) {
 using zen::host::p2::Config;
 using zen::host::p2::Endpoint;
 
-Bytes fixture() {
-  auto Path = std::filesystem::path(__FILE__).parent_path() / "components" /
-              "wasi-p2.wasm";
+Bytes fixture(const char *Name = "wasi-p2.wasm") {
+  auto Path =
+      std::filesystem::path(__FILE__).parent_path() / "components" / Name;
   std::ifstream File(Path, std::ios::binary);
   return {std::istreambuf_iterator<char>(File), {}};
 }
@@ -818,6 +818,25 @@ protected:
     return ComponentInstance::load(*RT, Data.data(), Data.size(), 0, &Options);
   }
 };
+
+TEST_P(WasiComponent, VirtualTimersAndTerminals) {
+  Data = fixture("wasi-p2-timers.wasm");
+  ASSERT_FALSE(Data.empty());
+  for (uint32_t Mask = 0; Mask < 8; ++Mask) {
+    SCOPED_TRACE(Mask);
+    Options.StdinIsTerminal = Mask & 1;
+    Options.StdoutIsTerminal = Mask & 2;
+    Options.StderrIsTerminal = Mask & 4;
+    auto Instance = load();
+    EXPECT_EQ(Instance->call("terminals", {}), ComponentValue(Mask));
+    EXPECT_EQ(Instance->call("timers", {}), ComponentValue(uint32_t(1)));
+  }
+  for (const char *Name : {"wrong-kind", "stale", "bounds"}) {
+    SCOPED_TRACE(Name);
+    auto Instance = load();
+    EXPECT_THROW(Instance->call(Name, {}), Error);
+  }
+}
 
 TEST_P(WasiComponent, CliListsReadPollAndSplice) {
   // The component's fixed page must win over this incompatible ambient binding.

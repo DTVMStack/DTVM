@@ -76,6 +76,12 @@ The [component linker](../action/spec.md#wasi-020-component-imports) copies
 `host::p2::Config` per instance. No Preview 1 module, environment, filesystem,
 process stdio or network is inherited. Arguments, environment, cwd and stdin
 are supplied as data. Finite streams and their pollables are synchronous.
+Duration subscriptions count down in virtual nanoseconds per component.
+Only blocking a pollable or polling a list advances time, by the minimum
+wait needed. Poll returns all ready indices in input order. Terminal accessors
+return none unless configured via `StdinIsTerminal`, `StdoutIsTerminal` or
+`StderrIsTerminal`; each successful call owns a new typed handle. Neither
+timers nor terminal detection access the OS.
 `OutputLimit` caps combined stdout, stderr and TCP writes (default 64 KiB).
 At most 1,024 live handles are allowed. Drop children before their parent;
 wrong-kind and stale handles trap.
