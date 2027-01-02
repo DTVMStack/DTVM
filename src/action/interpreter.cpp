@@ -720,6 +720,9 @@ private:
         Ptr++;
         break;
       }
+      case PREFIX_FB:
+        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+        break;
       case PREFIX_FC: {
         uint32_t SubOp = 0;
         Ptr = readSafeLEBNumber(Ptr, End, SubOp);
@@ -3329,6 +3332,27 @@ void BaseInterpreterImpl::interpret() {
           ControlStackPtr = Frame->CtrlStackPtr;
           LocalPtr = (uint32_t *)Frame->LocalPtr;
         }
+        BREAK;
+      }
+      CASE(PREFIX_FB) : {
+        uint32_t SubOp = 0;
+        Ip = readFastLEB(Ip, IpEnd, SubOp);
+        uint32_t Bits = Frame->valuePop<uint32_t>(ValStackPtr);
+        // Left-align the payload so bit 30 becomes the sign bit.
+        switch (static_cast<WasmGCOpcode>(SubOp)) {
+        case WasmGCOpcode::REF_I31:
+          Bits <<= 1;
+          break;
+        case WasmGCOpcode::I31_GET_S:
+          Bits = (Bits >> 1) | (Bits & 0x80000000u);
+          break;
+        case WasmGCOpcode::I31_GET_U:
+          Bits >>= 1;
+          break;
+        default:
+          ZEN_UNREACHABLE();
+        }
+        Frame->valuePush<uint32_t>(ValStackPtr, Bits);
         BREAK;
       }
       CASE(PREFIX_FC) : {

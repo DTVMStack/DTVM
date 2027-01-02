@@ -316,6 +316,14 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
     case I64_EXTEND32_S:
       break;
 
+    case PREFIX_FB: {
+      uint32_t SubOp = 0;
+      Ip = readSafeLEBNumber(Ip, End, SubOp);
+      if (!Ip || SubOp < static_cast<uint32_t>(WasmGCOpcode::REF_I31) ||
+          SubOp > static_cast<uint32_t>(WasmGCOpcode::I31_GET_U))
+        return nullptr;
+      break;
+    }
     case PREFIX_FC: {
       uint32_t SubOp = 0;
       Ip = readSafeLEBNumber(Ip, End, SubOp);
@@ -368,6 +376,8 @@ const char *getWASMTypeString(WASMType Type) {
 #include "common/wasm_defs/valtype.def"
 #undef DEFINE_BLOCK_TYPE
 #undef DEFINE_VALUE_TYPE
+  case WASMType::I31REF:
+    return "(ref i31)";
   case WASMType::ANY:
     return "any";
   case WASMType::ERROR_TYPE:
@@ -389,6 +399,8 @@ const char *getOpcodeString(uint8_t Opcode) {
   case SIMD_PREFIX:
     return "prefix_fd";
 #endif
+  case PREFIX_FB:
+    return "prefix_fb";
   case PREFIX_FC:
     return "prefix_fc";
   default:

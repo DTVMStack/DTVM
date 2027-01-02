@@ -35,6 +35,8 @@ struct WasmFeatures {
   bool SIMD = false;
 
 #endif
+  bool GcI31 = false;
+
   static constexpr WasmFeatures dwasmStrict() {
     return WasmFeatures{true, false, false, false, false, false, false};
   }
@@ -48,6 +50,7 @@ struct WasmFeatures {
 #ifdef ZEN_ENABLE_WASM_SIMD
     Features.SIMD = true;
 #endif
+    Features.GcI31 = true;
     return Features;
   }
 
@@ -81,7 +84,8 @@ struct WasmFeatures {
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
-           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue;
+           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
+           GcI31 == Other.GcI31;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {
