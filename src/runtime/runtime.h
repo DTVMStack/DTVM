@@ -42,6 +42,9 @@ namespace zen::runtime {
 struct HostGlobal {
   common::TypedValue Value;
   bool Mutable = false;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  bool Linked = false;
+#endif
 };
 
 struct HostMemory {
