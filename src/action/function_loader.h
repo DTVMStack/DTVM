@@ -170,6 +170,8 @@ private:
 
   void checkBlockStack();
 
+  const runtime::TypeEntry &readTagType();
+  void validateCatches();
   const ControlBlock &checkBranch();
 
   WASMType readLocal(uint8_t Opcode);

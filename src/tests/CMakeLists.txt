@@ -38,6 +38,16 @@ endfunction()
 
 if(ZEN_ENABLE_SPEC_TEST)
   set(SPEC_DIR "${CMAKE_SOURCE_DIR}/tests/wast")
+  if(TARGET dtvm AND NOT ZEN_ENABLE_EVM)
+    add_test(
+      NAME wasmExceptions
+      COMMAND
+        python3 "${SPEC_DIR}/exceptions.py" $<TARGET_FILE:dtvm>
+        $<IF:$<BOOL:${ZEN_ENABLE_DWASM}>,strict,community>
+        $<IF:$<BOOL:${ZEN_ENABLE_SINGLEPASS_JIT}>,singlepass,off>
+        $<IF:$<BOOL:${ZEN_ENABLE_MULTIPASS_JIT}>,multipass,off>
+    )
+  endif()
   if(TARGET dtvm
      AND ZEN_HAS_WASM_PRECOMPILATION
      AND ZEN_ENABLE_BUILTIN_WASI

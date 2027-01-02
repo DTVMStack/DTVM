@@ -106,6 +106,7 @@ also clears the trace. Native frame walking is not used for LLVM bodies.
 
 ## External Contracts
 
+- **Wasm exceptions**: Local tag indices are distinct even with identical signatures. The interpreter reports `UncaughtException` when no handler matches. Precompiled compatibility bit 14 records `Features.Exceptions`; it does not imply native EH support.
 - **Wasm results**: With `WasmFeatures::MultiValue`, the module's `TypeEntry`
   owns the full result vector. The interpreter copies packed cells. For two or
   more results, compiled functions and native imports return void and publish

@@ -33,9 +33,9 @@ struct WasmFeatures {
 
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool SIMD = false;
-
 #endif
   bool Memory64 = false;
+  bool Exceptions = false;
 
   static constexpr WasmFeatures dwasmStrict() {
     return WasmFeatures{true, false, false, false, false, false, false};
@@ -47,6 +47,9 @@ struct WasmFeatures {
 
   static constexpr WasmFeatures communityDefault() {
     WasmFeatures Features{true, true, true, true, true, true, true};
+#ifndef ZEN_ENABLE_DWASM
+    Features.Exceptions = true;
+#endif
 #ifdef ZEN_ENABLE_WASM_SIMD
     Features.SIMD = true;
 #endif
@@ -79,7 +82,8 @@ struct WasmFeatures {
     if (SIMD != Other.SIMD)
       return false;
 #endif
-    return Memory64 == Other.Memory64 && SignExt == Other.SignExt &&
+    return Exceptions == Other.Exceptions && Memory64 == Other.Memory64 &&
+           SignExt == Other.SignExt &&
            NonTrappingFloatToInt == Other.NonTrappingFloatToInt &&
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&

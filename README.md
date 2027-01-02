@@ -118,6 +118,11 @@ uses local count instead of measured spills and changes only future calls.
 
 ### Other Modes
 
+The community interpreter supports an experimental subset of [Core Wasm
+exceptions](docs/user-guide.md#core-wasm-exceptions): local tags, `throw`
+and `try_table` with `catch` and `catch_all`. Use `-m interpreter`; native
+modes reject these modules rather than falling back.
+
 Experimental Core memory64 is available with `-m interpreter --wasm-profile community`.
 One module-defined memory can use i64 addresses, scalar loads/stores and i64
 `memory.size`/`memory.grow`. The existing allocation limits still apply:

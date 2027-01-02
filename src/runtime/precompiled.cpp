@@ -45,7 +45,7 @@ uint32_t readWord(const uint8_t *P) {
 constexpr uint32_t wasmFeatureBits(const WasmFeatures &F) {
   return F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
          F.MutableGlobals << 3 | F.ExtendedConst << 4 | F.TypedSelect << 5 |
-         F.MultiValue << 6 | F.Memory64 << 10;
+         F.MultiValue << 6 | F.Memory64 << 10 | F.Exceptions << 14;
 }
 
 static_assert(

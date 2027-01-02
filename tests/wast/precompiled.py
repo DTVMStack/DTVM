@@ -67,6 +67,7 @@ def test(folder):
     run(first, *args, reject=True)
     run(first, *load, '-m', 'interpreter', reject=True)
     run(first, *load, '--disable-bulk-memory', reject=True)
+    run(first, *load, '--disable-exceptions', reject=True)
 
     for bad in (data[:10], data[:-1], data + b'x', data[:-33] + bytes([data[-33] ^ 1]) + data[-32:]):
         second.write_bytes(bad)

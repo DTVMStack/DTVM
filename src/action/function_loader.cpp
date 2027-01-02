@@ -217,6 +217,39 @@ void FunctionLoader::checkBlockStack() {
   checkTopTypes(Block, NumReturnTypes, ReturnTypes, false);
 }
 
+const TypeEntry &FunctionLoader::readTagType() {
+  uint32_t Tag = readU32();
+  if (Tag >= Mod.TagTypes.size()) {
+    throw getError(ErrorCode::UnknownTag);
+  }
+  return *Mod.getDeclaredType(Mod.TagTypes[Tag]);
+}
+
+void FunctionLoader::validateCatches() {
+  // Catch depths are relative to the context outside the try_table.
+  uint32_t Count = readU32();
+  for (uint32_t I = 0; I < Count; ++I) {
+    uint8_t Kind = to_underlying(readByte());
+    if (Kind != 0 && Kind != 2) {
+      throw getError(ErrorCode::InvalidType);
+    }
+    const TypeEntry *Tag = Kind == 0 ? &readTagType() : nullptr;
+    uint32_t Depth = readU32();
+    if (Depth >= ControlBlocks.size()) {
+      throw getError(ErrorCode::UnknownLabel);
+    }
+    const auto &Target = ControlBlocks[ControlBlocks.size() - Depth - 1];
+    auto [Size, Types] = Target.LabelType == LABEL_LOOP
+                             ? Target.BlockType.getParamTypes()
+                             : Target.BlockType.getReturnTypes();
+    if (Size != (Tag ? Tag->NumParams : 0u) ||
+        (Size && std::memcmp(Types, Tag->getParamTypes(),
+                             Size * sizeof(WASMType)) != 0)) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+  }
+}
+
 const FunctionLoader::ControlBlock &FunctionLoader::checkBranch() {
   uint32_t Depth = readU32();
   if (ControlBlocks.size() <= Depth) {
@@ -1435,6 +1468,16 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     uint8_t BranchTargetIsLoop = 0;
     uint8_t Opcode = to_underlying(readByte());
     switch (Opcode) {
+    case THROW: {
+      requireExceptions();
+      const auto &Tag = readTagType();
+      for (uint32_t I = Tag.NumParams; I > 0; --I) {
+        popValueType(Tag.getParamTypes()[I - 1]);
+      }
+      resetStack();
+      setStackPolymorphic(true);
+      break;
+    }
     case UNREACHABLE:
       resetStack();
       setStackPolymorphic(true);
@@ -1445,7 +1488,11 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       popValueType(WASMType::I32);
       [[fallthrough]];
     case BLOCK:
+    case TRY_TABLE:
     case LOOP: {
+      if (Opcode == TRY_TABLE) {
+        requireExceptions();
+      }
       BlockTypeDesc Desc = readBlockType();
       ControlBlockType BlockType = Desc.FuncType
                                        ? ControlBlockType(Desc.FuncType)
@@ -1466,7 +1513,12 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
           popValueType(ParamTypes[I]);
         }
       }
-      auto BlockLabelTy = static_cast<LabelType>(LABEL_BLOCK + Opcode - BLOCK);
+      auto BlockLabelTy = LABEL_BLOCK;
+      if (Opcode == TRY_TABLE) {
+        validateCatches();
+      } else {
+        BlockLabelTy = static_cast<LabelType>(LABEL_BLOCK + Opcode - BLOCK);
+      }
       pushBlock(BlockLabelTy, BlockType, Ptr,
                 Unreach ? uint8_t(2u) : uint8_t(0));
       if (ZEN_UNLIKELY(Opcode == LOOP && SummaryReachable)) {

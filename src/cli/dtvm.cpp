@@ -204,6 +204,7 @@ int main(int argc, char *argv[]) {
   bool DisableMutableGlobals = false;
   bool EnableExtendedConst = false;
   bool DisableExtendedConst = false;
+  bool DisableExceptions = false;
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool DisableSIMD = false;
 #endif
@@ -452,6 +453,8 @@ int main(int argc, char *argv[]) {
         ->add_flag("--disable-extended-const", DisableExtendedConst,
                    "Disable WebAssembly extended-const proposal")
         ->excludes(EnableECOpt);
+    CLIParser->add_flag("--disable-exceptions", DisableExceptions,
+                        "Disable WebAssembly exception handling");
 #ifdef ZEN_ENABLE_WASM_SIMD
     CLIParser->add_flag("--disable-simd", DisableSIMD,
                         "Disable fixed-width WebAssembly SIMD");
@@ -495,6 +498,9 @@ int main(int argc, char *argv[]) {
   }
   if (DisableExtendedConst) {
     Config.Features.ExtendedConst = false;
+  }
+  if (DisableExceptions) {
+    Config.Features.Exceptions = false;
   }
 #ifdef ZEN_ENABLE_WASM_SIMD
   if (DisableSIMD)
