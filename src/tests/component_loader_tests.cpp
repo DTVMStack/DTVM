@@ -982,6 +982,31 @@ protected:
   }
 };
 
+TEST_P(WasiComponent, CliListsReadPollAndSplice) {
+  // The component's fixed page must win over this incompatible ambient binding.
+  ASSERT_TRUE(RT->registerHostImport("mem", "memory",
+                                     zen::runtime::HostMemory{2, 2, {}}));
+  Options.Stdin = "abc";
+  Options.Arguments = {"a", "b"};
+  Options.Environment = {{"key", "var"}};
+  Options.InitialCwd = "/dir";
+  auto First = load();
+  Options = {};
+  auto Second = load();
+  Bytes{}.swap(Data);
+  EXPECT_EQ(First->runCommand(), 0u);
+  EXPECT_EQ(Second->runCommand(), 1u);
+  EXPECT_EQ(First->call("cli", {}), ComponentValue(uint32_t(2)));
+  EXPECT_EQ(First->call("read", {}), ComponentValue(uint32_t('a')));
+  EXPECT_EQ(First->call("write", {uint32_t(256)}), ComponentValue(uint32_t(0)));
+  EXPECT_EQ(First->call("echo", {}), ComponentValue(uint32_t(2)));
+  EXPECT_EQ(First->call("echo", {}), ComponentValue(uint32_t(0)));
+  EXPECT_EQ(First->wasiOutput()->Stdout, "avar/dirhellobc");
+  EXPECT_EQ(Second->call("cli", {}), ComponentValue(uint32_t(0)));
+  EXPECT_EQ(Second->call("read", {}), ComponentValue(uint32_t(0)));
+  EXPECT_TRUE(Second->wasiOutput()->Stdout.empty());
+}
+
 TEST_P(WasiComponent, LinksFixedImportTable) {
   Data = fixture("shim.wasm");
   ASSERT_FALSE(Data.empty());
@@ -1007,31 +1032,6 @@ TEST_P(WasiComponent, RejectsInvalidImportTable) {
   Reject({3, 3, 0, 4, 1, 0}, 4, 0);
   Reject({1, '0', 0, 2, 0, 2}, 3, 0);
   Reject({0, 2, 1, 0, 0x12, 3}, 5, 1);
-}
-
-TEST_P(WasiComponent, CliListsReadPollAndSplice) {
-  // The component's fixed page must win over this incompatible ambient binding.
-  ASSERT_TRUE(RT->registerHostImport("mem", "memory",
-                                     zen::runtime::HostMemory{2, 2, {}}));
-  Options.Stdin = "abc";
-  Options.Arguments = {"a", "b"};
-  Options.Environment = {{"key", "var"}};
-  Options.InitialCwd = "/dir";
-  auto First = load();
-  Options = {};
-  auto Second = load();
-  Bytes{}.swap(Data);
-  EXPECT_EQ(First->runCommand(), 0u);
-  EXPECT_EQ(Second->runCommand(), 1u);
-  EXPECT_EQ(First->call("cli", {}), ComponentValue(uint32_t(2)));
-  EXPECT_EQ(First->call("read", {}), ComponentValue(uint32_t('a')));
-  EXPECT_EQ(First->call("write", {uint32_t(256)}), ComponentValue(uint32_t(0)));
-  EXPECT_EQ(First->call("echo", {}), ComponentValue(uint32_t(2)));
-  EXPECT_EQ(First->call("echo", {}), ComponentValue(uint32_t(0)));
-  EXPECT_EQ(First->wasiOutput()->Stdout, "avar/dirhellobc");
-  EXPECT_EQ(Second->call("cli", {}), ComponentValue(uint32_t(0)));
-  EXPECT_EQ(Second->call("read", {}), ComponentValue(uint32_t(0)));
-  EXPECT_TRUE(Second->wasiOutput()->Stdout.empty());
 }
 
 TEST_P(WasiComponent, NetworkCapabilitiesAreIndependent) {

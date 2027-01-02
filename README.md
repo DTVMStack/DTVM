@@ -165,9 +165,10 @@ binds integer functions from native code or import-free components to
 freestanding and interface imports outside dWasm.
 An opt-in [WASI 0.2.0 subset](docs/modules/action/spec.md#wasi-020-component-imports)
 adds CLI, streams, polling and deterministic DNS, TCP and HTTP fixtures.
-The linker also recognizes fixed import tables in the three-module
-[shim and fixup layout](src/tests/components/shim.wat).
 This does not provide general `wasm32-wasip2` support or change the CLI.
+
+For guests that lower WASI functions against their own memory, see the
+[three-module shim and fixup example](src/tests/components/shim.wat).
 
 ### Wasm resource limits (C++)
 
