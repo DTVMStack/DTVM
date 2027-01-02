@@ -169,6 +169,7 @@ This does not provide general `wasm32-wasip2` support or change the CLI.
 
 For guests that lower WASI functions against their own memory, see the
 [three-module shim and fixup example](src/tests/components/shim.wat).
+The interpreter also supports [guest allocation for arguments and stdin](src/tests/components/shim-io.wat).
 
 ### Wasm resource limits (C++)
 

@@ -239,15 +239,17 @@ In the [three-module layout](../../../src/tests/components/shim.wat), the
 guest defines and exports its own memory. The second module exports numbered
 forwarders and a fixed `$imports` table. The third imports the table and
 initializes each slot once in order. The loader checks the forwarding code,
-signatures (up to four i32 arguments, no results), and element segment before
+signatures (up to four i32/i64 arguments, no results), and element segment before
 binding the guest directly to the lowered functions. It accepts 1–63 slots.
-Guest `cabi_realloc` aliases are type-checked but never invoked recursively:
-a host result requiring a nonempty allocation traps in this layout.
+The interpreter can call the guest's type-checked `cabi_realloc` for host
+results. WASI callbacks during allocation trap. Host code resolves offsets
+again after allocation because guest memory can grow. Other engines trap on
+nonempty guest allocations.
 This does not support general toolchain adapters, arbitrary worlds or dWasm.
 See the [host contract](../host/spec.md#wasi-020-fixtures) for capabilities.
 
 Regenerate the test binary from the repository root with wasm-tools 1.239.0
-(substitute `shim` for `wasi-p2` for the three-module fixture):
+(substitute `shim` or `shim-io` for `wasi-p2` for the three-module fixture):
 
 ```sh
 wasm-tools parse src/tests/components/wasi-p2.wat -o /tmp/p2.wasm

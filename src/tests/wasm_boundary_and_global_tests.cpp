@@ -3,6 +3,8 @@
 
 #ifdef ZEN_ENABLE_DWASM
 #include "action/component_linker.h"
+#include <filesystem>
+#include <fstream>
 #endif
 #include "common/defines.h"
 #include "common/errors.h"
@@ -49,6 +51,28 @@ namespace {
 using Bytes = std::vector<uint8_t>;
 
 #ifdef ZEN_ENABLE_DWASM
+TEST(DWasm, RejectsWasiGuestAllocatorAndMixedWidthShims) {
+  RuntimeConfig Config;
+  Config.Mode = RunMode::InterpMode;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  zen::host::p2::Config Options;
+  for (const auto *Name : {"shim.wasm", "shim-io.wasm"}) {
+    auto Path =
+        std::filesystem::path(__FILE__).parent_path() / "components" / Name;
+    std::ifstream File(Path, std::ios::binary);
+    Bytes Data{std::istreambuf_iterator<char>(File), {}};
+    ASSERT_FALSE(Data.empty());
+    try {
+      zen::action::ComponentInstance::load(*RT, Data.data(), Data.size(), 0,
+                                           &Options);
+      FAIL() << "enabled WASI in dWasm";
+    } catch (const zen::common::Error &E) {
+      EXPECT_EQ(E.getCode(), ErrorCode::UnsupportedComponentFeature);
+    }
+  }
+}
+
 TEST(DWasm, RejectsComponentLinker) {
   RuntimeConfig Config;
   Config.Mode = RunMode::InterpMode;

@@ -83,6 +83,7 @@ struct Context {
       : Options(std::move(Options)), Stdin(this->Options.Stdin) {}
   Instance *Allocator = nullptr;
   U Realloc = 0;
+  bool Allocating = false;
   Config Options;
   std::string_view Stdin;
   Output Captured;
@@ -185,21 +186,37 @@ void write(Context &C, Memory M, U Id, U Ptr, U Size, U Result) {
   }
   streamResult(Ret, Closed);
 }
-// The allocator is a separate, import-free module without linear memory.
-// Only the caller's page is writable. Check every returned pointer before use.
+// A guest allocator can grow memory. Keep only offsets across allocation,
+// and reject callbacks into WASI while the host holds resource references.
 U allocate(Context &C, Memory M, U Size, U Align) {
   if (!Size) {
     return 0;
   }
-  require(C.Allocator && Size <= M.Inst.getDefaultMemoryInst().MemSize);
+  require(C.Allocator && !C.Allocating);
+  bool Guest = C.Allocator == &M.Inst;
+  if (Guest) {
+    require(M.Inst.getRuntime()->getConfig().Mode ==
+            common::RunMode::InterpMode);
+  } else {
+    require(Size <= M.Inst.getDefaultMemoryInst().MemSize);
+  }
   std::vector<common::TypedValue> Args, Results;
   for (auto Value : {0u, 0u, Align, Size}) {
     Args.emplace_back(int32_t(Value), WASMType::I32);
   }
-  C.Allocator->setGas(M.Inst.getGas());
+  struct AllocationScope {
+    Context &Ctx;
+    ~AllocationScope() { Ctx.Allocating = false; }
+  } Scope{C};
+  C.Allocating = true;
+  if (!Guest) {
+    C.Allocator->setGas(M.Inst.getGas());
+  }
   auto Ok = M.Inst.getRuntime()->callWasmFunction(*C.Allocator, C.Realloc, Args,
                                                   Results);
-  M.Inst.setGas(C.Allocator->getGas());
+  if (!Guest) {
+    M.Inst.setGas(C.Allocator->getGas());
+  }
   if (!Ok) {
     if (C.Allocator->getError().getCode() == ErrorCode::GasLimitExceeded) {
       throw ErrorCode::GasLimitExceeded;
@@ -210,23 +227,24 @@ U allocate(Context &C, Memory M, U Size, U Align) {
   M.range(Ptr, Size, Align);
   return Ptr;
 }
-void lowerBytes(Context &C, Memory M, uint8_t *Ret, std::string_view Data) {
+void lowerBytes(Context &C, Memory M, U Result, std::string_view Data) {
   require(Data.size() <= 65536);
   U Ptr = allocate(C, M, Data.size(), 1);
   if (!Data.empty()) {
     std::memcpy(M.range(Ptr, Data.size()), Data.data(), Data.size());
   }
+  auto *Ret = M.range(Result, 8, 4);
   store(Ret, Ptr);
   store(Ret + 4, Data.size());
 }
 template <bool Environment> void strings(Context &C, Memory M, U Result) {
-  auto *Ret = M.range(Result, 8, 4);
+  M.range(Result, 8, 4);
   auto Count =
       Environment ? C.Options.Environment.size() : C.Options.Arguments.size();
   constexpr U Stride = Environment ? 16 : 8;
   require(Count <= 65536 / Stride);
   U Ptr = allocate(C, M, Count * Stride, 4);
-  auto *Item = M.range(Ptr, Count * Stride, 4);
+  U Item = Ptr;
   if constexpr (Environment) {
     for (auto &[Name, Value] : C.Options.Environment) {
       lowerBytes(C, M, Item, Name);
@@ -239,15 +257,16 @@ template <bool Environment> void strings(Context &C, Memory M, U Result) {
       Item += Stride;
     }
   }
+  auto *Ret = M.range(Result, 8, 4);
   store(Ret, Ptr);
   store(Ret + 4, Count);
 }
 void cwd(Context &C, Memory M, U Result) {
-  auto *Ret = M.range(Result, 12, 4);
-  Ret[0] = C.Options.InitialCwd.has_value();
-  if (Ret[0]) {
-    lowerBytes(C, M, Ret + 4, *C.Options.InitialCwd);
+  M.range(Result, 12, 4);
+  if (C.Options.InitialCwd) {
+    lowerBytes(C, M, Result + 4, *C.Options.InitialCwd);
   }
+  M.range(Result, 12, 4)[0] = C.Options.InitialCwd.has_value();
 }
 void exitComponent(Context &C, Memory, U Status) {
   require(Status <= 1);
@@ -262,13 +281,13 @@ void read(Context &C, Memory M, U Id, Wide Len, U Result) {
     return streamResult(Ret, true);
   }
   auto Chunk = Data.substr(0, std::min<Wide>(Len, 4096));
-  lowerBytes(C, M, Ret + 4, Chunk);
-  Ret[0] = 0;
+  lowerBytes(C, M, Result + 4, Chunk);
+  M.range(Result, 12, 4)[0] = 0;
   Data.remove_prefix(Chunk.size());
 }
 void poll(Context &C, Memory M, U Ptr, U Count, U Result) {
   require(Count && Count <= 65536 / 4);
-  auto *Ret = M.range(Result, 8, 4);
+  M.range(Result, 8, 4);
   auto *List = M.range(Ptr, Count * 4, 4);
   for (U I = 0; I < Count; ++I) {
     U Id = 0;
@@ -283,6 +302,7 @@ void poll(Context &C, Memory M, U Ptr, U Count, U Result) {
   for (U I = 0; I < Count; ++I) {
     store(Items + 4 * I, I);
   }
+  auto *Ret = M.range(Result, 8, 4);
   store(Ret, Out);
   store(Ret + 4, Count);
 }
@@ -477,8 +497,9 @@ struct Entry<Fn> {
   static R call(Instance *Inst, Args... Values) {
     auto Code = ErrorCode::ComponentTrap;
     try {
-      return Fn(*static_cast<Context *>(Inst->getCustomData()), Memory{*Inst},
-                Values...);
+      auto &C = *static_cast<Context *>(Inst->getCustomData());
+      require(!C.Allocating);
+      return Fn(C, Memory{*Inst}, Values...);
     } catch (ErrorCode E) {
       Code = E;
     } catch (...) {

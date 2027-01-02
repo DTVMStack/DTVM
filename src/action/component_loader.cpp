@@ -1255,6 +1255,9 @@ public:
       Instance.Core = *Core;
       if (Instance.Wasi) {
         Instance.Core->setCustomData(Instance.Wasi.get());
+        if (Shim.size() && ReallocAlias != UINT32_MAX) {
+          host::p2::setAllocator(*Instance.Wasi, *Instance.Core, ReallocIndex);
+        }
       } else if (Linker && !Linker->Providers.empty()) {
         Instance.Providers = Linker->Providers;
         Instance.Core->setCustomData(&Instance);

@@ -14,7 +14,8 @@ namespace zen::action::component {
 // Validate both modules before replacing their calls with direct bindings.
 class ImportShim {
   static constexpr uint32_t MaxSlots = 63; // single-byte signed i32.const
-  std::vector<uint32_t> Arity;
+  using Signature = std::vector<common::WASMType>;
+  std::vector<Signature> Signatures;
   // Sized once before aliasing: guest import bundles retain slot addresses.
   std::vector<Binding> Slots;
 
@@ -39,21 +40,24 @@ class ImportShim {
     return Reader({});
   }
 
-  static std::vector<uint32_t> types(Reader &R) {
+  static std::vector<Signature> types(Reader &R) {
     check(R.take(8) == std::string_view("\0asm\1\0\0\0", 8));
     auto S = section(R, 1);
     auto Count = S.u32();
     check(Count && Count <= MaxSlots);
-    std::vector<uint32_t> Params;
+    std::vector<Signature> Params;
     for (uint32_t I = 0; I < Count; ++I) {
       S.expect(0x60);
       auto N = S.u32();
       check(N <= 4);
+      auto &Sig = Params.emplace_back();
       for (uint32_t J = 0; J < N; ++J) {
-        S.expect(0x7f);
+        auto Code = S.byte();
+        check(Code == 0x7f || Code == 0x7e);
+        Sig.push_back(Code == 0x7f ? common::WASMType::I32
+                                   : common::WASMType::I64);
       }
       S.expect(0);
-      Params.push_back(N);
     }
     check(S.empty());
     return Params;
@@ -79,7 +83,7 @@ public:
       auto Index = Functions.u32();
       check(Index < Params.size());
       Indices.push_back(Index);
-      Arity.push_back(Params[Index]);
+      Signatures.push_back(Params[Index]);
     }
     check(Functions.empty());
     auto Table = section(Shim, 4);
@@ -95,7 +99,7 @@ public:
       check(Exports.u32() == I);
       Reader Body(Code.take(Code.u32()));
       Body.expect(0);
-      for (uint32_t J = 0; J < Arity[I]; ++J) {
+      for (uint32_t J = 0; J < Signatures[I].size(); ++J) {
         Body.expect(0x20); // local.get
         Body.expect(J);
       }
@@ -120,7 +124,7 @@ public:
       check(Imports.name().empty() && Imports.name() == std::to_string(I));
       Imports.expect(0);
       auto Index = Imports.u32();
-      check(Index < Params.size() && Params[Index] == Arity[I]);
+      check(Index < Params.size() && Params[Index] == Signatures[I]);
     }
     check(Imports.name().empty() && Imports.name() == "$imports");
     Imports.expect(1);
@@ -150,8 +154,9 @@ public:
 
   void bind(uint32_t I, const Binding &Target) {
     runtime::TypeEntry Type{};
-    Type.NumParams = Arity[I];
-    std::fill_n(Type.ParamTypesVec, Type.NumParams, common::WASMType::I32);
+    const auto &Sig = Signatures[I];
+    Type.NumParams = Sig.size();
+    std::copy(Sig.begin(), Sig.end(), Type.ParamTypesVec);
     if (!Target.Matches(Type)) {
       throw getError(ErrorCode::TypeMismatch);
     }
