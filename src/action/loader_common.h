@@ -27,6 +27,14 @@ protected:
 
   virtual ~LoaderCommon() = default;
 
+  void requireExceptions() {
+    if (!Mod.supportsExceptions()) {
+      throw getErrorWithExtraMessage(
+          ErrorCode::UnsupportedOpcode,
+          "exceptions require the community interpreter");
+    }
+  }
+
   Byte readByte() {
     if (Ptr >= End) {
       throw getError(ErrorCode::UnexpectedEnd);

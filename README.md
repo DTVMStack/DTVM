@@ -118,6 +118,11 @@ uses local count instead of measured spills and changes only future calls.
 
 ### Other Modes
 
+The community interpreter supports an experimental subset of [Core Wasm
+exceptions](docs/user-guide.md#core-wasm-exceptions): local tags, `throw`
+and `try_table` with `catch` and `catch_all`. Use `-m interpreter`; native
+modes reject these modules rather than falling back.
+
 Fixed-width Core Wasm SIMD is experimental. Configure with
 `-DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=OFF` for the
 community interpreter. Both JITs and dWasm must be off. The Wasm 1.0 and

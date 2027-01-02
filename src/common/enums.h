@@ -31,7 +31,7 @@ enum SectionType : uint8_t {
 #define DEFINE_SECTION_TYPE(NAME, ID, TEXT) SEC_##NAME = ID,
 #include "common/wasm_defs/sectype.def"
 #undef DEFINE_SECTION_TYPE
-  SEC_LAST = SEC_DATACOUNT,
+  SEC_LAST = SEC_TAG,
 };
 
 enum SectionOrder : uint8_t {
@@ -61,6 +61,7 @@ enum LabelType {
   LABEL_LOOP,
   LABEL_IF,
   LABEL_FUNCTION,
+  LABEL_TRY,
 };
 
 enum class InputFormat {

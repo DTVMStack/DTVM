@@ -64,7 +64,7 @@ Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   append(Out, Key.HasCheckedArithmeticImports);
   append(Out, F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
                   F.MutableGlobals << 3 | F.ExtendedConst << 4 |
-                  F.TypedSelect << 5 | F.MultiValue << 6);
+                  F.TypedSelect << 5 | F.MultiValue << 6 | F.Exceptions << 14);
   append(Out, sizeof(Instance));
   append(Out, sizeof(Module));
   constexpr char ABI[] = ZEN_IMAGE_ABI;

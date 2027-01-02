@@ -199,6 +199,8 @@ DEFINE_ERROR(Instantiation, None,   WasmTableLimitExceeded,    "Wasm table eleme
 DEFINE_ERROR(Instantiation, None,   WasmInstanceLimitExceeded, "Wasm instance limit exceeded")
 
 DEFINE_ERROR(Execution,     None,   WasmInterrupted,           "Wasm execution interrupted")
+DEFINE_ERROR(Load,          None,   UnknownTag,                "unknown tag")
+DEFINE_ERROR(Execution,     None,   UncaughtException,         "uncaught Wasm exception")
 
 #endif // DEFINE_ERROR
 

@@ -528,6 +528,7 @@ public:
   common::RunMode getControlledMode() const { return ControlledMode; }
 
   const common::WasmFeatures &getFeatures() const { return Features; }
+  bool supportsExceptions() const;
 
   // ==================== Validating Methods ====================
 
@@ -879,6 +880,7 @@ private:
   // ==================== Entry Table Members ====================
 
   TypeEntry *TypeTable = nullptr;
+  std::vector<uint32_t> TagTypes;
   ImportFunctionEntry *ImportFunctionTable = nullptr;
   ImportTableEntry *ImportTableTable = nullptr;
   ImportMemoryEntry *ImportMemoryTable = nullptr;

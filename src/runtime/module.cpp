@@ -456,6 +456,15 @@ WasmMemoryAllocator *Module::getMemoryAllocator() {
 
 // ==================== Destroy Table Methods ====================
 
+bool Module::supportsExceptions() const {
+#ifdef ZEN_ENABLE_DWASM
+  return false;
+#else
+  return Features.Exceptions &&
+         getRuntime()->getConfig().Mode == common::RunMode::InterpMode;
+#endif
+}
+
 void Module::destroyTypeTable() {
   for (uint32_t I = 0; I < NumTypes; ++I) {
     if (TypeTable[I].NumParams > (__WORDSIZE / 8) && TypeTable[I].ParamTypes) {

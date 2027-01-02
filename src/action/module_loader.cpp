@@ -522,6 +522,27 @@ void ModuleLoader::loadModuleBody() {
     case SectionType::SEC_MEMORY:
       loadMemorySection();
       break;
+    case SectionType::SEC_TAG: {
+      requireExceptions();
+      uint32_t Count = readU32();
+      if (Count > PresetMaxNumTypes) {
+        throw getError(ErrorCode::TooManyItems);
+      }
+      for (uint32_t I = 0; I < Count; ++I) {
+        if (to_underlying(readByte()) != 0) {
+          throw getError(ErrorCode::InvalidType);
+        }
+        uint32_t Type = readU32();
+        if (!Mod.isValidType(Type)) {
+          throw getError(ErrorCode::UnknownTypeIdx);
+        }
+        if (Mod.getDeclaredType(Type)->NumReturns != 0) {
+          throw getError(ErrorCode::InvalidType);
+        }
+        Mod.TagTypes.push_back(Type);
+      }
+      break;
+    }
     case SectionType::SEC_GLOBAL:
       loadGlobalSection();
       break;
@@ -1360,7 +1381,9 @@ void ModuleLoader::loadNameSection() {
       if (SubSecType == LastSubSecType) {
         throw getError(ErrorCode::DuplicateSubSection);
       }
-      if (SubSecType > NameSectionType::NAMESEC_LAST) {
+      if (SubSecType > NameSectionType::NAMESEC_LAST ||
+          (SubSecType == NameSectionType::NAMESEC_TAG &&
+           !Mod.supportsExceptions())) {
         throw getError(ErrorCode::InvalidNameSubSection);
       }
     }
@@ -1421,6 +1444,7 @@ void ModuleLoader::loadNameSection() {
     case NameSectionType::NAMESEC_GLOBAL:
     case NameSectionType::NAMESEC_ELEMSEG:
     case NameSectionType::NAMESEC_DATASEG:
+    case NameSectionType::NAMESEC_FIELD:
     case NameSectionType::NAMESEC_TAG:
     default:
       // Skip unsupported or unknown name subsection

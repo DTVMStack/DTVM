@@ -48,6 +48,22 @@ Explanation:
 | --enable-multipass-lazy | Compile Wasm functions on demand with `--mode multipass`; EVM remains eager | false |
 | -repl | (REPL mode) type: bool | false |
 
+### Core Wasm exceptions
+
+Use `dtvm app.wasm -m interpreter --wasm-profile community -f run`.
+Local tags use result-free function types. A `throw` transfers its payload
+to the first matching `catch` in the innermost active `try_table`, searching
+outward across Wasm calls. A `catch_all` discards the payload. Traps such
+as integer division by zero are never caught. An uncaught throw reports
+`uncaught Wasm exception`; the host cannot inspect its payload.
+
+Use `--disable-exceptions` or set `RuntimeConfig::Features.Exceptions` to
+false to opt out. Wasm 1.0, strict profiles, dWasm builds, SinglePass and
+MultiPass reject EH modules. Tag imports/exports, exception references
+(`catch_ref`, `catch_all_ref`, `throw_ref`), legacy EH and propagation
+through host calls are not implemented. See the [tested subset and
+reproduction steps](changes/2027-01-02-wasm-exceptions/README.md).
+
 ### Precompiled Wasm
 
 Version 1 supports native SinglePass on Linux x86-64, Linux ARM64 and

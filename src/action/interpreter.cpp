@@ -350,6 +350,8 @@ private:
   };
   FastBlockEntry FastBlockCache[FastBlockCacheSize];
   std::unordered_map<const uint8_t *, CacheValue> BlockAddrCache;
+  // Keep EH metadata off the control stack used by every ordinary block.
+  std::unordered_map<const uint8_t *, const uint8_t *> CatchesByEnd;
   // Each interpreter invocation owns its host-call scratch, including when a
   // host function enters another Wasm invocation on the same thread.
   std::vector<TypedValue> NativeArgs;
@@ -367,6 +369,25 @@ private:
 
   static inline size_t fastBlockCacheIdx(const uint8_t *Start) {
     return (reinterpret_cast<uintptr_t>(Start) >> 1) & (FastBlockCacheSize - 1);
+  }
+
+  // The loader has validated every clause. With no tag, skip the whole table.
+  static uint32_t scanCatches(const uint8_t *&Ptr, const uint8_t *End,
+                              uint32_t Tag = UINT32_MAX) {
+    uint32_t Count;
+    Ptr = readSafeLEBNumber(Ptr, End, Count);
+    for (uint32_t I = 0; I < Count; ++I) {
+      uint32_t Candidate = Tag;
+      if (*Ptr++ == 0) {
+        Ptr = readSafeLEBNumber(Ptr, End, Candidate);
+      }
+      uint32_t Depth;
+      Ptr = readSafeLEBNumber(Ptr, End, Depth);
+      if (Tag != UINT32_MAX && Candidate == Tag) {
+        return Depth;
+      }
+    }
+    return UINT32_MAX;
   }
 
   [[gnu::noinline]] CacheValue findBlockAddrSlow(const uint8_t *Start,
@@ -393,9 +414,13 @@ private:
         break;
       case BLOCK:
       case LOOP:
+      case TRY_TABLE:
       case IF:
         // process type
         Ptr = skipBlockType(Ptr, End);
+        if (Opcode == TRY_TABLE) {
+          scanCatches(Ptr, End);
+        }
         BlockStartPtrs[BlockDepth] = Ptr;
         BlockDepth++;
         break;
@@ -403,6 +428,7 @@ private:
         BlockAddrCache[BlockStartPtrs[BlockDepth - 1]].ElsePtr = Ptr - 1;
         break;
       }
+      case THROW:
       case BR:
       case BR_IF:
         Ptr = skipLEBNumber<int32_t>(Ptr, End);
@@ -773,6 +799,7 @@ private:
                                             Instance *ModInst);
 
   [[gnu::noinline]] void handleBrTable(InterpState &S);
+  [[gnu::noinline]] void handleThrow(InterpState &S, InterpFrame *Entry);
 
   [[gnu::noinline]] uint32_t *handleMemoryGrow(MemoryInstance *Memory,
                                                Instance *ModInst,
@@ -1573,6 +1600,37 @@ interpBlockPop(BlockInfo *&ControlStackPtr, uint32_t *&ValStackPtr,
   }
 }
 
+void BaseInterpreterImpl::handleThrow(InterpState &S, InterpFrame *Entry) {
+  uint32_t Tag;
+  S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, Tag);
+  // Keep the throwing frame live until the branch copies its payload.
+  uint32_t *PayloadEnd = S.ValStackPtr;
+  for (;;) {
+    while (S.ControlStackPtr != S.Frame->CtrlBasePtr) {
+      const BlockInfo &Block = *--S.ControlStackPtr;
+      if (Block.LabelType != LABEL_TRY) {
+        continue;
+      }
+      const uint8_t *Ptr = CatchesByEnd.at(Block.TargetAddr);
+      uint32_t Depth = scanCatches(Ptr, S.IpEnd, Tag);
+      if (Depth != UINT32_MAX) {
+        // Depth excludes the try label. A catch_all target takes zero cells.
+        S.ValStackPtr = PayloadEnd;
+        interpBlockPop(S.ControlStackPtr, S.ValStackPtr, S.Ip, Depth, S.Frame);
+        Context.setCurFrame(S.Frame);
+        Context.getInterpStack()->Top =
+            reinterpret_cast<uint8_t *>(S.Frame->ValueBoundary);
+        return;
+      }
+    }
+    if (S.Frame == Entry) {
+      throwTrap(ErrorCode::UncaughtException);
+    }
+    S.Frame = S.Frame->PrevFrame;
+    updateFrame(S, false);
+  }
+}
+
 void BaseInterpreterImpl::handleBrTable(InterpState &S) {
   uint32_t Count;
   S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, Count);
@@ -1683,6 +1741,7 @@ void BaseInterpreterImpl::interpret() {
 #endif // ZEN_ENABLE_DEBUG_INTERP
 #endif
   InterpFrame *Frame = Context.getCurFrame();
+  InterpFrame *const EntryFrame = Frame;
   ZEN_ASSERT(Frame != nullptr);
   const uint8_t *Ip = Frame->Ip;
   const uint8_t *IpEnd = Ip + Frame->FuncInst->CodeSize;
@@ -1783,6 +1842,32 @@ void BaseInterpreterImpl::interpret() {
           selectOp<int64_t>(Frame, ValStackPtr);
         } else {
           selectOp<int32_t>(Frame, ValStackPtr);
+        }
+        BREAK;
+      }
+      CASE(TRY_TABLE) : {
+        uint32_t Packed = readBlockCellPack(Ip, IpEnd, Mod);
+        const uint8_t *Catches = Ip;
+        scanCatches(Ip, IpEnd);
+        const uint8_t *EndAddr = findBlockAddrSlow(Ip, IpEnd).EndPtr;
+        CatchesByEnd.emplace(EndAddr, Catches);
+        Frame->blockPush(ControlStackPtr, EndAddr, ValStackPtr - (Packed >> 16),
+                         Packed, LABEL_TRY);
+        BREAK;
+      }
+      CASE(THROW) : {
+        InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
+                      LocalPtr, FuncInst};
+        handleThrow(S, EntryFrame);
+        Ip = S.Ip;
+        IpEnd = S.IpEnd;
+        Frame = S.Frame;
+        ValStackPtr = S.ValStackPtr;
+        ControlStackPtr = S.ControlStackPtr;
+        LocalPtr = S.LocalPtr;
+        FuncInst = S.FuncInst;
+        if constexpr (Controlled) {
+          SkipTargetEnd = (ControlStackPtr - 1)->LabelType != LABEL_LOOP;
         }
         BREAK;
       }
