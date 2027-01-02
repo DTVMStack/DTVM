@@ -1,6 +1,9 @@
 // Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#ifdef ZEN_ENABLE_DWASM
+#include "action/component_linker.h"
+#endif
 #include "common/defines.h"
 #include "common/errors.h"
 #include "common/wasm_features.h"
@@ -44,6 +47,22 @@ using zen::runtime::WasmMemoryData;
 namespace {
 
 using Bytes = std::vector<uint8_t>;
+
+#ifdef ZEN_ENABLE_DWASM
+TEST(DWasm, RejectsComponentLinker) {
+  RuntimeConfig Config;
+  Config.Mode = RunMode::InterpMode;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  const Bytes Empty = {0, 'a', 's', 'm', 13, 0, 1, 0};
+  try {
+    zen::action::ComponentLinker{}.instantiate(*RT, Empty.data(), Empty.size());
+    FAIL() << "enabled component linker in dWasm";
+  } catch (const zen::common::Error &E) {
+    EXPECT_EQ(E.getCode(), ErrorCode::UnsupportedComponentFeature);
+  }
+}
+#endif
 
 constexpr uint8_t kI32 = 0x7f;
 constexpr uint8_t kI64 = 0x7e;

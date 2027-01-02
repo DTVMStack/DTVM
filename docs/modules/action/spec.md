@@ -176,6 +176,39 @@ auto value = bound->callInterface("math", "next", {uint32_t{41}});
   versioned interface IDs, interface type members, nested instances,
   component instance aliases or component instantiation are supported.
 
+### Explicit component linking
+
+Outside dWasm, use `action/component_linker.h` instead of the closed loader
+to provide application functions. For [this guest](../../../src/tests/components/link.wat):
+
+```cpp
+uint32_t step(uint32_t x) noexcept { return x + 1; }
+uint32_t twice(uint32_t x) noexcept { return x * 2; }
+
+void example(zen::runtime::Runtime &rt, const uint8_t *data, size_t size) {
+  zen::action::ComponentLinker linker;
+  linker.define<step>("", "step", {"x"});
+  linker.define<twice>("example:tools/math@0.2.12", "step", {"x"});
+  auto guest = linker.instantiate(rt, data, size);
+  guest->callInterface("api", "run", {uint32_t(20)}); // 42
+}
+```
+
+- The empty scope denotes a freestanding function. Match interface labels or
+  `namespace:package/interface[@major.minor.patch]` exactly. Each declared
+  member must match ordered labels and signed/unsigned 32/64-bit integer
+  types (up to 16 parameters and one result or void). Canonical lowers
+  require no options. Only explicit core arguments supply imports.
+- Instead of a native entry, use
+  `linker.defineExport<uint32_t, uint32_t>("", "step", source, "increment")`
+  with a shared, import-free component on the same runtime. An optional
+  final argument names the source interface. Consumers retain up to 16
+  provider bindings independently of the linker. Providers keep their own
+  state and gas budgets; serialize access and keep the runtime alive.
+- Nested components can forward lifted functions by name without code or
+  state. This is not arbitrary graph instantiation. Do not mix this mode
+  with WASI or local resource definitions.
+
 ### WASI 0.2.0 component imports
 
 Pass a non-null configuration to opt into a restricted linker instead of

@@ -160,6 +160,9 @@ Hosts can check a WIT world export subset and call inline interface functions
 with scalar, string or `list<u8>` signatures via C++ descriptors.
 Flat exports also support [local i32 resources](docs/modules/action/spec.md#local-resources):
 direct creation and drop, and synchronous borrows into the defining instance.
+The opt-in [component linker](docs/modules/action/spec.md#explicit-component-linking)
+binds integer functions from native code or import-free components to
+freestanding and interface imports outside dWasm.
 An opt-in [WASI 0.2.0 subset](docs/modules/action/spec.md#wasi-020-component-imports)
 adds CLI, streams, polling and deterministic DNS, TCP and HTTP fixtures.
 This does not provide general `wasm32-wasip2` support or change the CLI.

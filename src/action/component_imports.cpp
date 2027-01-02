@@ -17,6 +17,10 @@ using Type = InterfaceType;
 constexpr size_t MaxShape = 2048;
 
 std::string named(std::string_view Name, const std::string &Shape) {
+  if (Name == "duration") {
+    check(Shape == "u64");
+    return Shape;
+  }
   static const std::map<std::string_view, std::string_view> Shapes = {
       {"stream-error", "variant<last-operation-failed:+error,closed:_>"},
       {"ip-address-family", "enum<ipv4,ipv6>"},
@@ -151,6 +155,9 @@ struct Decoder {
     return Shape;
   }
   Type definition() {
+    if (R.peek() >= 0x73 && R.peek() <= 0x7f) {
+      return {Type::Value, value()};
+    }
     auto Tag = R.byte();
     switch (Tag) {
     case 0x40: {
@@ -249,9 +256,14 @@ void Interfaces::importInstance(Reader &R) {
   auto It = Definitions.find(R.u32());
   check(It != Definitions.end() && Names.insert(Name).second);
   const auto &Def = It->second;
-  check(!Def.Functions.empty() || !Def.Resources.empty());
+  check(!Def.Functions.empty() || !Def.Resources.empty() ||
+        Def.Types.count("duration"));
   for (auto &[Field, T] : Def.Types) {
     if (T.Kind == Type::Value) {
+      if (Field == "duration") {
+        check(Name == "wasi:clocks/monotonic-clock@0.2.0");
+        continue;
+      }
       auto Owner = T.Shape == "stream-error" ? "wasi:io/streams@0.2.0"
                    : (T.Shape == "http-error-code" ||
                       Field.find("-payload") != std::string_view::npos)
