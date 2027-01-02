@@ -64,7 +64,7 @@ private:
   WASMSymbol readName();
   Limits readLimits();
   TableType readTableType();
-  MemoryType readMemoryType();
+  MemoryType readMemoryType(bool Defined);
   GlobalType readGlobalType();
 
   std::pair<uint8_t, runtime::InitExpr> readConstExpr(WASMType Type);

@@ -105,7 +105,32 @@ ModuleLoader::TableType ModuleLoader::readTableType() {
   return {MinTableSize, OptMaxTableSize.value_or(UINT32_MAX)};
 }
 
-ModuleLoader::MemoryType ModuleLoader::readMemoryType() {
+ModuleLoader::MemoryType ModuleLoader::readMemoryType(bool Defined) {
+  if (Defined && Ptr < End && (*Ptr == Byte(4) || *Ptr == Byte(5))) {
+    if (!Mod.getFeatures().Memory64) {
+      throw getError(ErrorCode::InvalidLimitsFlag);
+    }
+    if (Mod.getRuntime()->getConfig().Mode != RunMode::InterpMode) {
+      throw getErrorWithExtraMessage(ErrorCode::InvalidLimitsFlag,
+                                     "memory64 requires interpreter mode");
+    }
+    // The index type is module-wide until memories carry individual types.
+    if (Mod.getNumTotalMemories() != 1) {
+      throw getError(ErrorCode::TooManyMemories);
+    }
+    const bool HasMax = readByte() == Byte(5);
+    const uint64_t Min = readU64();
+    const uint64_t Max = HasMax ? readU64() : PresetMaxMemoryPages;
+    if (Min > PresetMaxMemoryPages || Max > PresetMaxMemoryPages) {
+      throw getError(ErrorCode::MemorySizeTooLarge);
+    }
+    if (Min > Max) {
+      throw getError(ErrorCode::SizeMinimumGreaterThenMaximum);
+    }
+    Mod.Memory64 = true;
+    return {static_cast<uint32_t>(Min), static_cast<uint32_t>(Max)};
+  }
+
   const auto &[MinMemPages, OptMaxMemPages] = readLimits();
   uint32_t MaxMemPages = OptMaxMemPages.value_or(PresetMaxMemoryPages);
   if (MinMemPages > PresetMaxMemoryPages ||
@@ -790,7 +815,7 @@ void ModuleLoader::loadImportSection() {
         break;
       }
       case IMPORT_MEMORY: {
-        const auto [MinMemPages, MaxMemPages] = readMemoryType();
+        const auto [MinMemPages, MaxMemPages] = readMemoryType(false);
         ImportMemoryTable.emplace_back(ModuleName, FieldName, MinMemPages,
                                        MaxMemPages);
         break;
@@ -919,7 +944,7 @@ void ModuleLoader::loadMemorySection() {
 
   MemoryEntry *Entry = Mod.initMemoryTable(NumMemories);
   for (uint32_t I = 0; I < NumMemories; ++I) {
-    const auto [MinMemPages, MaxMemPages] = readMemoryType();
+    const auto [MinMemPages, MaxMemPages] = readMemoryType(true);
 
     Entry->InitSize = MinMemPages;
     Entry->MaxSize = std::min<uint32_t>(MaxMemPages, PresetMaxMemoryPages);
@@ -1295,6 +1320,10 @@ void ModuleLoader::loadDataSection() {
       throw getError(ErrorCode::UnknownMemory);
     }
 
+    if (Mod.isMemory64() && Flag != 1) {
+      throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                     "memory64 active data segment");
+    }
     uint32_t MemIdx = 0;
     uint8_t ExprKind = 0;
     InitExpr Expr{};

@@ -1397,7 +1397,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
   bool FindCursor = Config.Mode == RunMode::MultipassMode &&
                     Config.EnableMultipassLazy && FuncCodeEntry.NumLocals;
 #endif
-  bool EligibleForPreparation = PrepareInterpreter;
+  const WASMType AddressType = Mod.isMemory64() ? WASMType::I64 : WASMType::I32;
+  // Prepared memory opcodes assume memory32 stack slots and offsets.
+  bool EligibleForPreparation = PrepareInterpreter && !Mod.isMemory64();
   bool SmallLoopCallFunc =
       EligibleForPreparation && FuncCodeEntry.CodeSize <= 64 &&
       std::memchr(Ptr, LOOP, FuncCodeEntry.CodeSize) != nullptr &&
@@ -1758,7 +1760,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getError(ErrorCode::ZeroFlagExpected);
       }
 
-      pushValueType(WASMType::I32);
+      pushValueType(AddressType);
 
       FuncCodeEntry.Stats |= Module::SF_memory;
       if (SummaryReachable) {
@@ -1778,7 +1780,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getError(ErrorCode::ZeroFlagExpected);
       }
 
-      popAndPushValueType(1, WASMType::I32, WASMType::I32);
+      popAndPushValueType(1, AddressType, AddressType);
 
       FuncCodeEntry.Stats |= Module::SF_memory;
       if (SummaryReachable) {
@@ -2050,7 +2052,16 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
 
       uint32_t Align = readU32();
-      [[maybe_unused]] uint32_t Offset = readU32();
+      // Reject indexed memory64 before consuming an index or masking bit 6.
+      if (Mod.isMemory64() && (Align & 0x40)) {
+        throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                       "indexed memory64 access");
+      }
+      if (Mod.isMemory64()) {
+        readU64();
+      } else {
+        readU32();
+      }
       if (!checkMemoryAlign(Opcode, Align)) {
         throw getError(ErrorCode::AlignMustLargerThanNatural);
       }
@@ -2061,7 +2072,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       case I32_LOAD8_U:
       case I32_LOAD16_S:
       case I32_LOAD16_U:
-        popAndPushValueType(1, WASMType::I32, WASMType::I32);
+        popAndPushValueType(1, AddressType, WASMType::I32);
         break;
       case I64_LOAD:
       case I64_LOAD8_S:
@@ -2070,34 +2081,34 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       case I64_LOAD16_U:
       case I64_LOAD32_S:
       case I64_LOAD32_U:
-        popAndPushValueType(1, WASMType::I32, WASMType::I64);
+        popAndPushValueType(1, AddressType, WASMType::I64);
         break;
       case F32_LOAD:
-        popAndPushValueType(1, WASMType::I32, WASMType::F32);
+        popAndPushValueType(1, AddressType, WASMType::F32);
         break;
       case F64_LOAD:
-        popAndPushValueType(1, WASMType::I32, WASMType::F64);
+        popAndPushValueType(1, AddressType, WASMType::F64);
         break;
       case I32_STORE:
       case I32_STORE8:
       case I32_STORE16:
         popValueType(WASMType::I32);
-        popValueType(WASMType::I32);
+        popValueType(AddressType);
         break;
       case I64_STORE:
       case I64_STORE8:
       case I64_STORE16:
       case I64_STORE32:
         popValueType(WASMType::I64);
-        popValueType(WASMType::I32);
+        popValueType(AddressType);
         break;
       case F32_STORE:
         popValueType(WASMType::F32);
-        popValueType(WASMType::I32);
+        popValueType(AddressType);
         break;
       case F64_STORE:
         popValueType(WASMType::F64);
-        popValueType(WASMType::I32);
+        popValueType(AddressType);
         break;
       }
       FuncCodeEntry.Stats |= Module::SF_memory;
@@ -2119,7 +2130,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     }
 #ifdef ZEN_ENABLE_WASM_SIMD
     case SIMD_PREFIX: {
-      if (!Mod.getFeatures().SIMD)
+      if (!Mod.getFeatures().SIMD || Mod.isMemory64())
         throw getError(ErrorCode::UnsupportedOpcode);
       auto *Ip = reinterpret_cast<const uint8_t *>(Ptr);
       auto Inst = simd::decode(Ip, reinterpret_cast<const uint8_t *>(End));
@@ -2322,7 +2333,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         SummaryFloatOps += SummaryReachable;
         break;
       case WasmFCOpcode::MEMORY_INIT: {
-        if (!Features.BulkMemory) {
+        if (!Features.BulkMemory || Mod.isMemory64()) {
           throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                          "0xfc:memory.init");
         }
@@ -2367,7 +2378,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         break;
       }
       case WasmFCOpcode::MEMORY_COPY: {
-        if (!Features.BulkMemory) {
+        if (!Features.BulkMemory || Mod.isMemory64()) {
           throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                          "0xfc:memory.copy");
         }
@@ -2391,7 +2402,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         break;
       }
       case WasmFCOpcode::MEMORY_FILL: {
-        if (!Features.BulkMemory) {
+        if (!Features.BulkMemory || Mod.isMemory64()) {
           throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                          "0xfc:memory.fill");
         }
