@@ -720,8 +720,10 @@ allocation. These rules are disabled for dWasm.
   In the shallow ring restart try two groups of four scalar steps
   before switching to cold probes. The second group continues at the
   first unvisited cursor. When the latch immediately overwrites the
-  key without reading it, consume direct matches and then check
-  empty words first. On a later key match, allow a conditional move
+  key without reading it, retain ordinary comparisons through the
+  second key test. After two mismatches, continue at the second
+  sentinel test and prefer empty exits on subsequent probes.
+  On a later key match, allow a conditional move
   to combine the key and sentinel exits at the start of each group.
   A collision preserves the full key. The optional layout gets a
   second 224-byte restart budget. Retry the regular layout on overflow.

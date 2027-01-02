@@ -944,7 +944,7 @@ struct WalkVersion {
         Direct,
         HeadRead,
         EmptyRun,
-        FirstMiss,
+        SecondMiss,
         GiveUp,
         Suffix,
         Renewed,
@@ -1421,13 +1421,6 @@ struct WalkVersion {
         // latches and prefixes would exceed the extension budget.
         for (;;) {
           emitX86NopData(Code, (32 - Code.size() % 32) % 32);
-          Labels[Retry] = Code.size();
-          if (!Copy(Latch))
-            return false;
-          jump(End, X86::COND_E);
-          Labels[ShortScan] = Code.size();
-          if (!Copy(Outer))
-            return false;
           // Match, empty and bound all complete exactly one query.
           // Each backward target points to a copied latch.
           auto CommitIfDone = [&](unsigned Target = Retry) {
@@ -1438,6 +1431,38 @@ struct WalkVersion {
             } else
               jump(Target, X86::COND_E);
           };
+          // Do not serialize predictable exits through a conditional move.
+          // Keep the original comparisons for first-word exits and
+          // second-word hits. Only a collision followed by another
+          // mismatch enters the empty-first path. A later match can
+          // then switch to the combined exit.
+          if (FoldExit) {
+            Labels[Direct] = Code.size();
+            if (!Copy(Latch))
+              return false;
+            jump(End, X86::COND_E);
+            Labels[HeadRead] = Code.size();
+            if (!Copy(Outer) || !Copy(Scan))
+              return false;
+            CommitIfDone(Direct);
+            if (!Copy(Next))
+              return false;
+            CommitIfDone(Direct);
+            if (!Copy(Step))
+              return false;
+            CommitIfDone(Direct);
+            if (!Copy(Scan))
+              return false;
+            CommitIfDone(Direct);
+            jump(SecondMiss);
+          }
+          Labels[Retry] = Code.size();
+          if (!Copy(Latch))
+            return false;
+          jump(End, X86::COND_E);
+          Labels[ShortScan] = Code.size();
+          if (!Copy(Outer))
+            return false;
           // Defer all history maintenance until a search would skip
           // more than a whole group. ColdRead continues from the first
           // unvisited cursor and completes without publishing a suffix.
@@ -1480,19 +1505,7 @@ struct WalkVersion {
             jump(ProbeAgain, X86::COND_NE);
           }
           jump(ColdRead);
-          // Do not serialize predictable exits through a conditional move.
-          // First consume a run of direct matches. Then keep a scalar
-          // path for empty slots until a key match shows mixed outcomes.
           if (FoldExit) {
-            Labels[Direct] = Code.size();
-            if (!Copy(Latch))
-              return false;
-            jump(End, X86::COND_E);
-            Labels[HeadRead] = Code.size();
-            if (!Copy(Outer) || !Copy(Scan))
-              return false;
-            CommitIfDone(Direct);
-            jump(FirstMiss);
             Labels[EmptyRun] = Code.size();
             if (!Copy(Latch))
               return false;
@@ -1502,8 +1515,10 @@ struct WalkVersion {
             for (unsigned I = 0; I < Plan.Capacity; ++I) {
               if (!Emit(Load, Code))
                 return false;
-              if (I == 0)
-                Labels[FirstMiss] = Code.size();
+              // HeadRead already loaded the second word. Resume at
+              // its sentinel test without another guest access.
+              if (I == 1)
+                Labels[SecondMiss] = Code.size();
               if (!Copy(Next))
                 return false;
               CommitIfDone(EmptyRun);
