@@ -862,6 +862,92 @@ TEST_P(WasiComponent, ReadOnlyFiles) {
   EXPECT_THROW(Probe(224, 1), Error);
 }
 
+TEST_P(WasiComponent, WritableFiles) {
+  Data = fixture("wasi-p2-files.wasm");
+  Options.PreopenedFiles.emplace();
+  auto Instance = load();
+  auto Write = [&](uint32_t Open, uint32_t Flags, uint32_t Ptr, uint32_t Size,
+                   uint64_t Offset) {
+    return std::get<uint32_t>(
+        Instance->call("write-probe", {Open, Flags, Ptr, Size, Offset}));
+  };
+  auto Read = [&](uint64_t Offset) {
+    return std::get<uint32_t>(
+        Instance->call("probe", {128u, 4u, 0u, 1u, Offset}));
+  };
+  EXPECT_EQ(Write(5, 2, 128, 4, 2), 33u);
+  Options.WritablePreopen = true;
+  Instance = load();
+  EXPECT_EQ(Write(0, 2, 128, 4, 0), 20u);
+  EXPECT_EQ(Write(5, 2, 128, 4, 2), 1702129518u); // "note"
+  EXPECT_EQ(Read(0), 256u);
+  EXPECT_EQ(Read(1), 256u);
+  EXPECT_EQ(Write(5, 2, 128, 4, 0), 7u);
+  EXPECT_EQ(Write(0, 1, 128, 4, 0), 3u);
+  EXPECT_EQ(Write(0, 3, 144, 1, 3), 256u + 'm');
+  EXPECT_EQ(Read(2), 256u + 'n');
+  EXPECT_EQ(Read(4), 256u + 't');
+  EXPECT_EQ(Write(8, 2, 192, 3, 0), 256u + 'a');
+  EXPECT_EQ(Read(1), 256u);
+  EXPECT_EQ(Read(2), 256u + 'b');
+  EXPECT_EQ(Write(0, 2, 128, 0, 8), 512u);
+  EXPECT_EQ(Read(3), 512u);
+  EXPECT_EQ(Write(8, 1, 128, 4, 0), 31u);
+  EXPECT_EQ(Write(3, 2, 128, 4, 0), 12u);
+  EXPECT_EQ(Instance->call("probe", {128u, 4u, 0u, 2u, uint64_t(0)}),
+            ComponentValue(3u));
+  EXPECT_EQ(Instance->call("probe", {160u, 7u, 1u, 3u, uint64_t(0)}),
+            ComponentValue(31u));
+  EXPECT_EQ(Read(0), 256u + 'a');
+  EXPECT_TRUE(Options.PreopenedFiles->empty());
+  Instance = load();
+  EXPECT_EQ(Read(0), 20u);
+  EXPECT_THROW(Write(1, 2, 65535, 2, 0), Error);
+}
+
+TEST_P(WasiComponent, WritableFileLimits) {
+  Data = fixture("wasi-p2-files.wasm");
+  Options.WritablePreopen = true;
+  EXPECT_THROW(load(), Error);
+  auto &Files = Options.PreopenedFiles.emplace();
+  Files["other"] = "a";
+  auto Instance = load();
+  auto Write = [&](uint64_t Offset) {
+    return std::get<uint32_t>(
+        Instance->call("write-probe", {1u, 2u, 128u, 4u, Offset}));
+  };
+  EXPECT_EQ(Write(UINT64_MAX), 8u);
+  EXPECT_EQ(Write(65533), 8u);
+  EXPECT_EQ(Write(65531), 1702129518u);
+  EXPECT_EQ(Write(65532), 6u);
+  EXPECT_EQ(Instance->call("probe", {128u, 4u, 0u, 1u, uint64_t(65532)}),
+            ComponentValue(256u + 'o'));
+  EXPECT_EQ(Write(0), 1702129518u);
+  EXPECT_EQ(Instance->call("probe", {128u, 4u, 0u, 1u, uint64_t(65534)}),
+            ComponentValue(256u + 'e'));
+  Files["note"] = std::string(65536, 'a');
+  EXPECT_THROW(load(), Error);
+  Files.erase("other");
+  Instance = load();
+  EXPECT_EQ(Instance->call("probe", {128u, 4u, 8u, 3u, uint64_t(0)}),
+            ComponentValue(512u));
+  EXPECT_EQ(Write(65532), 1702129518u);
+  Files.clear();
+  Files[std::string(256, 'a')] = "";
+  EXPECT_THROW(load(), Error);
+  Files.clear();
+  for (unsigned I = 0; I < 63; ++I) {
+    Files.emplace(std::to_string(I), "");
+  }
+  Instance = load();
+  EXPECT_EQ(Write(0), 1702129518u);
+  Files.emplace("last", "");
+  Instance = load();
+  EXPECT_EQ(Write(0), 6u);
+  Files.emplace("extra", "");
+  EXPECT_THROW(load(), Error);
+}
+
 TEST_P(WasiComponent, RejectsInvalidPreopensAndFlags) {
   Data = fixture("wasi-p2-files.wasm");
   for (auto Name : {"", ".", "..", "../note", "a/b", "a\\b", "C:note"}) {

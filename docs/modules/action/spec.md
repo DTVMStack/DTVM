@@ -222,6 +222,22 @@ wasmtime run --dir "$dir::." --invoke 'probe(128,4,0,1,1)' src/tests/components/
 # 354 = 256 + ASCII b. Without --dir the result is 255.
 ```
 
+The same component exercises exclusive creation and reads through a second
+handle opened before the write. Use a fresh directory for this sequence:
+
+```sh
+dir=$(mktemp -d)
+for args in 5,2,128,4,2 5,2,128,4,0 0,1,128,4,0 0,3,144,1,3 8,2,192,3,0; do
+  wasmtime run --dir "$dir::." --invoke "write-probe($args)" src/tests/components/wasi-p2-files.wasm
+done
+# 1702129518 ("note" little endian), 7 (exist), 3 (bad-descriptor),
+# 365 (256 + 'm'), 353 (256 + 'a'). Final bytes: 61 00 62.
+```
+
+The DTVM `WritableFiles` test uses one writable instance across calls.
+Wasmtime uses a shared temporary directory across CLI invocations; its
+host filesystem does not enforce the fixture quotas.
+
 Regenerate the test binary from the repository root with wasm-tools 1.239.0:
 
 ```sh

@@ -966,9 +966,12 @@ TEST(WasmBoundaryGlobalTests, FilesystemComponentIsNotACoreModule) {
 #ifdef ZEN_ENABLE_DWASM
     zen::host::p2::Config Options;
     Options.PreopenedFiles.emplace().emplace("note", "abc");
-    EXPECT_THROW(zen::action::ComponentInstance::load(*RT, Data.data(),
-                                                      Data.size(), 0, &Options),
-                 zen::common::Error);
+    for (bool Writable : {false, true}) {
+      Options.WritablePreopen = Writable;
+      EXPECT_THROW(zen::action::ComponentInstance::load(
+                       *RT, Data.data(), Data.size(), 0, &Options),
+                   zen::common::Error);
+    }
 #endif
   }
 }
