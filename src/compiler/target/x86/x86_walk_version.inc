@@ -953,6 +953,9 @@ struct WalkVersion {
         Control,
         MarkUnpaid,
         CheckDebt,
+        ColdStart,
+        RestoreLatch,
+        PaidEnd,
         LastGroup,
         LastMiss,
         FinalWord
@@ -1112,30 +1115,30 @@ struct WalkVersion {
       constexpr unsigned FeedbackBytes = 64;
       // V is dead on entry and before Reload(Result). Address one hint
       // byte with a zero disp8 (rbp/r13) and a SIB for r12.
-      auto HintOp = [&](unsigned Opcode, unsigned Extension,
+      auto HintOp = [&](unsigned Opcode, unsigned Extension, unsigned Address,
                         bool ReuseAddress = false) {
         if (!ReuseAddress) {
-          Code.push_back(char(0x48 | (V >> 3)));
-          Code.push_back(char(0xb8 | (V & 7)));
+          Code.push_back(char(0x48 | (Address >> 3)));
+          Code.push_back(char(0xb8 | (Address & 7)));
           appendU64LE(Code, reinterpret_cast<uintptr_t>(Hint));
         }
-        if (V >= 8)
+        if (Address >= 8)
           Code.push_back(0x41);
         Code.push_back(char(Opcode));
-        Code.push_back(char(0x40 | (Extension << 3) | (V & 7)));
-        if ((V & 7) == 4)
+        Code.push_back(char(0x40 | (Extension << 3) | (Address & 7)));
+        if ((Address & 7) == 4)
           Code.push_back(0x24);
         Code.push_back(0);
       };
       if (Feedback) {
         const auto Start = Code.size();
         if (RingGroups) {
-          HintOp(0x80, 0); // add byte [V], PhaseStep
+          HintOp(0x80, 0, V); // add byte [V], PhaseStep
           Code.push_back(PhaseStep);
           jump(Observe);
           Labels[Control] = Code.size();
         } else {
-          HintOp(0x80, 7); // cmp byte [V], ControlFloor
+          HintOp(0x80, 7, V); // cmp byte [V], ControlFloor
           Code.push_back(ControlFloor);
           Code.push_back(0x72); // jb Learn
           Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
@@ -1158,7 +1161,7 @@ struct WalkVersion {
         if (RingGroups)
           jump(MarkUnpaid, X86::COND_B);
         else
-          HintOp(0xd0, 3); // rcr byte [V], 1
+          HintOp(0xd0, 3, V); // rcr byte [V], 1
         jump(PriceDepth);
         if (Code.size() > Start + FeedbackBytes)
           return false;
@@ -1269,7 +1272,7 @@ struct WalkVersion {
       if (!Copy(Latch))
         return false;
       jump(Warm, X86::COND_NE);
-      jump(End);
+      jump(Feedback && RingGroups ? PaidEnd : End);
       // Commit once, preserving the original transition for compact scans.
       Labels[GiveUp] = Code.size();
       Reload(Result, V);
@@ -1325,7 +1328,16 @@ struct WalkVersion {
           return false;
         emitRR(Code, 0, 0, 0xf7, 0, Trips, false);
         appendU32LE(Code, Plan.sampleMask());
-        jump(Older, X86::COND_E);
+        if (Feedback && RingGroups) {
+          // The final partial sample cannot fill a complete history
+          // bank. Its spare lanes would overstate locality by construction.
+          jump(ColdStart, X86::COND_NE);
+          emitRR(Code, 0, 0, 0x83, 7, Trips, false);
+          Code.push_back(Plan.Capacity);
+          jump(Older, X86::COND_AE);
+          Labels[ColdStart] = Code.size();
+        } else
+          jump(Older, X86::COND_E);
         if (RingGroups) {
           // This cold path can borrow Upper until the next trial reset.
           // The first cursor can equal Bound: the stop test is post-step.
@@ -1536,7 +1548,7 @@ struct WalkVersion {
             // expiry of a full trial can defer a future admission.
             jump(Expired);
             Labels[MarkUnpaid] = Code.size();
-            HintOp(0x80, 1); // or byte [V], Unpaid
+            HintOp(0x80, 1, V); // or byte [V], Unpaid
             Code.push_back(Unpaid);
             jump(PriceDepth);
 
@@ -1545,30 +1557,47 @@ struct WalkVersion {
             // for extended GPRs. Concurrent updates are advisory.
             Labels[Observe] = Code.size();
             jump(CheckDebt, X86::COND_AE);
-            HintOp(0x80, 0, true);
+            HintOp(0x80, 0, V, true);
             Code.push_back(PhaseUnit);
             Labels[CheckDebt] = Code.size();
-            HintOp(0xf6, 0, true); // test byte [V], Unpaid
+            HintOp(0xf6, 0, V, true); // test byte [V], Unpaid
             Code.push_back(Unpaid);
             jump(Learn, X86::COND_E);
             // Retry unpaid trials at even phases in the first quarter.
             // Clear debt before the trial so a productive batch keeps
             // its next admission. Never resample the shrinking trip count.
-            HintOp(0xf6, 0, true);
+            HintOp(0xf6, 0, V, true);
             Code.push_back(SkipMask);
             jump(Control, X86::COND_NE);
-            HintOp(0x80, 4, true); // and byte [V], ~Unpaid
+            HintOp(0x80, 4, V, true); // and byte [V], ~Unpaid
             Code.push_back(uint8_t(~Unpaid));
             jump(Learn);
             Budget += 80;
           } else {
-            HintOp(0xc0, 5); // shr byte [V], ExtraSamples
+            HintOp(0xc0, 5, V); // shr byte [V], ExtraSamples
             Code.push_back(ExtraSamples);
             jump(Expired);
             Budget += 24;
           }
         }
         Budget += WalkProofPolicy::ProbeSuffixBytes;
+      }
+      if (Feedback && RingGroups) {
+        // An unrenewed trial expires by the last request. Reaching
+        // this exit through Commit therefore proves a paid reuse.
+        // Require spare capacity too. A full history cannot distinguish
+        // a stable working set from churn with a lucky late match.
+        // Trips is zero after the 32-bit latch. Restore it and the
+        // latch test flags on both edges without touching the result.
+        Labels[PaidEnd] = Code.size();
+        emitRR(Code, 0, 0x0f, 0x50, Trips, Empty, false);
+        emitRR(Code, 0, 0, 0x85, Trips, Trips, false);
+        jump(RestoreLatch, X86::COND_E);
+        HintOp(0x80, 4, Trips); // and byte [Trips], ~Unpaid
+        Code.push_back(uint8_t(~Unpaid));
+        Labels[RestoreLatch] = Code.size();
+        emitRR(Code, 0, 0, 0x31, Trips, Trips, false);
+        Budget += 40;
       }
       Labels[End] = Code.size();
       return finish(Budget);

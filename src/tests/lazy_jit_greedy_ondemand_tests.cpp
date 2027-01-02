@@ -1269,27 +1269,45 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
   EXPECT_EQ(Call(64), 69u);
   EXPECT_EQ(Call(256), 133u);
 
-  // Over two complete periods a successful, repeated deep lookup
-  // clears debt only on admission. Then an unpaid trial sets it again.
-  // On a control the first request is shallow so the rest of the
-  // batch uses the scalar fallback without any opportunity to renew.
+  // Isolated costly lookups around the last sample earn no credit.
+  EXPECT_EQ(Call(128, 126), 197u);
+  EXPECT_EQ(Call(128, 125), 9u);
+
+  // Over two periods vary the start of a productive run. Both a deep
+  // control and a late change in depth can expose genuine reuse. Neither
+  // can move the independent phase or keep credit after an unpaid batch.
   for (unsigned I = 0; I < 126; ++I) {
     const unsigned Counts[] = {64, 127, 128, 129, 255, 256};
     unsigned Count = Counts[I % 6];
     unsigned Phase = 1 + ((Hint() >> 2) + 15) % 63;
+    // With only 64 requests, a control has no full sampling window.
     bool Scheduled = Phase < 16 && Phase % 2 == 0;
-    bool Full = !(Hint() & 1) || Scheduled;
+    bool CanRenew = Count > 64 || Scheduled || !(Hint() & 1);
     bool Productive = I % 5 != 0;
+    unsigned Prefix = I % 3;
     if (Productive)
-      for (unsigned J = 1; J < Count; ++J)
+      for (unsigned J = Prefix; J < Count; ++J)
         Store(2052 + 8 * ((Count - J) & 255), 9);
-    int Expected = Productive ? 3 + (Count - 1) * 249 : Count * 3;
+    int Expected = Productive ? Prefix * 3 + (Count - Prefix) * 249 : Count * 3;
     EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
-    EXPECT_EQ(Hint(), (Phase << 2) | unsigned(!(Full && Productive))) << I;
+    EXPECT_EQ(Hint(), (Phase << 2) | unsigned(!(CanRenew && Productive))) << I;
     if (Productive)
-      for (unsigned J = 1; J < Count; ++J)
+      for (unsigned J = Prefix; J < Count; ++J)
         Store(2052 + 8 * ((Count - J) & 255), 3);
   }
+  // Fill the bank with a deep control and three distinct misses.
+  // The last sampled key repeats a deep miss, then keeps paying to
+  // the end. A full history must still leave the debt unchanged.
+  EXPECT_EQ(Call(128), 73u);
+  Store(2052 + 8 * 128, 100);
+  for (unsigned I = 65; I <= 67; ++I)
+    Store(2052 + 8 * I, 10 + I);
+  for (unsigned I = 1; I <= 64; ++I)
+    Store(2052 + 8 * I, 75);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 60 * 3 + 68 * 244);
+  EXPECT_EQ(Hint(), 137u);
+  for (unsigned I = 1; I <= 128; ++I)
+    Store(2052 + 8 * I, 3);
   unsigned State = Hint();
   // A trap consumes an entry phase but cannot finish the trial.
   Store(2048 + 8 * 126, 65536);
