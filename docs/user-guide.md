@@ -47,6 +47,37 @@ Explanation:
 | -m, --mode | `interpreter`, `singlepass` (Wasm only), or `multipass` | `singlepass` in the default Wasm build |
 | --enable-multipass-lazy | Compile Wasm functions on demand with `--mode multipass`; EVM remains eager | false |
 | -repl | (REPL mode) type: bool | false |
+| --coredump PATH | Write a partial Wasm core dump on a guest trap | disabled |
+
+### Wasm trap core dumps
+
+```sh
+dtvm --mode interpreter --coredump crash.wasm app.wasm -f run
+wasm-objdump -h crash.wasm
+wasm-objdump -s -j corestack crash.wasm
+```
+
+Use a fresh path in a private directory. The file can contain secrets.
+The CLI creates it exclusively with mode 0600 and never overwrites a file.
+Write failures add a diagnostic without replacing the original trap or exit
+status. Discard partial files after I/O errors.
+
+Only execution failures of the initial Wasm entry call (including `main` or
+`_start`) produce dumps. Successful calls, validation, instantiation, missing
+exports, argument errors, extra benchmark runs and EVM are outside this path.
+There is no change to Wasm feature gates, gas accounting or dWasm rules.
+
+The experimental [WebAssembly core dump format](https://github.com/WebAssembly/tool-conventions/blob/main/Coredump.md)
+uses a Wasm 1.0 container. Keep the original module to resolve function indices.
+`core` and `coremodules` identify the input path. `coreinstances` maps the
+single instance to its memory, if present. The memory section records the
+current page count; the active data segment captures only the first 1 MiB.
+Bytes beyond that prefix are unknown, not necessarily zero.
+`corestack` lists at most 128 interpreter frames, innermost first. Native
+execution and failures before frame allocation report only the entry function.
+Instruction offsets are unknown (zero); locals, operand values, tables and
+globals are omitted. `dtvm.trap` contains the trap message as a Wasm name
+(unsigned LEB128 byte length followed by UTF-8).
 
 ### Precompiled Wasm
 

@@ -8,6 +8,8 @@ The cli module is DTVM's **command-line entry point**, providing single-process,
 
 **Core responsibilities**:
 
+- **Wasm debugging**: [`--coredump PATH`](../../user-guide.md#wasm-trap-core-dumps) writes a partial guest snapshot after the initial entry call traps. No output file is opened by default.
+
 - **Command-line parsing**: Use CLI11 to parse input file, run mode, Gas limit, log level, and other options
 - **Runtime creation**: Create WASM or EVM `Runtime` according to `RuntimeConfig`
 - **Module loading and execution**: Load WASM/EVM module, create isolation and instance, invoke entry function or main

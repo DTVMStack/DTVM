@@ -511,6 +511,9 @@ static bool checkMainFuncType(TypeEntry *Type) {
 }
 
 bool Runtime::callWasmMain(Instance &Inst, std::vector<TypedValue> &Results) {
+  if (TrapTrace) {
+    TrapTrace->Count = 0;
+  }
   const Module *Mod = Inst.getModule();
   uint32_t FuncIdx;
   if (Mod->getExportFunc("_start", FuncIdx)) {
@@ -551,6 +554,9 @@ bool Runtime::callWasmMain(Instance &Inst, std::vector<TypedValue> &Results) {
 bool Runtime::callWasmFunction(Instance &Inst, const std::string &FuncName,
                                const std::vector<std::string> &Args,
                                std::vector<TypedValue> &Results) {
+  if (TrapTrace) {
+    TrapTrace->Count = 0;
+  }
   const Module *Mod = Inst.getModule();
 
   uint32_t FuncIdx;
@@ -649,6 +655,9 @@ void Runtime::callWasmFunctionOnPhysStack(
 bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
                                const std::vector<TypedValue> &Args,
                                std::vector<TypedValue> &Results) {
+  if (TrapTrace) {
+    TrapTrace->Count = 0;
+  }
 #ifdef ZEN_ENABLE_DWASM
   // dwasm disabled hostapi to call wasm function
   // hostapi prolog in dwasm will mark the WasmInstance's in hostapi flag
@@ -716,6 +725,13 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
     if (ErrCode == ErrorCode::InstanceExit) {
       Inst.clearError();
     } else {
+      if (TrapTrace &&
+          (Config.Mode != RunMode::InterpMode || !TrapTrace->Count)) {
+        // Native code and failures before frame allocation have no live
+        // interpreter frames. Only the entry function is known.
+        TrapTrace->Functions[0] = FuncIdx;
+        TrapTrace->Count = 1;
+      }
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
       if (Config.Mode == RunMode::SinglepassMode ||
           Config.Mode == RunMode::MultipassMode) {
@@ -790,6 +806,15 @@ void Runtime::callWasmFunctionInInterpMode(Instance &Inst, uint32_t FuncIdx,
 #endif
     Inst.getRuntime()->endCPUTracing();
     Inst.setError(Err);
+    if (TrapTrace) {
+      TrapTrace->Count = 0;
+      for (auto *Frame = Context.getCurFrame();
+           Frame && TrapTrace->Count < TrapTrace->Functions.size();
+           Frame = Frame->PrevFrame) {
+        TrapTrace->Functions[TrapTrace->Count++] =
+            static_cast<uint32_t>(Frame->FuncInst - Inst.getFunctionInst(0));
+      }
+    }
     return;
   }
   Inst.getRuntime()->endCPUTracing();

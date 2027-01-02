@@ -20,7 +20,9 @@
 #include "utils/logging.h"
 #include "utils/statistics.h"
 
+#include <array>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -68,6 +70,11 @@ class EVMModule;
 class Instance;
 class Runtime;
 class Isolation;
+
+struct WasmTrapTrace {
+  std::array<uint32_t, 128> Functions{};
+  uint32_t Count = 0;
+};
 
 typedef struct VNMIEnvInternal_ {
   VNMIEnv _env;
@@ -243,6 +250,14 @@ public:
   // runtime lifecycle, because the instance in the unmanaged Isolation still
   // uses the runtime internally
   IsolationUniquePtr createUnmanagedIsolation() noexcept;
+
+  // For single-threaded debugging only. Read after a failed guest call.
+  const WasmTrapTrace &enableWasmTrapTrace() {
+    if (!TrapTrace) {
+      TrapTrace = std::make_unique<WasmTrapTrace>();
+    }
+    return *TrapTrace;
+  }
 
   bool callWasmMain(Instance &Inst, std::vector<TypedValue> &Results);
 
@@ -497,6 +512,7 @@ private:
   uint32_t VMMaxMemPages = 0;
 
   RuntimeConfig Config;
+  std::unique_ptr<WasmTrapTrace> TrapTrace;
 
   utils::Statistics Stats;
 };

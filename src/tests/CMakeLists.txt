@@ -38,6 +38,17 @@ endfunction()
 
 if(ZEN_ENABLE_SPEC_TEST)
   set(SPEC_DIR "${CMAKE_SOURCE_DIR}/tests/wast")
+  if(TARGET dtvm)
+    add_test(NAME wasmCoreDump COMMAND python3 "${SPEC_DIR}/coredump.py"
+                                       $<TARGET_FILE:dtvm> interpreter
+    )
+    if(ZEN_ENABLE_SINGLEPASS_JIT)
+      add_test(
+        NAME wasmCoreDumpSinglepass COMMAND python3 "${SPEC_DIR}/coredump.py"
+                                            $<TARGET_FILE:dtvm> singlepass
+      )
+    endif()
+  endif()
   if(TARGET dtvm
      AND ZEN_HAS_WASM_PRECOMPILATION
      AND ZEN_ENABLE_BUILTIN_WASI

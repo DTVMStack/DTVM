@@ -4,6 +4,12 @@
 
 ## Boundaries and Responsibilities
 
+`Runtime::enableWasmTrapTrace()` opts a single-threaded runtime into bounded
+function-index capture. The returned reference belongs to the runtime. Read it
+after an execution trap and before the next call. Interpreter frames are
+captured before stack disposal; otherwise only the entry index is available.
+The runtime performs no dump file I/O.
+
 The runtime module is DTVM's **core runtime**, responsible for:
 
 1. **Runtime lifecycle**: Create, initialize, and clean up singleton Runtime
