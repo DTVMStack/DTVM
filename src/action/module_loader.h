@@ -17,6 +17,19 @@ private:
   runtime::HostModule &Mod;
 }; // class HostModuleLoader
 
+// Used only during loading. A component must never fall back to runtime
+// globals for an unbound core import.
+class ComponentImports {
+public:
+  virtual const void *function(WASMSymbol Module, WASMSymbol Name,
+                               const runtime::TypeEntry &Type) = 0;
+  virtual const runtime::HostMemory &memory(WASMSymbol Module,
+                                            WASMSymbol Name) = 0;
+
+protected:
+  ~ComponentImports() = default;
+};
+
 class ModuleLoader final : public LoaderCommon {
   using SectionType = common::SectionType;
   using SymbolWrapperUniquePtr = runtime::SymbolWrapperUniquePtr;
@@ -32,16 +45,19 @@ class ModuleLoader final : public LoaderCommon {
   typedef std::pair<WASMType, bool> GlobalType;
 
 public:
-  explicit ModuleLoader(runtime::Module &M, const Byte *Data, size_t Size)
+  explicit ModuleLoader(runtime::Module &M, const Byte *Data, size_t Size,
+                        ComponentImports *Bindings = nullptr)
       // Set `End` to nullptr temporarily, and then formally set `End` when the
       // `load` method is called
       : ModuleLoader(M, Data, nullptr) {
     ModuleSize = Size;
+    Imports = Bindings;
   }
 
   void load();
 
 private:
+  ComponentImports *Imports = nullptr;
   ModuleLoader(runtime::Module &M, const Byte *PtrStart, const Byte *PtrEnd)
       : LoaderCommon(M, PtrStart, PtrEnd) {}
 

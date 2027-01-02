@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "action/component_loader.h"
+#include "action/component_imports.h"
+#include "action/component_reader.h"
+#include "action/module_loader.h"
 #include "runtime/codeholder.h"
 #include "runtime/instance.h"
 #include "runtime/isolation.h"
@@ -14,16 +17,12 @@
 #include <string_view>
 
 namespace zen::action {
-namespace {
+using namespace component;
 using common::ErrorCode;
 using common::getError;
 using common::WASMType;
 
-[[noreturn]] void unsupported(const char *Feature) {
-  throw common::getErrorWithExtraMessage(ErrorCode::UnsupportedComponentFeature,
-                                         Feature);
-}
-
+namespace {
 constexpr size_t MaxBufferBytes = 16 * 1024 * 1024;
 
 void validateBuffer(const uint8_t *Data, size_t Size, bool IsString) {
@@ -65,76 +64,6 @@ ComponentValue liftBuffer(runtime::Instance &Core, uint32_t Ptr,
               : std::vector<uint8_t>{};
 }
 
-class Reader {
-  std::string_view Bytes;
-
-public:
-  explicit Reader(std::string_view Data) : Bytes(Data) {}
-
-  bool empty() const { return Bytes.empty(); }
-
-  std::string_view take(size_t N) {
-    if (N > Bytes.size()) {
-      throw getError(ErrorCode::UnexpectedEnd);
-    }
-    auto Result = Bytes.substr(0, N);
-    Bytes.remove_prefix(N);
-    return Result;
-  }
-
-  uint8_t byte() { return static_cast<uint8_t>(take(1).front()); }
-
-  uint32_t u32() { return readIndex(byte(), false); }
-
-  uint32_t readIndex(uint8_t First, bool Signed) {
-    uint32_t Value = 0;
-    for (unsigned Shift = 0; Shift < 35; Shift += 7) {
-      uint8_t B = Shift ? byte() : First;
-      if (Shift == 28 && (B & 0x70)) {
-        throw getError(ErrorCode::LEBIntTooLarge);
-      }
-      Value |= uint32_t(B & 0x7f) << Shift;
-      if (!(B & 0x80)) {
-        if (Signed && (B & 0x40)) {
-          throw getError(ErrorCode::InvalidType);
-        }
-        return Value;
-      }
-    }
-    throw getError(ErrorCode::LEBIntTooLong);
-  }
-
-  std::string_view name() {
-    auto Name = take(u32());
-    if (Name.size() > common::PresetMaxNameLength) {
-      throw getError(ErrorCode::SectionSizeTooLarge);
-    }
-    if (!utils::validateUTF8String(
-            reinterpret_cast<const uint8_t *>(Name.data()), Name.size())) {
-      throw getError(ErrorCode::InvalidUTF8Encoding);
-    }
-    return Name;
-  }
-
-  // Accept only the lowercase kebab-case subset of component labels.
-  std::string_view label() {
-    auto Name = name();
-    bool NeedLetter = true;
-    for (char C : Name) {
-      if (C >= 'a' && C <= 'z') {
-        NeedLetter = false;
-      } else if (!NeedLetter && C == '-') {
-        NeedLetter = true;
-      } else if (NeedLetter || C < '0' || C > '9') {
-        unsupported("label");
-      }
-    }
-    if (NeedLetter) {
-      unsupported("label");
-    }
-    return Name;
-  }
-};
 } // namespace
 
 class ComponentLoader {
@@ -154,16 +83,286 @@ class ComponentLoader {
   uint32_t MemoryAliases = 0;
   uint32_t RemainingDefs = 65536;
 
+  Interfaces Host;
+  std::map<uint32_t, const Binding *> Imported;
+  std::vector<const Binding *> Lowered;
+  std::map<uint32_t, uint32_t> LocalTypes;
+  uint32_t TypeCount = 0;
+  std::set<uint32_t> CommandResults;
+  std::optional<uint32_t> RunExport;
+  uint32_t CoreInstances = 0;
+  uint32_t MemoryInstance = UINT32_MAX;
+  uint32_t AllocatorInstance = UINT32_MAX;
+  uint32_t ReallocIndex = UINT32_MAX, ReallocAlias = UINT32_MAX;
+  uint32_t GuestInstance = UINT32_MAX;
+  bool MemoryDefined = false, MemoryAliased = false;
+  std::string_view GuestCode;
+
+  using Exports = std::map<std::string_view, const Binding *>;
+  std::map<uint32_t, Exports> Bundles;
+
+  struct Resolver final : ComponentImports {
+    runtime::Runtime &RT;
+    std::map<std::string_view, const Exports *> Args;
+    bool NeedsMemory = false, HasMemory = false;
+    explicit Resolver(runtime::Runtime &RT) : RT(RT) {}
+
+    std::string_view name(WASMSymbol Symbol) {
+      std::string_view Name = RT.dumpSymbolString(Symbol);
+      if (RT.getSymbolPool()->probeSymbol(Name.data(), Name.size()) != Symbol) {
+        throw getError(ErrorCode::UnknownImport);
+      }
+      return Name;
+    }
+
+    const void *function(WASMSymbol Module, WASMSymbol Field,
+                         const runtime::TypeEntry &Type) override {
+      auto It = Args.find(name(Module));
+      if (It == Args.end() || !It->second) {
+        throw getError(ErrorCode::UnknownImport);
+      }
+      auto F = It->second->find(name(Field));
+      if (F == It->second->end()) {
+        throw getError(ErrorCode::UnknownImport);
+      }
+      auto &B = *F->second;
+      if (!B.Matches(Type)) {
+        throw getError(ErrorCode::TypeMismatch);
+      }
+      NeedsMemory |= B.Options != host::p2::CanonicalOptions::None;
+      return B.Target;
+    }
+    const runtime::HostMemory &memory(WASMSymbol Module,
+                                      WASMSymbol Field) override {
+      auto It = Args.find(name(Module));
+      if (It == Args.end() || It->second || name(Field) != "memory" ||
+          HasMemory) {
+        unsupported("memory import");
+      }
+      HasMemory = true;
+      static const runtime::HostMemory Page{1, 1, {}};
+      return Page;
+    }
+  };
+
+  // A memory-only producer has no code, data, or other consumers. Materialize
+  // its one fixed page directly in the guest instead of sharing an allocator.
+  static bool memoryProvider(Reader R) {
+    if (R.take(8) != std::string_view("\0asm\1\0\0\0", 8)) {
+      return false;
+    }
+    unsigned Stage = 0;
+    while (!R.empty()) {
+      auto Id = R.byte();
+      Reader Section(R.take(R.u32()));
+      if (!Id) {
+        Section.name();
+        continue;
+      }
+      if (Stage == 0 && Id == 5) {
+        if (Section.u32() != 1 || Section.byte() != 1 || Section.u32() != 1 ||
+            Section.u32() != 1) {
+          return false;
+        }
+      } else if (Stage == 1 && Id == 7) {
+        if (Section.u32() != 1 || Section.name() != "memory" ||
+            Section.byte() != 2 || Section.u32() != 0) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+      if (!Section.empty()) {
+        return false;
+      }
+      ++Stage;
+    }
+    return Stage == 2;
+  }
+
+  void instantiate(runtime::Runtime &RT, Reader &R) {
+    auto Form = R.byte();
+    if (HasCoreInstance) {
+      unsupported("multiple guest instances");
+    }
+    if (Instance.Wasi && Form == 1) {
+      auto Count = R.u32();
+      if (Count > 256) {
+        unsupported("core export count");
+      }
+      auto &Bundle = Bundles[CoreInstances++];
+      for (uint32_t I = 0; I < Count; ++I) {
+        auto Name = R.name();
+        R.expect(0);
+        auto Index = R.u32();
+        if (Index >= Lowered.size() || !Lowered[Index] ||
+            !Bundle.emplace(Name, Lowered[Index]).second) {
+          unsupported("core function export");
+        }
+      }
+      return;
+    }
+    if (Form != 0) {
+      unsupported("core instantiation");
+    }
+    auto Module = R.u32();
+    auto Count = R.u32();
+    if (MemoryDefined && Module == 0) {
+      if (Count || MemoryInstance != UINT32_MAX) {
+        unsupported("memory instance");
+      }
+      MemoryInstance = CoreInstances++;
+      return;
+    }
+    if (Module !=
+            uint32_t(MemoryDefined) + uint32_t(Instance.Allocator != nullptr) ||
+        Count > 256) {
+      unsupported("guest module");
+    }
+    if (Instance.Wasi) {
+      if (GuestCode.empty()) {
+        unsupported("missing guest module");
+      }
+      Resolver Imports(RT);
+      for (uint32_t I = 0; I < Count; ++I) {
+        auto Name = R.name();
+        R.expect(0x12);
+        auto Index = R.u32();
+        if (Index >= CoreInstances ||
+            (Index != MemoryInstance && !Bundles.count(Index))) {
+          unsupported("core argument");
+        }
+        auto *Bundle = Index == MemoryInstance ? nullptr : &Bundles.at(Index);
+        if (!Imports.Args.emplace(Name, Bundle).second) {
+          unsupported("duplicate argument");
+        }
+      }
+      auto Code = runtime::CodeHolder::newRawDataCodeHolder(
+          RT, GuestCode.data(), GuestCode.size());
+      auto Mod = runtime::Module::newModule(RT, std::move(Code), "", &Imports);
+      // Optional standalone, memoryless guest allocator. Only invoked by
+      // canonical lowering, never exposed as an arbitrary host callback.
+      if (!Count && MemoryDefined && !Instance.Allocator &&
+          !Mod->hasImports() && !Mod->getNumTotalMemories() &&
+          Mod->getStartFuncIdx() == UINT32_MAX &&
+          Mod->getExportFunc("cabi_realloc", ReallocIndex)) {
+        auto *Type = Mod->getFunctionType(ReallocIndex);
+        if (Type->NumParams != 4 || Type->NumReturns != 1 ||
+            Type->getReturnTypes()[0] != WASMType::I32) {
+          throw getError(ErrorCode::TypeMismatch);
+        }
+        for (unsigned I = 0; I < 4; ++I) {
+          if (Type->getParamTypes()[I] != WASMType::I32) {
+            throw getError(ErrorCode::TypeMismatch);
+          }
+        }
+        Instance.Allocator = std::move(Mod);
+        AllocatorInstance = CoreInstances++;
+        GuestCode = {};
+        return;
+      }
+      Instance.Module = std::move(Mod);
+      if ((Imports.NeedsMemory && !Imports.HasMemory) ||
+          Instance.Module->getStartFuncIdx() != UINT32_MAX) {
+        unsupported("missing canonical memory or start");
+      }
+    } else if (Count || !Instance.Module) {
+      unsupported("core instantiation");
+    }
+    GuestInstance = CoreInstances++;
+    HasCoreInstance = true;
+  }
+
+  void alias(Reader &R) {
+    auto Kind = R.byte();
+    if (Instance.Wasi && (Kind == 1 || Kind == 3)) {
+      R.expect(0);
+      if (Kind == 3) {
+        Host.aliasType(R, TypeCount++);
+      } else {
+        Imported.emplace(Funcs.size(), &Host.aliasFunction(R));
+        Funcs.push_back({});
+      }
+      return;
+    }
+    if (Kind != 0) {
+      unsupported("alias");
+    }
+    auto CoreKind = R.byte();
+    R.expect(1);
+    auto Source = R.u32();
+    if (CoreKind == 2 && Source < CoreInstances && Source == MemoryInstance &&
+        R.name() == "memory" && !MemoryAliased) {
+      MemoryAliased = true;
+      return;
+    }
+    if (!HasCoreInstance && CoreKind == 0 && Source < CoreInstances &&
+        Source == AllocatorInstance && R.name() == "cabi_realloc" &&
+        ReallocAlias == UINT32_MAX) {
+      ReallocAlias = Lowered.size();
+      Lowered.push_back(nullptr);
+      return;
+    }
+    if (!Instance.Wasi && HasCoreInstance && CoreKind == 2 &&
+        Source == GuestInstance) {
+      if (!Instance.Module->exportsDefaultMemory(std::string(R.name()))) {
+        throw getError(ErrorCode::UnknownMemory);
+      }
+      ++MemoryAliases;
+      return;
+    }
+    if (!HasCoreInstance || CoreKind != 0 || Source != GuestInstance) {
+      unsupported("core alias");
+    }
+    uint32_t Index;
+    if (!Instance.Module->getExportFunc(std::string(R.name()), Index) ||
+        Index < Instance.Module->getNumImportFunctions()) {
+      throw getError(ErrorCode::UnknownFunction);
+    }
+    CoreFuncs.push_back({CoreFunc::Kind::Guest, Index});
+  }
+
+  void lower(Reader &R) {
+    if (HasCoreInstance) {
+      unsupported("late lowering");
+    }
+    auto Op = R.byte();
+    if (Op == 3) {
+      Lowered.push_back(&Host.drop(R.u32()));
+      return;
+    }
+    if (Op != 1) {
+      unsupported("canonical operation");
+    }
+    R.expect(0);
+    auto It = Imported.find(R.u32());
+    if (It == Imported.end()) {
+      throw getError(ErrorCode::UnknownFunction);
+    }
+    auto Count = R.u32();
+    auto Options = It->second->Options;
+    bool NeedsMemory = Options != host::p2::CanonicalOptions::None;
+    bool NeedsRealloc = Options == host::p2::CanonicalOptions::Realloc;
+    if (Count != uint32_t(NeedsMemory) + uint32_t(NeedsRealloc) ||
+        (NeedsMemory && (!MemoryAliased || R.byte() != 3 || R.u32() != 0)) ||
+        (NeedsRealloc && (ReallocAlias == UINT32_MAX || R.byte() != 4 ||
+                          R.u32() != ReallocAlias))) {
+      unsupported("lower options");
+    }
+    Lowered.push_back(It->second);
+  }
+
   ValueDesc valueType(Reader &R) {
     // Nonnegative s33 type indices use the same encoding as u32 with
     // an extra sign bit. Primitive types are negative single-byte codes.
     uint8_t Code = R.byte();
     if ((Code & 0xc0) != 0x40) {
       uint32_t Index = R.readIndex(Code, true);
-      if (Index >= Instance.Types.size()) {
+      if (!LocalTypes.count(Index)) {
         throw getError(ErrorCode::UnknownTypeIdx);
       }
-      auto *Type = std::get_if<ValueDesc>(&Instance.Types[Index]);
+      auto *Type =
+          std::get_if<ValueDesc>(&Instance.Types[LocalTypes.at(Index)]);
       if (!Type) {
         throw getError(ErrorCode::InvalidType);
       }
@@ -228,6 +427,10 @@ class ComponentLoader {
 
   ComponentInstance::TypeDef typeDef(Reader &R) {
     uint8_t FormCode = R.byte();
+    if (Instance.Wasi &&
+        (FormCode == 0x3f || FormCode == 0x69 || FormCode == 0x68)) {
+      unsupported("local resources in WASI components");
+    }
     if (FormCode == 0x3f) {
       if (R.byte() != 0x7f || R.byte() != 0) {
         unsupported("resource representation or destructor");
@@ -269,7 +472,12 @@ class ComponentLoader {
     }
     uint8_t Form = R.byte();
     if (Form == 0) {
-      Sig.Result = valueType(R);
+      if (!Count && R.peek() < 64 && CommandResults.count(R.peek())) {
+        R.byte();
+        Sig.Result = {ValueType::CommandResult};
+      } else {
+        Sig.Result = valueType(R);
+      }
       if (Sig.Result.Kind == ValueType::Borrow) {
         throw getError(ErrorCode::InvalidType);
       }
@@ -307,6 +515,9 @@ class ComponentLoader {
   }
 
   void canonical(Reader &R) {
+    if (Instance.Wasi && R.peek() != 0) {
+      return lower(R);
+    }
     uint8_t Op = R.byte();
     if (Op == 2 || Op == 3) {
       auto Resource = resourceType(R);
@@ -318,13 +529,18 @@ class ComponentLoader {
       unsupported("canonical operation");
     }
     uint32_t Index = R.u32();
-    if (Index >= CoreFuncs.size()) {
+    if (Index < Lowered.size() || Index - Lowered.size() >= CoreFuncs.size()) {
       throw getError(ErrorCode::UnknownFunction);
     }
+    Index -= Lowered.size();
     bool HasMemory = false;
     bool ExplicitUTF8 = false;
     std::optional<uint32_t> Realloc;
-    for (uint32_t N = R.u32(); N; --N) {
+    auto Options = R.u32();
+    if (Instance.Wasi && Options) {
+      unsupported("WASI lift options");
+    }
+    for (uint32_t N = Options; N; --N) {
       uint8_t Option = R.byte();
       if (Option == 0 && !ExplicitUTF8) {
         ExplicitUTF8 = true;
@@ -340,9 +556,10 @@ class ComponentLoader {
       }
     }
     uint32_t TypeIdx = R.u32();
-    if (TypeIdx >= Instance.Types.size()) {
+    if (!LocalTypes.count(TypeIdx)) {
       throw getError(ErrorCode::UnknownTypeIdx);
     }
+    TypeIdx = LocalTypes.at(TypeIdx);
     auto *Sig = std::get_if<Signature>(&Instance.Types[TypeIdx]);
     if (!Sig) {
       throw getError(ErrorCode::InvalidType);
@@ -440,55 +657,78 @@ class ComponentLoader {
     Instances.push_back(std::move(Members));
   }
 
-  void definition(uint8_t Id, Reader &R) {
+  void definition(runtime::Runtime &RT, uint8_t Id, Reader &R) {
     switch (Id) {
-    case 2: // core instance
-      if (HasCoreInstance || !Instance.Module || R.byte() != 0 ||
-          R.u32() != 0 || R.u32() != 0) {
-        unsupported("core instantiation");
-      }
-      HasCoreInstance = true;
+    case 2:
+      instantiate(RT, R);
       break;
-    case 5:
-      inlineInstance(R);
-      break;
-    case 6: { // alias core export
-      if (!HasCoreInstance || R.byte() != 0) {
-        unsupported("alias");
-      }
-      uint8_t Kind = R.byte();
-      if ((Kind != 0 && Kind != 2) || R.byte() != 1 || R.u32() != 0) {
-        unsupported("alias");
-      }
-      std::string Name(R.name());
-      if (Kind == 2) {
-        if (!Instance.Module->exportsDefaultMemory(Name)) {
-          throw getError(ErrorCode::UnknownMemory);
-        }
-        ++MemoryAliases;
+    case 5: { // (instance (export "run" (func ...)))
+      if (!Instance.Wasi) {
+        inlineInstance(R);
         break;
       }
-      uint32_t Index;
-      if (!Instance.Module->getExportFunc(Name, Index)) {
-        throw getError(ErrorCode::UnknownFunction);
+      if (RunExport || R.byte() != 1 || R.u32() != 1 || R.byte() != 0 ||
+          R.name() != "run" || R.byte() != 1) {
+        unsupported("command instance");
       }
-      CoreFuncs.push_back({CoreFunc::Kind::Guest, Index});
+      auto Index = R.u32();
+      if (Index >= Funcs.size() || Imported.count(Index) ||
+          std::get<Signature>(Instance.Types[Funcs[Index].TypeIdx])
+                  .Result.Kind != ValueType::CommandResult) {
+        throw getError(ErrorCode::TypeMismatch);
+      }
+      RunExport = Funcs[Index].Func.Index;
       break;
     }
+    case 6:
+      alias(R);
+      break;
     case 7:
-      Instance.Types.push_back(typeDef(R));
+      if (Instance.Wasi && R.peek() == 0x42) {
+        Host.define(R, TypeCount++);
+      } else if (Instance.Wasi && R.peek() == 0x6a) {
+        R.byte();
+        R.expect(0);
+        R.expect(0);
+        CommandResults.insert(TypeCount++);
+      } else {
+        auto Type = typeDef(R);
+        LocalTypes.emplace(TypeCount++, Instance.Types.size());
+        Instance.Types.push_back(std::move(Type));
+      }
       break;
     case 8:
       canonical(R);
       break;
+    case 10:
+      if (RunExport) {
+        unsupported("late instance import");
+      }
+      Host.importInstance(R);
+      break;
     case 11: {
-      auto Name = exportName(R);
+      if (R.byte() != 0) {
+        unsupported("export name attributes");
+      }
+      auto Name = R.name();
+      if (RunExport && Name == "wasi:cli/run@0.2.0") {
+        if (Instance.Command || R.byte() != 5 || R.u32() != Host.size() ||
+            R.byte() != 0) {
+          unsupported("command export");
+        }
+        Instance.Command = RunExport;
+        break;
+      }
+      Reader::label(Name);
       uint8_t Kind = R.byte();
       if (Kind != 1 && Kind != 3 && Kind != 5) {
         unsupported("export kind");
       }
       uint32_t Index = R.u32();
-      if (Kind == 1 && Index >= Funcs.size()) {
+      if (Kind == 1 &&
+          (Index >= Funcs.size() || Imported.count(Index) ||
+           std::get<Signature>(Instance.Types[Funcs[Index].TypeIdx])
+                   .Result.Kind == ValueType::CommandResult)) {
         throw getError(ErrorCode::UnknownFunction);
       }
       if (R.byte() != 0) {
@@ -507,14 +747,16 @@ class ComponentLoader {
         break;
       }
       if (Kind == 3) {
-        if (Index >= Instance.Types.size()) {
+        if (!LocalTypes.count(Index)) {
           throw getError(ErrorCode::UnknownTypeIdx);
         }
+        Index = LocalTypes.at(Index);
         if (auto *Resource =
                 std::get_if<ResourceType>(&Instance.Types[Index])) {
           if (Resource->Exported) {
             unsupported("resource re-export");
           }
+          LocalTypes.emplace(TypeCount++, Instance.Types.size());
           Instance.Types.push_back(ResourceType{Resource->Index, true});
           break;
         }
@@ -524,6 +766,7 @@ class ComponentLoader {
         }
         auto Named = *Type;
         Named.Exported = true;
+        LocalTypes.emplace(TypeCount++, Instance.Types.size());
         Instance.Types.push_back(Named);
         break;
       }
@@ -567,11 +810,19 @@ public:
         continue;
       }
       if (Id == 1) {
-        if (Instance.Module) {
+        if (Instance.Module || !GuestCode.empty()) {
           unsupported("multiple core modules");
         }
         if (Payload.size() < 8) {
           throw getError(ErrorCode::UnexpectedEnd);
+        }
+        if (Instance.Wasi) {
+          if (!MemoryDefined && memoryProvider(R)) {
+            MemoryDefined = true;
+          } else {
+            GuestCode = Payload;
+          }
+          continue;
         }
         auto Code = runtime::CodeHolder::newRawDataCodeHolder(
             RT, Payload.data(), Payload.size());
@@ -582,12 +833,13 @@ public:
         }
         continue;
       }
-      if (Id != 2 && Id != 5 && Id != 6 && Id != 7 && Id != 8 && Id != 11) {
+      if (Id != 2 && Id != 6 && Id != 7 && Id != 8 && Id != 11 && Id != 5 &&
+          !(Id == 10 && Instance.Wasi)) {
         unsupported("section");
       }
       uint32_t Count = definitionCount(R);
       for (uint32_t I = 0; I < Count; ++I) {
-        definition(Id, R);
+        definition(RT, Id, R);
       }
       if (!R.empty()) {
         throw getError(ErrorCode::SectionSizeMismath);
@@ -597,6 +849,9 @@ public:
     for (const auto &[Name, Members] : Required.Interfaces) {
       Instance.checkFunctions(Instance.interfaceFunctions(Name), Members);
     }
+    if (!GuestCode.empty() && !HasCoreInstance) {
+      unsupported("unused guest module");
+    }
     if (HasCoreInstance) {
 #ifdef ZEN_ENABLE_BUILTIN_WASI
       if (!RT.getConfig().DisableWASI) {
@@ -604,27 +859,37 @@ public:
       }
 #endif
       Instance.Isolation = RT.createUnmanagedIsolation();
+      if (Instance.Allocator) {
+        auto Alloc =
+            Instance.Isolation->createInstance(*Instance.Allocator, GasLimit);
+        if (!Alloc) {
+          throw Alloc.getError();
+        }
+        host::p2::setAllocator(*Instance.Wasi, **Alloc, ReallocIndex);
+      }
       auto Core =
           Instance.Isolation->createInstance(*Instance.Module, GasLimit);
       if (!Core) {
         throw Core.getError();
       }
       Instance.Core = *Core;
+      if (Instance.Wasi) {
+        Instance.Core->setCustomData(Instance.Wasi.get());
+      }
     }
   }
 };
 
-std::unique_ptr<ComponentInstance> ComponentInstance::load(runtime::Runtime &RT,
-                                                           const uint8_t *Data,
-                                                           size_t Size,
-                                                           uint64_t GasLimit) {
-  return loadWorld(RT, Data, Size, {}, GasLimit);
+std::unique_ptr<ComponentInstance>
+ComponentInstance::load(runtime::Runtime &RT, const uint8_t *Data, size_t Size,
+                        uint64_t GasLimit, const host::p2::Config *Wasi) {
+  return loadWorld(RT, Data, Size, {}, GasLimit, Wasi);
 }
 
 std::unique_ptr<ComponentInstance>
 ComponentInstance::loadWorld(runtime::Runtime &RT, const uint8_t *Data,
                              size_t Size, const WitWorld &Required,
-                             uint64_t GasLimit) {
+                             uint64_t GasLimit, const host::p2::Config *Wasi) {
   if (Size > common::PresetMaxModuleSize) {
     throw getError(ErrorCode::ModuleSizeTooLarge);
   }
@@ -633,6 +898,13 @@ ComponentInstance::loadWorld(runtime::Runtime &RT, const uint8_t *Data,
   }
   try {
     auto Instance = std::unique_ptr<ComponentInstance>(new ComponentInstance);
+    if (Wasi) {
+#ifdef ZEN_ENABLE_DWASM
+      unsupported("WASI components in dWasm");
+#else
+      Instance->Wasi = host::p2::create(*Wasi);
+#endif
+    }
     Reader Input(std::string_view(reinterpret_cast<const char *>(Data), Size));
     ComponentLoader(*Instance).load(RT, Input, GasLimit, Required);
     return Instance;
@@ -671,6 +943,28 @@ ComponentValue ComponentInstance::liftAggregate(const ValueDesc &Type,
     Case.Payload = readLE32(Data + 4);
   }
   return Case;
+}
+
+uint32_t ComponentInstance::runCommand() {
+  if (!Command) {
+    throw getError(ErrorCode::CannotFindFunction);
+  }
+  if (Core->hasError()) {
+    throw Core->getError();
+  }
+  std::vector<common::TypedValue> Results;
+  if (!Module->getRuntime()->callWasmFunction(*Core, *Command, {}, Results)) {
+    if (auto Status = wasiOutput()->ExitStatus) {
+      return *Status;
+    }
+    throw Core->getError();
+  }
+  auto Tag = uint32_t(Results.front().Value.I32);
+  if (Tag > 1) {
+    Core->setError(getError(ErrorCode::ComponentTrap));
+    throw Core->getError();
+  }
+  return Tag;
 }
 
 ComponentValue
@@ -724,6 +1018,9 @@ ComponentInstance::invoke(const Functions &Scope, const std::string &Name,
   if (BorrowActive) {
     throw common::getErrorWithExtraMessage(ErrorCode::InstanceExit,
                                            "unfinished component borrow");
+  }
+  if (Wasi && Core && Core->hasError()) {
+    throw Core->getError();
   }
   auto It = Scope.find(Name);
   if (It == Scope.end()) {

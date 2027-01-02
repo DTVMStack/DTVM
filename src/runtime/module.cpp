@@ -186,7 +186,8 @@ Module::~Module() {
 void Module::releaseMemoryAllocatorCache() { MemoryAllocator.reset(); }
 
 ModuleUniquePtr Module::parseModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
-                                    const std::string &EntryHint) {
+                                    const std::string &EntryHint,
+                                    action::ComponentImports *Imports) {
   void *ObjBuf = RT.allocate(sizeof(Module));
   ZEN_ASSERT(ObjBuf);
 
@@ -199,7 +200,7 @@ ModuleUniquePtr Module::parseModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
 
   action::ModuleLoader Loader(*Mod,
                               static_cast<const Byte *>(CodeHolder->getData()),
-                              CodeHolder->getSize());
+                              CodeHolder->getSize(), Imports);
 
   auto &Stats = RT.getStatistics();
   auto Timer = Stats.startRecord(utils::StatisticPhase::Load);
@@ -216,8 +217,9 @@ ModuleUniquePtr Module::parseModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
 }
 
 ModuleUniquePtr Module::newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
-                                  const std::string &EntryHint) {
-  auto Mod = parseModule(RT, std::move(CodeHolder), EntryHint);
+                                  const std::string &EntryHint,
+                                  action::ComponentImports *Imports) {
+  auto Mod = parseModule(RT, std::move(CodeHolder), EntryHint, Imports);
   if (Mod->NumInternalFunctions > 0) {
     action::performJITCompile(*Mod);
   }

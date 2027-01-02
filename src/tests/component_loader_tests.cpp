@@ -3,6 +3,9 @@
 
 #include "action/component_loader.h"
 #include "runtime/runtime.h"
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 
 namespace {
@@ -788,4 +791,143 @@ TEST_F(ComponentTest, ValidatesEmbeddedCoreAndRejectsImports) {
   reject(Data, ErrorCode::UnsupportedComponentFeature);
   EXPECT_NO_THROW(load(increment()));
 }
+
+using zen::host::p2::Config;
+using zen::host::p2::Endpoint;
+
+Bytes fixture() {
+  auto Path = std::filesystem::path(__FILE__).parent_path() / "components" /
+              "wasi-p2.wasm";
+  std::ifstream File(Path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(File), {}};
+}
+
+class WasiComponent : public testing::TestWithParam<RunMode> {
+protected:
+  std::unique_ptr<Runtime> RT;
+  Bytes Data = fixture();
+  Config Options;
+  const Endpoint Peer{{192, 0, 2, 1}, 443};
+
+  void SetUp() override {
+    RT = runtimeFor(GetParam());
+    ASSERT_TRUE(RT);
+    ASSERT_FALSE(Data.empty());
+  }
+  std::unique_ptr<ComponentInstance> load() {
+    return ComponentInstance::load(*RT, Data.data(), Data.size(), 0, &Options);
+  }
+};
+
+TEST_P(WasiComponent, CliListsReadPollAndSplice) {
+  // The component's fixed page must win over this incompatible ambient binding.
+  ASSERT_TRUE(RT->registerHostImport("mem", "memory",
+                                     zen::runtime::HostMemory{2, 2, {}}));
+  Options.Stdin = "abc";
+  Options.Arguments = {"a", "b"};
+  Options.Environment = {{"key", "var"}};
+  Options.InitialCwd = "/dir";
+  auto First = load();
+  Options = {};
+  auto Second = load();
+  Bytes{}.swap(Data);
+  EXPECT_EQ(First->runCommand(), 0u);
+  EXPECT_EQ(Second->runCommand(), 1u);
+  EXPECT_EQ(First->call("cli", {}), ComponentValue(uint32_t(2)));
+  EXPECT_EQ(First->call("read", {}), ComponentValue(uint32_t('a')));
+  EXPECT_EQ(First->call("write", {uint32_t(256)}), ComponentValue(uint32_t(0)));
+  EXPECT_EQ(First->call("echo", {}), ComponentValue(uint32_t(2)));
+  EXPECT_EQ(First->call("echo", {}), ComponentValue(uint32_t(0)));
+  EXPECT_EQ(First->wasiOutput()->Stdout, "avar/dirhellobc");
+  EXPECT_EQ(Second->call("cli", {}), ComponentValue(uint32_t(0)));
+  EXPECT_EQ(Second->call("read", {}), ComponentValue(uint32_t(0)));
+  EXPECT_TRUE(Second->wasiOutput()->Stdout.empty());
+}
+
+TEST_P(WasiComponent, NetworkCapabilitiesAreIndependent) {
+  auto Denied = load();
+  EXPECT_EQ(Denied->call("tcp", {}), ComponentValue(uint32_t(1)));
+  EXPECT_EQ(Denied->call("https", {}), ComponentValue(uint32_t(15)));
+  Options.DNS["server.test"] = Peer.first;
+  auto DNSOnly = load();
+  EXPECT_EQ(DNSOnly->call("tcp", {}), ComponentValue(uint32_t(11)));
+  EXPECT_TRUE(DNSOnly->wasiOutput()->TCP.empty());
+  Options.TCP[Peer] = "response";
+  auto Connected = load();
+  EXPECT_EQ(Connected->call("tcp", {}), ComponentValue(uint32_t(0)));
+  EXPECT_EQ(Connected->wasiOutput()->TCP.at(Peer), "hello");
+  EXPECT_EQ(Connected->wasiOutput()->Stdout, "response");
+  EXPECT_EQ(Connected->call("https", {}), ComponentValue(uint32_t(15)));
+  Options = {};
+  Options.HTTPS[{"server.test", "/"}] = 204;
+  auto Web = load();
+  EXPECT_EQ(Web->call("https", {}), ComponentValue(uint32_t(204)));
+  EXPECT_EQ(Web->call("tcp", {}), ComponentValue(uint32_t(1)));
+}
+
+TEST_P(WasiComponent, BoundsHandlesAndGuestExit) {
+  Options.OutputLimit = 5;
+  auto Limited = load();
+  EXPECT_EQ(Limited->call("write", {uint32_t(256)}),
+            ComponentValue(uint32_t(0)));
+  EXPECT_EQ(Limited->call("write", {uint32_t(256)}),
+            ComponentValue(uint32_t(1)));
+  EXPECT_EQ(Limited->wasiOutput()->Stdout, "hello");
+  auto Invalid = load();
+  EXPECT_THROW(Invalid->call("write", {uint32_t(65532)}), Error);
+  EXPECT_TRUE(Invalid->wasiOutput()->Stdout.empty());
+  for (const char *Name : {"bad-drop", "bad-type", "stale", "exit"}) {
+    SCOPED_TRACE(Name);
+    auto Instance = load();
+    EXPECT_THROW(Instance->call(Name, {}), Error);
+    EXPECT_EQ(Instance->wasiOutput()->ExitStatus.has_value(),
+              std::string_view(Name) == "exit");
+    if (Instance->wasiOutput()->ExitStatus) {
+      EXPECT_EQ(*Instance->wasiOutput()->ExitStatus, 1u);
+    }
+    EXPECT_THROW(Instance->call("cli", {}), Error);
+  }
+}
+
+TEST_P(WasiComponent, RejectsClosedProfileResources) {
+  Data = resources();
+  EXPECT_THROW(load(), Error);
+}
+
+TEST_P(WasiComponent, RejectsUnboundAndIllTypedImports) {
+  EXPECT_THROW(ComponentInstance::load(*RT, Data.data(), Data.size()), Error);
+  for (const auto &[Before, After] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"wasi:cli/stdin@0.2.0", "wasi:cli/stdin@0.3.0"},
+           {"wasi:io/poll@0.2.0", "wasi:io/fake@0.2.0"},
+           {"last-operation-failed", "last-operation-failEd"},
+           {"HTTP-request-denied", "HTTP-request-foobar"},
+           {"cabi_realloc", "bad_reallocx"},
+           {"host\x03put", "host\x03out"},
+           {"host\x03put", "host\x03xyz"}}) {
+    SCOPED_TRACE(Before);
+    auto Original = Data;
+    ASSERT_EQ(Before.size(), After.size());
+    auto It =
+        std::search(Data.begin(), Data.end(), Before.begin(), Before.end());
+    ASSERT_NE(It, Data.end());
+    std::copy(After.begin(), After.end(), It);
+    EXPECT_THROW(load(), Error);
+    Data = std::move(Original);
+  }
+  Options.Arguments = {std::string(1, char(0xff))};
+  EXPECT_THROW(load(), Error);
+}
+
+INSTANTIATE_TEST_SUITE_P(Engines, WasiComponent,
+                         testing::Values(RunMode::InterpMode
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+                                         ,
+                                         RunMode::MultipassMode
+#endif
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+                                         ,
+                                         RunMode::SinglepassMode
+#endif
+                                         ));
 } // namespace

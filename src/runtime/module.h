@@ -33,6 +33,7 @@ class LazySinglepassCompiler;
 namespace action {
 class HostModuleLoader;
 class ModuleLoader;
+class ComponentImports;
 class EVMModuleLoader;
 class FunctionLoader;
 class Instantiator;
@@ -446,8 +447,10 @@ class Module final : public BaseModule<Module> {
   friend class Instance;
   friend class action::Instantiator;
 
-  static ModuleUniquePtr parseModule(Runtime &RT, CodeHolderUniquePtr Code,
-                                     const std::string &EntryHint);
+  static ModuleUniquePtr
+  parseModule(Runtime &RT, CodeHolderUniquePtr Code,
+              const std::string &EntryHint,
+              action::ComponentImports *Imports = nullptr);
 
 public:
   enum StatsFlags : uint32_t {
@@ -458,7 +461,8 @@ public:
   };
 
   static ModuleUniquePtr newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
-                                   const std::string &EntryHint = "");
+                                   const std::string &EntryHint = "",
+                                   action::ComponentImports *Imports = nullptr);
 
   // Only after all users of this module have quiesced.
   void releaseMemoryAllocatorCache();
