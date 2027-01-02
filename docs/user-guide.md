@@ -26,6 +26,7 @@ The current features of `ZetaEngine` are controlled using macros. The main macro
 Explanation:
 
 - SIMD builds enable v128 in the community profile only. Use `--disable-simd` to opt out. Build C/C++ clients with the same definition: SIMD changes value layout. Native function imports still require scalar signatures.
+- Community SIMD builds enable relaxed SIMD by default. Use `--disable-relaxed-simd` or set `Config.Features.RelaxedSIMD = false` to accept only fixed-width instructions. `--enable-relaxed-simd` cannot override scalar profiles or be combined with either disable flag.
 
 - `CMAKE_BUILD_TYPE` can be set to `release` or `debug`. Other configuration features can be enabled by adding the corresponding macros as needed.
 - CMake rejects EVM with SinglePass. Use a fresh build directory and pass

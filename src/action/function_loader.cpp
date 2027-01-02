@@ -2111,6 +2111,8 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getError(ErrorCode::UnsupportedOpcode);
       auto *Ip = reinterpret_cast<const uint8_t *>(Ptr);
       auto Inst = simd::decode(Ip, reinterpret_cast<const uint8_t *>(End));
+      if (Inst.isRelaxed() && !Mod.getFeatures().RelaxedSIMD)
+        throw getError(ErrorCode::UnsupportedOpcode);
       Ptr = reinterpret_cast<const Byte *>(Ip);
       if (Inst.Width) {
         if (!hasMemory())

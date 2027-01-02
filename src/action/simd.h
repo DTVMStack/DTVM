@@ -15,6 +15,8 @@ struct Instruction {
   uint32_t Offset = 0;
   uint8_t Lane = 0;
   const uint8_t *Bytes = nullptr;
+
+  bool isRelaxed() const { return Opcode >= 0x100 && Opcode <= 0x113; }
 };
 
 Instruction decode(const uint8_t *&Ip, const uint8_t *End);

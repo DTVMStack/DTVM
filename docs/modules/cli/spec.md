@@ -34,6 +34,10 @@ The cli module is DTVM's **command-line entry point**, providing single-process,
 
 ## External Contracts
 
+In community SIMD builds `--disable-relaxed-simd` keeps fixed-width SIMD,
+whereas `--disable-simd` disables both. Neither scalar profile permits
+relaxed SIMD even with `--enable-relaxed-simd`.
+
 ### Dependent Runtime APIs
 
 ```cpp

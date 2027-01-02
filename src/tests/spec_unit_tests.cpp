@@ -9,7 +9,9 @@
 #include "zetaengine.h"
 
 #include <CLI/CLI.hpp>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
@@ -303,8 +305,120 @@ TEST(WasmSIMD, RejectMalformedAndPrivateInstructions) {
   Reject({0x17});
   Reject({0x18});
   Reject({0xfd, 12, 0});                        // truncated v128.const
-  Reject({0xfd, 0x80, 2});                      // relaxed SIMD
+  Reject({0xfd, 0x80, 2});                      // missing swizzle operands
   Reject({0xfd, 0x8c, 0x80, 0x80, 0x80, 0x10}); // u32 overflow
+}
+
+// Use binary fixtures: the minimum supported WABT predates relaxed SIMD.
+using SimdBytes = std::array<uint8_t, 16>;
+
+template <typename T> static SimdBytes splat(T Value) {
+  SimdBytes Bytes;
+  for (size_t I = 0; I < Bytes.size(); I += sizeof(T))
+    std::memcpy(Bytes.data() + I, &Value, sizeof(T));
+  return Bytes;
+}
+
+static std::vector<uint8_t>
+relaxedModule(uint32_t Op, std::initializer_list<SimdBytes> Inputs) {
+  // (func (export "f") (result v128) ... )
+  std::vector<uint8_t> Body = {0};
+  for (const auto &Input : Inputs) {
+    Body.insert(Body.end(), {0xfd, 12});
+    Body.insert(Body.end(), Input.begin(), Input.end());
+  }
+  Body.insert(Body.end(),
+              {0xfd, uint8_t(0x80 | (Op & 127)), uint8_t(Op >> 7), 11});
+  std::vector<uint8_t> Bytes = {0,    97,
+                                115,  109,
+                                1,    0,
+                                0,    0,
+                                1,    5,
+                                1,    96,
+                                0,    1,
+                                0x7b, 3,
+                                2,    1,
+                                0,    7,
+                                5,    1,
+                                1,    'f',
+                                0,    0,
+                                10,   uint8_t(Body.size() + 2),
+                                1,    uint8_t(Body.size())};
+  Bytes.insert(Bytes.end(), Body.begin(), Body.end());
+  return Bytes;
+}
+
+TEST(WasmSIMD, RelaxedRequiresBothFeatures) {
+  auto Bytes = relaxedModule(0x100, {{}, {}});
+  for (auto Profile : {WasmProfile::CommunityDefault, WasmProfile::Wasm1_0,
+                       WasmProfile::DWasmStrict}) {
+    auto Config = quotaConfig();
+    Config.Features = WasmFeatures::fromProfile(Profile);
+    EXPECT_EQ(Config.Features.RelaxedSIMD,
+              Profile == WasmProfile::CommunityDefault);
+    for (bool Enable : {false, true}) {
+      Config.Features.RelaxedSIMD = Enable;
+      auto RT = Runtime::newRuntime(Config);
+      ASSERT_TRUE(RT);
+      auto Mod = RT->loadModule("relaxed", Bytes.data(), Bytes.size());
+      EXPECT_EQ(static_cast<bool>(Mod),
+                Enable && Profile == WasmProfile::CommunityDefault);
+    }
+  }
+}
+
+TEST(WasmSIMD, RelaxedInstructions) {
+  auto Config = quotaConfig();
+  ASSERT_TRUE(Config.Features.RelaxedSIMD);
+  for (auto Bytes :
+       {relaxedModule(0x105, {{}, {}}), relaxedModule(0x114, {{}, {}})}) {
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_TRUE(RT);
+    EXPECT_FALSE(RT->loadModule("invalid", Bytes.data(), Bytes.size()));
+  }
+  auto Check = [&](uint32_t Op, std::initializer_list<SimdBytes> Inputs,
+                   SimdBytes Expected) {
+    SCOPED_TRACE(Op);
+    auto Bytes = relaxedModule(Op, Inputs);
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_TRUE(RT);
+    auto Mod = RT->loadModule("relaxed", Bytes.data(), Bytes.size());
+    ASSERT_TRUE(Mod);
+    auto Instance = RT->createManagedIsolation()->createInstance(**Mod);
+    ASSERT_TRUE(Instance);
+    std::vector<TypedValue> Results;
+    ASSERT_TRUE(RT->callWasmFunction(**Instance, "f", {}, Results));
+    ASSERT_EQ(Results.size(), 1u);
+    SimdBytes Actual;
+    std::memcpy(Actual.data(), &Results[0].Value.Vec, Actual.size());
+    EXPECT_EQ(Actual, Expected);
+  };
+
+  Check(0x100, {{1, 2, 3}, {2, 16, 128, 1}},
+        {3, 0, 0, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+  Check(0x101, {splat(-3.75f)}, splat<int32_t>(-3));
+  Check(0x102, {splat(0x1p32f)}, splat<uint32_t>(UINT32_MAX));
+  Check(0x103, {splat(-1.5)}, {255, 255, 255, 255, 255, 255, 255, 255});
+  Check(0x104, {splat(3.5)}, {3, 0, 0, 0, 3});
+  Check(0x105, {splat(0x1.000002p0f), splat(0x1.fffffcp-1f), splat(-1.f)},
+        splat(-0x1p-46f));
+  Check(0x106, {splat(2.f), splat(3.f), splat(1.f)}, splat(-5.f));
+  Check(0x107, {splat(2.), splat(3.), splat(1.)}, splat(7.));
+  Check(0x108, {splat(2.), splat(3.), splat(1.)}, splat(-5.));
+  for (uint32_t Op = 0x109; Op <= 0x10c; ++Op)
+    Check(Op,
+          {splat<uint8_t>(0xaa), splat<uint8_t>(0x55), splat<uint8_t>(0xf0)},
+          splat<uint8_t>(0xa5));
+  Check(0x10d, {splat(0.f), splat(-0.f)}, splat(-0.f));
+  Check(0x10e, {splat(2.f), splat(3.f)}, splat(3.f));
+  Check(0x10f, {splat(2.), splat(3.)}, splat(2.));
+  Check(0x110, {splat(-0.), splat(0.)}, splat(0.));
+  Check(0x111, {splat<int16_t>(INT16_MIN), splat<int16_t>(INT16_MIN)},
+        splat<int16_t>(INT16_MAX));
+  Check(0x112, {{255, 2, 3, 4}, {3, 5, 6, 7}}, {7, 0, 46});
+  Check(0x113, {{255, 2, 3, 4}, {3, 5, 6, 7}, {255, 255, 255, 255}}, {52});
+  Check(0x113, {splat<int8_t>(-128), splat<int8_t>(-128), {}},
+        splat<int32_t>(-65536));
 }
 
 TEST(WasmSIMD, RegisteredGlobalsBelongToTheIsolation) {
