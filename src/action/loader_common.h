@@ -104,6 +104,10 @@ protected:
   WASMType readTypeBase(GetWASMTypeFromOpcodeFunc Func) {
     uint8_t TypeOpcode = common::to_underlying(readByte());
     WASMType Type = Func(TypeOpcode);
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (Type == WASMType::V128 && !Mod.getFeatures().SIMD)
+      throw getError(ErrorCode::InvalidType);
+#endif
     if (Type == WASMType::ERROR_TYPE) {
       throw getError(ErrorCode::InvalidType);
     }
@@ -163,6 +167,10 @@ protected:
     }
     uint8_t First = common::to_underlying(*Ptr);
     WASMType Type = common::getWASMBlockTypeFromOpcode(First);
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (Type == WASMType::V128 && !Mod.getFeatures().SIMD)
+      throw getError(ErrorCode::InvalidType);
+#endif
     if (Type != WASMType::ERROR_TYPE) {
       ++Ptr;
       return BlockTypeDesc{Type, nullptr};

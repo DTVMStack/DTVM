@@ -4,6 +4,9 @@
 #include "action/interpreter.h"
 #include "action/hook.h"
 #include "action/interp_opcode.h"
+#ifdef ZEN_ENABLE_WASM_SIMD
+#include "action/simd.h"
+#endif
 #include "common/errors.h"
 #include "entrypoint/entrypoint.h"
 #include "runtime/instance.h"
@@ -422,6 +425,13 @@ private:
         }
         break;
       }
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case SIMD_PREFIX:
+        simd::decode(Ptr, End);
+        break;
+      case DROP_128:
+      case SELECT_128:
+#endif
       case DROP:
       case DROP_64:
       case SELECT:
@@ -1527,6 +1537,12 @@ readBlockCellPack(const uint8_t *&Ip, const uint8_t *IpEnd, const Module *Mod) {
     ++Ip;
     return 2;
   }
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (First == 0x7b) {
+    ++Ip;
+    return 4;
+  }
+#endif
   return readBlockCellPackSlow(Ip, IpEnd, Mod);
 }
 
@@ -1729,6 +1745,21 @@ void BaseInterpreterImpl::interpret() {
 #endif
       CASE(UNREACHABLE) : { throwTrap(ErrorCode::Unreachable); }
       CASE(NOP) : { BREAK; }
+#ifdef ZEN_ENABLE_WASM_SIMD
+      CASE(SIMD_PREFIX) : {
+        auto Inst = simd::decode(Ip, IpEnd);
+        simd::execute(Inst, ValStackPtr, MemBase, LinearMemSize);
+        BREAK;
+      }
+      CASE(DROP_128) : {
+        Frame->valuePop<V128>(ValStackPtr);
+        BREAK;
+      }
+      CASE(SELECT_128) : {
+        selectOp<V128>(Frame, ValStackPtr);
+        BREAK;
+      }
+#endif
       CASE(SELECT) : {
         selectOp<int32_t>(Frame, ValStackPtr);
         BREAK;
@@ -1742,6 +1773,12 @@ void BaseInterpreterImpl::interpret() {
         Ip = readFastLEB(Ip, IpEnd, NumTypes);
         InterpFrame::interpAssert(NumTypes == 1 && Ip < IpEnd);
         WASMType ValType = getWASMValTypeFromOpcode(*Ip++);
+#ifdef ZEN_ENABLE_WASM_SIMD
+        if (ValType == WASMType::V128) {
+          selectOp<V128>(Frame, ValStackPtr);
+          BREAK;
+        }
+#endif
         if (ValType == WASMType::I64 || ValType == WASMType::F64) {
           selectOp<int64_t>(Frame, ValStackPtr);
         } else {
@@ -2386,6 +2423,14 @@ void BaseInterpreterImpl::interpret() {
               ValStackPtr,
               Frame->valueGet<int64_t>(ValStackPtr, LocalPtr + LocalOffset));
           break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+        case WASMType::V128: {
+          Frame->valuePush(
+              ValStackPtr,
+              Frame->valueGet<V128>(ValStackPtr, LocalPtr + LocalOffset));
+          break;
+        }
+#endif
         default:
           ZEN_ASSERT_TODO();
           break;
@@ -2409,6 +2454,13 @@ void BaseInterpreterImpl::interpret() {
           Frame->valueSet<int64_t>(ValStackPtr, LocalPtr + LocalOffset,
                                    Frame->valuePop<int64_t>(ValStackPtr));
           break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+        case WASMType::V128: {
+          Frame->valueSet(ValStackPtr, LocalPtr + LocalOffset,
+                          Frame->valuePop<V128>(ValStackPtr));
+          break;
+        }
+#endif
         default:
           ZEN_ASSERT_TODO();
         }
@@ -2431,6 +2483,13 @@ void BaseInterpreterImpl::interpret() {
           Frame->valueSet<int64_t>(ValStackPtr, LocalPtr + LocalOffset,
                                    Frame->valuePeek<int64_t>(ValStackPtr));
           break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+        case WASMType::V128: {
+          Frame->valueSet(ValStackPtr, LocalPtr + LocalOffset,
+                          Frame->valuePeek<V128>(ValStackPtr));
+          break;
+        }
+#endif
         default:
           ZEN_ASSERT_TODO();
         }
@@ -2456,6 +2515,14 @@ void BaseInterpreterImpl::interpret() {
           Frame->valuePush<int64_t>(ValStackPtr, Val);
           break;
         }
+#ifdef ZEN_ENABLE_WASM_SIMD
+        case WASMType::V128: {
+          V128 Value;
+          std::memcpy(&Value, GlobalAddr, sizeof(Value));
+          Frame->valuePush(ValStackPtr, Value);
+          break;
+        }
+#endif
         default:
           ZEN_ASSERT_TODO();
         }
@@ -2479,6 +2546,13 @@ void BaseInterpreterImpl::interpret() {
           std::memcpy(GlobalAddr, &Val, sizeof(Val));
           break;
         }
+#ifdef ZEN_ENABLE_WASM_SIMD
+        case WASMType::V128: {
+          auto Value = Frame->valuePop<V128>(ValStackPtr);
+          std::memcpy(GlobalAddr, &Value, sizeof(Value));
+          break;
+        }
+#endif
         default:
           ZEN_ASSERT_TODO();
         }

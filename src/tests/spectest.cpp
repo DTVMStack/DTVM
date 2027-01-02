@@ -26,6 +26,7 @@
 #include <memory>
 #include <rapidjson/document.h>
 #include <rapidjson/istreamwrapper.h>
+#include <sstream>
 #include <unordered_map>
 
 namespace zen::test {
@@ -89,6 +90,20 @@ SpecTest::CommandID resolveCommand(std::string_view Name) {
   return SpecTest::CommandID::Unknown;
 }
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+static size_t laneWidth(std::string_view Type) {
+  if (Type == "i8")
+    return 1;
+  if (Type == "i16")
+    return 2;
+  if (Type == "i32" || Type == "f32")
+    return 4;
+  if (Type == "i64" || Type == "f64")
+    return 8;
+  throw std::invalid_argument("invalid SIMD lane type");
+}
+
+#endif
 // Helper function to parse parameters from json to vector of value.
 std::vector<TypedValue> parseValueList(const rapidjson::Value &Args) {
   std::vector<TypedValue> Result;
@@ -124,8 +139,21 @@ std::vector<TypedValue> parseValueList(const rapidjson::Value &Args) {
         Result.emplace_back(F64, WASMType::F64);
       }
     } else if (ValueNode.IsArray()) {
-      // v128
+#ifdef ZEN_ENABLE_WASM_SIMD
+      const auto Width = laneWidth(Element["lane_type"].GetString());
+      if (Type != "v128" || ValueNode.Size() != 16 / Width)
+        throw std::invalid_argument("invalid SIMD value");
+      UntypedValue Value;
+      auto *Ptr = reinterpret_cast<uint8_t *>(&Value.Vec);
+      for (const auto &Lane : ValueNode.GetArray()) {
+        uint64_t Bits = std::stoull(Lane.GetString());
+        std::memcpy(Ptr, &Bits, Width);
+        Ptr += Width;
+      }
+      Result.emplace_back(Value, WASMType::V128);
+#else
       ZEN_ASSERT_TODO();
+#endif
     } else {
       ZEN_UNREACHABLE();
     }
@@ -244,24 +272,32 @@ bool SpecTest::compare(const std::pair<std::string, std::string> &Expected,
     std::memcpy(&Val, &GotF64, sizeof(uint64_t));
     return uint64_t(std::stoull(ExceptedValStr)) == Val;
   } else if (IsV128) {
-    /*
-    std::vector<std::string_view> Parts;
-    std::string_view Ev = ExceptedValStr;
-    if (GotTypeStr != "v128"sv) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (GotType != WASMType::V128)
+      return false;
+    const auto Type = ExceptedTypeStr.substr(4);
+    const auto Width = laneWidth(Type);
+    std::istringstream Lanes(ExceptedValStr);
+    const auto *Ptr = reinterpret_cast<const uint8_t *>(&GotVal.Vec);
+    std::string Lane;
+    for (size_t I = 0; I < 16; I += Width) {
+      if (!(Lanes >> Lane))
+        return false;
+      uint64_t Bits = 0;
+      std::memcpy(&Bits, Ptr + I, Width);
+      if (Lane == "nan:canonical" || Lane == "nan:arithmetic") {
+        if (Type != "f32" && Type != "f64")
+          return false;
+        uint64_t Canonical = Width == 4 ? 0x7fc00000 : 0x7ff8000000000000ULL;
+        Bits &= ~(uint64_t(1) << (8 * Width - 1));
+        if ((Bits & Canonical) != Canonical ||
+            (Lane == "nan:canonical" && Bits != Canonical))
+          return false;
+      } else if (Bits != std::stoull(Lane))
         return false;
     }
-    for (std::string::size_type Begin = 0, End = Ev.find(' ');
-         Begin != std::string::npos;
-         Begin = 1 + End, End = Ev.find(' ', Begin)) {
-        Parts.push_back(Ev.substr(Begin, End - Begin));
-        if (End == std::string::npos) {
-            break;
-        }
-    }
-    std::string_view LaneType =
-        std::string_view(ExceptedTypeStr).substr(4);
-    */
-    ZEN_ASSERT_TODO();
+    return !(Lanes >> Lane);
+#endif
   }
   return false;
 }

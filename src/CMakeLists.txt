@@ -212,6 +212,9 @@ add_library(
   $<TARGET_OBJECTS:utils>
   zetaengine-c.cpp
 )
+if(ZEN_ENABLE_WASM_SIMD)
+  target_compile_definitions(dtvmcore PUBLIC ZEN_ENABLE_WASM_SIMD)
+endif()
 if(ZEN_ENABLE_EVM)
   target_link_libraries(dtvmcore PUBLIC evmc::instructions)
 endif()
