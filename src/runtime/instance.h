@@ -431,6 +431,8 @@ private:
   int8_t InHostAPI = 0; // flag. use i8 to update by jit
 #endif
 
+  std::shared_ptr<struct AsyncInvocation> Async;
+  uint32_t SyncDepth = 0;
   void *CustomData = nullptr;
 
   WasmMemoryDataType MemDataKind =

@@ -54,6 +54,8 @@ ZetaEngine currently supports three execution modes: `lazy-jit` mode (also known
 
 C++ embedders can register [host globals, memories and funcref tables](docs/modules/runtime/spec.md) with `Runtime::registerHostImport` before loading a Wasm module. Each instance receives its own copy of the host initializers.
 
+In interpreter mode, C++ embedders can [suspend at one selected host import](docs/modules/runtime/spec.md#cooperative-asynchronous-host-calls) with `Runtime::startAsyncCall` and resume or trap from their event loop without replaying guest code.
+
 ZetaEngine provides comprehensive programming interfaces in C++, C, and Rust, enabling seamless integration as both a library and a command-line tool for Wasm execution.
 
 To bound unmodified Wasm, use `dtvm module.wasm -f run --gas-limit 100000`.

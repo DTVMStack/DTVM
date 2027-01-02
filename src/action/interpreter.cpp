@@ -1444,9 +1444,18 @@ bool BaseInterpreterImpl::callFuncInst(FunctionInstance *Callee,
       // check call stack depth between hostapi call
       throwTrap(ErrorCode::DWasmCallStackExceed);
     }
-    Inst->setInHostAPI(true);
 #endif // ZEN_ENABLE_DWASM
 
+    if (ZEN_UNLIKELY(Callee == Context.AsyncImport)) {
+      syncFrame(S);
+      Context.Pending = std::make_shared<const PendingHostCall>(PendingHostCall{
+          std::move(Args), ReturnCount ? Result[0].Type : WASMType::VOID});
+      return true;
+    }
+
+#ifdef ZEN_ENABLE_DWASM
+    Inst->setInHostAPI(true);
+#endif
     entrypoint::callNativeGeneral(Inst, GenericFunctionPointer(Callee->CodePtr),
                                   Args, Result,
                                   Inst->getRuntime()->getMemAllocator(), true);
@@ -1724,7 +1733,7 @@ void BaseInterpreterImpl::interpret() {
   InterpFrame *Frame = Context.getCurFrame();
   ZEN_ASSERT(Frame != nullptr);
   const uint8_t *Ip = Frame->Ip;
-  const uint8_t *IpEnd = Ip + Frame->FuncInst->CodeSize;
+  const uint8_t *IpEnd = Frame->FuncInst->CodePtr + Frame->FuncInst->CodeSize;
   uint32_t *ValStackPtr = Frame->ValueStackPtr;
   BlockInfo *ControlStackPtr = Frame->CtrlStackPtr;
   uint32_t *LocalPtr = (uint32_t *)Frame->LocalPtr;
@@ -1744,8 +1753,11 @@ void BaseInterpreterImpl::interpret() {
   uint8_t Opcode;
 #endif
 
-  Frame->blockPush(ControlStackPtr, IpEnd - 1, ValStackPtr,
-                   FuncInst->NumReturnCells, LABEL_FUNCTION);
+  // A suspended frame already has its function label and live inner labels.
+  if (ControlStackPtr == Frame->CtrlBasePtr) {
+    Frame->blockPush(ControlStackPtr, IpEnd - 1, ValStackPtr,
+                     FuncInst->NumReturnCells, LABEL_FUNCTION);
+  }
 
   // Branches to non-loop labels and ELSE dispatch END for interpreter
   // bookkeeping. Native branches jump past it, so only charge fallthrough END.
@@ -3303,6 +3315,9 @@ void BaseInterpreterImpl::interpret() {
           InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
                         LocalPtr, FuncInst};
           bool WasNative = callFuncInst(FuncInstCallee, S);
+          if (ZEN_UNLIKELY(WasNative && Context.Pending)) {
+            return;
+          }
           Ip = S.Ip;
           IpEnd = S.IpEnd;
           Frame = S.Frame;
@@ -3324,6 +3339,9 @@ void BaseInterpreterImpl::interpret() {
         InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
                       LocalPtr, FuncInst};
         bool WasNative = handleCallIndirect(S, Mod, ModInst);
+        if (ZEN_UNLIKELY(WasNative && Context.Pending)) {
+          return;
+        }
         Ip = S.Ip;
         IpEnd = S.IpEnd;
         Frame = S.Frame;

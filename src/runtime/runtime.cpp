@@ -511,6 +511,9 @@ static bool checkMainFuncType(TypeEntry *Type) {
 }
 
 bool Runtime::callWasmMain(Instance &Inst, std::vector<TypedValue> &Results) {
+  if (ZEN_UNLIKELY(Inst.Async != nullptr)) {
+    return false;
+  }
   const Module *Mod = Inst.getModule();
   uint32_t FuncIdx;
   if (Mod->getExportFunc("_start", FuncIdx)) {
@@ -551,6 +554,9 @@ bool Runtime::callWasmMain(Instance &Inst, std::vector<TypedValue> &Results) {
 bool Runtime::callWasmFunction(Instance &Inst, const std::string &FuncName,
                                const std::vector<std::string> &Args,
                                std::vector<TypedValue> &Results) {
+  if (ZEN_UNLIKELY(Inst.Async != nullptr)) {
+    return false;
+  }
   const Module *Mod = Inst.getModule();
 
   uint32_t FuncIdx;
@@ -635,6 +641,10 @@ static void callWasmFuncFromVirtualStack(VirtualStackInfo *StackInfo) {
 void Runtime::callWasmFunctionOnPhysStack(
     Instance &Inst, uint32_t FuncIdx, const std::vector<TypedValue> &Args,
     std::vector<common::TypedValue> &Results) noexcept {
+  if (ZEN_UNLIKELY(Inst.Async != nullptr)) {
+    return;
+  }
+  ++Inst.SyncDepth;
   if (getConfig().Mode == RunMode::InterpMode) {
     callWasmFunctionInInterpMode(Inst, FuncIdx, Args, Results);
   } else {
@@ -644,6 +654,7 @@ void Runtime::callWasmFunctionOnPhysStack(
     ZEN_UNREACHABLE();
 #endif
   }
+  --Inst.SyncDepth;
 }
 
 bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
@@ -661,6 +672,10 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
     return false;
   }
 #endif
+
+  if (ZEN_UNLIKELY(Inst.Async != nullptr)) {
+    return false;
+  }
 
   // setConfig can bypass validation after instantiation. Never enter
   // unmetered native code with a controlled instance.
@@ -743,62 +758,162 @@ void Runtime::callWasmFunctionInInterpMode(Instance &Inst, uint32_t FuncIdx,
   RuntimeObjectUniquePtr<InterpStack> Stack =
       InterpStack::newInterpStack(*this, PresetReservedStackSize);
   InterpreterExecContext Context(&Inst, Stack.get());
-  uint8_t *Bottom = Stack->top();
+  runInterpreter(Context, Target, Args, Results);
+}
 
-  for (const TypedValue &Arg : Args) {
-    const UntypedValue &Val = Arg.Value;
-    switch (Arg.Type) {
-#ifdef ZEN_ENABLE_WASM_SIMD
-    case WASMType::V128:
-      Stack->push(Val.Vec);
-      break;
-#endif
-    case WASMType::I32: {
-      Stack->push<int32_t>(Val.I32);
-      break;
-    }
-    case WASMType::I64: {
-      Stack->push<int64_t>(Val.I64);
-      break;
-    }
-    case WASMType::F32: {
-      Stack->push<float>(Val.F32);
-      break;
-    }
-    case WASMType::F64: {
-      Stack->push<double>(Val.F64);
-      break;
-    }
-    default:
-      ZEN_ASSERT_TODO();
-    }
-  }
-
-  BaseInterpreter Interpreter(Context);
-  FunctionInstance *Func = Inst.getFunctionInst(FuncIdx);
-  Inst.getRuntime()->startCPUTracing();
+void Runtime::runInterpreter(action::InterpreterExecContext &Context,
+                             FunctionInstance *Func,
+                             const std::vector<TypedValue> &Args,
+                             std::vector<TypedValue> &Results) {
+  auto &Inst = *Context.getInstance();
+  auto *Stack = Context.getInterpStack();
+  uint8_t *Bottom = Stack->Bottom;
+  startCPUTracing();
   try {
-    if (!Context.allocFrame(Func, (uint32_t *)Bottom)) {
-      throw common::getError(ErrorCode::CallStackExhausted);
+    if (!Context.getCurFrame()) {
+      for (const auto &Arg : Args) {
+        auto Size = getWASMTypeSize(Arg.Type);
+        if (Stack->Top + Size > Stack->TopBoundary) {
+          throw common::getError(ErrorCode::CallStackExhausted);
+        }
+        std::memcpy(Stack->Top, &Arg.Value, Size);
+        Stack->Top += Size;
+      }
+      if (!Context.allocFrame(Func, reinterpret_cast<uint32_t *>(Bottom))) {
+        throw common::getError(ErrorCode::CallStackExhausted);
+      }
     }
-    Interpreter.interpret();
+    action::BaseInterpreter(Context).interpret();
   } catch (const Error &Err) {
 #ifdef ZEN_ENABLE_DWASM
-    // Trapping discards the entire invocation without freeing each frame.
     Inst.StackCost = 0;
     Inst.setInHostAPI(false);
 #endif
-    Inst.getRuntime()->endCPUTracing();
     Inst.setError(Err);
+  }
+  endCPUTracing();
+  if (Context.Pending || Inst.hasError()) {
     return;
   }
-  Inst.getRuntime()->endCPUTracing();
-
   for (TypedValue &Result : Results) {
     const auto Size = getWASMTypeSize(Result.Type);
     std::memcpy(&Result.Value, Bottom, Size);
     Bottom += Size;
   }
+}
+
+struct AsyncInvocation {
+  RuntimeObjectUniquePtr<action::InterpStack> Stack;
+  action::InterpreterExecContext Context;
+  FunctionInstance *Entry;
+  std::vector<TypedValue> Results;
+
+  AsyncInvocation(Instance &Inst, FunctionInstance *Func,
+                  FunctionInstance *Import)
+      : Stack(action::InterpStack::newInterpStack(*Inst.getRuntime(),
+                                                  PresetReservedStackSize)),
+        Context(&Inst, Stack.get()), Entry(Func),
+        Results(Func->FuncType->NumReturns) {
+    Context.AsyncImport = Import;
+    for (size_t I = 0; I < Results.size(); ++I) {
+      Results[I].Type = Func->FuncType->getReturnTypes()[I];
+    }
+  }
+};
+
+AsyncCallResult Runtime::startAsyncCall(Instance &Inst, uint32_t FuncIdx,
+                                        const std::vector<TypedValue> &Args,
+                                        uint32_t ImportIdx) {
+  const Module *Mod = Inst.getModule();
+  if (Inst.getRuntime() != this || Inst.Async || Inst.SyncDepth ||
+      Inst.hasError() || Config.Mode != RunMode::InterpMode ||
+      Config.EnableGdbTracingHook ||
+      (Inst.hasExecutionControls() &&
+       Config.Mode != Mod->getControlledMode()) ||
+      !Mod->isValidFunc(FuncIdx) || ImportIdx >= Mod->getNumImportFunctions() ||
+      ImportIdx == Mod->getGasFuncIdx()) {
+    return {};
+  }
+  auto *Entry = Inst.getFunctionInst(FuncIdx);
+  auto *Import = Inst.getFunctionInst(ImportIdx);
+  if (Entry->Kind != FunctionKind::ByteCode || !Import->CodePtr ||
+      Import->Kind != FunctionKind::Native || Args.size() != Entry->NumParams ||
+      Import->FuncType->NumReturns > 1) {
+    return {};
+  }
+  for (size_t I = 0; I < Args.size(); ++I) {
+    if (Args[I].Type != Entry->getLocalType(I)) {
+      return {};
+    }
+  }
+  auto Scalar = [](WASMType T) {
+    return T == WASMType::I32 || T == WASMType::I64 || T == WASMType::F32 ||
+           T == WASMType::F64;
+  };
+  for (uint32_t I = 0; I < Import->NumParams; ++I) {
+    if (!Scalar(Import->getParamTypes()[I])) {
+      return {};
+    }
+  }
+  if (Import->FuncType->NumReturns &&
+      !Scalar(Import->FuncType->getReturnTypes()[0])) {
+    return {};
+  }
+  Inst.Async = std::make_shared<AsyncInvocation>(Inst, Entry, Import);
+  return runAsyncCall(Inst, Args);
+}
+
+AsyncCallResult Runtime::runAsyncCall(Instance &Inst,
+                                      const std::vector<TypedValue> &Args) {
+  using Status = AsyncCallResult::Status;
+  auto &Call = *Inst.Async;
+  auto Timer = Stats.startRecord(utils::StatisticPhase::Execution);
+  runInterpreter(Call.Context, Call.Entry, Args, Call.Results);
+  Stats.stopRecord(Timer);
+  if (Call.Context.Pending) {
+    return {Status::Pending, Call.Context.Pending, {}};
+  }
+  auto Finished = std::move(Inst.Async);
+  if (Inst.hasError()) {
+    return {Status::Trapped, {}, {}};
+  }
+  return {Status::Completed, {}, std::move(Finished->Results)};
+}
+
+AsyncCallResult
+Runtime::resumeAsyncCall(Instance &Inst, const HostCallToken &Request,
+                         const std::vector<TypedValue> &Values) {
+  if (Inst.getRuntime() != this || !Inst.Async || !Request ||
+      Request != Inst.Async->Context.Pending ||
+      Config.Mode != RunMode::InterpMode || Config.EnableGdbTracingHook ||
+      Values.size() != (Request->ReturnType == WASMType::VOID ? 0u : 1u) ||
+      (!Values.empty() && Values[0].Type != Request->ReturnType)) {
+    return {};
+  }
+  auto &Context = Inst.Async->Context;
+  if (!Values.empty()) {
+    auto *Frame = Context.getCurFrame();
+    auto Size = getWASMTypeSize(Request->ReturnType);
+    std::memcpy(Frame->ValueStackPtr, &Values[0].Value, Size);
+    Frame->ValueStackPtr += Size / sizeof(uint32_t);
+  }
+  Context.Pending.reset();
+  return runAsyncCall(Inst, {});
+}
+
+AsyncCallResult Runtime::trapAsyncCall(Instance &Inst,
+                                       const HostCallToken &Request,
+                                       const std::string &Message) {
+  if (Inst.getRuntime() != this || !Inst.Async || !Request ||
+      Request != Inst.Async->Context.Pending) {
+    return {};
+  }
+  Inst.Async.reset();
+#ifdef ZEN_ENABLE_DWASM
+  Inst.StackCost = 0;
+#endif
+  Inst.setError(getErrorWithExtraMessage(ErrorCode::CustomHostError, Message));
+  return {AsyncCallResult::Status::Trapped, {}, {}};
 }
 
 #ifdef ZEN_ENABLE_EVM

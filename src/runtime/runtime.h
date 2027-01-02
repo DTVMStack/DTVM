@@ -21,6 +21,7 @@
 #include "utils/statistics.h"
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -37,7 +38,27 @@
 #define ZEN_HAS_WASM_PRECOMPILATION
 #endif
 
+namespace zen::action {
+class InterpreterExecContext;
+} // namespace zen::action
+
 namespace zen::runtime {
+
+struct FunctionInstance;
+
+struct PendingHostCall {
+  std::vector<common::TypedValue> Arguments;
+  common::WASMType ReturnType;
+};
+
+using HostCallToken = std::shared_ptr<const PendingHostCall>;
+
+struct AsyncCallResult {
+  enum class Status { Rejected, Pending, Completed, Trapped };
+  Status State = Status::Rejected;
+  HostCallToken Request;
+  std::vector<common::TypedValue> Results;
+};
 
 struct HostGlobal {
   common::TypedValue Value;
@@ -244,6 +265,16 @@ public:
   // uses the runtime internally
   IsolationUniquePtr createUnmanagedIsolation() noexcept;
 
+  // Interpreted calls only. Service the selected import outside the VM.
+  // A rejected completion leaves the current request pending.
+  AsyncCallResult startAsyncCall(Instance &Inst, uint32_t FuncIdx,
+                                 const std::vector<TypedValue> &Args,
+                                 uint32_t ImportIdx);
+  AsyncCallResult resumeAsyncCall(Instance &Inst, const HostCallToken &Request,
+                                  const std::vector<TypedValue> &Values);
+  AsyncCallResult trapAsyncCall(Instance &Inst, const HostCallToken &Request,
+                                const std::string &Message);
+
   bool callWasmMain(Instance &Inst, std::vector<TypedValue> &Results);
 
   bool callWasmFunction(Instance &Inst, const std::string &FuncName,
@@ -434,6 +465,12 @@ private:
                            EVMMemorySpecializationProfile MemoryProfile = {});
 #endif // ZEN_ENABLE_EVM
 
+  void runInterpreter(action::InterpreterExecContext &Context,
+                      FunctionInstance *Func,
+                      const std::vector<TypedValue> &Args,
+                      std::vector<TypedValue> &Results);
+  AsyncCallResult runAsyncCall(Instance &Inst,
+                               const std::vector<TypedValue> &Args);
   void callWasmFunctionInInterpMode(Instance &Inst, uint32_t FuncIdx,
                                     const std::vector<TypedValue> &Args,
                                     std::vector<common::TypedValue> &Results);

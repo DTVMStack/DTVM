@@ -347,3 +347,13 @@ Controlled interpreter loads skip opcode fusion. Native code uses a trapping
 runtime call; folding, compare fusion and inline decoding that could skip a
 check are disabled. Uncontrolled runs keep their optimizations and omit polls.
 Fuel is not a stable cross-version gas schedule.
+
+## Host-call suspension
+
+For [cooperative async calls](../runtime/spec.md#cooperative-asynchronous-host-calls),
+direct and indirect calls share the normal native argument and stack checks.
+The selected import saves the post-call instruction pointer and the value and
+control stack cursors after popping the arguments. Resume installs the result
+and reloads the frame without pushing a second function label. The original
+function base determines the code end, and dispatch resumes at the next
+operator without charging the call again.
