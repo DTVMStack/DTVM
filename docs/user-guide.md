@@ -15,6 +15,7 @@ The current features of `ZetaEngine` are controlled using macros. The main macro
 | ZEN_ENABLE_CHECKED_ARITHMETIC | Enable overflow checks | OFF |
 | ZEN_ENABLE_VIRTUAL_STACK | Enable virtual stack | OFF |
 | ZEN_ENABLE_SPEC_TEST | Enable spec tests | OFF |
+| ZEN_ENABLE_WASM_SIMD | Interpreter-only fixed-width SIMD (requires both JITs and dWasm OFF) | OFF |
 | ZEN_ENABLE_DWASM | Enable DWASM functionality | OFF |
 | ZEN_ENABLE_ASSEMBLYSCRIPT_TEST | Enable AssemblyScript tests | OFF |
 | ZEN_ENABLE_PROFILER | Enable profiler functionality | OFF |
@@ -23,6 +24,8 @@ The current features of `ZetaEngine` are controlled using macros. The main macro
 | ZEN_ENABLE_CPU_EXCEPTION | Use CPU traps for Wasm; forced off for ARM64 MultiPass | ON |
 
 Explanation:
+
+- SIMD builds enable v128 in the community profile only. Use `--disable-simd` to opt out. Build C/C++ clients with the same definition: SIMD changes value layout. Native function imports still require scalar signatures.
 
 - `CMAKE_BUILD_TYPE` can be set to `release` or `debug`. Other configuration features can be enabled by adding the corresponding macros as needed.
 - CMake rejects EVM with SinglePass. Use a fresh build directory and pass
