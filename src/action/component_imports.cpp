@@ -23,7 +23,7 @@ std::string bindingName(std::string_view Name) {
   uint64_t Number;
   auto End = Patch.data() + Patch.size();
   auto Parsed = std::from_chars(Patch.data(), End, Number);
-  check(Parsed.ec == std::errc{} && Parsed.ptr == End);
+  check(Parsed.ptr == End && Parsed.ec == std::errc{});
   return std::string(Name.substr(0, At)) + "@0.2.0";
 }
 
