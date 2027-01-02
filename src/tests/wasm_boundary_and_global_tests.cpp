@@ -1293,7 +1293,9 @@ Bytes referenceModule(const Bytes &Tables, const std::vector<Bytes> &Bodies,
 }
 
 TEST(WasmReferenceTypes, StrictProfilesKeepMvpTableOnly) {
-  const auto Legacy = referenceModule({1, 0x70, 0, 1}, {{0x41, 42}});
+  const auto Legacy =
+      referenceModule({1, 0x70, 0, 1}, {{0x41, 42}, {0x41, 0, 0x11, 0, 0}},
+                      {1, 0, 0x41, 0, 0x0b, 1, 0});
   const std::vector<Bytes> Extensions = {
       referenceModule({}, {{0x12, 0}}),
       referenceModule({1, 0x70, 0, 1}, {{0x41, 0, 0x13, 0, 0}}),
@@ -1303,13 +1305,23 @@ TEST(WasmReferenceTypes, StrictProfilesKeepMvpTableOnly) {
       referenceModule({1, 0x70, 0, 0}, {{0xfc, 16, 0}}),
       referenceModule({1, 0x70, 0, 1}, {{0x41, 0, 0x11, 0, 0x80, 0}})};
   for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict()}) {
-    auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
-    Config.Features = Features;
-    auto RT = Runtime::newRuntime(Config);
-    ASSERT_NE(RT, nullptr);
-    ASSERT_TRUE(bool(RT->loadModule("mvp", Legacy.data(), Legacy.size())));
-    for (const auto &Wasm : Extensions)
-      EXPECT_FALSE(bool(RT->loadModule("reject", Wasm.data(), Wasm.size())));
+    for (const auto &Spec : getEngineMatrix()) {
+      SCOPED_TRACE(Spec.Label);
+      auto Config = makeConfig(Spec, false);
+      Config.Features = Features;
+      auto RT = Runtime::newRuntime(Config);
+      ASSERT_NE(RT, nullptr);
+      auto Mod = RT->loadModule("mvp", Legacy.data(), Legacy.size());
+      ASSERT_TRUE(bool(Mod));
+      ASSERT_FALSE((*Mod)->usesReferenceTypes());
+      auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+      ASSERT_TRUE(bool(Inst));
+      std::vector<TypedValue> Results;
+      ASSERT_TRUE(callCleared(*RT, **Inst, 1, {}, Results));
+      EXPECT_EQ(Results.at(0).Value.I32, 42);
+      for (const auto &Wasm : Extensions)
+        EXPECT_FALSE(bool(RT->loadModule("reject", Wasm.data(), Wasm.size())));
+    }
   }
 #ifdef ZEN_ENABLE_DWASM
   auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
@@ -1319,6 +1331,67 @@ TEST(WasmReferenceTypes, StrictProfilesKeepMvpTableOnly) {
 }
 
 #ifndef ZEN_ENABLE_DWASM
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+TEST(WasmReferenceTypes, NativeIndirectCallAfterGrowthAndTraps) {
+  Bytes Wasm;
+  appendHeader(Wasm);
+  Bytes Types{2};
+  addFuncType(Types, {}, {kI32});
+  addFuncType(Types, {}, {0x70});
+  appendSection(Wasm, kSecType, Types);
+  appendSection(Wasm, kSecFunction, {7, 0, 1, 0, 0, 0, 0, 0});
+  appendSection(Wasm, 4, {2, 0x70, 1, 0, 2, 0x70, 0, 1});
+  appendSection(Wasm, 9, {1, 3, 0, 2, 0, 1}); // declare functions 0 and 1
+  Bytes Code{7};
+  addCodeBody(Code, {}, {0x41, 42});
+  addCodeBody(Code, {}, {0xd2, 0});
+  // Grow table zero from empty with a funcref returned by a direct call.
+  addCodeBody(Code, {},
+              {0x10, 1, 0x41, 1, 0xfc, 15, 0, 0x1a, 0x41, 0, 0x11, 0, 0});
+  addCodeBody(Code, {}, {0x41, 0, 0x11, 0, 1}); // null
+  addCodeBody(Code, {}, {0x41, 1, 0x11, 0, 1}); // out of bounds
+  addCodeBody(
+      Code, {},
+      {0x41, 0, 0xd2, 1, 0x26, 1, 0x41, 0, 0x11, 0, 1}); // wrong signature
+  addCodeBody(Code, {}, {0x41, 0x7f, 0x25, 1, 0xd1});    // table.get(-1)
+  appendSection(Wasm, kSecCode, Code);
+
+  for (const auto &Spec : getEngineMatrix()) {
+    if (Spec.Mode != RunMode::MultipassMode)
+      continue;
+    SCOPED_TRACE(Spec.Label);
+    auto Config = makeConfig(Spec, false);
+    Config.EnableModuleCodeCache = true;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    auto Mod = RT->loadModule("native", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Mod));
+    EXPECT_FALSE((*Mod)->getCachedJITArtifact());
+    auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+    ASSERT_TRUE(bool(Inst));
+    for (uint32_t I = 0; I < 7; ++I)
+      ASSERT_NE((*Inst)->getFunctionInst(I)->JITCodePtr, nullptr);
+
+    // Give the interpreter a different valid answer without modifying the
+    // module bytecode used by the lazy compiler. A fallback would return 7.
+    static constexpr uint8_t InterpreterBody[] = {0x41, 7, 0x0b};
+    (*Inst)->getFunctionInst(0)->CodePtr = InterpreterBody;
+    std::vector<TypedValue> Results;
+    ASSERT_TRUE(callCleared(*RT, **Inst, 2, {}, Results));
+    EXPECT_EQ(Results.at(0).Value.I32, 42);
+    for (auto [Index, Expected] : std::vector<std::pair<uint32_t, ErrorCode>>{
+             {3, ErrorCode::UninitializedElement},
+             {4, ErrorCode::UndefinedElement},
+             {5, ErrorCode::IndirectCallTypeMismatch},
+             {6, ErrorCode::UndefinedElement}}) {
+      (*Inst)->clearError();
+      ASSERT_FALSE(callCleared(*RT, **Inst, Index, {}, Results));
+      EXPECT_EQ((*Inst)->getError().getCode(), Expected);
+    }
+  }
+}
+#endif
+
 TEST(WasmReferenceTypes, GrowFillCopyAndIndirectCall) {
   const auto Wasm = referenceModule(
       {2, 0x70, 0, 1, 0x70, 1, 1, 4},

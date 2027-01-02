@@ -220,7 +220,8 @@ Error Runtime::precompileModule(const std::string &Filename, Bytes &Artifact) {
     require(!Filename.empty(), "missing Wasm file");
     auto Mod = Module::parseModule(
         *this, CodeHolder::newFileCodeHolder(*this, Filename), "");
-    require(!Mod->usesReferenceTypes(), "reference types require interpreter");
+    require(!Mod->usesReferenceTypes(),
+            "precompiled modules do not support reference types");
     Artifact = encode(*Mod, Config);
     return getError(ErrorCode::NoError);
   } catch (const Error &Err) {
@@ -275,7 +276,8 @@ Runtime::loadPrecompiledModule(const std::string &Filename,
     }
     auto Mod = Module::parseModule(
         *this, CodeHolder::newRawDataCodeHolder(*this, Wasm, WasmSize), "");
-    require(!Mod->usesReferenceTypes(), "reference types require interpreter");
+    require(!Mod->usesReferenceTypes(),
+            "precompiled modules do not support reference types");
     install(*Mod, Data, Config);
     Mod->getMemoryAllocator();
     Mod->setName(Name->release());

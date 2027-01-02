@@ -810,10 +810,10 @@ static bool preferDemandOnlyLoops(runtime::Module &Module,
   const auto &Config = Module.getRuntime()->getConfig();
   const auto &Exports = Module.getExportedFuncIdxs();
   const auto Count = Module.getNumInternalFunctions();
-  if (Count > MaxFunctions || Exports.size() != 1 ||
-      Module.getNumImportFunctions() || Module.getStartFuncIdx() != -1u ||
-      Config.EnableLazyPrivateTiering || Config.DisableMultipassGreedyRA ||
-      Config.LazyAutoGreedyBudgetMs ||
+  if (Module.usesReferenceTypes() || Count > MaxFunctions ||
+      Exports.size() != 1 || Module.getNumImportFunctions() ||
+      Module.getStartFuncIdx() != -1u || Config.EnableLazyPrivateTiering ||
+      Config.DisableMultipassGreedyRA || Config.LazyAutoGreedyBudgetMs ||
       !zen::singlepass::Tier0SinglepassCompiler::isSupported())
     return false;
 
@@ -1255,7 +1255,8 @@ bool LazyJITCompiler::isExportedOrStartFunc(uint32_t RealFuncIdx) const {
 
 bool LazyJITCompiler::canUseTier0Singlepass() const {
 #ifdef ZEN_MULTIPASS_LAZY_TIER0_SINGLEPASS
-  return ThreadPool && zen::singlepass::Tier0SinglepassCompiler::isSupported();
+  return ThreadPool && !WasmMod->usesReferenceTypes() &&
+         zen::singlepass::Tier0SinglepassCompiler::isSupported();
 #else
   return false;
 #endif

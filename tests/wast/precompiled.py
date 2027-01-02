@@ -73,6 +73,19 @@ def test(folder):
         second.write_bytes(bad)
         run(second, *load, reject=True)
 
+    # Native MultiPass execution does not extend the SinglePass image ABI.
+    wat.write_text('(module (func (result i32) ref.null func ref.is_null))')
+    subprocess.run(['wat2wasm', wat, '-o', wasm], check=True)
+    unsupported = 'precompiled modules do not support reference types'
+    assert unsupported in run(wasm, '--precompile', controlled, reject=True)
+    assert not controlled.exists()
+    refs = wasm.read_bytes()
+    original_size = struct.unpack_from('<I', data, 8)[0]
+    payload = (data[:8] + struct.pack('<I', len(refs)) + data[12:24] +
+               refs + data[24 + original_size:-32])
+    second.write_bytes(payload + hashlib.blake2b(payload, digest_size=32).digest())
+    assert unsupported in run(second, *load, reject=True)
+
     # Recompute the checksum so each structural check is exercised directly.
     magic, version, size, code, count, slots = struct.unpack_from('<6I', data)
     assert magic == int.from_bytes(b'DTVM', 'little') and version == 1 and slots

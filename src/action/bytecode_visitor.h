@@ -424,10 +424,39 @@ private:
         break;
       }
 
-      case Opcode::CALL_INDIRECT:
+      case Opcode::CALL_INDIRECT: {
+        uint32_t TableIdx;
         Ip = readSafeLEBNumber(Ip, IpEnd, U32);
-        Ip++; // Skip table index(0)
-        handleCallIndirect(U32, 0);
+        Ip = readSafeLEBNumber(Ip, IpEnd, TableIdx);
+        handleCallIndirect(U32, TableIdx);
+        break;
+      }
+
+      case Opcode::REF_NULL:
+      case Opcode::REF_FUNC:
+      case Opcode::REF_IS_NULL:
+      case Opcode::TABLE_GET:
+      case Opcode::TABLE_SET:
+        if constexpr (SinglePass) {
+          throw common::getError(ErrorCode::UnsupportedOpcode);
+        } else {
+          if (Opcode == Opcode::REF_NULL) {
+            push(
+                Builder.handleRefNull(common::getWASMRefTypeFromOpcode(*Ip++)));
+          } else if (Opcode == Opcode::REF_IS_NULL) {
+            push(Builder.handleRefIsNull(pop()));
+          } else {
+            Ip = readSafeLEBNumber(Ip, IpEnd, U32);
+            if (Opcode == Opcode::REF_FUNC) {
+              push(Builder.handleRefFunc(U32));
+            } else if (Opcode == Opcode::TABLE_GET) {
+              push(Builder.handleTableGet(U32, pop()));
+            } else {
+              Operand Value = pop();
+              Builder.handleTableSet(U32, pop(), Value);
+            }
+          }
+        }
         break;
 
       case Opcode::DROP:
@@ -1123,6 +1152,27 @@ private:
           handleMemoryFill();
           break;
         }
+        case common::WasmFCOpcode::TABLE_SIZE:
+        case common::WasmFCOpcode::TABLE_GROW:
+        case common::WasmFCOpcode::TABLE_FILL:
+          if constexpr (SinglePass) {
+            throw common::getError(ErrorCode::UnsupportedOpcode);
+          } else {
+            Ip = readSafeLEBNumber(Ip, IpEnd, U32);
+            auto Kind = static_cast<common::WasmFCOpcode>(SubOp);
+            if (Kind == common::WasmFCOpcode::TABLE_SIZE) {
+              push(Builder.handleTableSize(U32));
+            } else {
+              Operand Len = pop();
+              Operand Value = pop();
+              if (Kind == common::WasmFCOpcode::TABLE_GROW) {
+                push(Builder.handleTableGrow(U32, Value, Len));
+              } else {
+                Builder.handleTableFill(U32, pop(), Value, Len);
+              }
+            }
+          }
+          break;
         case common::WasmFCOpcode::TABLE_INIT: {
           uint32_t ElemIdx = 0;
           uint32_t TableIdx = 0;

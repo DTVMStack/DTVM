@@ -532,6 +532,10 @@ public:
 
   bool isMemory64() const { return Memory64; }
   bool usesReferenceTypes() const { return UsesReferenceTypes; }
+  bool usesInterpreter(common::RunMode Mode) const {
+    return Mode == common::RunMode::InterpMode ||
+           (usesReferenceTypes() && Mode != common::RunMode::MultipassMode);
+  }
   void requireReferenceTypes() {
     if (!Features.ReferenceTypes) {
       throw common::getError(common::ErrorCode::UnsupportedOpcode);
