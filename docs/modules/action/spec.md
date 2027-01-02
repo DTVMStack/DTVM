@@ -30,6 +30,12 @@ The action module is responsible for DTVM's **module loading**, **WASM interpret
 
 ### 1. Module Loading Pipeline
 
+In SIMD builds the function loader requires both `SIMD` and `RelaxedSIMD` for
+`0xfd` subopcodes `0x100..0x113`. The evaluator uses fixed-width semantics
+where permitted (including bitselect and saturating conversions), fused
+multiply-add with canonical NaNs, and signed byte products with wrapping
+16-bit pair sums before widening in dot-add.
+
 ```
 WASM binary ──► ModuleLoader ──► runtime::Module
                                     │

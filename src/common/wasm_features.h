@@ -33,7 +33,7 @@ struct WasmFeatures {
 
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool SIMD = false;
-
+  bool RelaxedSIMD = false;
 #endif
   bool Memory64 = false;
 
@@ -76,7 +76,7 @@ struct WasmFeatures {
 
   constexpr bool operator==(const WasmFeatures &Other) const {
 #ifdef ZEN_ENABLE_WASM_SIMD
-    if (SIMD != Other.SIMD)
+    if (SIMD != Other.SIMD || RelaxedSIMD != Other.RelaxedSIMD)
       return false;
 #endif
     return Memory64 == Other.Memory64 && SignExt == Other.SignExt &&

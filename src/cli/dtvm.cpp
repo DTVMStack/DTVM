@@ -206,6 +206,7 @@ int main(int argc, char *argv[]) {
   bool DisableExtendedConst = false;
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool DisableSIMD = false;
+  bool EnableRelaxedSIMD = false;
 #endif
   bool EnableTypedSelect = false;
   bool DisableTypedSelect = false;
@@ -453,8 +454,12 @@ int main(int argc, char *argv[]) {
                    "Disable WebAssembly extended-const proposal")
         ->excludes(EnableECOpt);
 #ifdef ZEN_ENABLE_WASM_SIMD
-    CLIParser->add_flag("--disable-simd", DisableSIMD,
-                        "Disable fixed-width WebAssembly SIMD");
+    auto *DisableSIMDOpt = CLIParser->add_flag(
+        "--disable-simd", DisableSIMD, "Disable WebAssembly SIMD");
+    CLIParser
+        ->add_flag("--enable-relaxed-simd", EnableRelaxedSIMD,
+                   "Enable relaxed SIMD in the community profile")
+        ->excludes(DisableSIMDOpt);
 #endif
     auto *EnableTSOpt =
         CLIParser->add_flag("--enable-typed-select", EnableTypedSelect,
@@ -499,6 +504,7 @@ int main(int argc, char *argv[]) {
 #ifdef ZEN_ENABLE_WASM_SIMD
   if (DisableSIMD)
     Config.Features.SIMD = false;
+  Config.Features.RelaxedSIMD = Config.Features.SIMD && EnableRelaxedSIMD;
 #endif
   if (EnableTypedSelect) {
     Config.Features.TypedSelect = true;

@@ -125,10 +125,11 @@ declarations cannot exceed 65,536 pages and growth to 4 GiB fails. Memory64
 imports, active data segments, bulk memory operations and SIMD instructions
 are not supported. Both JITs, Wasm 1.0 and strict dWasm reject memory64.
 
-Fixed-width Core Wasm SIMD is experimental. Configure with
+Core Wasm SIMD is experimental. Configure with
 `-DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=OFF` for the
 community interpreter. Both JITs and dWasm must be off. The Wasm 1.0 and
-dWasm strict profiles reject SIMD even in this build. See the
+dWasm strict profiles reject SIMD even in this build. Relaxed SIMD additionally
+requires `--enable-relaxed-simd` or `Config.Features.RelaxedSIMD = true`. See the
 [build options](docs/user-guide.md) for embedding requirements.
 
 DTVM also provides a standalone singlepass JIT and an interpreter by default. User can try this simple version via below instructions

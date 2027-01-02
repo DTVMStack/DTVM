@@ -200,8 +200,41 @@ Vector memoryOp(const Instruction &Inst, Vector Address, Vector Value,
   return Value;
 }
 
+template <typename T>
+Vector relaxedMadd(Vector A, Vector B, Vector C, bool Negate) {
+  return lanes<T>([&](unsigned I) {
+    T X = A.get<T>(I);
+    return canonical(std::fma(Negate ? -X : X, B.get<T>(I), C.get<T>(I)));
+  });
+}
+
+// Choose signed bytes and wrap each pair before widening for dot-add.
+Vector relaxedDot(Vector A, Vector B) {
+  auto Product = [&](unsigned I) {
+    return A.get<int8_t>(I) * B.get<int8_t>(I);
+  };
+  return lanes<uint16_t>([&](unsigned I) {
+    return uint16_t(Product(2 * I) + Product(2 * I + 1));
+  });
+}
+
 Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
   switch (Inst.Opcode) {
+  case F32X4_RELAXED_MADD:
+  case F32X4_RELAXED_NMADD:
+    return relaxedMadd<float>(A, B, C, Inst.Opcode == F32X4_RELAXED_NMADD);
+  case F64X2_RELAXED_MADD:
+  case F64X2_RELAXED_NMADD:
+    return relaxedMadd<double>(A, B, C, Inst.Opcode == F64X2_RELAXED_NMADD);
+  case I16X8_RELAXED_DOT_I8X16_I7X16_S:
+    return relaxedDot(A, B);
+  case I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S: {
+    Vector Pairs = relaxedDot(A, B);
+    return lanes<uint32_t>([&](unsigned I) {
+      return C.get<uint32_t>(I) + Pairs.get<int16_t>(2 * I) +
+             Pairs.get<int16_t>(2 * I + 1);
+    });
+  }
   case V128_CONST:
     std::memcpy(A.Data, Inst.Bytes, 16);
     return A;
@@ -210,6 +243,7 @@ Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
       unsigned J = Inst.Bytes[I];
       return (J < 16 ? A : B).Data[J % 16];
     });
+  case I8X16_RELAXED_SWIZZLE:
   case I8X16_SWIZZLE:
     return lanes<uint8_t>(
         [&](unsigned I) { return B.Data[I] < 16 ? A.Data[B.Data[I]] : 0; });
@@ -223,6 +257,10 @@ Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
     return binary<uint64_t>(A, B, std::bit_xor<>{});
   case V128_ANDNOT:
     return binary<uint64_t>(A, B, [](auto X, auto Y) { return X & ~Y; });
+  case I8X16_RELAXED_LANESELECT:
+  case I16X8_RELAXED_LANESELECT:
+  case I32X4_RELAXED_LANESELECT:
+  case I64X2_RELAXED_LANESELECT:
   case V128_BITSELECT:
     return lanes<uint8_t>([&](unsigned I) {
       return (A.Data[I] & C.Data[I]) | (B.Data[I] & ~C.Data[I]);
@@ -236,6 +274,7 @@ Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
       };
       return Product(2 * I) + Product(2 * I + 1);
     });
+  case I16X8_RELAXED_Q15MULR_S:
   case I16X8_Q15MULR_SAT_S:
     return binary<int16_t>(A, B, [](int X, int Y) {
       return saturate<int16_t>((X * Y + 0x4000) >> 15);
@@ -704,8 +743,10 @@ Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
     return binary<float>(A, B, [](auto X, auto Y) { return canonical(X * Y); });
   case F32X4_DIV:
     return binary<float>(A, B, [](auto X, auto Y) { return canonical(X / Y); });
+  case F32X4_RELAXED_MIN:
   case F32X4_MIN:
     return binary<float>(A, B, [](auto X, auto Y) { return minimum(X, Y); });
+  case F32X4_RELAXED_MAX:
   case F32X4_MAX:
     return binary<float>(A, B, [](auto X, auto Y) { return maximum(X, Y); });
   case F32X4_PMIN:
@@ -733,17 +774,21 @@ Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
   case F64X2_DIV:
     return binary<double>(A, B,
                           [](auto X, auto Y) { return canonical(X / Y); });
+  case F64X2_RELAXED_MIN:
   case F64X2_MIN:
     return binary<double>(A, B, [](auto X, auto Y) { return minimum(X, Y); });
+  case F64X2_RELAXED_MAX:
   case F64X2_MAX:
     return binary<double>(A, B, [](auto X, auto Y) { return maximum(X, Y); });
   case F64X2_PMIN:
     return binary<double>(A, B, [](auto X, auto Y) { return Y < X ? Y : X; });
   case F64X2_PMAX:
     return binary<double>(A, B, [](auto X, auto Y) { return X < Y ? Y : X; });
+  case I32X4_RELAXED_TRUNC_F32X4_S:
   case I32X4_TRUNC_SAT_F32X4_S:
     return lanes<int32_t>(
         [&](unsigned I) { return saturate<int32_t>(A.get<float>(I)); });
+  case I32X4_RELAXED_TRUNC_F32X4_U:
   case I32X4_TRUNC_SAT_F32X4_U:
     return lanes<uint32_t>(
         [&](unsigned I) { return saturate<uint32_t>(A.get<float>(I)); });
@@ -753,10 +798,12 @@ Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
   case F32X4_CONVERT_I32X4_U:
     return lanes<float>(
         [&](unsigned I) { return static_cast<float>(A.get<uint32_t>(I)); });
+  case I32X4_RELAXED_TRUNC_F64X2_S_ZERO:
   case I32X4_TRUNC_SAT_F64X2_S_ZERO:
     return lanes<int32_t>([&](unsigned I) {
       return I < 2 ? saturate<int32_t>(A.get<double>(I)) : 0;
     });
+  case I32X4_RELAXED_TRUNC_F64X2_U_ZERO:
   case I32X4_TRUNC_SAT_F64X2_U_ZERO:
     return lanes<uint32_t>([&](unsigned I) {
       return I < 2 ? saturate<uint32_t>(A.get<double>(I)) : 0;
