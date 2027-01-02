@@ -42,9 +42,34 @@ uint32_t readWord(const uint8_t *P) {
   return Value;
 }
 
+constexpr uint32_t wasmFeatureBits(const WasmFeatures &F) {
+  return F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
+         F.MutableGlobals << 3 | F.ExtendedConst << 4 | F.TypedSelect << 5 |
+         F.MultiValue << 6 | F.Memory64 << 10 | F.GcI31 << 12;
+}
+
+static_assert(
+    [] {
+      auto Features = WasmFeatures::communityDefault();
+      Features.Memory64 = false;
+      const auto Without = wasmFeatureBits(Features);
+      Features.Memory64 = true;
+      return (Without ^ wasmFeatureBits(Features)) == (1u << 10);
+    }(),
+    "memory64 must have a distinct precompiled compatibility bit");
+
+static_assert(
+    [] {
+      auto Features = WasmFeatures::communityDefault();
+      Features.GcI31 = false;
+      const auto Without = wasmFeatureBits(Features);
+      Features.GcI31 = true;
+      return (Without ^ wasmFeatureBits(Features)) == (1u << 12);
+    }(),
+    "GC i31 must have a distinct precompiled compatibility bit");
+
 Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   auto Key = ModuleCodeCache::buildConfigKey(Mod, Config);
-  const auto &F = Config.Features;
   Bytes Out;
   append(Out, Key.TargetArch);
 #ifdef ZEN_BUILD_TARGET_AARCH64
@@ -62,9 +87,7 @@ Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   append(Out, Key.Mode);
   append(Out, Key.UseSoftLinearMemoryCheck);
   append(Out, Key.HasCheckedArithmeticImports);
-  append(Out, F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
-                  F.MutableGlobals << 3 | F.ExtendedConst << 4 |
-                  F.TypedSelect << 5 | F.MultiValue << 6 | F.GcI31 << 12);
+  append(Out, wasmFeatureBits(Config.Features));
   append(Out, sizeof(Instance));
   append(Out, sizeof(Module));
   constexpr char ABI[] = ZEN_IMAGE_ABI;

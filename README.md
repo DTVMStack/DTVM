@@ -118,6 +118,13 @@ uses local count instead of measured spills and changes only future calls.
 
 ### Other Modes
 
+Experimental Core memory64 is available with `-m interpreter --wasm-profile community`.
+One module-defined memory can use i64 addresses, scalar loads/stores and i64
+`memory.size`/`memory.grow`. The existing allocation limits still apply:
+declarations cannot exceed 65,536 pages and growth to 4 GiB fails. Memory64
+imports, active data segments, bulk memory operations and SIMD instructions
+are not supported. Both JITs, Wasm 1.0 and strict dWasm reject memory64.
+
 The community profile supports a [stack-only subset of Core Wasm GC](docs/changes/2027-01-02-gc-i31/README.md):
 `ref.i31`, `i31.get_s` and `i31.get_u`. It does not provide a GC heap,
 nullable references or reference signatures. Use `--disable-gc-i31` to opt
