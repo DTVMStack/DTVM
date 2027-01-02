@@ -17,6 +17,26 @@ using Type = InterfaceType;
 constexpr size_t MaxShape = 2048;
 
 std::string named(std::string_view Name, const std::string &Shape) {
+  static const std::map<std::string_view, std::string_view> Filesystem = {
+      {"descriptor-type", "enum<unknown,block-device,character-device,"
+                          "directory,fifo,symbolic-link,regular-file,socket>"},
+      {"path-flags", "flags<symlink-follow>"},
+      {"open-flags", "flags<create,directory,exclusive,truncate>"},
+      {"descriptor-flags",
+       "flags<read,write,file-integrity-sync,data-integrity-sync,requested-"
+       "write-sync,mutate-directory>"},
+      {"error-code",
+       "enum<access,would-block,already,bad-descriptor,busy,deadlock,quota,"
+       "exist,file-too-large,illegal-byte-sequence,in-progress,interrupted,"
+       "invalid,io,is-directory,loop,too-many-links,message-size,name-too-long,"
+       "no-device,no-entry,no-lock,insufficient-memory,insufficient-space,not-"
+       "directory,not-empty,not-recoverable,unsupported,no-tty,no-such-device,"
+       "overflow,not-permitted,pipe,read-only,invalid-seek,text-file-busy,"
+       "cross-device>"}};
+  auto File = Filesystem.find(Name);
+  if (File != Filesystem.end() && File->second == Shape) {
+    return "fs-" + std::string(Name);
+  }
   static const std::map<std::string_view, std::string_view> Shapes = {
       {"stream-error", "variant<last-operation-failed:+error,closed:_>"},
       {"ip-address-family", "enum<ipv4,ipv6>"},
@@ -122,6 +142,7 @@ struct Decoder {
     return Tag ? value() : "_";
   }
   std::string fields(uint8_t Tag) {
+    bool LabelsOnly = Tag == 0x6d || Tag == 0x6e;
     std::string Shape;
     uint32_t Count = R.u32();
     check(Count <= 64);
@@ -136,14 +157,14 @@ struct Decoder {
                                       "opqrstuvwxyz0123456789-") ==
                   std::string_view::npos);
         Shape += Label;
-        if (Tag != 0x6d) {
+        if (!LabelsOnly) {
           Shape += ':';
         }
       }
       if (Tag == 0x71) {
         Shape += optional();
         R.expect(0);
-      } else if (Tag != 0x6d) {
+      } else if (!LabelsOnly) {
         Shape += value();
       }
       check(Shape.size() <= MaxShape);
@@ -170,6 +191,8 @@ struct Decoder {
       return {Type::Value, "list<" + value() + ">"};
     case 0x6f:
       return {Type::Value, "tuple<" + fields(Tag) + ">"};
+    case 0x6e:
+      return {Type::Value, "flags<" + fields(Tag) + ">"};
     case 0x6d:
       return {Type::Value, "enum<" + fields(Tag) + ">"};
     case 0x6b:
@@ -252,6 +275,10 @@ void Interfaces::importInstance(Reader &R) {
   check(!Def.Functions.empty() || !Def.Resources.empty());
   for (auto &[Field, T] : Def.Types) {
     if (T.Kind == Type::Value) {
+      if (T.Shape.rfind("fs-", 0) == 0) {
+        check(Name == "wasi:filesystem/types@0.2.0");
+        continue;
+      }
       auto Owner = T.Shape == "stream-error" ? "wasi:io/streams@0.2.0"
                    : (T.Shape == "http-error-code" ||
                       Field.find("-payload") != std::string_view::npos)

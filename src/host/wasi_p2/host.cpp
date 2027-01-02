@@ -18,6 +18,7 @@ using common::WASMType;
 using runtime::Instance;
 using runtime::TypeEntry;
 enum class Kind {
+  Descriptor,
   Input,
   Output,
   TerminalInput,
@@ -44,6 +45,7 @@ struct Resource {
   U Status = 0;
   size_t Permit = 0;
   Wide RemainingNs = 0;
+  bool Directory = false;
   explicit Resource(Kind Type) : Type(Type) {}
 };
 
@@ -118,6 +120,11 @@ struct Context {
   }
 };
 
+static bool leafName(std::string_view Name) {
+  return !Name.empty() && Name != "." && Name != ".." &&
+         Name.find_first_of("/\\:\0", 0, 4) == std::string_view::npos;
+}
+
 std::shared_ptr<Context> create(Config Options) {
   auto Validate = [](const std::string &S) {
     if (S.size() > 65536 ||
@@ -135,6 +142,14 @@ std::shared_ptr<Context> create(Config Options) {
   }
   if (Options.InitialCwd) {
     Validate(*Options.InitialCwd);
+  }
+  if (Options.PreopenedFiles) {
+    for (const auto &[Name, Data] : *Options.PreopenedFiles) {
+      Validate(Name);
+      if (!leafName(Name)) {
+        throw common::getError(ErrorCode::InvalidArgument);
+      }
+    }
   }
   for (const auto &Entry : Options.HTTPS) {
     if (Entry.second < 100 || Entry.second > 599) {
@@ -268,6 +283,84 @@ template <bool Environment> void strings(Context &C, Memory M, U Result) {
   store(Ret, Ptr);
   store(Ret + 4, Count);
 }
+void directories(Context &C, Memory M, U Result) {
+  auto *Ret = M.range(Result, 8, 4);
+  U Ptr = 0;
+  if (C.Options.PreopenedFiles) {
+    Ptr = allocate(C, M, 12, 4);
+    auto *Item = M.range(Ptr, 12, 4);
+    lowerBytes(C, M, Item + 4, ".");
+    U Id = C.add(Kind::Descriptor);
+    C.get(Id, Kind::Descriptor).Directory = true;
+    store(Item, Id);
+  }
+  store(Ret, Ptr);
+  store(Ret + 4, C.Options.PreopenedFiles.has_value());
+}
+
+enum class FileError : uint8_t {
+  BadDescriptor = 3,
+  Invalid = 12,
+  NoEntry = 20,
+  NotDirectory = 24,
+  NotPermitted = 31,
+  ReadOnly = 33
+};
+void fileError(uint8_t *Ret, FileError Error) {
+  Ret[0] = 1;
+  Ret[4] = static_cast<uint8_t>(Error);
+}
+void openAt(Context &C, Memory M, U Id, U PathFlags, U Ptr, U Size, U OpenFlags,
+            U Flags, U Result) {
+  auto &Base = C.get(Id, Kind::Descriptor);
+  auto Path = M.string(Ptr, Size);
+  auto *Ret = M.range(Result, 8, 4);
+  if (!Base.Directory) {
+    return fileError(Ret, FileError::NotDirectory);
+  }
+  if (PathFlags > 1 || OpenFlags > 15 || Flags > 63) {
+    return fileError(Ret, FileError::Invalid);
+  }
+  constexpr U Read = 1, Write = 2, MutateDirectory = 32;
+  constexpr U Create = 1, Directory = 2, Truncate = 8;
+  if ((Flags & (Write | MutateDirectory)) ||
+      (OpenFlags & (Create | Truncate))) {
+    return fileError(Ret, FileError::ReadOnly);
+  }
+  if (!leafName(Path) || (OpenFlags & ~Directory) || Flags != Read) {
+    return fileError(Ret, FileError::NotPermitted);
+  }
+  const auto &Files = *C.Options.PreopenedFiles;
+  auto It = Files.find(Path);
+  if (It == Files.end()) {
+    return fileError(Ret, FileError::NoEntry);
+  }
+  if (OpenFlags & Directory) {
+    return fileError(Ret, FileError::NotDirectory);
+  }
+  U File = C.add(Kind::Descriptor);
+  C.get(File, Kind::Descriptor).Input = It->second;
+  Ret[0] = 0;
+  store(Ret + 4, File);
+}
+void descriptorType(Context &C, Memory M, U Id, U Result) {
+  auto *Ret = M.range(Result, 2);
+  Ret[0] = 0;
+  Ret[1] = C.get(Id, Kind::Descriptor).Directory ? 3 : 6;
+}
+void fileRead(Context &C, Memory M, U Id, Wide Length, Wide Offset, U Result) {
+  auto &File = C.get(Id, Kind::Descriptor);
+  auto *Ret = M.range(Result, 16, 4);
+  if (File.Directory) {
+    return fileError(Ret, FileError::BadDescriptor);
+  }
+  auto Data = File.Input.substr(std::min<Wide>(Offset, File.Input.size()),
+                                std::min<Wide>(Length, 16384));
+  Ret[0] = 0;
+  lowerBytes(C, M, Ret + 4, Data);
+  Ret[12] = Data.empty();
+}
+
 void cwd(Context &C, Memory M, U Result) {
   auto *Ret = M.range(Result, 12, 4);
   Ret[0] = C.Options.InitialCwd.has_value();
@@ -540,6 +633,7 @@ Binding bind(const char *Sig,
 }
 
 constexpr auto Streams = "wasi:io/streams@0.2.0";
+constexpr auto Filesystem = "wasi:filesystem/types@0.2.0";
 constexpr auto Poll = "wasi:io/poll@0.2.0";
 constexpr auto Lookup = "wasi:sockets/ip-name-lookup@0.2.0";
 constexpr auto TCP = "wasi:sockets/tcp@0.2.0";
@@ -549,6 +643,7 @@ struct ResourceExport {
   Binding Drop;
 };
 const ResourceExport Resources[] = {
+    {Filesystem, "descriptor", bind<release<Kind::Descriptor>>("")},
     {"wasi:cli/terminal-input@0.2.0", "terminal-input",
      bind<release<Kind::TerminalInput>>("")},
     {"wasi:cli/terminal-output@0.2.0", "terminal-output",
@@ -572,6 +667,22 @@ struct FunctionExport {
   Binding Function;
 };
 const FunctionExport Functions[] = {
+    {"wasi:filesystem/preopens@0.2.0", "get-directories",
+     bind<directories>("()->list<tuple<+descriptor,string>>",
+                       CanonicalOptions::Realloc)},
+    {Filesystem, "[method]descriptor.open-at",
+     bind<openAt>("(self:&descriptor,path-flags:fs-path-flags,path:string,open-"
+                  "flags:fs-open-flags,flags:fs-descriptor-flags)->result<+"
+                  "descriptor,fs-error-code>",
+                  CanonicalOptions::Memory)},
+    {Filesystem, "[method]descriptor.get-type",
+     bind<descriptorType>(
+         "(self:&descriptor)->result<fs-descriptor-type,fs-error-code>",
+         CanonicalOptions::Memory)},
+    {Filesystem, "[method]descriptor.read",
+     bind<fileRead>("(self:&descriptor,length:u64,offset:u64)->result<tuple<"
+                    "list<u8>,bool>,fs-error-code>",
+                    CanonicalOptions::Realloc)},
     {"wasi:clocks/monotonic-clock@0.2.0", "subscribe-duration",
      bind<subscribeDuration>("(when:u64)->+pollable")},
     {"wasi:cli/terminal-stdin@0.2.0", "get-terminal-stdin",

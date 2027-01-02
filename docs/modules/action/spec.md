@@ -210,6 +210,18 @@ a standalone import-free, memoryless allocator exporting `cabi_realloc`.
 This does not support general toolchain adapters, arbitrary worlds or dWasm.
 See the [host contract](../host/spec.md#wasi-020-fixtures) for capabilities.
 
+The [filesystem component](../../../src/tests/components/wasi-p2-files.wat)
+uses named filesystem flags and enums checked by ordered label and interface.
+Regenerate it with the same commands below, substituting `wasi-p2-files`
+for `wasi-p2`. Compare the positional read with Wasmtime 52.0.1:
+
+```sh
+dir=$(mktemp -d)
+printf abc > "$dir/note"
+wasmtime run --dir "$dir::." --invoke 'probe(128,4,0,1,1)' src/tests/components/wasi-p2-files.wasm
+# 354 = 256 + ASCII b. Without --dir the result is 255.
+```
+
 Regenerate the test binary from the repository root with wasm-tools 1.239.0:
 
 ```sh

@@ -86,6 +86,20 @@ timers nor terminal detection access the OS.
 At most 1,024 live handles are allowed. Drop children before their parent;
 wrong-kind and stale handles trap.
 
+Set `options.PreopenedFiles.emplace().emplace("note", "abc")` to grant
+one read-only directory named `.` with a regular file named `note`.
+An absent map grants no directories; an empty map grants an empty directory.
+Names must be nonempty UTF-8 leaf names, not `.` or `..`, with no slash,
+backslash, colon or NUL. Invalid configuration fails at load. There is no
+path normalization, host lookup or link resolution.
+
+`get-directories` and `descriptor.open-at` return independently owned
+descriptors. Request exactly read access; write, directory mutation, create
+and truncate return `read-only`. Neither symlink-follow setting can reach
+outside the map. `get-type` distinguishes directories from regular files.
+Positional `read` returns at most 16 KiB per call and signals EOF on a
+zero-byte result. No writes, directory iteration or file streams are bound.
+
 Each DNS name grants one IPv4 answer, each IPv4 address/port grants a TCP
 connection with canned input, and each exact authority/path-with-query grants
 a GET response status. Permissions are independent and empty by default.

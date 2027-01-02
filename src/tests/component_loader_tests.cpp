@@ -819,6 +819,63 @@ protected:
   }
 };
 
+TEST_P(WasiComponent, ReadOnlyFiles) {
+  Data = fixture("wasi-p2-files.wasm");
+  ASSERT_FALSE(Data.empty());
+  auto Instance = load();
+  auto Probe = [&](uint32_t Ptr, uint32_t Size, uint32_t Open = 0,
+                   uint32_t Flags = 1, uint64_t Offset = 0) {
+    return std::get<uint32_t>(
+        Instance->call("probe", {Ptr, Size, Open, Flags, Offset}));
+  };
+  EXPECT_EQ(Probe(128, 4), 255u);
+  Options.PreopenedFiles.emplace();
+  Instance = load();
+  EXPECT_EQ(Probe(128, 4), 20u);
+  Options.PreopenedFiles->emplace("note", "abc");
+  Instance = load();
+  Options.PreopenedFiles->clear();
+  EXPECT_EQ(Probe(128, 4, 0, 1, 1), 256u + 'b');
+  EXPECT_EQ(Probe(128, 4), 256u + 'a');
+  EXPECT_EQ(Probe(128, 4, 0, 1, 3), 512u);
+  EXPECT_EQ(Probe(128, 4, 0, 1, UINT64_MAX), 512u);
+  EXPECT_EQ(Probe(144, 7), 20u);    // missing
+  EXPECT_EQ(Probe(128, 4, 2), 24u); // directory required
+  EXPECT_EQ(Instance->call("read-dir", {}), ComponentValue(3u));
+  EXPECT_EQ(Probe(160, 7), 31u); // ../note
+  EXPECT_EQ(Probe(176, 5), 31u); // /note
+  EXPECT_EQ(Probe(192, 3), 31u); // embedded NUL
+  EXPECT_EQ(Probe(208, 7), 31u); // backslash
+  EXPECT_EQ(Probe(128, 0), 31u);
+  for (uint32_t Flags : {2u, 3u, 32u}) {
+    EXPECT_EQ(Probe(128, 4, 0, Flags), 33u);
+  }
+  EXPECT_EQ(Probe(144, 7, 1), 33u); // create
+  EXPECT_EQ(Probe(128, 4, 8), 33u); // truncate
+  EXPECT_EQ(Probe(128, 4, 0, 0), 31u);
+  EXPECT_EQ(Probe(128, 4, 0, 64), 12u);
+  EXPECT_EQ(Probe(128, 4), 256u + 'a');
+  EXPECT_THROW(Instance->call("stale", {}), Error);
+  Instance = load();
+  EXPECT_THROW(Probe(65535, 2), Error);
+  Instance = load();
+  EXPECT_THROW(Probe(224, 1), Error);
+}
+
+TEST_P(WasiComponent, RejectsInvalidPreopensAndFlags) {
+  Data = fixture("wasi-p2-files.wasm");
+  for (auto Name : {"", ".", "..", "../note", "a/b", "a\\b", "C:note"}) {
+    Options.PreopenedFiles.emplace().emplace(Name, "abc");
+    EXPECT_THROW(load(), Error);
+  }
+  Options = {};
+  std::string Flag = "mutate-directory";
+  auto It = std::search(Data.begin(), Data.end(), Flag.begin(), Flag.end());
+  ASSERT_NE(It, Data.end());
+  *It = 'x';
+  EXPECT_THROW(load(), Error);
+}
+
 TEST_P(WasiComponent, VirtualTimersAndTerminals) {
   Data = fixture("wasi-p2-timers.wasm");
   ASSERT_FALSE(Data.empty());

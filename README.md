@@ -174,7 +174,8 @@ with scalar, string or `list<u8>` signatures via C++ descriptors.
 Flat exports also support [local i32 resources](docs/modules/action/spec.md#local-resources):
 direct creation and drop, and synchronous borrows into the defining instance.
 An opt-in [WASI 0.2.0 subset](docs/modules/action/spec.md#wasi-020-component-imports)
-adds CLI, streams, polling, virtual duration timers, opt-in terminal handles
+adds CLI, streams, polling, virtual duration timers, opt-in terminal handles,
+a [read-only in-memory directory](docs/modules/host/spec.md#wasi-020-fixtures)
 and deterministic DNS, TCP and HTTP fixtures.
 This does not provide general `wasm32-wasip2` support or change the CLI.
 
