@@ -817,7 +817,51 @@ protected:
   std::unique_ptr<ComponentInstance> load() {
     return ComponentInstance::load(*RT, Data.data(), Data.size(), 0, &Options);
   }
+
+  // Each fixture import is a single-entry section with a one-byte type index.
+  void replaceImport(std::string Name, std::string Version, uint8_t Type) {
+    auto encode = [Type](const std::string &Id) {
+      Bytes Payload{1, 0, static_cast<uint8_t>(Id.size())};
+      Payload.insert(Payload.end(), Id.begin(), Id.end());
+      Payload.insert(Payload.end(), {5, Type});
+      Bytes Result;
+      section(Result, 10, Payload);
+      return Result;
+    };
+    auto Old = encode(Name + "@0.2.0");
+    auto New = encode(Name + Version);
+    auto It = std::search(Data.begin(), Data.end(), Old.begin(), Old.end());
+    ASSERT_NE(It, Data.end());
+    It = Data.erase(It, It + Old.size());
+    Data.insert(It, New.begin(), New.end());
+  }
 };
+
+TEST_P(WasiComponent, ResolvesPatchImportsWithCheckedShapes) {
+  replaceImport("wasi:io/poll", "@0.2.12", 2);
+  replaceImport("wasi:io/streams", "@0.2.12", 4);
+  replaceImport("wasi:cli/stdout", "@0.2.1", 7);
+  Options.Stdin = "abc";
+  auto Instance = load();
+  EXPECT_EQ(Instance->call("echo", {}), ComponentValue(uint32_t(3)));
+  EXPECT_EQ(Instance->wasiOutput()->Stdout, "abc");
+
+  std::string Param = "self";
+  auto It = std::search(Data.begin(), Data.end(), Param.begin(), Param.end());
+  ASSERT_NE(It, Data.end());
+  *It = 'x';
+  EXPECT_THROW(load(), Error);
+}
+
+TEST_P(WasiComponent, RejectsInvalidPatchImports) {
+  for (auto Version : {"", "@0.2.", "@0.2.01", "@0.2.-1", "@0.2.1-rc",
+                       "@0.2.1+meta", "@0.2.18446744073709551616", "@0.3.0"}) {
+    SCOPED_TRACE(Version);
+    Data = fixture();
+    replaceImport("wasi:io/poll", Version, 2);
+    EXPECT_THROW(load(), Error);
+  }
+}
 
 TEST_P(WasiComponent, VirtualTimersAndTerminals) {
   Data = fixture("wasi-p2-timers.wasm");
