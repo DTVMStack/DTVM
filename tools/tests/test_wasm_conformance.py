@@ -29,6 +29,12 @@ class ComparisonTests(unittest.TestCase):
         for status in ("timeout", -11, 0):
             self.assertFalse(matrix.rejected(proc(status, failure["stdout"]), True))
 
+    def test_explicit_override_policy(self):
+        denied = proc(1, stderr="cannot enable community features with a strict Wasm profile")
+        self.assertTrue(matrix.rejected(denied, True))
+        self.assertFalse(matrix.rejected(denied, False))
+        self.assertFalse(matrix.rejected(proc(1, stderr="unknown option"), True))
+
     @patch("builtins.print")
     def test_command_requires_valid_reference_and_both_repetitions(self, _print):
         case = matrix.Case("cmd", "command")

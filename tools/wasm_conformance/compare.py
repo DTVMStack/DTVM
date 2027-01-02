@@ -102,7 +102,8 @@ def rejected(proc, override):
     msg = proc["stdout"] + proc["stderr"]
     return proc["status"] == 1 and (
         "failed to load module:" in msg or
-        (override and "dWasm requires strict deterministic" in msg))
+        (override and ("dWasm requires strict deterministic" in msg or
+                       "cannot enable community features with a strict Wasm profile" in msg)))
 
 
 def compare(case, path, build, dwasm):

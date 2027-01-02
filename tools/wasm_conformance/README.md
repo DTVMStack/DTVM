@@ -72,6 +72,11 @@ executed bulk.wasm (42) on both trees. The dedicated build rejected that flag
 at configuration validation. The report flags runtime overrides separately
 against a fail-closed expectation; a preset alone is not a policy lock.
 
+Separate retest: replacing only the 873 revision below with
+`a66e8543f08c84770b81fd876e18c990f94d0486` made both presets reject
+the override before loading, with no change to the community observations.
+This result does not apply to main.
+
 ### Disposable source recipe
 
 In a detached worktree of this test change based on the main SHA above,
