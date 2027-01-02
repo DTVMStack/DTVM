@@ -20,6 +20,32 @@ def run(*args, reject=False):
     return result.stdout
 
 
+def test_profiles(folder):
+    wat = folder / "profile.wat"
+    wasm = folder / "profile.wasm"
+    image = folder / "strict.dtvm"
+    wat.write_text('(module (func (export "answer") (result i32) i32.const 42))')
+    subprocess.run(['wat2wasm', wat, '-o', wasm], check=True)
+    for profile in ('dwasm-strict', 'wasm-1.0'):
+        options = ['--wasm-profile', profile]
+        run('compile', wasm, '--output', image, *options)
+        assert '0x2a:i32' in run('run-precompiled', image, *options, '-f', 'answer')
+        run('run-precompiled', image, '-f', 'answer', reject=True)
+        image.unlink()
+
+    wat.write_text('''(module (memory 1) (func (export "fill")
+        i32.const 0 i32.const 1 i32.const 4 memory.fill))''')
+    subprocess.run(['wat2wasm', wat, '-o', wasm], check=True)
+    community = folder / "community.dtvm"
+    run('compile', wasm, '-o', community)
+    run('run-precompiled', community, '-f', 'fill')
+    for profile in ('dwasm-strict', 'wasm-1.0'):
+        options = ['--wasm-profile', profile]
+        run('compile', wasm, '-o', image, *options, reject=True)
+        assert not image.exists()
+        run('run-precompiled', community, *options, '-f', 'fill', reject=True)
+
+
 def test(folder):
     # Cross the x86 lazy threshold and exercise internal calls, imports and
     # absolute br_table labels. No main function: compile must not execute.
@@ -44,14 +70,25 @@ def test(folder):
     subprocess.run(['wat2wasm', wat, '-o', wasm], check=True)
     args = ['-f', 'answer', '--args', '0']
     assert '0x2a:i32' in run(wasm, *args)
+    assert 'run-precompiled' in run('--help')
+    run('compile', wasm, reject=True)
+    run('compile', wasm, '-o', '', reject=True)
+    run('compile', wasm, '-o', first, '--load-precompiled', reject=True)
+    run('run-precompiled', wasm, *args, reject=True)
     run(wasm, *args, '--precompile', '', reject=True)
     run(wasm, '--load-precompiled', '--precompile', first, reject=True)
     assert 'JIT Compilation:' in run(wasm, '--precompile', first, '--enable-statistics')
-    run(wasm, '--precompile', second)
+    run('compile', wasm, '-o', second)
+    run('compile', wasm, '-o', second, reject=True)
     data = first.read_bytes()
     assert data == second.read_bytes()
     load = ['--load-precompiled', *args]
     assert '0x2a:i32' in run(first, *load, '--expected-wasm', wasm)
+    assert '0x2a:i32' in run(second, *load)
+    assert '0x2a:i32' in run('run-precompiled', first, '--expected-wasm', wasm, *args)
+    run('run-precompiled', first, '--expected-wasm', wat, *args, reject=True)
+    run('run-precompiled', first, '-m', 'interpreter', *args, reject=True)
+    run('run-precompiled', first, '--num-extra-executions', '1', *args, reject=True)
     # An unchecked image must not run under a fuel budget, even a zero one.
     unsupported = 'do not support Wasm execution controls'
     assert unsupported in run(first, *load, '--gas-limit', '0', reject=True)
@@ -61,6 +98,8 @@ def test(folder):
     assert not controlled.exists()
     run(first, *load, '--expected-wasm', wat, reject=True)
     wasm.unlink()
+    output = run('run-precompiled', second, *args, '--enable-statistics')
+    assert '0x2a:i32' in output and 'JIT Compilation:' not in output
     output = run(first, *load, '--enable-statistics')
     assert '0x2a:i32' in output and 'JIT Compilation:' not in output
     assert '0x9:i32' in run(first, '--load-precompiled', '-f', 'answer', '--args', '1')
@@ -71,6 +110,7 @@ def test(folder):
     for bad in (data[:10], data[:-1], data + b'x', data[:-33] + bytes([data[-33] ^ 1]) + data[-32:]):
         second.write_bytes(bad)
         run(second, *load, reject=True)
+        run('run-precompiled', second, *args, reject=True)
 
     # Recompute the checksum so each structural check is exercised directly.
     magic, version, size, code, count, slots = struct.unpack_from('<6I', data)
@@ -104,3 +144,4 @@ def test(folder):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         test(Path(directory))
+        test_profiles(Path(directory))

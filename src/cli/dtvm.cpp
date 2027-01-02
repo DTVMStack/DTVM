@@ -180,6 +180,7 @@ int main(int argc, char *argv[]) {
   std::string PrecompileOutput;
   std::string ExpectedWasm;
   bool LoadPrecompiled = false;
+  CLI::Option *Compile = nullptr;
 #endif
   std::string FuncName;
   std::string EntryHint;
@@ -264,20 +265,49 @@ int main(int argc, char *argv[]) {
   try {
     CLIParser->add_option("INPUT_FILE", Filename, "input filename")->required();
 #ifdef ZEN_HAS_WASM_PRECOMPILATION
-    auto *Compile =
-        CLIParser
-            ->add_option("--precompile", PrecompileOutput,
-                         "Save a SinglePass artifact without running it")
-            ->check(CLI::NonexistentPath);
-    auto *Load = CLIParser
-                     ->add_flag("--load-precompiled", LoadPrecompiled,
-                                "Run a trusted native SinglePass artifact")
-                     ->excludes(Compile);
-    CLIParser
-        ->add_option("--expected-wasm", ExpectedWasm,
-                     "Reject artifacts built from different Wasm bytes")
-        ->needs(Load)
-        ->check(CLI::ExistingFile);
+    // Require the input immediately after the verb so a lone file named
+    // "compile" or "run-precompiled" still follows the ordinary Wasm path.
+    const bool HasCommand =
+        argc > 2 && (argv[2][0] != '-' || !strcmp(argv[2], "--help") ||
+                     !strcmp(argv[2], "-h"));
+    const bool CompileCommand = HasCommand && !strcmp(argv[1], "compile");
+    LoadPrecompiled = HasCommand && !strcmp(argv[1], "run-precompiled");
+    if (CompileCommand || LoadPrecompiled) {
+      CLIParser->name(std::string("dtvm ") + argv[1]);
+      CLIParser->description(
+          CompileCommand
+              ? "Compile Wasm without running it. Put the input first."
+              : "Run a trusted native artifact. Put the artifact first.");
+      --argc;
+      ++argv;
+    } else {
+      CLIParser->footer("SinglePass commands:\n"
+                        "  dtvm compile INPUT_FILE -o OUTPUT\n"
+                        "  dtvm run-precompiled TRUSTED_FILE [OPTIONS]");
+    }
+    if (!LoadPrecompiled) {
+      Compile =
+          CLIParser
+              ->add_option(CompileCommand ? "-o,--output" : "--precompile",
+                           PrecompileOutput,
+                           "Save a SinglePass artifact without running it")
+              ->check(CLI::NonexistentPath)
+              ->required(CompileCommand);
+    }
+    if (!CompileCommand) {
+      auto *Expected =
+          CLIParser
+              ->add_option("--expected-wasm", ExpectedWasm,
+                           "Reject artifacts built from different Wasm bytes")
+              ->check(CLI::ExistingFile);
+      if (!LoadPrecompiled) {
+        auto *Load = CLIParser
+                         ->add_flag("--load-precompiled", LoadPrecompiled,
+                                    "Run a trusted native SinglePass artifact")
+                         ->excludes(Compile);
+        Expected->needs(Load);
+      }
+    }
 #endif
     CLIParser->add_option("--format", Config.Format, "Input format")
         ->transform(CLI::CheckedTransformer(FormatMap, CLI::ignore_case));
@@ -515,7 +545,7 @@ int main(int argc, char *argv[]) {
   }
 
 #ifdef ZEN_HAS_WASM_PRECOMPILATION
-  if (CLIParser->count("--precompile") && PrecompileOutput.empty()) {
+  if (Compile && Compile->count() && PrecompileOutput.empty()) {
     SIMPLE_LOG_ERROR("missing precompile output path");
     return exitMain(EXIT_FAILURE);
   }

@@ -58,17 +58,24 @@ interpreter and MultiPass artifacts are unsupported. The input must have at
 least one defined function. Register the required host modules in both processes.
 
 ```sh
-dtvm app.wasm --precompile app.dtvm
-dtvm app.dtvm --load-precompiled -f run
+dtvm compile app.wasm -o app.dtvm
+dtvm run-precompiled app.dtvm -f run
 # For cache use, additionally check the source before execution:
-dtvm app.dtvm --load-precompiled --expected-wasm app.wasm -f run
+dtvm run-precompiled app.dtvm --expected-wasm app.wasm -f run
 ```
+
+Put the input immediately after the command, before options. Use `-o` or
+`--output` with a new path. The original forms `dtvm app.wasm --precompile
+app.dtvm` and `dtvm app.dtvm --load-precompiled -f run` remain equivalent.
+For a restricted feature set, pass the same `--wasm-profile wasm-1.0` or
+`--wasm-profile dwasm-strict` on both commands. A profile selects Wasm
+features; it does not replace a dWasm build.
 
 Compilation writes a new file without instantiation or execution. Reload
 revalidates the embedded Wasm, resolves imports and loads native code without
 JIT compilation. It does not need the source unless you pass `--expected-wasm`.
-The execution and compilation repeat-count options are not supported here.
-Without these artifact flags, the CLI continues to expect ordinary Wasm.
+Repeat counts and `--gas-limit` are unsupported for artifacts. Without an
+explicit artifact command or flag, the CLI continues to expect ordinary Wasm.
 
 **Trust boundary:** treat the file like an executable. The checksum detects
 accidental damage; neither it nor a source comparison authenticates native
