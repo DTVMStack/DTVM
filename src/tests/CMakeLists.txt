@@ -38,6 +38,12 @@ endfunction()
 
 if(ZEN_ENABLE_SPEC_TEST)
   set(SPEC_DIR "${CMAKE_SOURCE_DIR}/tests/wast")
+  if(TARGET dtvm)
+    add_test(NAME componentCli
+             COMMAND python3 "${SPEC_DIR}/component_cli.py" $<TARGET_FILE:dtvm>
+                     $<BOOL:${ZEN_ENABLE_DWASM}>
+    )
+  endif()
   if(TARGET dtvm
      AND ZEN_HAS_WASM_PRECOMPILATION
      AND ZEN_ENABLE_BUILTIN_WASI

@@ -1,6 +1,7 @@
 // Copyright (C) 2021-2025 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "action/component_loader.h"
 #include "runtime/codeholder.h"
 #include "utils/logging.h"
 #include "utils/others.h"
@@ -12,6 +13,7 @@
 #include "utils/evm.h"
 #endif // ZEN_ENABLE_EVM
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <unistd.h>
@@ -57,6 +59,44 @@ int exitMain(int ExitCode, Runtime *RT = nullptr) {
 #else
 #define SIMPLE_LOG_ERROR(...) ZEN_LOG_ERROR(__VA_ARGS__)
 #endif // ZEN_ENABLE_EVMABI_TEST
+
+#ifndef ZEN_ENABLE_DWASM
+static int runComponent(std::ifstream &Input, RuntimeConfig &Config,
+                        const std::string &Name, uint64_t GasLimit) {
+  using Component = zen::action::ComponentInstance;
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Config.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Config);
+  if (!RT) {
+    SIMPLE_LOG_ERROR("failed to create runtime");
+    return exitMain(EXIT_FAILURE);
+  }
+  try {
+    const std::streamoff Size = Input.seekg(0, std::ios::end).tellg();
+    if (Size < 0 || static_cast<uint64_t>(Size) > PresetMaxModuleSize) {
+      SIMPLE_LOG_ERROR("invalid component size");
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+    std::vector<uint8_t> Bytes(Size);
+    if (!Input.seekg(0).read(reinterpret_cast<char *>(Bytes.data()), Size)) {
+      SIMPLE_LOG_ERROR("failed to read component");
+      return exitMain(EXIT_FAILURE, RT.get());
+    }
+    Component::WitWorld World;
+    World.Functions[Name] = {{}, Component::ValueType::U32};
+    auto Instance =
+        Component::loadWorld(*RT, Bytes.data(), Bytes.size(), World, GasLimit);
+    auto Result = std::get<uint32_t>(Instance->call(Name, {}));
+    printTypedValueArray({{static_cast<int32_t>(Result), WASMType::I32}});
+    return exitMain(EXIT_SUCCESS, RT.get());
+  } catch (const Error &Err) {
+    SIMPLE_LOG_ERROR("failed to invoke component export '%s': %s", Name.c_str(),
+                     Err.getFormattedMessage(false).c_str());
+    return exitMain(EXIT_FAILURE, RT.get());
+  }
+}
+#endif
 
 #ifdef ZEN_ENABLE_EVM
 struct EVMMessageConfig {
@@ -283,7 +323,9 @@ int main(int argc, char *argv[]) {
         ->transform(CLI::CheckedTransformer(FormatMap, CLI::ignore_case));
     CLIParser->add_option("-m,--mode", Config.Mode, "Running mode")
         ->transform(CLI::CheckedTransformer(ModeMap, CLI::ignore_case));
-    CLIParser->add_option("-f,--function", FuncName, "Entry function name");
+    CLIParser->add_option("-f,--function", FuncName,
+                          "Entry function name or closed component export "
+                          "(() -> u32, community profile only)");
     CLIParser->add_option("--args", Args, "Entry function args");
     CLIParser->add_option("--env", Envs, "Environment variables");
     CLIParser->add_option("--dir", Dirs, "Work directories");
@@ -737,6 +779,27 @@ int main(int argc, char *argv[]) {
   if (CLIParser->count("--gas-limit")) {
     Config.WasmFuel = GasLimit;
   }
+#ifndef ZEN_ENABLE_DWASM
+  bool AllowComponent = !SelectedWasmProfile ||
+                        *SelectedWasmProfile == WasmProfile::CommunityDefault;
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+  AllowComponent &= !LoadPrecompiled && PrecompileOutput.empty();
+#endif
+  if (AllowComponent && !FuncName.empty()) {
+    std::ifstream Input(Filename, std::ios::binary);
+    char Header[8];
+    if (Input.read(Header, sizeof(Header)) &&
+        std::memcmp(Header, "\0asm\x0d\0\x01\0", sizeof(Header)) == 0) {
+      if (!Args.empty() || !Envs.empty() || !Dirs.empty() ||
+          NumExtraCompilations || NumExtraExecutions || NumExtraRuntimeRuns) {
+        SIMPLE_LOG_ERROR("component invocation does not support arguments, "
+                         "WASI options or benchmark repetitions");
+        return exitMain(EXIT_FAILURE);
+      }
+      return runComponent(Input, Config, FuncName, GasLimit);
+    }
+  }
+#endif
   std::unique_ptr<Runtime> RT = Runtime::newRuntime(Config);
   if (!RT) {
     ZEN_LOG_ERROR("failed to create runtime");

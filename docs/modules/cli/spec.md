@@ -34,6 +34,18 @@ The cli module is DTVM's **command-line entry point**, providing single-process,
 
 ## External Contracts
 
+### Closed component invocation
+
+In the community profile (also the default outside dWasm builds),
+`dtvm -m interpreter -f probe src/tests/components/component-model.wasm`
+prints `0x2a:i32`. The CLI detects the version 0x0d, layer 1 header and
+requires a named top-level `() -> u32` export before instantiation. It prints
+the result bits in the same format as a core i32. The [closed component
+loader](../action/spec.md#closed-component-loader) runs without host imports
+and receives the configured gas limit. Arguments, WASI settings, benchmark
+repetitions and precompiled artifacts are unsupported. Strict profiles and
+dedicated dWasm builds continue to reject component binaries.
+
 ### Dependent Runtime APIs
 
 ```cpp
