@@ -819,6 +819,53 @@ protected:
   }
 };
 
+TEST_P(WasiComponent, StdioStreamWrites) {
+  Data = fixture("wasi-p2-streams.wasm");
+  Options.Stdin = "A";
+  Options.OutputLimit = 6;
+  auto Command = load();
+  EXPECT_EQ(Command->runCommand(), 0u);
+  EXPECT_EQ(Command->wasiOutput()->Stdout, std::string("A\0\0", 3));
+  EXPECT_EQ(Command->wasiOutput()->Stderr, std::string(3, '\0'));
+
+  Options.OutputLimit = 5;
+  auto Limited = load();
+  EXPECT_EQ(Limited->runCommand(), 1u);
+  EXPECT_EQ(Limited->wasiOutput()->Stdout, std::string("A\0\0", 3));
+  EXPECT_TRUE(Limited->wasiOutput()->Stderr.empty());
+  Options.Stdin.clear();
+  auto Empty = load();
+  EXPECT_EQ(Empty->runCommand(), 1u);
+  EXPECT_TRUE(Empty->wasiOutput()->Stdout.empty());
+  EXPECT_TRUE(Empty->wasiOutput()->Stderr.empty());
+}
+
+TEST_P(WasiComponent, StreamWriteLimitsAndPermits) {
+  Data = fixture("wasi-p2-streams.wasm");
+  Options.OutputLimit = 4096;
+  auto Stream = load();
+  EXPECT_EQ(Stream->call("padding", {uint64_t(0)}), ComponentValue(0u));
+  EXPECT_EQ(Stream->call("padding", {uint64_t(4096)}), ComponentValue(0u));
+  EXPECT_EQ(Stream->call("padding", {uint64_t(1)}), ComponentValue(2u));
+  EXPECT_EQ(Stream->wasiOutput()->Stdout, std::string(4096, '\0'));
+
+  for (uint64_t Len : {uint64_t(4097), UINT64_MAX}) {
+    auto Invalid = load();
+    EXPECT_THROW(Invalid->call("padding", {Len}), Error);
+    EXPECT_TRUE(Invalid->wasiOutput()->Stdout.empty());
+  }
+  Options.OutputLimit = 2;
+  for (const char *Name : {"oversize", "overdraft"}) {
+    SCOPED_TRACE(Name);
+    auto Invalid = load();
+    EXPECT_THROW(Invalid->call(Name, {}), Error);
+    EXPECT_TRUE(Invalid->wasiOutput()->Stdout.empty());
+  }
+  auto Reused = load();
+  EXPECT_THROW(Reused->call("reuse", {}), Error);
+  EXPECT_EQ(Reused->wasiOutput()->Stdout, std::string(1, '\0'));
+}
+
 TEST_P(WasiComponent, VirtualTimersAndTerminals) {
   Data = fixture("wasi-p2-timers.wasm");
   ASSERT_FALSE(Data.empty());
