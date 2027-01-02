@@ -157,6 +157,14 @@ if(ZEN_ENABLE_SPEC_TEST)
       specUnitTests spec_unit_tests.cpp spectest.cpp test_utils.cpp
     )
 
+    if(ZEN_ENABLE_WASM_SIMD)
+      find_program(WAT2WASM wat2wasm REQUIRED)
+      target_compile_definitions(
+        specUnitTests PRIVATE BOOST_ERROR_CODE_HEADER_ONLY
+                              WAT2WASM_PATH="${WAT2WASM}"
+      )
+    endif()
+
     target_link_libraries(
       specUnitTests
       PRIVATE dtvmcore rapidjson gtest_main CLI11::CLI11

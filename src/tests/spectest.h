@@ -56,6 +56,9 @@ public:
   using ModuleCallback = std::string(const std::string &ModName,
                                      const std::string &Filename);
   std::function<ModuleCallback> OnInstantiate;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  std::function<bool(const std::string &, const std::string &)> OnRegister;
+#endif
 
   using InstantiateCallback = std::string(const std::string &Filename);
   std::function<InstantiateCallback> OnTrapInstantiate;

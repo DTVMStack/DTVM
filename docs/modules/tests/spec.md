@@ -25,6 +25,7 @@ This module does not include: EVM interpreter (evm), Host implementation (host),
 - **Run mode**: Select interpreter, singlepass, or multipass with `specUnitTests --mode <mode> --category <category> [case]`.
 - **Directory**: `tests/wast/` (`spec/test/core`, `proposals`, `gas`, `exception`, `multipass`, `dwasm`, etc.)
 - **Dependencies**: `wast2json` converts `.wast` to JSON; `RunSpecTests.cmake` as CTest wrapper
+- **SIMD interpreter**: `wat2wasm` checks quoted text assertions at test time. Binary assertions still use DTVM. A script shares an isolation, and `register` exposes v128 globals in command order without renaming action targets.
 
 See the [CI coverage and replay guide](../../testing/README.md#dwasm-conformance).
 Each dWasm file and selected core file is registered separately as
