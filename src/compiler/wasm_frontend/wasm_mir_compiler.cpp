@@ -1477,13 +1477,59 @@ void FunctionMirBuilder::handleSetLocal(uint32_t LocalIdx, Operand Val) {
                                         extractOperand(Val), LocalIdx);
 }
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+// Resolve the global at execution time: a linked mutable global may refer
+// to a cell outside the instance's inline globals.
+static void readVectorGlobal(Instance *Inst, uint32_t Index) {
+  std::memcpy(Inst->getResultSlots(), Inst->getGlobalAddr(Index),
+              sizeof(common::V128));
+}
+
+static void writeVectorGlobal(Instance *Inst, uint32_t Index) {
+  std::memcpy(Inst->getGlobalAddr(Index), Inst->getResultSlots(),
+              sizeof(common::V128));
+}
+#endif
+
+#ifdef ZEN_ENABLE_WASM_SIMD
+// Resolve the global at execution time: a linked mutable global may refer
+// to a cell outside the instance's inline globals.
+static void readVectorGlobal(Instance *Inst, uint32_t Index) {
+  std::memcpy(Inst->getResultSlots(), Inst->getGlobalAddr(Index),
+              sizeof(common::V128));
+}
+
+static void writeVectorGlobal(Instance *Inst, uint32_t Index) {
+  std::memcpy(Inst->getGlobalAddr(Index), Inst->getResultSlots(),
+              sizeof(common::V128));
+}
+#endif
+
+#ifdef ZEN_ENABLE_WASM_SIMD
+// Resolve the global at execution time: a linked mutable global may refer
+// to a cell outside the instance's inline globals.
+static void readVectorGlobal(Instance *Inst, uint32_t Index) {
+  std::memcpy(Inst->getResultSlots(), Inst->getGlobalAddr(Index),
+              sizeof(common::V128));
+}
+
+static void writeVectorGlobal(Instance *Inst, uint32_t Index) {
+  std::memcpy(Inst->getGlobalAddr(Index), Inst->getResultSlots(),
+              sizeof(common::V128));
+}
+#endif
+
 FunctionMirBuilder::Operand
 FunctionMirBuilder::handleGetGlobal(uint32_t GlobalIdx) {
   const auto [WType, Offset] =
       Ctx.getWasmMod().getLayout().getGlobalTypeAndOffset(GlobalIdx);
 #ifdef ZEN_ENABLE_WASM_SIMD
-  if (WType == WASMType::V128)
-    return loadVector(Offset);
+  if (WType == WASMType::V128) {
+    emitRuntimeVoidCall(uint64_t(readVectorGlobal),
+                        {createIntConstInstruction(&Ctx.I32Type, GlobalIdx)},
+                        false);
+    return loadResult(0, WType);
+  }
 #endif
   MType *ValType = Ctx.getMIRTypeFromWASMType(WType);
   MInstruction *GlobalVal = getInstanceElement(ValType, Offset);
@@ -1495,8 +1541,13 @@ void FunctionMirBuilder::handleSetGlobal(uint32_t GlobalIdx, Operand Val) {
   const auto [WType, Offset] =
       Ctx.getWasmMod().getLayout().getGlobalTypeAndOffset(GlobalIdx);
 #ifdef ZEN_ENABLE_WASM_SIMD
-  if (WType == WASMType::V128)
-    return storeVector(Offset, Val);
+  if (WType == WASMType::V128) {
+    storeResult(0, Val);
+    emitRuntimeVoidCall(uint64_t(writeVectorGlobal),
+                        {createIntConstInstruction(&Ctx.I32Type, GlobalIdx)},
+                        false);
+    return;
+  }
 #endif
   MType *ValType = Ctx.getMIRTypeFromWASMType(WType);
   MInstruction *Value = extractOperand(Val);

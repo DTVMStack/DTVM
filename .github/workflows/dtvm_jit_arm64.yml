@@ -195,3 +195,4 @@ jobs:
           file build/specUnitTests
           build/specUnitTests --mode multipass --num-multipass-threads 2
           build/specUnitTests --mode multipass --category simd --enable-multipass-lazy
+          python3 .ci/check_multipass_simd.py build
