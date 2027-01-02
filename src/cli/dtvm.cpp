@@ -506,6 +506,13 @@ int main(int argc, char *argv[]) {
   if (DisableTypedSelect) {
     Config.Features.TypedSelect = false;
   }
+  if (SelectedWasmProfile &&
+      *SelectedWasmProfile != WasmProfile::CommunityDefault &&
+      Config.Features != WasmFeatures::fromProfile(*SelectedWasmProfile)) {
+    fprintf(stderr,
+            "cannot enable community features with a strict Wasm profile\n");
+    return exitMain(EXIT_FAILURE);
+  }
 
   try {
     zen::setGlobalLogger(createConsoleLogger("dtvm_cli_logger", LogLevel));
