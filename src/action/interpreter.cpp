@@ -799,7 +799,7 @@ private:
                                             Instance *ModInst);
 
   [[gnu::noinline]] void handleBrTable(InterpState &S);
-  [[gnu::noinline]] void handleThrow(InterpState &S, InterpFrame *Entry);
+  [[gnu::noinline]] void handleThrow(InterpState &S, InterpFrame *Boundary);
 
   [[gnu::noinline]] uint32_t *handleMemoryGrow(MemoryInstance *Memory,
                                                Instance *ModInst,
@@ -1630,7 +1630,7 @@ interpBlockPop(BlockInfo *&ControlStackPtr, uint32_t *&ValStackPtr,
   }
 }
 
-void BaseInterpreterImpl::handleThrow(InterpState &S, InterpFrame *Entry) {
+void BaseInterpreterImpl::handleThrow(InterpState &S, InterpFrame *Boundary) {
   uint32_t Tag;
   S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, Tag);
   // Keep the throwing frame live until the branch copies its payload.
@@ -1646,6 +1646,8 @@ void BaseInterpreterImpl::handleThrow(InterpState &S, InterpFrame *Entry) {
       if (Depth != UINT32_MAX) {
         // Depth excludes the try label. A catch_all target takes zero cells.
         S.ValStackPtr = PayloadEnd;
+        S.LocalPtr = S.Frame->LocalPtr;
+        S.FuncInst = S.Frame->FuncInst;
         interpBlockPop(S.ControlStackPtr, S.ValStackPtr, S.Ip, Depth, S.Frame);
         Context.setCurFrame(S.Frame);
         Context.getInterpStack()->Top =
@@ -1653,11 +1655,12 @@ void BaseInterpreterImpl::handleThrow(InterpState &S, InterpFrame *Entry) {
         return;
       }
     }
-    if (S.Frame == Entry) {
+    if (S.Frame->PrevFrame == Boundary) {
       throwTrap(ErrorCode::UncaughtException);
     }
     S.Frame = S.Frame->PrevFrame;
-    updateFrame(S, false);
+    S.ControlStackPtr = S.Frame->CtrlStackPtr;
+    S.IpEnd = S.Frame->FuncInst->CodePtr + S.Frame->FuncInst->CodeSize;
   }
 }
 
@@ -1780,8 +1783,9 @@ void BaseInterpreterImpl::interpret() {
 #endif // ZEN_ENABLE_DEBUG_INTERP
 #endif
   InterpFrame *Frame = Context.getCurFrame();
-  InterpFrame *const EntryFrame = Frame;
   ZEN_ASSERT(Frame != nullptr);
+  // Tail calls can replace the entry frame but not its parent.
+  InterpFrame *const InvocationBoundary = Frame->PrevFrame;
   const uint8_t *Ip = Frame->Ip;
   const uint8_t *IpEnd = Ip + Frame->FuncInst->CodeSize;
   uint32_t *ValStackPtr = Frame->ValueStackPtr;
@@ -1897,7 +1901,7 @@ void BaseInterpreterImpl::interpret() {
       CASE(THROW) : {
         InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
                       LocalPtr, FuncInst};
-        handleThrow(S, EntryFrame);
+        handleThrow(S, InvocationBoundary);
         Ip = S.Ip;
         IpEnd = S.IpEnd;
         Frame = S.Frame;

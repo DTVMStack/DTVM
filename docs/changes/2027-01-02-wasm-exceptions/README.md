@@ -54,3 +54,10 @@ Excluded: linking and imported/exported tags, recursive types, reference
 payloads and exception references (including `throw_ref.wast`), tail calls,
 and text parser assertions. These results do not imply complete proposal
 coverage or native execution.
+
+For a combined interpreter with tail calls enabled, append `--tail-calls`
+to the differential command. This adds two upstream assertions for direct
+and indirect tail calls inside a try, plus two local assertions for a wider
+replacement frame. The replaced frame loses its handlers; a surviving
+parent can still catch the payload. The standalone EH build does not
+enable tail calls.

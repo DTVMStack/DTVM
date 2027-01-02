@@ -141,7 +141,7 @@ def upstream(directory):
          [(1, 55)]),
         ("tag", "15a8c36165de51b8d006f5d2afb3a6e9b69ea4d9915451c86a1a62b74843957f",
          [(18, 21)]),
-        # Omit linking, references, tail calls and quoted syntax tests.
+        # Omit linking, references and quoted syntax tests.
         ("try_table", "3e23f9755ad5ed1319394f496de31e5c3ec564a265afb6be68f963efb398fc1d",
          [(10, 10), (14, 149), (194, 204), (225, 234), (253, 311),
           (326, 326), (331, 332), (337, 340), (386, 393), (499, 523)]),
@@ -149,6 +149,8 @@ def upstream(directory):
         script = directory / (name + ".wast")
         source = (options.testsuite / script.name).read_bytes()
         assert hashlib.sha256(source).hexdigest() == digest
+        if options.tail_calls and name == "try_table":
+            ranges = sorted(ranges + [(235, 251), (334, 335)])
         lines = source.splitlines(keepends=True)
         script.write_bytes(b"".join(line for a, b in ranges for line in lines[a-1:b]))
         check_script(script)
@@ -171,6 +173,28 @@ def upstream(directory):
     (assert_return (invoke "run") (i32.const 42))
     """)
     check_script(stress)
+    if options.tail_calls:
+        # Replace a frame with a wider one. Only the surviving parent may
+        # handle the exception, even when the entry frame itself is replaced.
+        tail = directory / "tail-unwind.wast"
+        tail.write_text("""
+        (module
+          (tag (param i32))
+          (func $raise (param i32 i64) (result i32) (local i64 i64)
+            local.get 0 throw 0)
+          (func $replace (export "replace") (result i32)
+            (block $inner (result i32)
+              (try_table (catch 0 $inner)
+                i32.const 42 i64.const 0 return_call $raise)
+              unreachable)
+            drop i32.const 0)
+          (func (export "parent") (result i32)
+            (try_table (catch 0 0) call $replace drop)
+            unreachable))
+        (assert_exception (invoke "replace"))
+        (assert_return (invoke "parent") (i32.const 42))
+        """)
+        check_script(tail)
 
 
 if __name__ == "__main__":
@@ -179,6 +203,8 @@ if __name__ == "__main__":
     parser.add_argument("profile", choices=["community", "strict"])
     parser.add_argument("modes", nargs="*")
     parser.add_argument("--testsuite", type=Path)
+    parser.add_argument("--tail-calls", action="store_true",
+                        help="include combined EH and tail-call tests with --testsuite")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         smoke(Path(tmp))
