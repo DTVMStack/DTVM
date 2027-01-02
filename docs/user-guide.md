@@ -50,10 +50,12 @@ Explanation:
 
 ### Multiple Wasm memories
 
-Use `dtvm app.wasm --enable-multi-memory -f run` or set
-`RuntimeConfig::Features.MultiMemory` to true before creating a runtime.
-The community profile supports this opt-in. Both strict presets
-(`wasm-1.0` and `dwasm-strict`) and dedicated dWasm builds reject the switch.
+The community profile enables multiple memories by default. For legacy
+single-memory validation, pass `--disable-multi-memory` or set
+`RuntimeConfig::Features.MultiMemory` to false before creating a runtime.
+Both strict presets (`wasm-1.0` and `dwasm-strict`) and dedicated dWasm builds
+remain single-memory and reject `--enable-multi-memory`.
+Precompiled artifacts must match the runtime's multi-memory setting.
 The combined limit is 100 imported and defined Wasm32 memories. Page limits
 apply per memory. Host pointer APIs and WASI still address memory zero.
 

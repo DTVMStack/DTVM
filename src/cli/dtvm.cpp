@@ -209,6 +209,7 @@ int main(int argc, char *argv[]) {
 #endif
   bool EnableTypedSelect = false;
   bool EnableMultiMemory = false;
+  bool DisableMultiMemory = false;
   bool DisableTypedSelect = false;
   bool EnableBenchmark = false;
   bool DeployMode = false;
@@ -464,8 +465,13 @@ int main(int argc, char *argv[]) {
         ->add_flag("--disable-typed-select", DisableTypedSelect,
                    "Disable WebAssembly typed select (0x1c)")
         ->excludes(EnableTSOpt);
-    CLIParser->add_flag("--enable-multi-memory", EnableMultiMemory,
-                        "Enable multiple Wasm memories (interpreter fallback)");
+    auto *EnableMMOpt = CLIParser->add_flag(
+        "--enable-multi-memory", EnableMultiMemory,
+        "Enable multiple Wasm memories (community default)");
+    CLIParser
+        ->add_flag("--disable-multi-memory", DisableMultiMemory,
+                   "Require legacy single-memory Wasm encodings")
+        ->excludes(EnableMMOpt);
     CLI11_PARSE(*CLIParser, argc, argv);
   } catch (const std::exception &E) {
     printf("failed to parse command line arguments: %s\n", E.what());
@@ -503,10 +509,12 @@ int main(int argc, char *argv[]) {
   if (DisableSIMD)
     Config.Features.SIMD = false;
 #endif
+  if (EnableMultiMemory || DisableMultiMemory) {
+    Config.Features.MultiMemory = EnableMultiMemory;
+  }
   if (EnableTypedSelect) {
     Config.Features.TypedSelect = true;
   }
-  Config.Features.MultiMemory = EnableMultiMemory;
   if (DisableTypedSelect) {
     Config.Features.TypedSelect = false;
   }

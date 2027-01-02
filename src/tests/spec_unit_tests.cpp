@@ -116,6 +116,11 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
   printf("Testing unit name: %s/%s\n", CategoryName, UnitName);
   RuntimeConfig Config = T.getConfig();
 #ifndef ZEN_ENABLE_DWASM
+  // The MVP suite requires both mixed and defined memory pairs to fail.
+  if (UnitPair.first == "core" &&
+      (UnitPair.second == "memory" || UnitPair.second == "imports")) {
+    Config.Features.MultiMemory = false;
+  }
   // These MVP cases require rejection of multi-value types.
   if (UnitPair.first == "core" &&
       (UnitPair.second == "type" || UnitPair.second == "binary" ||

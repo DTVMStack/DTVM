@@ -1376,7 +1376,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     !defined(ZEN_ENABLE_SGX)
   constexpr size_t MaxPreparedBodySize = 256 * 1024;
   PrepareInterpreter =
-      !Mod.getFeatures().supportsMultiMemory() &&
+      !Mod.requiresMemoryInterpreter() &&
       Mod.getRuntime()->getConfig().Mode == RunMode::InterpMode &&
       Mod.getControlledMode() != RunMode::InterpMode &&
       FuncCodeEntry.CodeSize <= MaxPreparedBodySize &&
@@ -2544,7 +2544,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
 
   FuncCodeEntry.MaxStackSize = MaxStackSize;
   FuncCodeEntry.MaxBlockDepth = MaxBlockDepth;
-  if (ShouldCommitPrepared && !InterpreterPatches.empty()) {
+  // An explicit index (even zero) can first appear inside this function.
+  if (ShouldCommitPrepared && !Mod.requiresMemoryInterpreter() &&
+      !InterpreterPatches.empty()) {
     // Keep the validated body available to the JIT and share the prepared
     // copy read-only across interpreter instances.
     uint8_t *Body =

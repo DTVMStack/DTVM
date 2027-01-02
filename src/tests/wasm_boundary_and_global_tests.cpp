@@ -942,8 +942,10 @@ TEST(MultiMemory, StrictProfilesKeepSingleMemory) {
   Bytes Wasm;
   appendHeader(Wasm);
   appendSection(Wasm, kSecMemory, {2, 0, 0, 0, 0});
-  for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict(),
-                        WasmFeatures::defaultForBuild()}) {
+  auto SingleMemory = WasmFeatures::defaultForBuild();
+  SingleMemory.MultiMemory = false;
+  for (auto Features :
+       {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict(), SingleMemory}) {
     auto Config = makeConfig(getEngineMatrix().front(), false);
     Config.Features = Features;
     auto RT = Runtime::newRuntime(Config);
@@ -1003,7 +1005,7 @@ TEST(MultiMemory, IndexedOperationsAndIndependentGrowth) {
   for (const auto &Spec : getEngineMatrix()) {
     SCOPED_TRACE(Spec.Label);
     auto Config = makeConfig(Spec, false);
-    Config.Features.MultiMemory = true;
+    ASSERT_TRUE(Config.Features.supportsMultiMemory());
     auto RT = Runtime::newRuntime(Config);
     ASSERT_NE(RT, nullptr);
     auto Mod = RT->loadModule("indexed", Wasm.data(), Wasm.size());
@@ -1079,6 +1081,7 @@ TEST(MultiMemory, ExplicitZeroAndPaddedIndex) {
                                         kOpMemorySize, 0x80, 0, kOpI32Add});
   for (const auto &Spec : getEngineMatrix()) {
     auto Config = makeConfig(Spec, false);
+    Config.Features.MultiMemory = false;
     auto Legacy = Runtime::newRuntime(Config);
     EXPECT_FALSE(bool(Legacy->loadModule("legacy", Wasm.data(), Wasm.size())));
     Config.Features.MultiMemory = true;

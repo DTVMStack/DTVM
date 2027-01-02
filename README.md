@@ -52,8 +52,8 @@ ZetaEngine currently supports three execution modes: `lazy-jit` mode (also known
 
 **FLAS Mode**: Function Level Adaptive hot-Switching mode
 
-Enable [multiple linear memories](docs/user-guide.md#multiple-wasm-memories) with
-`--enable-multi-memory` in the community profile. Indexed modules use the interpreter.
+The community profile supports [multiple linear memories](docs/user-guide.md#multiple-wasm-memories)
+by default. Use `--disable-multi-memory` for legacy single-memory validation.
 
 C++ embedders can register [host globals, memories and funcref tables](docs/modules/runtime/spec.md) with `Runtime::registerHostImport` before loading a Wasm module. Each instance receives its own copy of the host initializers.
 

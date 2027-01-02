@@ -38,7 +38,7 @@ struct WasmFeatures {
   bool Memory64 = false;
   // Preserve the preset even when callers override individual feature flags.
   bool StrictPreset = false;
-  // Opt-in: enabling this changes the validation of MVP reserved bytes.
+  // Enabling this changes the validation of MVP reserved bytes.
   bool MultiMemory = false;
 
   constexpr bool supportsMultiMemory() const {
@@ -63,6 +63,7 @@ struct WasmFeatures {
     Features.SIMD = true;
 #endif
     Features.Memory64 = true;
+    Features.MultiMemory = true;
     return Features;
   }
 
