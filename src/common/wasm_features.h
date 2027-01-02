@@ -32,6 +32,10 @@ struct WasmFeatures {
   bool MultiValue = false;
   bool ReferenceTypes = false;
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+  bool SIMD = false;
+
+#endif
   static constexpr WasmFeatures dwasmStrict() {
     return WasmFeatures{true, false, false, false, false, false, false};
   }
@@ -41,7 +45,11 @@ struct WasmFeatures {
   }
 
   static constexpr WasmFeatures communityDefault() {
-    return WasmFeatures{true, true, true, true, true, true, true, true};
+    WasmFeatures Features{true, true, true, true, true, true, true, true};
+#ifdef ZEN_ENABLE_WASM_SIMD
+    Features.SIMD = true;
+#endif
+    return Features;
   }
 
   static constexpr WasmFeatures defaultForBuild() {
@@ -65,6 +73,10 @@ struct WasmFeatures {
   }
 
   constexpr bool operator==(const WasmFeatures &Other) const {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (SIMD != Other.SIMD)
+      return false;
+#endif
     return SignExt == Other.SignExt &&
            NonTrappingFloatToInt == Other.NonTrappingFloatToInt &&
            BulkMemory == Other.BulkMemory &&

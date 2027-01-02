@@ -10,6 +10,10 @@
 static inline zen::common::WASMType getWASMType(ZenType Type) {
   using WASMType = zen::common::WASMType;
   switch (Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case ZenTypeV128:
+    return WASMType::V128;
+#endif
   case ZenTypeFuncRef:
     return WASMType::FUNCREF;
   case ZenTypeExternRef:
@@ -29,6 +33,10 @@ static inline zen::common::WASMType getWASMType(ZenType Type) {
 static inline ZenType getZenType(zen::common::WASMType Type) {
   using WASMType = zen::common::WASMType;
   switch (Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return ZenTypeV128;
+#endif
   case WASMType::FUNCREF:
     return ZenTypeFuncRef;
   case WASMType::EXTERNREF:
@@ -55,6 +63,11 @@ static void copyArgsIn(const ZenValue InArgs[], uint32_t NumInArgs,
     zen::common::TypedValue &Arg = Args[I];
     Arg.Type = getWASMType(InArg.Type);
     switch (InArg.Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case ZenTypeV128:
+      std::memcpy(&Arg.Value.Vec, InArg.Value.V128, 16);
+      break;
+#endif
     case ZenTypeFuncRef:
     case ZenTypeExternRef:
     case ZenTypeI32:
@@ -88,6 +101,11 @@ static void copyResultsOut(const std::vector<zen::common::TypedValue> &Results,
     CurOutResult->Type = getZenType(Result.Type);
     const zen::common::UntypedValue &ResultValue = Result.Value;
     switch (Result.Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case WASMType::V128:
+      std::memcpy(CurOutResult->Value.V128, &ResultValue.Vec, 16);
+      break;
+#endif
     case WASMType::FUNCREF:
     case WASMType::EXTERNREF:
     case WASMType::I32:

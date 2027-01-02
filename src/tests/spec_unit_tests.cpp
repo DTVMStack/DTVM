@@ -127,6 +127,11 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
     Config.Features = WasmFeatures::wasm1_0();
   }
 #endif
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (UnitPair.first == "spec_extra" && UnitPair.second == "invalid_v128") {
+    Config.Features = WasmFeatures::wasm1_0();
+  }
+#endif
   ImportFixture Fixture;
   std::unique_ptr<Runtime> Runtime = Runtime::newRuntime(Config);
   ASSERT_NE(Runtime, nullptr);
@@ -262,6 +267,53 @@ static RuntimeConfig quotaConfig() {
   Config.MaxWasmInstancesPerIsolation = 1;
   return Config;
 }
+
+#ifdef ZEN_ENABLE_WASM_SIMD
+TEST(WasmSIMD, RejectMalformedAndPrivateInstructions) {
+  auto RT = Runtime::newRuntime(quotaConfig());
+  ASSERT_TRUE(RT);
+  auto Reject = [&](std::initializer_list<uint8_t> Body) {
+    auto Size = static_cast<uint8_t>(Body.size());
+    std::vector<uint8_t> Bytes = {0,   97,
+                                  115, 109,
+                                  1,   0,
+                                  0,   0,
+                                  1,   4,
+                                  1,   96,
+                                  0,   0,
+                                  3,   2,
+                                  1,   0,
+                                  10,  uint8_t(Size + 4),
+                                  1,   uint8_t(Size + 2),
+                                  0};
+    Bytes.insert(Bytes.end(), Body);
+    Bytes.push_back(11);
+    EXPECT_FALSE(RT->loadModule("malformed", Bytes.data(), Bytes.size()));
+  };
+  Reject({0x16});
+  Reject({0x17});
+  Reject({0x18});
+  Reject({0xfd, 12, 0});                        // truncated v128.const
+  Reject({0xfd, 0x80, 2});                      // relaxed SIMD
+  Reject({0xfd, 0x8c, 0x80, 0x80, 0x80, 0x10}); // u32 overflow
+}
+
+TEST(WasmSIMD, ScalarProfilesRejectInstructionsWithoutVectorSignatures) {
+  // () -> () { i32.const 0; i8x16.splat; drop }
+  const uint8_t Bytes[] = {0, 97, 115, 109, 1, 0,    0,  0,  1,  4,
+                           1, 96, 0,   0,   3, 2,    1,  0,  10, 9,
+                           1, 7,  0,   65,  0, 0xfd, 15, 26, 11};
+  for (auto Profile : {WasmProfile::CommunityDefault, WasmProfile::Wasm1_0,
+                       WasmProfile::DWasmStrict}) {
+    auto Config = quotaConfig();
+    Config.Features = WasmFeatures::fromProfile(Profile);
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_TRUE(RT);
+    auto Mod = RT->loadModule("simd", Bytes, sizeof(Bytes));
+    EXPECT_EQ(static_cast<bool>(Mod), Profile == WasmProfile::CommunityDefault);
+  }
+}
+#endif
 
 TEST(WasmQuotas, GuestRetriesCannotExceedMemoryLimit) {
   auto RT = Runtime::newRuntime(quotaConfig());

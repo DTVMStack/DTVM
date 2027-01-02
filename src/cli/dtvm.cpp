@@ -204,6 +204,9 @@ int main(int argc, char *argv[]) {
   bool DisableMutableGlobals = false;
   bool EnableExtendedConst = false;
   bool DisableExtendedConst = false;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  bool DisableSIMD = false;
+#endif
   bool DisableReferenceTypes = false;
   bool EnableTypedSelect = false;
   bool DisableTypedSelect = false;
@@ -450,6 +453,10 @@ int main(int argc, char *argv[]) {
         ->add_flag("--disable-extended-const", DisableExtendedConst,
                    "Disable WebAssembly extended-const proposal")
         ->excludes(EnableECOpt);
+#ifdef ZEN_ENABLE_WASM_SIMD
+    CLIParser->add_flag("--disable-simd", DisableSIMD,
+                        "Disable fixed-width WebAssembly SIMD");
+#endif
     CLIParser->add_flag("--disable-reference-types", DisableReferenceTypes,
                         "Disable reference types and multiple tables");
     auto *EnableTSOpt =
@@ -492,6 +499,10 @@ int main(int argc, char *argv[]) {
   if (DisableExtendedConst) {
     Config.Features.ExtendedConst = false;
   }
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (DisableSIMD)
+    Config.Features.SIMD = false;
+#endif
   if (DisableReferenceTypes)
     Config.Features.ReferenceTypes = false;
   if (EnableTypedSelect) {

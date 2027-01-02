@@ -131,6 +131,10 @@ ModuleLoader::GlobalType ModuleLoader::readGlobalType() {
 
 static uint8_t getConstOpcodeForType(WASMType Type) {
   switch (Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return SIMD_PREFIX;
+#endif
   case WASMType::I32:
     return I32_CONST;
   case WASMType::I64:
@@ -146,11 +150,26 @@ static uint8_t getConstOpcodeForType(WASMType Type) {
 
 std::pair<uint8_t, runtime::InitExpr>
 ModuleLoader::readConstExpr(WASMType Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+  auto ReadVector = [&]() {
+    if (!Mod.getFeatures().SIMD || readU32() != 12)
+      throw getError(ErrorCode::ConstExprRequired);
+    InitExpr Value{};
+    std::memcpy(&Value.Vec, readBytes(16).data(), 16);
+    return Value;
+  };
+#endif
   if (isReferenceType(Type) || !Mod.getFeatures().ExtendedConst) {
     uint8_t Opcode = to_underlying(readByte());
     WASMType ActualType;
     InitExpr ConstExpr{};
     switch (Opcode) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case SIMD_PREFIX:
+      ActualType = WASMType::V128;
+      ConstExpr = ReadVector();
+      break;
+#endif
     case REF_NULL:
       Mod.requireReferenceTypes();
       ActualType = readRefType();
@@ -256,6 +275,11 @@ ModuleLoader::readConstExpr(WASMType Type) {
 
     InitExpr Val{};
     switch (Opcode) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case SIMD_PREFIX:
+      PushItem(WASMType::V128, ReadVector());
+      break;
+#endif
     case I32_CONST:
       Val.I32 = readI32();
       PushItem(WASMType::I32, Val);
@@ -744,6 +768,17 @@ void ModuleLoader::loadImportSection() {
           throw getError(ErrorCode::UnknownTypeIdx);
         }
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+        // Native call stubs do not have a vector calling convention.
+        for (uint32_t J = 0; J < Type->NumParams; ++J) {
+          if (Type->getParamTypes()[J] == WASMType::V128)
+            throw getError(ErrorCode::InvalidType);
+        }
+        for (uint32_t J = 0; J < Type->NumReturns; ++J) {
+          if (Type->getReturnTypes()[J] == WASMType::V128)
+            throw getError(ErrorCode::InvalidType);
+        }
+#endif
         // The native import ABI only accepts numeric signatures.
         for (uint32_t J = 0; J < Type->NumParams; ++J)
           if (isReferenceType(Type->getParamTypes()[J]))

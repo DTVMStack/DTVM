@@ -25,6 +25,16 @@ void printTypedValueArray(const std::vector<common::TypedValue> &Results) {
   for (const auto &Result : Results) {
     const auto &Output = Result.Value;
     switch (Result.Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case WASMType::V128: {
+      const auto *Bytes = reinterpret_cast<const uint8_t *>(&Output.Vec);
+      printf("0x");
+      for (int I = 15; I >= 0; --I)
+        printf("%02x", Bytes[I]);
+      printf(":v128\n");
+      break;
+    }
+#endif
     case WASMType::FUNCREF:
     case WASMType::EXTERNREF: {
       const char *Name =

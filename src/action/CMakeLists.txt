@@ -12,6 +12,10 @@ set(ACTION_SRCS
     ../host/wasi_p2/host.cpp
 )
 
+if(ZEN_ENABLE_WASM_SIMD)
+  list(APPEND ACTION_SRCS simd.cpp)
+endif()
+
 add_library(action OBJECT ${ACTION_SRCS})
 
 if(ZEN_ENABLE_EVM)

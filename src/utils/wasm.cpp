@@ -394,6 +394,10 @@ const char *getOpcodeString(uint8_t Opcode) {
     return TEXT;
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case SIMD_PREFIX:
+    return "prefix_fd";
+#endif
   case REF_NULL:
     return "ref.null";
   case REF_IS_NULL:
