@@ -61,6 +61,11 @@ This keeps the requested interpreter or JIT mode. C++ embedders can
 also [cancel execution from another thread](docs/modules/runtime/spec.md#wasm-execution-controls).
 Additionally, it offers native support for Intel SGX enclaves, ensuring secure execution in trusted environments.
 
+The community interpreter supports [bounded memory64](docs/modules/action/spec.md)
+with `memory.fill` and `memory.copy` on one module-defined memory below 4 GiB.
+Fixed-width vector accesses require `-DZEN_ENABLE_WASM_SIMD=ON` with both JITs
+off. Wasm 1.0 and strict dWasm remain memory32-only.
+
 With the community Wasm feature profile, functions can return multiple numeric
 values in declaration order in all three modes. C callers can query the arity
 with `ZenGetWasmResultCount` and use `ZenCallWasmFuncByNameWithCapacity` or

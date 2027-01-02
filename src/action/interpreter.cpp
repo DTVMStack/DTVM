@@ -427,7 +427,8 @@ private:
       }
 #ifdef ZEN_ENABLE_WASM_SIMD
       case SIMD_PREFIX:
-        simd::decode(Ptr, End);
+        simd::decode(Ptr, End,
+                     Context.getInstance()->getModule()->isMemory64());
         break;
       case DROP_128:
       case SELECT_128:
@@ -1135,8 +1136,18 @@ private:
     return Res.Ip;
   }
 
-  // The backing store is at most 4 GiB. Check both components before
-  // narrowing so the existing widened bounds check cannot wrap.
+  // The bounded backing store is smaller than 4 GiB. Reject high bits
+  // before passing an address or length to the memory32 helpers.
+  static uint32_t popMemoryOperand(InterpFrame *Frame, uint32_t *&ValStackPtr,
+                                   bool Memory64) {
+    if (!Memory64)
+      return Frame->valuePop<uint32_t>(ValStackPtr);
+    const uint64_t Value = Frame->valuePop<uint64_t>(ValStackPtr);
+    if (Value > UINT32_MAX)
+      throwTrap(ErrorCode::OutOfBoundsMemory);
+    return static_cast<uint32_t>(Value);
+  }
+
   [[gnu::noinline]] static void
   readMemory64Address(const uint8_t *&Ip, const uint8_t *IpEnd,
                       InterpFrame *Frame, uint32_t *&ValStackPtr,
@@ -1145,11 +1156,10 @@ private:
     uint64_t WideOffset;
     Ip = readSafeLEBNumber(Ip, IpEnd, Align);
     Ip = readSafeLEBNumber(Ip, IpEnd, WideOffset);
-    const uint64_t WideAddr = Frame->valuePop<uint64_t>(ValStackPtr);
-    if (WideAddr > UINT32_MAX || WideOffset > UINT32_MAX) {
+    Addr = popMemoryOperand(Frame, ValStackPtr, true);
+    if (WideOffset > UINT32_MAX) {
       throwTrap(ErrorCode::OutOfBoundsMemory);
     }
-    Addr = static_cast<uint32_t>(WideAddr);
     Offset = static_cast<uint32_t>(WideOffset);
   }
 
@@ -1786,7 +1796,7 @@ void BaseInterpreterImpl::interpret() {
       CASE(NOP) : { BREAK; }
 #ifdef ZEN_ENABLE_WASM_SIMD
       CASE(SIMD_PREFIX) : {
-        auto Inst = simd::decode(Ip, IpEnd);
+        auto Inst = simd::decode(Ip, IpEnd, Mod->isMemory64());
         simd::execute(Inst, ValStackPtr, MemBase, LinearMemSize);
         BREAK;
       }
@@ -3423,9 +3433,10 @@ void BaseInterpreterImpl::interpret() {
         }
         case WasmFCOpcode::MEMORY_COPY: {
           Ip += 2; // dstmem (0x00), srcmem (0x00)
-          uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
-          uint32_t Src = Frame->valuePop<uint32_t>(ValStackPtr);
-          uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
+          const bool Memory64 = Mod->isMemory64();
+          uint32_t Len = popMemoryOperand(Frame, ValStackPtr, Memory64);
+          uint32_t Src = popMemoryOperand(Frame, ValStackPtr, Memory64);
+          uint32_t Dst = popMemoryOperand(Frame, ValStackPtr, Memory64);
           ErrorCode Err = ModInst->memoryCopy(Dst, Src, Len);
           if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
             throwTrap(Err);
@@ -3434,9 +3445,10 @@ void BaseInterpreterImpl::interpret() {
         }
         case WasmFCOpcode::MEMORY_FILL: {
           ++Ip; // memidx (0x00)
-          uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
+          const bool Memory64 = Mod->isMemory64();
+          uint32_t Len = popMemoryOperand(Frame, ValStackPtr, Memory64);
           uint32_t Val = Frame->valuePop<uint32_t>(ValStackPtr);
-          uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
+          uint32_t Dst = popMemoryOperand(Frame, ValStackPtr, Memory64);
           ErrorCode Err = ModInst->memoryFill(Dst, Val, Len);
           if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
             throwTrap(Err);

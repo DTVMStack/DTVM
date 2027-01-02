@@ -1004,9 +1004,33 @@ TEST(WasmBoundaryGlobalTests, Memory64Validation) {
       {kOpI32Const, 0, kOpI32Const, 0, kOpI32Store, 2, 0, kOpMemorySize, 0}));
   Reject(buildMemory64({kOpI32Const, 0, kOpI32Const, 0, kOpI32Const, 0, 0xfc,
                         11, 0, kOpMemorySize, 0}));
+  Reject(buildMemory64({kOpI64Const, 0, kOpI64Const, 0, kOpI64Const, 0, 0xfc,
+                        11, 0, kOpMemorySize, 0}));
+  Reject(buildMemory64({kOpI64Const, 0, kOpI32Const, 0, kOpI64Const, 0, 0xfc,
+                        10, 0, 0, kOpMemorySize, 0}));
+#ifdef ZEN_ENABLE_WASM_SIMD
+  Reject(buildMemory64(
+      {kOpI32Const, 0, 0xfd, 0, 4, 0, kOpDrop, kOpMemorySize, 0}));
+  Reject(
+      buildMemory64({kOpI64Const, 0, 0xfd, 0, 4, 0xff, 0xff, 0xff, 0xff, 0xff,
+                     0xff, 0xff, 0xff, 0xff, 2, kOpDrop, kOpMemorySize, 0}));
+#endif
   Bytes Active = buildMemory64(Size);
   appendSection(Active, 11, {1, 0, kOpI32Const, 0, kOpEnd, 0});
   Reject(Active);
+}
+
+TEST(WasmBoundaryGlobalTests, Memory64BulkRequiresFeature) {
+  auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
+  Config.Features.BulkMemory = false;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_NE(RT, nullptr);
+  const Bytes Fill = buildMemory64({kOpI64Const, 0, kOpI32Const, 0, kOpI64Const,
+                                    0, 0xfc, 11, 0, kOpMemorySize, 0});
+  EXPECT_FALSE(bool(RT->loadModule("fill", Fill.data(), Fill.size())));
+  const Bytes Copy = buildMemory64({kOpI64Const, 0, kOpI64Const, 0, kOpI64Const,
+                                    0, 0xfc, 10, 0, 0, kOpMemorySize, 0});
+  EXPECT_FALSE(bool(RT->loadModule("copy", Copy.data(), Copy.size())));
 }
 
 TEST(WasmBoundaryGlobalTests, Memory64Interpreter) {
@@ -1024,6 +1048,7 @@ TEST(WasmBoundaryGlobalTests, Memory64Interpreter) {
     ASSERT_EQ(callCleared(*RT, **Inst, 0, {}, Results), !Trap);
     if (Trap) {
       EXPECT_EQ((*Inst)->getError().getCode(), ErrorCode::OutOfBoundsMemory);
+      EXPECT_EQ((*Inst)->getDefaultMemoryInst().MemBase[65535], 0);
     } else {
       ASSERT_EQ(Results.size(), 1u);
       EXPECT_EQ(Results[0].Type, WASMType::I64);
@@ -1050,6 +1075,58 @@ TEST(WasmBoundaryGlobalTests, Memory64Interpreter) {
        0xff,     0xff,  0xff,    0xff,   0xff,          0xff, 0xff,       0xff,
        0xff,     1,     kOpDrop, kOpEnd, kOpMemorySize, 0},
       1);
+
+  // Fill with the low byte of 298. Overlap must preserve the original zero.
+  Run({kOpI64Const, 0,    kOpI32Const, 0xaa, 2,           kOpI64Const,
+       1,           0xfc, 11,          0,    kOpI64Const, 1,
+       kOpI64Const, 0,    kOpI64Const, 2,    0xfc,        10,
+       0,           0,    kOpI64Const, 1,    kOpI32Load,  2,
+       0,           0xad},
+      42);
+  // Empty ranges may start at the exact end, but not beyond.
+  Run({kOpI64Const, 0x80, 0x80, 4, kOpI32Const, 1, kOpI64Const, 0, 0xfc, 11, 0,
+       kOpMemorySize, 0},
+      1);
+  Run({kOpI64Const, 0, kOpI64Const, 0x81, 0x80, 4, kOpI64Const, 0, 0xfc, 10, 0,
+       0, kOpMemorySize, 0},
+      0, true);
+  Run({kOpI64Const, 0xff, 0xff, 3, kOpI32Const, 1, kOpI64Const, 2, 0xfc, 11, 0,
+       kOpMemorySize, 0},
+      0, true);
+  // Neither addresses nor lengths may lose their high bits.
+  Run({kOpI64Const, 0, kOpI32Const, 1, kOpI64Const, 0x80, 0x80, 0x80, 0x80,
+       0x10, 0xfc, 11, 0, kOpMemorySize, 0},
+      0, true);
+  Run({kOpI64Const, 0, kOpI64Const, 0x80, 0x80, 0x80, 0x80, 0x10, kOpI64Const,
+       1, 0xfc, 10, 0, 0, kOpMemorySize, 0},
+      0, true);
+#ifdef ZEN_ENABLE_WASM_SIMD
+  // Store a splat at an unaligned effective address.
+  Run({kOpI64Const, 2, kOpI32Const, 42, 0xfd, 0x0f, 0xfd, 11, 4, 1, kOpI64Const,
+       18, 0x2d, 0, 0, 0xad},
+      42);
+  Run({kOpI64Const, 0x80, 0x80, 0x80, 0x80, 0x10, 0xfd, 0, 4, 0, kOpDrop,
+       kOpMemorySize, 0},
+      0, true);
+  // Fill, overlapping copy, v128.load and i8x16.extract_lane_u.
+  Run({kOpI64Const, 3,           kOpI32Const, 42,          kOpI64Const,
+       16,          0xfc,        11,          0,           kOpI64Const,
+       4,           kOpI64Const, 3,           kOpI64Const, 16,
+       0xfc,        10,          0,           0,           kOpI64Const,
+       4,           0xfd,        0,           4,           0,
+       0xfd,        0x16,        15,          0xad},
+      42);
+  const Bytes WideLoad{kOpI64Const, 1,    0xfd, 0,      4,    0xff,
+                       0xff,        0xff, 0xff, 0xff,   0xff, 0xff,
+                       0xff,        0xff, 1,    kOpDrop};
+  Bytes Expr = WideLoad;
+  Expr.insert(Expr.end(), {kOpMemorySize, 0});
+  Run(Expr, 0, true);
+  Bytes Skip{kOpBlock, kVoid, kOpBr, 0};
+  Skip.insert(Skip.end(), WideLoad.begin(), WideLoad.end());
+  Skip.insert(Skip.end(), {kOpEnd, kOpMemorySize, 0});
+  Run(Skip, 1);
+#endif
 }
 #endif
 
