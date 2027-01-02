@@ -528,6 +528,7 @@ public:
   common::RunMode getControlledMode() const { return ControlledMode; }
 
   bool isMemory64() const { return Memory64; }
+  bool usesWideArithmetic() const { return UsesWideArithmetic; }
   const common::WasmFeatures &getFeatures() const { return Features; }
 
   // ==================== Validating Methods ====================
@@ -921,6 +922,7 @@ private:
 
   common::RunMode ControlledMode = common::RunMode::UnknownMode;
   bool Memory64 = false;
+  bool UsesWideArithmetic = false;
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
 
   uint32_t GasFuncIdx = -1u;

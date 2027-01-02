@@ -475,6 +475,9 @@ void Instance::setExecutionError(const Error &NewErr, uint32_t IgnoredDepth,
   }
 
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
+  if (Mod->usesWideArithmetic()) {
+    return;
+  }
   auto Mode = getRuntime()->getConfig().Mode;
   using common::RunMode;
 #ifdef ZEN_USE_LLVM_IR

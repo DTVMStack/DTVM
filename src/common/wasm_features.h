@@ -37,6 +37,8 @@ struct WasmFeatures {
 #endif
   bool Memory64 = false;
 
+  bool WideArithmetic = false;
+
   static constexpr WasmFeatures dwasmStrict() {
     return WasmFeatures{true, false, false, false, false, false, false};
   }
@@ -51,6 +53,7 @@ struct WasmFeatures {
     Features.SIMD = true;
 #endif
     Features.Memory64 = true;
+    Features.WideArithmetic = true;
     return Features;
   }
 
@@ -84,7 +87,8 @@ struct WasmFeatures {
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
-           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue;
+           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
+           WideArithmetic == Other.WideArithmetic;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

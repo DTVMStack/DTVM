@@ -45,7 +45,7 @@ uint32_t readWord(const uint8_t *P) {
 constexpr uint32_t wasmFeatureBits(const WasmFeatures &F) {
   return F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
          F.MutableGlobals << 3 | F.ExtendedConst << 4 | F.TypedSelect << 5 |
-         F.MultiValue << 6 | F.Memory64 << 10;
+         F.MultiValue << 6 | F.Memory64 << 10 | F.WideArithmetic << 13;
 }
 
 static_assert(
@@ -57,6 +57,16 @@ static_assert(
       return (Without ^ wasmFeatureBits(Features)) == (1u << 10);
     }(),
     "memory64 must have a distinct precompiled compatibility bit");
+
+static_assert(
+    [] {
+      auto Features = WasmFeatures::communityDefault();
+      Features.WideArithmetic = false;
+      const auto Without = wasmFeatureBits(Features);
+      Features.WideArithmetic = true;
+      return (Without ^ wasmFeatureBits(Features)) == (1u << 13);
+    }(),
+    "wide arithmetic must have a distinct precompiled compatibility bit");
 
 Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   auto Key = ModuleCodeCache::buildConfigKey(Mod, Config);
@@ -94,6 +104,8 @@ void checkConfig(const RuntimeConfig &Config) {
 }
 
 Bytes encode(Module &Mod, const RuntimeConfig &Config) {
+  require(!Mod.usesWideArithmetic(),
+          "wide arithmetic requires interpreter execution");
   require(Mod.getNumInternalFunctions() != 0, "no functions to compile");
   auto Image = singlepass::JITCompiler::precompile(&Mod);
   Bytes Key = compatibility(Mod, Config);
@@ -149,6 +161,8 @@ Bytes readArtifact(const std::string &Path) {
 }
 
 void install(Module &Mod, const Bytes &Data, const RuntimeConfig &Config) {
+  require(!Mod.usesWideArithmetic(),
+          "wide arithmetic requires interpreter execution");
   const size_t CodeSize = readWord(Data.data() + 12);
   const size_t Count = readWord(Data.data() + 16);
   const size_t Fixups = readWord(Data.data() + 20);

@@ -724,6 +724,10 @@ private:
         uint32_t SubOp = 0;
         Ptr = readSafeLEBNumber(Ptr, End, SubOp);
         switch (static_cast<WasmFCOpcode>(SubOp)) {
+        case WasmFCOpcode::I64_ADD128:
+        case WasmFCOpcode::I64_SUB128:
+        case WasmFCOpcode::I64_MUL_WIDE_S:
+        case WasmFCOpcode::I64_MUL_WIDE_U:
         case WasmFCOpcode::I32_TRUNC_SAT_F32_S:
         case WasmFCOpcode::I32_TRUNC_SAT_F32_U:
         case WasmFCOpcode::I32_TRUNC_SAT_F64_S:
@@ -3377,7 +3381,38 @@ void BaseInterpreterImpl::interpret() {
       CASE(PREFIX_FC) : {
         uint32_t SubOp = 0;
         Ip = readFastLEB(Ip, IpEnd, SubOp);
-        switch (static_cast<WasmFCOpcode>(SubOp)) {
+        const auto Op = static_cast<WasmFCOpcode>(SubOp);
+        switch (Op) {
+        case WasmFCOpcode::I64_ADD128:
+        case WasmFCOpcode::I64_SUB128: {
+          auto Pop128 = [&]() {
+            const __uint128_t High = Frame->valuePop<uint64_t>(ValStackPtr);
+            return (High << 64) | Frame->valuePop<uint64_t>(ValStackPtr);
+          };
+          const auto RHS = Pop128();
+          const auto LHS = Pop128();
+          const auto Result =
+              Op == WasmFCOpcode::I64_ADD128 ? LHS + RHS : LHS - RHS;
+          Frame->valuePush<uint64_t>(ValStackPtr,
+                                     static_cast<uint64_t>(Result));
+          Frame->valuePush<uint64_t>(ValStackPtr, Result >> 64);
+          break;
+        }
+        case WasmFCOpcode::I64_MUL_WIDE_S:
+        case WasmFCOpcode::I64_MUL_WIDE_U: {
+          __uint128_t Result;
+          if (Op == WasmFCOpcode::I64_MUL_WIDE_S) {
+            const __int128_t RHS = Frame->valuePop<int64_t>(ValStackPtr);
+            Result = RHS * Frame->valuePop<int64_t>(ValStackPtr);
+          } else {
+            const __uint128_t RHS = Frame->valuePop<uint64_t>(ValStackPtr);
+            Result = RHS * Frame->valuePop<uint64_t>(ValStackPtr);
+          }
+          Frame->valuePush<uint64_t>(ValStackPtr,
+                                     static_cast<uint64_t>(Result));
+          Frame->valuePush<uint64_t>(ValStackPtr, Result >> 64);
+          break;
+        }
         case WasmFCOpcode::I32_TRUNC_SAT_F32_S:
           ValStackPtr = truncateSat<int32_t, float, true>(Frame, ValStackPtr);
           break;

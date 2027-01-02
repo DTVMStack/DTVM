@@ -49,6 +49,11 @@ EVM bytecode ──► EVMModuleLoader ──► runtime::EVMModule
   growth to 4 GiB still fails under the runtime allocation limit. Both JITs,
   Wasm 1.0 and strict dWasm reject the declaration. Memory64 imports, active
   data, bulk memory operations and SIMD instructions are unsupported.
+- **Wide arithmetic**: The loader checks `WideArithmetic` for `0xfc:0x13–0x16`
+  in community Wasm. Addition/subtraction consume two low/high i64 pairs
+  and wrap modulo 2^128. Signed/unsigned multiplication consumes two i64s
+  and returns the exact product. All four push low then high i64 and
+  cost one interpreter dispatch each. dWasm rejects these opcodes.
 - **WasmFeatures gating**: `common::WasmFeatures` (`src/common/wasm_features.h`) centralizes profile-based feature checks (`WasmProfile::{DWasmStrict, Wasm1_0, CommunityDefault}`; `defaultForBuild()` selects `DWasmStrict` under `ZEN_ENABLE_DWASM` and `CommunityDefault` otherwise). Beyond `SignExt` (enabled in all profiles), `CommunityDefault` enables `NonTrappingFloatToInt`, `BulkMemory`, `MutableGlobals` (mutable imported/exported globals), `ExtendedConst` (constant expression arithmetic bounded by `MaxExtendedConstOps = 64` and `MaxExtendedConstStack = 64`), and `TypedSelect` (`0x1c`, result arity 1). `ModuleLoader::loadImportSection()` accepts table, memory and global imports in all builds. Mutable imported globals remain gated behind `Features.MutableGlobals` (`InvalidMutability` when disabled; `RuntimeConfig::validate()` forbids enabling `MutableGlobals` under `ZEN_ENABLE_DWASM`).
 - **Validation hot paths**. The loader decodes one-byte LEB128 operands directly and uses the validating decoder for longer encodings. Branch and block type checks read the operand stack suffix in place.
 - **EVMModuleLoader**: Copies raw EVM bytecode by length; supports empty bytecode (retains non-null code pointer).

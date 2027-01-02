@@ -64,6 +64,21 @@ if(ZEN_ENABLE_SPEC_TEST)
     set(DWASM_JSONS ${SPEC_JSONS})
   else()
     set(SPEC_CATEGORIES "spec/test/core" "proposals")
+    # WABT 1.0.27 rejects wide opcodes even in binary modules with --no-check.
+    set(ZEN_WASM_TOOLS "" CACHE FILEPATH "wasm-tools with json-from-wast")
+    if(ZEN_WASM_TOOLS)
+      set(WIDE_DIR "${CMAKE_BINARY_DIR}/wast/proposals/wide-arithmetic")
+      set(WIDE_SOURCE "${SPEC_DIR}/wide-arithmetic/wide-arithmetic.wast")
+      add_custom_command(
+        OUTPUT "${WIDE_DIR}/wide-arithmetic.json"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${WIDE_DIR}"
+        COMMAND "${ZEN_WASM_TOOLS}" json-from-wast "${WIDE_SOURCE}"
+                --wasm-dir "${WIDE_DIR}" -o "${WIDE_DIR}/wide-arithmetic.json"
+        DEPENDS "${WIDE_SOURCE}"
+        VERBATIM
+      )
+      list(APPEND SPEC_JSONS "${WIDE_DIR}/wide-arithmetic.json")
+    endif()
     if(ZEN_ENABLE_WASM_SIMD)
       list(APPEND SPEC_CATEGORIES "simd")
     endif()

@@ -323,6 +323,10 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
         return nullptr;
       }
       switch (static_cast<WasmFCOpcode>(SubOp)) {
+      case WasmFCOpcode::I64_ADD128:
+      case WasmFCOpcode::I64_SUB128:
+      case WasmFCOpcode::I64_MUL_WIDE_S:
+      case WasmFCOpcode::I64_MUL_WIDE_U:
       case WasmFCOpcode::I32_TRUNC_SAT_F32_S:
       case WasmFCOpcode::I32_TRUNC_SAT_F32_U:
       case WasmFCOpcode::I32_TRUNC_SAT_F64_S:
