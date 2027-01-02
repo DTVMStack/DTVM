@@ -114,8 +114,8 @@ assert(std::get<uint32_t>(result) == 42);
   `canon lower`, post-return, other encodings or list elements, nested or
   non-u32 aggregate members, case refinements and indirect parameters
   are rejected, not executed as core Wasm.
-  Neither the CLI nor
-  `Runtime::loadModule` dispatches to this loader.
+  The [community CLI](../cli/spec.md#closed-component-invocation) dispatches
+  named `() -> u32` exports here. `Runtime::loadModule` remains core-only.
 
 #### Local resources
 
