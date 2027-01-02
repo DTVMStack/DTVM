@@ -838,6 +838,79 @@ TEST_P(WasiComponent, VirtualTimersAndTerminals) {
   }
 }
 
+TEST_P(WasiComponent, CliAndInsecureRandom) {
+  Data = fixture("wasi-p2-cli-random.wasm");
+  ASSERT_FALSE(Data.empty());
+  Options.Arguments = {"program", "é", ""};
+  Options.Environment = {{"K", "v"}};
+  Options.InsecureSeed = {0x1234567800000000ULL, 0x55};
+  auto First = load();
+  auto Second = load();
+  Options = {};
+  EXPECT_EQ(First->runCommand(), 0u);
+  EXPECT_EQ(Second->runCommand(), 0u);
+  EXPECT_EQ(load()->runCommand(), 1u);
+  EXPECT_EQ(First->call("seed-value", {}), ComponentValue(0x1234562du));
+  auto Word = std::get<uint32_t>(First->call("next", {}));
+  EXPECT_EQ(Second->call("first-byte", {}), ComponentValue(Word & 255u));
+  auto Next = First->call("next", {});
+  EXPECT_NE(Next, ComponentValue(Word));
+  EXPECT_EQ(Second->call("next", {}), Next);
+  EXPECT_THROW(load()->call("misaligned", {}), Error);
+  EXPECT_THROW(load()->call("oversized", {}), Error);
+}
+
+TEST_P(WasiComponent, CliInputBudget) {
+  Options.Arguments = {std::string(65536 - 24, 'a')};
+  Options.Environment = {{"", ""}};
+  EXPECT_NO_THROW(load());
+  Options.InitialCwd = "/";
+  EXPECT_THROW(load(), Error);
+  Options = {};
+  Options.Environment = {{"K", std::string(1, char(0xff))}};
+  EXPECT_THROW(load(), Error);
+}
+
+TEST_P(WasiComponent, SecureRandomRequiresProvider) {
+  Data = fixture("wasi-p2-secure-random.wasm");
+  ASSERT_FALSE(Data.empty());
+  EXPECT_THROW(load(), Error);
+  std::vector<size_t> Calls;
+  Options.SecureRandom = [&](size_t Size) {
+    Calls.push_back(Size);
+    Bytes Result(Size);
+    for (size_t I = 0; I < Size; ++I) {
+      Result[I] = uint8_t(0x80 + I);
+    }
+    return Result;
+  };
+  auto Instance = load();
+  EXPECT_EQ(Instance->runCommand(), 0u);
+  EXPECT_EQ(Instance->call("high", {}), ComponentValue(0x87868584u));
+  EXPECT_EQ(Instance->call("last", {}), ComponentValue(0x8cu));
+  EXPECT_THROW(load()->call("bounds", {}), Error);
+  EXPECT_EQ(Calls, (std::vector<size_t>{13, 8, 8, 13}));
+  Options.SecureRandom = [](size_t) { return Bytes(7); };
+  EXPECT_THROW(load()->call("high", {}), Error);
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  RT->setWASIDeterministic(true);
+  EXPECT_THROW(Instance->call("high", {}), Error);
+  EXPECT_EQ(Calls.size(), 4u);
+  EXPECT_THROW(load(), Error);
+#endif
+}
+
+TEST(ComponentLoader, RandomComponentIsNotCoreWasm) {
+  RuntimeConfig Config;
+  Config.Features = zen::common::WasmFeatures::wasm1_0();
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  auto Data = fixture("wasi-p2-cli-random.wasm");
+  ASSERT_FALSE(Data.empty());
+  EXPECT_FALSE(bool(RT->loadModule("random", Data.data(), Data.size())));
+  EXPECT_THROW(ComponentInstance::load(*RT, Data.data(), Data.size()), Error);
+}
+
 TEST_P(WasiComponent, CliListsReadPollAndSplice) {
   // The component's fixed page must win over this incompatible ambient binding.
   ASSERT_TRUE(RT->registerHostImport("mem", "memory",

@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,6 +35,10 @@ struct Config {
   bool StdinIsTerminal = false;
   bool StdoutIsTerminal = false;
   bool StderrIsTerminal = false;
+  std::array<uint64_t, 2> InsecureSeed{};
+  // Must supply exactly the requested number of fresh, cryptographically
+  // secure bytes. Leave unset in deterministic environments.
+  std::function<std::vector<uint8_t>(size_t)> SecureRandom;
 };
 
 struct Output {
@@ -44,6 +49,7 @@ struct Output {
 
 struct Context;
 std::shared_ptr<Context> create(Config Options);
+void checkInterface(const Context &Ctx, std::string_view Interface);
 void setAllocator(Context &Ctx, runtime::Instance &Inst, uint32_t Index);
 const Output &output(const Context &Ctx);
 

@@ -7,12 +7,15 @@
 #include "utils/unicode.h"
 #include <algorithm>
 #include <cstring>
+#include <random>
 #include <type_traits>
 
 namespace zen::host::p2 {
 namespace {
 using U = uint32_t;
 using Wide = uint64_t;
+constexpr auto Secure = "wasi:random/random@0.2.0";
+constexpr auto Insecure = "wasi:random/insecure@0.2.0";
 using common::ErrorCode;
 using common::WASMType;
 using runtime::Instance;
@@ -83,7 +86,12 @@ void store(uint8_t *Ptr, Wide Value, unsigned Size = 4) {
 
 struct Context {
   explicit Context(Config Options)
-      : Options(std::move(Options)), Stdin(this->Options.Stdin) {}
+      : Options(std::move(Options)), Stdin(this->Options.Stdin) {
+    auto [A, B] = this->Options.InsecureSeed;
+    std::seed_seq Seed{U(A), U(A >> 32), U(B), U(B >> 32)};
+    Generator.seed(Seed);
+  }
+  std::mt19937_64 Generator;
   Instance *Allocator = nullptr;
   U Realloc = 0;
   Config Options;
@@ -119,17 +127,26 @@ struct Context {
 };
 
 std::shared_ptr<Context> create(Config Options) {
-  auto Validate = [](const std::string &S) {
-    if (S.size() > 65536 ||
-        !utils::validateUTF8String(reinterpret_cast<const uint8_t *>(S.data()),
+  size_t Remaining = 65536;
+  auto Charge = [&](size_t Size) {
+    if (Size > Remaining) {
+      throw common::getError(ErrorCode::InvalidArgument);
+    }
+    Remaining -= Size;
+  };
+  auto Validate = [&](const std::string &S) {
+    Charge(S.size());
+    if (!utils::validateUTF8String(reinterpret_cast<const uint8_t *>(S.data()),
                                    S.size())) {
       throw common::getError(ErrorCode::InvalidArgument);
     }
   };
   for (auto &Arg : Options.Arguments) {
+    Charge(8);
     Validate(Arg);
   }
   for (auto &[Name, Value] : Options.Environment) {
+    Charge(16);
     Validate(Name);
     Validate(Value);
   }
@@ -142,6 +159,11 @@ std::shared_ptr<Context> create(Config Options) {
     }
   }
   return std::make_shared<Context>(std::move(Options));
+}
+void checkInterface(const Context &Ctx, std::string_view Interface) {
+  if (Interface == Secure && !Ctx.Options.SecureRandom) {
+    throw common::getError(ErrorCode::UnknownImport);
+  }
 }
 void setAllocator(Context &Ctx, Instance &Inst, U Index) {
   Ctx.Allocator = &Inst;
@@ -274,6 +296,47 @@ void cwd(Context &C, Memory M, U Result) {
   if (Ret[0]) {
     lowerBytes(C, M, Ret + 4, *C.Options.InitialCwd);
   }
+}
+void insecureSeed(Context &C, Memory M, U Result) {
+  auto *Ret = M.range(Result, 16, 8);
+  store(Ret, C.Options.InsecureSeed[0], 8);
+  store(Ret + 8, C.Options.InsecureSeed[1], 8);
+}
+template <bool SecureSource>
+void fillRandom(Context &C, Memory M, uint8_t *Dest, U Size) {
+  if constexpr (SecureSource) {
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+    require(!M.Inst.getRuntime()->isWASIDeterministic());
+#endif
+    auto Bytes = C.Options.SecureRandom(Size);
+    require(Bytes.size() == Size);
+    std::memcpy(Dest, Bytes.data(), Size);
+  } else {
+    for (U I = 0; I < Size; I += 8) {
+      store(Dest + I, C.Generator(), std::min(8u, Size - I));
+    }
+  }
+}
+template <bool SecureSource>
+void randomBytes(Context &C, Memory M, Wide Len, U Result) {
+  auto *Ret = M.range(Result, 8, 4);
+  require(Len <= 65536);
+  U Size = U(Len);
+  U Ptr = allocate(C, M, Size, 1);
+  if (Size) {
+    fillRandom<SecureSource>(C, M, M.range(Ptr, Size), Size);
+  }
+  store(Ret, Ptr);
+  store(Ret + 4, Size);
+}
+template <bool SecureSource> Wide randomWord(Context &C, Memory M) {
+  uint8_t Bytes[8];
+  fillRandom<SecureSource>(C, M, Bytes, sizeof(Bytes));
+  Wide Value = 0;
+  for (unsigned I = 0; I < 8; ++I) {
+    Value |= Wide(Bytes[I]) << (8 * I);
+  }
+  return Value;
 }
 void exitComponent(Context &C, Memory, U Status) {
   require(Status <= 1);
@@ -528,7 +591,9 @@ struct Entry<Fn> {
         (sizeof(Args) == 8 ? WASMType::I64 : WASMType::I32)...};
     return Type.NumParams == Params.size() &&
            Type.NumReturns == !std::is_void_v<R> &&
-           (!Type.NumReturns || Type.getReturnTypes()[0] == WASMType::I32) &&
+           (!Type.NumReturns ||
+            Type.getReturnTypes()[0] ==
+                (std::is_same_v<R, Wide> ? WASMType::I64 : WASMType::I32)) &&
            std::equal(Params.begin(), Params.end(), Type.getParamTypes());
   }
 };
@@ -572,6 +637,15 @@ struct FunctionExport {
   Binding Function;
 };
 const FunctionExport Functions[] = {
+    {Secure, "get-random-bytes",
+     bind<randomBytes<true>>("(len:u64)->list<u8>", CanonicalOptions::Realloc)},
+    {Secure, "get-random-u64", bind<randomWord<true>>("()->u64")},
+    {Insecure, "get-insecure-random-bytes",
+     bind<randomBytes<false>>("(len:u64)->list<u8>",
+                              CanonicalOptions::Realloc)},
+    {Insecure, "get-insecure-random-u64", bind<randomWord<false>>("()->u64")},
+    {"wasi:random/insecure-seed@0.2.0", "insecure-seed",
+     bind<insecureSeed>("()->tuple<u64,u64>", CanonicalOptions::Memory)},
     {"wasi:clocks/monotonic-clock@0.2.0", "subscribe-duration",
      bind<subscribeDuration>("(when:u64)->+pollable")},
     {"wasi:cli/terminal-stdin@0.2.0", "get-terminal-stdin",

@@ -704,7 +704,7 @@ class ComponentLoader {
       if (RunExport) {
         unsupported("late instance import");
       }
-      Host.importInstance(R);
+      Host.importInstance(R, *Instance.Wasi);
       break;
     case 11: {
       if (R.byte() != 0) {
@@ -902,6 +902,11 @@ ComponentInstance::loadWorld(runtime::Runtime &RT, const uint8_t *Data,
 #ifdef ZEN_ENABLE_DWASM
       unsupported("WASI components in dWasm");
 #else
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+      if (Wasi->SecureRandom && RT.isWASIDeterministic()) {
+        throw getError(ErrorCode::InvalidArgument);
+      }
+#endif
       Instance->Wasi = host::p2::create(*Wasi);
 #endif
     }

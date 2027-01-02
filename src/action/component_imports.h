@@ -30,7 +30,7 @@ class Interfaces {
 public:
   size_t size() const { return Imports.size(); }
   void define(Reader &R, uint32_t Index);
-  void importInstance(Reader &R);
+  void importInstance(Reader &R, const host::p2::Context &Ctx);
   void aliasType(Reader &R, uint32_t Index);
   const Binding &aliasFunction(Reader &R);
   const Binding &drop(uint32_t Index);
