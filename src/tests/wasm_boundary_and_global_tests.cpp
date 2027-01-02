@@ -1,6 +1,7 @@
 // Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "action/component_loader.h"
 #include "common/defines.h"
 #include "common/errors.h"
 #include "common/wasm_features.h"
@@ -16,6 +17,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -946,6 +949,28 @@ Bytes buildMemory64(const Bytes &Expr, const Bytes &Limits = {5, 1, 2},
   addCodeBody(Code, {}, Expr);
   appendSection(Mod, kSecCode, Code);
   return Mod;
+}
+
+TEST(WasmBoundaryGlobalTests, FilesystemComponentIsNotACoreModule) {
+  auto Path = std::filesystem::path(__FILE__).parent_path() / "components" /
+              "wasi-p2-files.wasm";
+  std::ifstream File(Path, std::ios::binary);
+  Bytes Data{std::istreambuf_iterator<char>(File), {}};
+  ASSERT_FALSE(Data.empty());
+  for (auto Features : {WasmFeatures::dwasmStrict(), WasmFeatures::wasm1_0()}) {
+    auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
+    Config.Features = Features;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    EXPECT_FALSE(bool(RT->loadModule("files", Data.data(), Data.size())));
+#ifdef ZEN_ENABLE_DWASM
+    zen::host::p2::Config Options;
+    Options.PreopenedFiles.emplace().emplace("note", "abc");
+    EXPECT_THROW(zen::action::ComponentInstance::load(*RT, Data.data(),
+                                                      Data.size(), 0, &Options),
+                 zen::common::Error);
+#endif
+  }
 }
 
 TEST(WasmBoundaryGlobalTests, Memory64ProfilesAndEngines) {

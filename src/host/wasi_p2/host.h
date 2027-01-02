@@ -34,6 +34,8 @@ struct Config {
   bool StdinIsTerminal = false;
   bool StdoutIsTerminal = false;
   bool StderrIsTerminal = false;
+  // A flat read-only preopen named "."; absent by default.
+  std::optional<std::map<std::string, std::string>> PreopenedFiles;
 };
 
 struct Output {
