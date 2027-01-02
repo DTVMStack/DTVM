@@ -530,6 +530,7 @@ public:
   }
   common::RunMode getControlledMode() const { return ControlledMode; }
 
+  bool isMemory64() const { return Memory64; }
   bool usesReferenceTypes() const { return UsesReferenceTypes; }
   void requireReferenceTypes() {
     if (!Features.ReferenceTypes) {
@@ -937,6 +938,7 @@ private:
   // ==================== Platform Feature Members ====================
 
   common::RunMode ControlledMode = common::RunMode::UnknownMode;
+  bool Memory64 = false;
   bool UsesReferenceTypes = false;
   std::vector<bool> DeclaredFunctions;
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
