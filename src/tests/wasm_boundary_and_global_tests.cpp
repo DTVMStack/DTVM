@@ -1170,6 +1170,8 @@ Bytes referenceModule(const Bytes &Tables, const std::vector<Bytes> &Bodies,
 TEST(WasmReferenceTypes, StrictProfilesKeepMvpTableOnly) {
   const auto Legacy = referenceModule({1, 0x70, 0, 1}, {{0x41, 42}});
   const std::vector<Bytes> Extensions = {
+      referenceModule({}, {{0x12, 0}}),
+      referenceModule({1, 0x70, 0, 1}, {{0x41, 0, 0x13, 0, 0}}),
       referenceModule({2, 0x70, 0, 0, 0x70, 0, 0}, {{0x41, 0}}),
       referenceModule({1, 0x6f, 0, 0}, {{0x41, 0}}),
       referenceModule({}, {{0xd0, 0x70, 0xd1}}),

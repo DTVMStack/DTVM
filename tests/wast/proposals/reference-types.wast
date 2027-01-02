@@ -1,5 +1,10 @@
 (module
   (type $ret (func (result i32)))
+  (memory 1)
+  (func (export "load") (param i32) (result i64)
+    local.get 0 i64.const 42 i64.store
+    ref.null func ref.is_null
+    if (result i64) local.get 0 i64.load else unreachable end)
   (table $objects 1 externref)
   (table $calls 2 3 funcref)
   (elem (table $calls) (i32.const 0) funcref (ref.null func) (ref.func $answer))
@@ -21,6 +26,7 @@
     local.get 0 table.get $calls ref.is_null)
   (func (export "size") (result i32) table.size $calls))
 
+(assert_return (invoke "load" (i32.const 8)) (i64.const 42))
 (assert_return (invoke "null") (i32.const 1))
 (assert_return (invoke "get" (i32.const 0)) (i32.const 1))
 (assert_return (invoke "call" (i32.const 1)) (i32.const 42))
