@@ -34,6 +34,7 @@ struct WasmFeatures {
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool SIMD = false;
 #endif
+  bool Memory64 = false;
   bool Exceptions = false;
 
   static constexpr WasmFeatures dwasmStrict() {
@@ -52,6 +53,7 @@ struct WasmFeatures {
 #ifdef ZEN_ENABLE_WASM_SIMD
     Features.SIMD = true;
 #endif
+    Features.Memory64 = true;
     return Features;
   }
 
@@ -80,7 +82,8 @@ struct WasmFeatures {
     if (SIMD != Other.SIMD)
       return false;
 #endif
-    return Exceptions == Other.Exceptions && SignExt == Other.SignExt &&
+    return Exceptions == Other.Exceptions && Memory64 == Other.Memory64 &&
+           SignExt == Other.SignExt &&
            NonTrappingFloatToInt == Other.NonTrappingFloatToInt &&
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&

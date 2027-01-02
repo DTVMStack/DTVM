@@ -83,7 +83,7 @@ protected:
   // Read uint32_t in form of LEB128
   uint32_t readU32() { return readLEB<uint32_t>(); }
   // Read uint64_t in form of LEB128
-  uint32_t readU64() { return readLEB<uint64_t>(); }
+  uint64_t readU64() { return readLEB<uint64_t>(); }
 
   // Read an plain uint32_t
   uint32_t readPlainU32() {
