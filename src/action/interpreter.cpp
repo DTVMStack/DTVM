@@ -706,7 +706,7 @@ private:
           Ptr = skipLEBNumber<uint32_t>(Ptr, End);
         }
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
-        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+        Ptr = skipLEBNumber<uint64_t>(Ptr, End);
         break;
       case MEMORY_SIZE:
       case MEMORY_GROW:
@@ -1154,15 +1154,48 @@ private:
     return readFastLEB(Ip, IpEnd, Offset);
   }
 
+  // The backing store is at most 4 GiB. Check both components before
+  // narrowing so the existing widened bounds check cannot wrap.
+  [[gnu::noinline]] static void
+  readMemory64Address(const uint8_t *&Ip, const uint8_t *IpEnd,
+                      InterpFrame *Frame, uint32_t *&ValStackPtr,
+                      uint32_t &Addr, uint32_t &Offset) {
+    uint32_t Align;
+    uint64_t WideOffset;
+    Ip = readSafeLEBNumber(Ip, IpEnd, Align);
+    Ip = readSafeLEBNumber(Ip, IpEnd, WideOffset);
+    const uint64_t WideAddr = Frame->valuePop<uint64_t>(ValStackPtr);
+    if (WideAddr > UINT32_MAX || WideOffset > UINT32_MAX) {
+      throwTrap(ErrorCode::OutOfBoundsMemory);
+    }
+    Addr = static_cast<uint32_t>(WideAddr);
+    Offset = static_cast<uint32_t>(WideOffset);
+  }
+
+  static inline uint32_t
+  readMemoryAddress(Instance *Inst, const uint8_t *&Ip, const uint8_t *IpEnd,
+                    InterpFrame *Frame, uint32_t *&ValStackPtr,
+                    uint8_t *&MemBase, uint64_t &LinearMemSize,
+                    uint32_t &Offset) {
+    uint32_t Addr;
+    if (ZEN_UNLIKELY(Inst->getModule()->isMemory64())) {
+      readMemory64Address(Ip, IpEnd, Frame, ValStackPtr, Addr, Offset);
+    } else {
+      Ip = readMemArg(Inst, Ip, IpEnd, MemBase, LinearMemSize, Offset);
+      Addr = Frame->valuePop<uint32_t>(ValStackPtr);
+    }
+    return Addr;
+  }
+
   template <typename SrcType, typename DestType>
   [[gnu::always_inline]] static inline void
   storeOp(Instance *Inst, uint8_t *MemBase, const uint8_t *&Ip,
           const uint8_t *IpEnd, InterpFrame *Frame, uint32_t *&ValStackPtr,
           uint64_t LinearMemSize) {
     uint32_t Offset;
-    Ip = readMemArg(Inst, Ip, IpEnd, MemBase, LinearMemSize, Offset);
     SrcType Val = Frame->valuePop<SrcType>(ValStackPtr);
-    uint32_t Addr = Frame->valuePop<uint32_t>(ValStackPtr);
+    uint32_t Addr = readMemoryAddress(Inst, Ip, IpEnd, Frame, ValStackPtr,
+                                      MemBase, LinearMemSize, Offset);
     if (ZEN_UNLIKELY((uint64_t)Offset + sizeof(DestType) + Addr >
                      LinearMemSize)) {
       throwTrap(ErrorCode::OutOfBoundsMemory);
@@ -1182,8 +1215,8 @@ private:
          const uint8_t *IpEnd, InterpFrame *Frame, uint32_t *&ValStackPtr,
          uint64_t LinearMemSize) {
     uint32_t Offset;
-    Ip = readMemArg(Inst, Ip, IpEnd, MemBase, LinearMemSize, Offset);
-    uint32_t Addr = Frame->valuePop<uint32_t>(ValStackPtr);
+    uint32_t Addr = readMemoryAddress(Inst, Ip, IpEnd, Frame, ValStackPtr,
+                                      MemBase, LinearMemSize, Offset);
     pushMemoryValue<DestType, SrcType>(MemBase, Frame, ValStackPtr,
                                        LinearMemSize, Addr, Offset);
   }
@@ -1612,6 +1645,15 @@ uint32_t *BaseInterpreterImpl::handleMemoryGrow(uint32_t MemIdx,
                                                 InterpFrame *Frame,
                                                 uint32_t *ValStackPtr) {
   uint32_t GrowOldPageCount = ModInst->getMemoryInst(MemIdx).CurPages;
+  if (ModInst->getModule()->isMemory64()) {
+    const uint64_t Delta = Frame->valuePop<uint64_t>(ValStackPtr);
+    const bool Grew =
+        Delta <= ModInst->getMemoryInst(MemIdx).MaxPages &&
+        ModInst->growLinearMemory(0, static_cast<uint32_t>(Delta));
+    Frame->valuePush<uint64_t>(ValStackPtr,
+                               Grew ? GrowOldPageCount : UINT64_MAX);
+    return ValStackPtr;
+  }
   uint32_t GrowPageCount = Frame->valuePop<uint32_t>(ValStackPtr);
 
   if (ModInst->growLinearMemory(MemIdx, GrowPageCount)) {
@@ -2621,7 +2663,13 @@ void BaseInterpreterImpl::interpret() {
       CASE(MEMORY_SIZE) : {
         uint32_t MemIdx;
         Ip = readFastLEB(Ip, IpEnd, MemIdx);
-        Frame->valuePush(ValStackPtr, ModInst->getMemoryInst(MemIdx).CurPages);
+        if (Mod->isMemory64()) {
+          Frame->valuePush<uint64_t>(ValStackPtr,
+                                     ModInst->getMemoryInst(MemIdx).CurPages);
+        } else {
+          Frame->valuePush(ValStackPtr,
+                           ModInst->getMemoryInst(MemIdx).CurPages);
+        }
         BREAK;
       }
       CASE(F32_STORE) : CASE(I32_STORE) : {
