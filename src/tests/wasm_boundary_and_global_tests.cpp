@@ -1083,6 +1083,33 @@ TEST(MultiMemory, ExplicitZeroAndPaddedIndex) {
   }
 }
 
+TEST(MultiMemory, RejectsMixedWidthsAndIndexedMemory64) {
+  auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
+  Config.Features.MultiMemory = true;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_NE(RT, nullptr);
+  auto Reject = [&](const Bytes &Wasm) {
+    EXPECT_FALSE(bool(RT->loadModule("invalid", Wasm.data(), Wasm.size())));
+  };
+
+  // A module-wide address type cannot describe multiple memories with i64.
+  for (const Bytes &Memories :
+       {Bytes{2, 4, 1, 0, 1}, Bytes{2, 0, 1, 4, 1}, Bytes{2, 4, 1, 4, 1}}) {
+    Reject(indexedModule(Memories, {kOpI32Const, 0}));
+  }
+  Bytes Imports{1};
+  writeStr(Imports, "env");
+  writeStr(Imports, "mem");
+  Imports.insert(Imports.end(), {2, 0, 1});
+  ASSERT_TRUE(RT->registerHostImport("env", "mem", HostMemory{1, 2, {}}));
+  Reject(indexedModule({1, 4, 1}, {kOpI32Const, 0}, Imports));
+
+  // Index zero still changes the encoding consumed by the interpreter.
+  Reject(indexedModule({1, 4, 1}, {kOpI64Const, 0, kOpI32Load, 0x42, 0, 0}));
+  Reject(indexedModule({1, 4, 1}, {kOpI64Const, 0, kOpI32Const, 1, kOpI32Store,
+                                   0x42, 0, 0, kOpI32Const, 0}));
+}
+
 TEST(MultiMemory, ValidationAndSelectedBounds) {
   auto Config = makeConfig(getEngineMatrix().front(), false);
   Config.Features.MultiMemory = true;
