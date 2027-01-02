@@ -2150,6 +2150,8 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
 
       WASMType Type = Type1 != WASMType::ANY ? Type1 : Type2;
+      if (Type == WASMType::I31REF)
+        throw getError(ErrorCode::TypeMismatch);
       if (Type == WASMType::I64 || Type == WASMType::F64) {
         Byte *OpcodePtr = const_cast<Byte *>(Ptr - 1);
         *OpcodePtr = Byte(SELECT_64);
@@ -2266,6 +2268,23 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         if (ZEN_UNLIKELY(SummaryLoopDepth != 0)) {
           ControlBlocks.back().LoopRegionFlags |= LRF_CALL;
         }
+      }
+      break;
+    }
+    case PREFIX_FB: {
+      InterpWindowLen = 0;
+      if (!Mod.getFeatures().GcI31)
+        throw getError(ErrorCode::UnsupportedOpcode);
+      switch (static_cast<WasmGCOpcode>(readU32())) {
+      case WasmGCOpcode::REF_I31:
+        popAndPushValueType(1, WASMType::I32, WASMType::I31REF);
+        break;
+      case WasmGCOpcode::I31_GET_S:
+      case WasmGCOpcode::I31_GET_U:
+        popAndPushValueType(1, WASMType::I31REF, WASMType::I32);
+        break;
+      default:
+        throw getError(ErrorCode::UnsupportedOpcode);
       }
       break;
     }

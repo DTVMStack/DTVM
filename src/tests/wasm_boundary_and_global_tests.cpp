@@ -468,6 +468,133 @@ Bytes buildMemoryModule(uint32_t InitPages, bool HasMax, uint32_t MaxPages) {
   return Mod;
 }
 
+Bytes buildI31Module(const Bytes &Expr) {
+  Bytes Mod;
+  appendHeader(Mod);
+  Bytes Types{1};
+  addFuncType(Types, {kI32}, {kI32});
+  appendSection(Mod, kSecType, Types);
+  appendSection(Mod, kSecFunction, {1, 0});
+  Bytes Exports{1};
+  addFuncExport(Exports, "run", 0);
+  appendSection(Mod, kSecExport, Exports);
+  Bytes Code{1};
+  addCodeBody(Code, {}, Expr);
+  appendSection(Mod, kSecCode, Code);
+  return Mod;
+}
+
+TEST(WasmGcI31, RestrictedProfiles) {
+  const Bytes Wasm = buildI31Module({kOpLocalGet, 0, 0xfb, 0x1c, 0xfb, 0x1e});
+  for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict()}) {
+    RuntimeConfig Config;
+    Config.Mode = RunMode::InterpMode;
+    Config.Features = Features;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    auto Loaded = RT->loadModule("restricted", Wasm.data(), Wasm.size());
+    ASSERT_FALSE(bool(Loaded));
+    EXPECT_EQ(Loaded.getError().getCode(),
+              getError(ErrorCode::UnsupportedOpcode).getCode());
+  }
+#ifdef ZEN_ENABLE_DWASM
+  RuntimeConfig Config;
+  Config.Features.GcI31 = true;
+  EXPECT_FALSE(Config.validate());
+#endif
+}
+
+#ifndef ZEN_ENABLE_DWASM
+TEST(WasmGcI31, UpstreamGetSignedAndUnsigned) {
+  // WebAssembly/spec@7296ef2a test/core/gc/i31.wast: get_u and get_s.
+  struct Vector {
+    int32_t Input;
+    int32_t Unsigned;
+    int32_t Signed;
+  };
+  constexpr Vector Cases[] = {
+      {0, 0, 0},
+      {100, 100, 100},
+      {-1, 0x7fffffff, -1},
+      {0x3fffffff, 0x3fffffff, 0x3fffffff},
+      {0x40000000, 0x40000000, -0x40000000},
+      {0x7fffffff, 0x7fffffff, -1},
+      {-0x55555556, 0x2aaaaaaa, 0x2aaaaaaa},
+      {-0x35555556, 0x4aaaaaaa, -0x35555556},
+  };
+  for (const auto &Spec : getEngineMatrix()) {
+    SCOPED_TRACE(Spec.Label);
+    for (uint8_t Get : {0x1d, 0x1e}) {
+      const Bytes Wasm =
+          buildI31Module({kOpLocalGet, 0, 0xfb, 0x1c, 0xfb, Get});
+      auto RT = makeRuntime(Spec);
+      ASSERT_NE(RT, nullptr);
+      auto Loaded = RT->loadModule("i31", Wasm.data(), Wasm.size());
+      ASSERT_TRUE(bool(Loaded));
+      auto *Iso = RT->createManagedIsolation();
+      ASSERT_NE(Iso, nullptr);
+      auto Inst = Iso->createInstance(**Loaded);
+      ASSERT_TRUE(bool(Inst));
+      std::vector<TypedValue> Res;
+      for (const auto &V : Cases) {
+        ASSERT_TRUE(callCleared(*RT, **Inst, 0,
+                                {TypedValue(V.Input, WASMType::I32)}, Res));
+        ASSERT_EQ(Res.size(), 1u);
+        EXPECT_EQ(Res[0].Value.I32, Get == 0x1d ? V.Signed : V.Unsigned);
+      }
+      RT->deleteManagedIsolation(Iso);
+      RT->unloadModule(*Loaded);
+    }
+  }
+}
+
+TEST(WasmGcI31, PreparedBranchAndPaddedSubopcodes) {
+  // The loop enables preparation: i64.ne/br_if used to occupy 0xfb.
+  const Bytes Wasm = buildI31Module({
+      kOpBlock, kVoid,   kOpLoop, kVoid, kOpI64Const, 0,      kOpI64Const, 1,
+      0x52,     kOpBrIf, 1,       0x00,  kOpEnd,      kOpEnd, kOpLocalGet, 0,
+      0xfb,     0x9c,    0,       0xfb,  0x9e,        0,
+  });
+  auto RT = makeRuntime({"interp", RunMode::InterpMode});
+  ASSERT_NE(RT, nullptr);
+  auto Loaded = RT->loadModule("prepared", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(bool(Loaded));
+  auto *Iso = RT->createManagedIsolation();
+  ASSERT_NE(Iso, nullptr);
+  auto Inst = Iso->createInstance(**Loaded);
+  ASSERT_TRUE(bool(Inst));
+  std::vector<TypedValue> Res;
+  ASSERT_TRUE(
+      callCleared(*RT, **Inst, 0, {TypedValue(-1, WASMType::I32)}, Res));
+  ASSERT_EQ(Res.size(), 1u);
+  EXPECT_EQ(Res[0].Value.I32, 0x7fffffff);
+  RT->deleteManagedIsolation(Iso);
+  RT->unloadModule(*Loaded);
+}
+
+TEST(WasmGcI31, RejectsInvalidTypesAndEncodings) {
+  const Bytes Invalid[] = {
+      {kOpLocalGet, 0, 0xfb, 0x1d},             // Not a reference.
+      {kOpLocalGet, 0, 0xfb, 0x1c},             // Not an i32 result.
+      {kOpI64Const, 0, 0xfb, 0x1c, 0xfb, 0x1e}, // Wrong payload.
+      {0xfb, 0x1c, 0xfb, 0x1e},                 // Underflow.
+      {kOpLocalGet, 0, 0xfb, 0x1c, kOpLocalSet, 0, kOpLocalGet, 0},
+      {kOpLocalGet, 0, 0xfb, 0x1c, kOpLocalGet, 0, 0xfb, 0x1c, kOpI32Const, 0,
+       0x1b, 0xfb, 0x1e}, // Untyped select.
+      {0x00, 0xfb, 0},    // Unsupported even in dead code.
+      {kOpLocalGet, 0, 0xfb, 0x9c, 0x80, 0x80, 0x80, 0x10, 0xfb, 0x1e},
+      {0x19, kOpLocalGet, 0}, // Private fusion is not a Wasm opcode.
+  };
+  for (const auto &Expr : Invalid) {
+    const Bytes Wasm = buildI31Module(Expr);
+    auto RT = makeRuntime({"interp", RunMode::InterpMode});
+    ASSERT_NE(RT, nullptr);
+    EXPECT_FALSE(bool(RT->loadModule("invalid", Wasm.data(), Wasm.size())))
+        << testing::PrintToString(Expr);
+  }
+}
+#endif
+
 class WasmExecutionControlTest : public testing::TestWithParam<EngineSpec> {
 protected:
   Bytes Wasm;

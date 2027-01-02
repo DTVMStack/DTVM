@@ -66,6 +66,7 @@ def test(folder):
     assert '0x9:i32' in run(first, '--load-precompiled', '-f', 'answer', '--args', '1')
     run(first, *args, reject=True)
     run(first, *load, '-m', 'interpreter', reject=True)
+    assert 'incompatible target' in run(first, *load, '--disable-gc-i31', reject=True)
     run(first, *load, '--disable-bulk-memory', reject=True)
 
     for bad in (data[:10], data[:-1], data + b'x', data[:-33] + bytes([data[-33] ^ 1]) + data[-32:]):

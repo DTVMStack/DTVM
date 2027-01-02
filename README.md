@@ -125,6 +125,11 @@ declarations cannot exceed 65,536 pages and growth to 4 GiB fails. Memory64
 imports, active data segments, bulk memory operations and SIMD instructions
 are not supported. Both JITs, Wasm 1.0 and strict dWasm reject memory64.
 
+The community profile supports a [stack-only subset of Core Wasm GC](docs/changes/2027-01-02-gc-i31/README.md):
+`ref.i31`, `i31.get_s` and `i31.get_u`. It does not provide a GC heap,
+nullable references or reference signatures. Use `--disable-gc-i31` to opt
+out. Wasm 1.0 and strict dWasm reject these instructions.
+
 Fixed-width Core Wasm SIMD is experimental. Configure with
 `-DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=OFF` for the
 community interpreter. Both JITs and dWasm must be off. The Wasm 1.0 and

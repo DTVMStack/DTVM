@@ -1072,6 +1072,25 @@ private:
         handleIntExtend<WASMType::I64, WASMType::I32, true>();
         break;
 
+      case Opcode::PREFIX_FB: {
+        uint32_t SubOp = 0;
+        Ip = readSafeLEBNumber(Ip, IpEnd, SubOp);
+        handleConst<WASMType::I32>(1);
+        switch (static_cast<common::WasmGCOpcode>(SubOp)) {
+        case common::WasmGCOpcode::REF_I31:
+          handleShift<WASMType::I32, BinaryOperator::BO_SHL>();
+          break;
+        case common::WasmGCOpcode::I31_GET_S:
+          handleShift<WASMType::I32, BinaryOperator::BO_SHR_S>();
+          break;
+        case common::WasmGCOpcode::I31_GET_U:
+          handleShift<WASMType::I32, BinaryOperator::BO_SHR_U>();
+          break;
+        default:
+          throw getError(ErrorCode::UnsupportedOpcode);
+        }
+        break;
+      }
       case Opcode::PREFIX_FC: {
         uint32_t SubOp = 0;
         Ip = readSafeLEBNumber(Ip, IpEnd, SubOp);

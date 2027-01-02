@@ -47,8 +47,15 @@ enum Opcode {
 #ifdef ZEN_ENABLE_WASM_SIMD
   SIMD_PREFIX = 0xfd,
 #endif
+  PREFIX_FB = 0xfb,
   PREFIX_FC = 0xfc,
 }; // Opcode
+
+enum class WasmGCOpcode : uint32_t {
+  REF_I31 = 0x1c,
+  I31_GET_S = 0x1d,
+  I31_GET_U = 0x1e,
+};
 
 enum class WasmFCOpcode : uint32_t {
 #define DEFINE_WASM_FC_OPCODE(NAME, OPCODE, TEXT) NAME = OPCODE,
