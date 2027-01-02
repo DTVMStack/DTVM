@@ -176,6 +176,64 @@ PRIVATE_SYM(privateLoopColdCallback):
 PRIVATE_SYM(privateLoopColdEnd):
 #undef PRIVATE_SYM
 
+#if defined(ZEN_BUILD_PLATFORM_LINUX) && !defined(ZEN_ENABLE_DWASM)
+    // LazyWalkGate calls this one shared bridge below the guest red zone.
+    // The guest leaf can have either stack alignment. Preserve the SysV
+    // volatile GPRs and FP environment. XMM0 is dead and returns the PC.
+    .p2align 4
+    .globl lazyWalkResolveBridge
+    .hidden lazyWalkResolveBridge
+    .type lazyWalkResolveBridge, @function
+lazyWalkResolveBridge:
+    endbr64
+    push %rbp
+    mov %rsp, %rbp
+    pushfq
+    push %rax
+    push %rcx
+    push %rdx
+    push %rdi
+    push %rsi
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    and $-16, %rsp
+    sub $512, %rsp
+    fxsave64 (%rsp)
+
+    // Skip the two-byte jump at the return PC. Record fields are
+    // bridge, owner, resolver, relative stub, relative body, scan offset.
+    mov 8(%rbp), %rcx
+    add $2, %rcx
+    mov 8(%rcx), %rdi
+    movslq 24(%rcx), %rsi
+    add %rcx, %rsi
+    movslq 28(%rcx), %rdx
+    add %rcx, %rdx
+    call *16(%rcx)
+    mov 8(%rbp), %rcx
+    mov 34(%rcx), %ecx
+    add %rcx, %rax
+
+    fxrstor64 (%rsp)
+    movq %rax, %xmm0
+    lea -80(%rbp), %rsp
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rsi
+    pop %rdi
+    pop %rdx
+    pop %rcx
+    pop %rax
+    popfq
+    pop %rbp
+    ret
+    .size lazyWalkResolveBridge, .-lazyWalkResolveBridge
+#endif
+
 #ifndef ZEN_BUILD_PLATFORM_DARWIN
     .section .note.GNU-stack,"",@progbits
 #endif

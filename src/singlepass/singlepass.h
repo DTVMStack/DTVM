@@ -68,6 +68,10 @@ struct NativeImage {
   std::vector<uint32_t> Entries;
   std::vector<uint32_t> Fixups;
 
+  static uint32_t helperIndex(uintptr_t Address);
+#ifdef ZEN_BUILD_TARGET_AARCH64
+  static void appendCPUFeatures(std::vector<uint8_t> &Key);
+#endif
   static uintptr_t resolve(const runtime::Module &Mod, uint64_t Word,
                            uintptr_t CodeBase, size_t Size);
 };

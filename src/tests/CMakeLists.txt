@@ -39,9 +39,7 @@ endfunction()
 if(ZEN_ENABLE_SPEC_TEST)
   set(SPEC_DIR "${CMAKE_SOURCE_DIR}/tests/wast")
   if(TARGET dtvm
-     AND ZEN_ENABLE_SINGLEPASS_JIT
-     AND ZEN_BUILD_TARGET_X86_64
-     AND ZEN_BUILD_PLATFORM_LINUX
+     AND ZEN_HAS_WASM_PRECOMPILATION
      AND ZEN_ENABLE_BUILTIN_WASI
      AND NOT ZEN_ENABLE_DWASM
   )
@@ -882,7 +880,9 @@ if(ZEN_ENABLE_SPEC_TEST)
       )
       add_custom_target(
         lazy_walk_wasm
-        DEPENDS "${LAZY_WALK_SPEC_DIR}/lookup_region_repair.json"
+        DEPENDS
+          "${LAZY_WALK_SPEC_DIR}/lookup_region_repair.json"
+          "${CMAKE_BINARY_DIR}/wast/spec_extra/linear_probes/linear_probes.json"
       )
       add_dependencies(lazyJitGreedyOndemandTests lazy_walk_wasm)
       target_compile_definitions(

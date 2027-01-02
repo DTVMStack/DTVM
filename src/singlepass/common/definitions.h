@@ -47,6 +47,10 @@ struct JITCompilerContext {
   Module *Mod = nullptr;
   bool UseSoftMemCheck = true;
   bool Precompile = false;
+#ifdef ZEN_BUILD_TARGET_AARCH64
+  std::vector<uint32_t> *HelperFixups = nullptr;
+  size_t ImageOffset = 0;
+#endif
   bool SelfContainedABI = false;
   bool EnableLoopOSR = false;
   int64_t OSRThreshold = 2048;

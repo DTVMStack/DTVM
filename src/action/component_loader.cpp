@@ -8,6 +8,7 @@
 #include "runtime/module.h"
 #include "runtime/runtime.h"
 #include "utils/unicode.h"
+#include <algorithm>
 #include <cstring>
 #include <set>
 #include <string_view>
@@ -138,17 +139,22 @@ public:
 
 class ComponentLoader {
   using ValueType = ComponentInstance::ValueType;
+  using ValueDesc = ComponentInstance::ValueDesc;
   using Signature = ComponentInstance::Signature;
-  using Lift = ComponentInstance::Lift;
+  using CoreFunc = ComponentInstance::CoreFunc;
+  using ResourceType = ComponentInstance::ResourceType;
 
   ComponentInstance &Instance;
   bool HasCoreInstance = false;
-  std::vector<uint32_t> CoreFuncs;
-  std::vector<Lift> Funcs;
+  std::vector<CoreFunc> CoreFuncs;
+  std::vector<ComponentInstance::Lift> Funcs;
+  using Functions = ComponentInstance::Functions;
+  std::vector<std::shared_ptr<const Functions>> Instances;
+  std::set<std::string_view> ExportNames;
   uint32_t MemoryAliases = 0;
   uint32_t RemainingDefs = 65536;
 
-  ValueType valueType(Reader &R) {
+  ValueDesc valueType(Reader &R) {
     // Nonnegative s33 type indices use the same encoding as u32 with
     // an extra sign bit. Primitive types are negative single-byte codes.
     uint8_t Code = R.byte();
@@ -157,7 +163,7 @@ class ComponentLoader {
       if (Index >= Instance.Types.size()) {
         throw getError(ErrorCode::UnknownTypeIdx);
       }
-      auto *Type = std::get_if<ValueType>(&Instance.Types[Index]);
+      auto *Type = std::get_if<ValueDesc>(&Instance.Types[Index]);
       if (!Type) {
         throw getError(ErrorCode::InvalidType);
       }
@@ -171,19 +177,78 @@ class ComponentLoader {
     case ValueType::S64:
     case ValueType::U64:
     case ValueType::String:
-      return Type;
+      return {Type};
     default:
       unsupported("value type");
     }
   }
 
+  ValueDesc aggregateType(Reader &R, ValueType Kind) {
+    ValueDesc Type{Kind, R.u32()};
+    if (!Type.Count) {
+      throw getError(ErrorCode::InvalidType);
+    }
+    if (Type.Count > Type.Payloads.size()) {
+      unsupported("aggregate member count");
+    }
+    std::set<std::string_view> Names;
+    for (uint32_t I = 0; I < Type.Count; ++I) {
+      if (!Names.insert(R.label()).second) {
+        throw getError(ErrorCode::InvalidType);
+      }
+      if (Kind == ValueType::Variant) {
+        uint8_t Present = R.byte();
+        if (Present > 1) {
+          throw getError(ErrorCode::InvalidType);
+        }
+        Type.Payloads[I] = Present != 0;
+      }
+      if ((Kind == ValueType::Record || Type.Payloads[I]) &&
+          valueType(R).Kind != ValueType::U32) {
+        unsupported("aggregate member type");
+      }
+      if (Kind == ValueType::Variant && R.byte() != 0) {
+        unsupported("variant case refinement");
+      }
+    }
+    return Type;
+  }
+
+  ResourceType resourceType(Reader &R) {
+    uint32_t Index = R.u32();
+    if (Index >= Instance.Types.size()) {
+      throw getError(ErrorCode::UnknownTypeIdx);
+    }
+    auto *Type = std::get_if<ResourceType>(&Instance.Types[Index]);
+    if (!Type) {
+      throw getError(ErrorCode::InvalidType);
+    }
+    return *Type;
+  }
+
   ComponentInstance::TypeDef typeDef(Reader &R) {
     uint8_t FormCode = R.byte();
+    if (FormCode == 0x3f) {
+      if (R.byte() != 0x7f || R.byte() != 0) {
+        unsupported("resource representation or destructor");
+      }
+      return ResourceType{static_cast<uint32_t>(Instance.Types.size())};
+    }
+    if (FormCode == 0x69 || FormCode == 0x68) {
+      auto Resource = resourceType(R);
+      ValueDesc Handle{static_cast<ValueType>(FormCode)};
+      Handle.ResourceIndex = Resource.Index;
+      Handle.Exported = Resource.Exported;
+      return Handle;
+    }
+    if (FormCode == 0x72 || FormCode == 0x71) {
+      return aggregateType(R, static_cast<ValueType>(FormCode));
+    }
     if (FormCode == 0x70) { // list
       if (R.byte() != 0x7d) {
         unsupported("list element type");
       }
-      return ValueType::ByteList;
+      return ValueDesc{ValueType::ByteList};
     }
     if (FormCode != 0x40) {
       unsupported("type definition");
@@ -195,14 +260,19 @@ class ComponentLoader {
       unsupported("indirect parameters");
     }
     for (uint32_t I = 0; I < Count; ++I) {
-      if (!Names.insert(R.label()).second) {
+      auto Name = R.label();
+      if (!Names.insert(Name).second) {
         throw getError(ErrorCode::InvalidType);
       }
+      Sig.ParamNames.emplace_back(Name);
       Sig.Params.push_back(valueType(R));
     }
     uint8_t Form = R.byte();
     if (Form == 0) {
       Sig.Result = valueType(R);
+      if (Sig.Result.Kind == ValueType::Borrow) {
+        throw getError(ErrorCode::InvalidType);
+      }
     } else if (Form != 1 || R.byte() != 0) {
       throw getError(ErrorCode::InvalidType);
     }
@@ -219,7 +289,11 @@ class ComponentLoader {
     if (Index >= CoreFuncs.size()) {
       throw getError(ErrorCode::UnknownFunction);
     }
-    auto *Type = Instance.Module->getFunctionType(CoreFuncs[Index]);
+    auto Func = CoreFuncs[Index];
+    if (Func.Op != CoreFunc::Kind::Guest) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+    auto *Type = Instance.Module->getFunctionType(Func.Index);
     if (Type->NumParams != 4 || Type->NumReturns != 1 ||
         Type->getReturnTypes()[0] != WASMType::I32) {
       throw getError(ErrorCode::TypeMismatch);
@@ -229,11 +303,18 @@ class ComponentLoader {
         throw getError(ErrorCode::TypeMismatch);
       }
     }
-    return CoreFuncs[Index];
+    return Func.Index;
   }
 
-  void lift(Reader &R) {
-    if (R.byte() != 0 || R.byte() != 0) {
+  void canonical(Reader &R) {
+    uint8_t Op = R.byte();
+    if (Op == 2 || Op == 3) {
+      auto Resource = resourceType(R);
+      CoreFuncs.push_back({Op == 2 ? CoreFunc::Kind::New : CoreFunc::Kind::Drop,
+                           Resource.Index});
+      return;
+    }
+    if (Op != 0 || R.byte() != 0) {
       unsupported("canonical operation");
     }
     uint32_t Index = R.u32();
@@ -266,16 +347,31 @@ class ComponentLoader {
     if (!Sig) {
       throw getError(ErrorCode::InvalidType);
     }
+    auto Func = CoreFuncs[Index];
+    if (Func.Op != CoreFunc::Kind::Guest) {
+      bool New = Func.Op == CoreFunc::Kind::New;
+      if (HasMemory || ExplicitUTF8 || Realloc || Sig->Params.size() != 1 ||
+          Sig->Params[0].Kind != (New ? ValueType::U32 : ValueType::Own) ||
+          Sig->Result.Kind != (New ? ValueType::Own : ValueType::Void) ||
+          (New ? Sig->Result : Sig->Params[0]).ResourceIndex != Func.Index) {
+        unsupported("resource lift signature or options");
+      }
+      Funcs.push_back({Func, TypeIdx, std::nullopt});
+      return;
+    }
+    if (Sig->Result.Kind == ValueType::Own ||
+        std::any_of(
+            Sig->Params.begin(), Sig->Params.end(),
+            [](const ValueDesc &T) { return T.Kind == ValueType::Own; })) {
+      unsupported("guest owned handles");
+    }
     bool NeedsRealloc = false;
     std::vector<WASMType> Params;
-    for (auto Type : Sig->Params) {
-      Params.push_back(flatten(Type));
-      if (ComponentInstance::isBuffer(Type)) {
-        NeedsRealloc = true;
-        Params.push_back(WASMType::I32);
-      }
+    for (const auto &Type : Sig->Params) {
+      Params.insert(Params.end(), Type.slots(), flatten(Type.Kind));
+      NeedsRealloc |= ComponentInstance::isBuffer(Type.Kind);
     }
-    bool NeedsMemory = NeedsRealloc || ComponentInstance::isBuffer(Sig->Result);
+    bool NeedsMemory = NeedsRealloc || Sig->Result.slots() > 1;
     if (NeedsMemory != HasMemory || (NeedsRealloc && !Realloc) ||
         (!HasMemory && (Realloc || ExplicitUTF8))) {
       unsupported("canonical memory or realloc options");
@@ -283,11 +379,11 @@ class ComponentLoader {
     if (Params.size() > 16) {
       unsupported("indirect parameters");
     }
-    auto *Core = Instance.Module->getFunctionType(CoreFuncs[Index]);
+    auto *Core = Instance.Module->getFunctionType(Func.Index);
     if (Params.size() != Core->NumParams ||
-        Core->NumReturns != (Sig->Result != ValueType::Void) ||
+        Core->NumReturns != (Sig->Result.Kind != ValueType::Void) ||
         (Core->NumReturns &&
-         flatten(Sig->Result) != Core->getReturnTypes()[0])) {
+         flatten(Sig->Result.Kind) != Core->getReturnTypes()[0])) {
       throw getError(ErrorCode::TypeMismatch);
     }
     for (size_t I = 0; I < Params.size(); ++I) {
@@ -295,7 +391,53 @@ class ComponentLoader {
         throw getError(ErrorCode::TypeMismatch);
       }
     }
-    Funcs.push_back({CoreFuncs[Index], TypeIdx, Realloc});
+    Funcs.push_back({Func, TypeIdx, Realloc});
+  }
+
+  uint32_t definitionCount(Reader &R) {
+    uint32_t Count = R.u32();
+    if (Count > RemainingDefs) {
+      throw getError(ErrorCode::SectionSizeTooLarge);
+    }
+    RemainingDefs -= Count;
+    return Count;
+  }
+
+  static std::string_view exportName(Reader &R) {
+    if (R.byte() != 0) {
+      unsupported("export name attributes");
+    }
+    return R.label();
+  }
+
+  void inlineInstance(Reader &R) {
+    if (R.byte() != 1) {
+      unsupported("component instantiation");
+    }
+    auto Members = std::make_shared<Functions>();
+    uint32_t Count = definitionCount(R);
+    for (uint32_t I = 0; I < Count; ++I) {
+      auto Name = exportName(R);
+      if (R.byte() != 1) {
+        unsupported("interface member kind");
+      }
+      uint32_t Index = R.u32();
+      if (Index >= Funcs.size()) {
+        throw getError(ErrorCode::UnknownFunction);
+      }
+      const auto &Sig =
+          std::get<Signature>(Instance.Types[Funcs[Index].TypeIdx]);
+      if (Sig.Result.aggregate() || Sig.Result.handle() ||
+          std::any_of(
+              Sig.Params.begin(), Sig.Params.end(),
+              [](const ValueDesc &T) { return T.aggregate() || T.handle(); })) {
+        unsupported("interface aggregate or handle");
+      }
+      if (!Members->emplace(Name, Funcs[Index]).second) {
+        throw getError(ErrorCode::DuplicateExportName);
+      }
+    }
+    Instances.push_back(std::move(Members));
   }
 
   void definition(uint8_t Id, Reader &R) {
@@ -306,6 +448,9 @@ class ComponentLoader {
         unsupported("core instantiation");
       }
       HasCoreInstance = true;
+      break;
+    case 5:
+      inlineInstance(R);
       break;
     case 6: { // alias core export
       if (!HasCoreInstance || R.byte() != 0) {
@@ -327,34 +472,73 @@ class ComponentLoader {
       if (!Instance.Module->getExportFunc(Name, Index)) {
         throw getError(ErrorCode::UnknownFunction);
       }
-      CoreFuncs.push_back(Index);
+      CoreFuncs.push_back({CoreFunc::Kind::Guest, Index});
       break;
     }
     case 7:
       Instance.Types.push_back(typeDef(R));
       break;
     case 8:
-      lift(R);
+      canonical(R);
       break;
     case 11: {
-      if (R.byte() != 0) {
-        unsupported("export name attributes");
-      }
-      auto Name = R.label();
-      if (R.byte() != 1) {
+      auto Name = exportName(R);
+      uint8_t Kind = R.byte();
+      if (Kind != 1 && Kind != 3 && Kind != 5) {
         unsupported("export kind");
       }
       uint32_t Index = R.u32();
-      if (Index >= Funcs.size()) {
+      if (Kind == 1 && Index >= Funcs.size()) {
         throw getError(ErrorCode::UnknownFunction);
       }
       if (R.byte() != 0) {
         unsupported("export type ascription");
       }
-      if (!Instance.Exports.emplace(Name, Funcs[Index]).second) {
+      if (!ExportNames.insert(Name).second) {
         throw getError(ErrorCode::DuplicateExportName);
       }
       // Exports also introduce a new entry into their own index space.
+      if (Kind == 5) {
+        if (Index >= Instances.size()) {
+          throw getError(ErrorCode::InvalidType);
+        }
+        Instance.Interfaces.emplace(Name, Instances[Index]);
+        Instances.push_back(Instances[Index]);
+        break;
+      }
+      if (Kind == 3) {
+        if (Index >= Instance.Types.size()) {
+          throw getError(ErrorCode::UnknownTypeIdx);
+        }
+        if (auto *Resource =
+                std::get_if<ResourceType>(&Instance.Types[Index])) {
+          if (Resource->Exported) {
+            unsupported("resource re-export");
+          }
+          Instance.Types.push_back(ResourceType{Resource->Index, true});
+          break;
+        }
+        auto *Type = std::get_if<ValueDesc>(&Instance.Types[Index]);
+        if (!Type || !Type->aggregate()) {
+          unsupported("non-aggregate type export");
+        }
+        auto Named = *Type;
+        Named.Exported = true;
+        Instance.Types.push_back(Named);
+        break;
+      }
+      const auto &Sig =
+          std::get<Signature>(Instance.Types[Funcs[Index].TypeIdx]);
+      auto CheckNamed = [](const ValueDesc &Type) {
+        if ((Type.aggregate() || Type.handle()) && !Type.Exported) {
+          throw getError(ErrorCode::InvalidType);
+        }
+      };
+      for (const auto &Type : Sig.Params) {
+        CheckNamed(Type);
+      }
+      CheckNamed(Sig.Result);
+      Instance.Exports.emplace(Name, Funcs[Index]);
       Funcs.push_back(Funcs[Index]);
       break;
     }
@@ -366,7 +550,8 @@ class ComponentLoader {
 public:
   explicit ComponentLoader(ComponentInstance &Instance) : Instance(Instance) {}
 
-  void load(runtime::Runtime &RT, Reader Input, uint64_t GasLimit) {
+  void load(runtime::Runtime &RT, Reader Input, uint64_t GasLimit,
+            const ComponentInstance::WitWorld &Required) {
     if (Input.take(4) != std::string_view("\0asm", 4)) {
       throw getError(ErrorCode::MagicNotDetected);
     }
@@ -397,20 +582,20 @@ public:
         }
         continue;
       }
-      if (Id != 2 && Id != 6 && Id != 7 && Id != 8 && Id != 11) {
+      if (Id != 2 && Id != 5 && Id != 6 && Id != 7 && Id != 8 && Id != 11) {
         unsupported("section");
       }
-      uint32_t Count = R.u32();
-      if (Count > RemainingDefs) {
-        throw getError(ErrorCode::SectionSizeTooLarge);
-      }
-      RemainingDefs -= Count;
+      uint32_t Count = definitionCount(R);
       for (uint32_t I = 0; I < Count; ++I) {
         definition(Id, R);
       }
       if (!R.empty()) {
         throw getError(ErrorCode::SectionSizeMismath);
       }
+    }
+    Instance.checkFunctions(Instance.Exports, Required.Functions);
+    for (const auto &[Name, Members] : Required.Interfaces) {
+      Instance.checkFunctions(Instance.interfaceFunctions(Name), Members);
     }
     if (HasCoreInstance) {
 #ifdef ZEN_ENABLE_BUILTIN_WASI
@@ -433,6 +618,13 @@ std::unique_ptr<ComponentInstance> ComponentInstance::load(runtime::Runtime &RT,
                                                            const uint8_t *Data,
                                                            size_t Size,
                                                            uint64_t GasLimit) {
+  return loadWorld(RT, Data, Size, {}, GasLimit);
+}
+
+std::unique_ptr<ComponentInstance>
+ComponentInstance::loadWorld(runtime::Runtime &RT, const uint8_t *Data,
+                             size_t Size, const WitWorld &Required,
+                             uint64_t GasLimit) {
   if (Size > common::PresetMaxModuleSize) {
     throw getError(ErrorCode::ModuleSizeTooLarge);
   }
@@ -442,7 +634,7 @@ std::unique_ptr<ComponentInstance> ComponentInstance::load(runtime::Runtime &RT,
   try {
     auto Instance = std::unique_ptr<ComponentInstance>(new ComponentInstance);
     Reader Input(std::string_view(reinterpret_cast<const char *>(Data), Size));
-    ComponentLoader(*Instance).load(RT, Input, GasLimit);
+    ComponentLoader(*Instance).load(RT, Input, GasLimit, Required);
     return Instance;
   } catch (const common::Error &) {
     RT.getStatistics().clearAllTimers();
@@ -450,16 +642,105 @@ std::unique_ptr<ComponentInstance> ComponentInstance::load(runtime::Runtime &RT,
   }
 }
 
+ComponentValue ComponentInstance::liftAggregate(const ValueDesc &Type,
+                                                uint32_t Raw) const {
+  // A single flat slot is returned directly. Otherwise Raw is a wasm32
+  // pointer to the complete representation, including any unused payload.
+  const uint8_t *Data = nullptr;
+  if (Type.slots() > 1) {
+    if (Raw % 4) {
+      throw getError(ErrorCode::OutOfBoundsMemory);
+    }
+    Data = checkedRange(*Core, Raw, Type.slots() * 4);
+  }
+  if (Type.Kind == ValueType::Record) {
+    ComponentRecord Record;
+    for (uint32_t I = 0; I < Type.Count; ++I) {
+      Record.Fields.push_back(Data ? readLE32(Data + I * 4) : Raw);
+    }
+    return Record;
+  }
+
+  // At most 16 cases: memory uses a byte tag and three padding bytes.
+  uint32_t Tag = Data ? Data[0] : Raw;
+  if (Tag >= Type.Count) {
+    throw getError(ErrorCode::InvalidType);
+  }
+  ComponentVariant Case{Tag, std::nullopt};
+  if (Data && Type.Payloads[Tag]) {
+    Case.Payload = readLE32(Data + 4);
+  }
+  return Case;
+}
+
 ComponentValue
 ComponentInstance::call(const std::string &Name,
                         const std::vector<ComponentValue> &Args) {
-  auto It = Exports.find(Name);
-  if (It == Exports.end()) {
+  return invoke(Exports, Name, Args);
+}
+
+const ComponentInstance::Functions &
+ComponentInstance::interfaceFunctions(const std::string &Name) const {
+  auto It = Interfaces.find(Name);
+  if (It == Interfaces.end()) {
+    throw getError(ErrorCode::CannotFindFunction);
+  }
+  return *It->second;
+}
+
+void ComponentInstance::checkFunctions(const Functions &Actual,
+                                       const WitInterface &Required) const {
+  for (const auto &[Name, Expected] : Required) {
+    auto It = Actual.find(Name);
+    if (It == Actual.end()) {
+      throw getError(ErrorCode::CannotFindFunction);
+    }
+    const auto &Sig = std::get<Signature>(Types[It->second.TypeIdx]);
+    if (Sig.Result.aggregate() || Sig.Result.handle() ||
+        Sig.Result.Kind != Expected.Result ||
+        Sig.Params.size() != Expected.Params.size()) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+    for (size_t I = 0; I < Sig.Params.size(); ++I) {
+      const auto &[Label, Kind] = Expected.Params[I];
+      if (Sig.Params[I].aggregate() || Sig.Params[I].handle() ||
+          Sig.Params[I].Kind != Kind || Sig.ParamNames[I] != Label) {
+        throw getError(ErrorCode::TypeMismatch);
+      }
+    }
+  }
+}
+
+ComponentValue
+ComponentInstance::callInterface(const std::string &Interface,
+                                 const std::string &Name,
+                                 const std::vector<ComponentValue> &Args) {
+  return invoke(interfaceFunctions(Interface), Name, Args);
+}
+
+ComponentValue
+ComponentInstance::invoke(const Functions &Scope, const std::string &Name,
+                          const std::vector<ComponentValue> &Args) {
+  if (BorrowActive) {
+    throw common::getErrorWithExtraMessage(ErrorCode::InstanceExit,
+                                           "unfinished component borrow");
+  }
+  auto It = Scope.find(Name);
+  if (It == Scope.end()) {
     throw getError(ErrorCode::CannotFindFunction);
   }
   const auto &Sig = std::get<Signature>(Types[It->second.TypeIdx]);
   if (Args.size() != Sig.Params.size()) {
     throw getError(ErrorCode::UnexpectedNumArgs);
+  }
+
+  const auto &Func = It->second.Func;
+  if (Func.Op == CoreFunc::Kind::New) {
+    auto *Rep = std::get_if<uint32_t>(&Args[0]);
+    if (!Rep) {
+      throw getError(ErrorCode::UnexpectedArgType);
+    }
+    return ComponentResource({Identity, Func.Index, *Rep});
   }
 
   std::vector<common::TypedValue> Flat;
@@ -469,11 +750,51 @@ ComponentInstance::call(const std::string &Name,
     int32_t Size;
   };
   std::vector<PendingBuffer> Buffers;
-  Flat.reserve(Args.size() * 2);
+  bool HasBorrow = false;
+  Flat.reserve(16);
+  auto PushU32 = [&](uint32_t V) {
+    int32_t Bits;
+    std::memcpy(&Bits, &V, sizeof(Bits));
+    Flat.emplace_back(Bits, WASMType::I32);
+  };
   for (size_t I = 0; I < Args.size(); ++I) {
     const auto &Arg = Args[I];
-    ValueType Type = Sig.Params[I];
-    if (isBuffer(Type)) {
+    const auto &Desc = Sig.Params[I];
+    ValueType Type = Desc.Kind;
+    if (Desc.handle()) {
+      auto *Handle = std::get_if<ComponentResource>(&Arg);
+      if (!Handle || !Handle->Owner || !Handle->Owner->Live ||
+          Handle->Owner->Instance != Identity ||
+          Handle->Owner->Type != Desc.ResourceIndex) {
+        throw getError(ErrorCode::UnexpectedArgType);
+      }
+      // Only direct resource.drop accepts own, as its sole argument.
+      if (Func.Op == CoreFunc::Kind::Drop) {
+        Handle->Owner->Live = false;
+        return ComponentValue{};
+      }
+      // The defining instance receives a borrow as its representation.
+      HasBorrow = true;
+      PushU32(Handle->Owner->Rep);
+    } else if (Type == ValueType::Record) {
+      auto *Record = std::get_if<ComponentRecord>(&Arg);
+      if (!Record || Record->Fields.size() != Desc.Count) {
+        throw getError(ErrorCode::UnexpectedArgType);
+      }
+      for (auto Field : Record->Fields) {
+        PushU32(Field);
+      }
+    } else if (Type == ValueType::Variant) {
+      auto *Case = std::get_if<ComponentVariant>(&Arg);
+      if (!Case || Case->Tag >= Desc.Count ||
+          Case->Payload.has_value() != Desc.Payloads[Case->Tag]) {
+        throw getError(ErrorCode::UnexpectedArgType);
+      }
+      PushU32(Case->Tag);
+      if (Desc.Payloads.any()) {
+        PushU32(Case->Payload.value_or(0));
+      }
+    } else if (isBuffer(Type)) {
       const uint8_t *Data;
       size_t Size;
       if (auto *Text = std::get_if<std::string>(&Arg);
@@ -499,9 +820,7 @@ ComponentInstance::call(const std::string &Name,
       Flat.emplace_back(*V, WASMType::I32);
     } else if (auto *V = std::get_if<uint32_t>(&Arg);
                V && Type == ValueType::U32) {
-      int32_t Bits;
-      std::memcpy(&Bits, V, sizeof(Bits));
-      Flat.emplace_back(Bits, WASMType::I32);
+      PushU32(*V);
     } else if (auto *V = std::get_if<int64_t>(&Arg);
                V && Type == ValueType::S64) {
       Flat.emplace_back(*V, WASMType::I64);
@@ -514,6 +833,10 @@ ComponentInstance::call(const std::string &Name,
       throw getError(ErrorCode::UnexpectedArgType);
     }
   }
+
+  // A borrow ends only on normal return. After a trap or failed lift the
+  // instance must not be entered again, even to consume the owner.
+  BorrowActive = HasBorrow;
 
   // Validate all host arguments before allowing guest allocator side effects.
   for (const auto &Buffer : Buffers) {
@@ -535,18 +858,29 @@ ComponentInstance::call(const std::string &Name,
   }
 
   std::vector<common::TypedValue> Results;
-  if (!Module->getRuntime()->callWasmFunction(*Core, It->second.FuncIdx, Flat,
+  if (!Module->getRuntime()->callWasmFunction(*Core, Func.Index, Flat,
                                               Results)) {
     throw Core->getError();
   }
-  if (Sig.Result == ValueType::Void) {
+  auto Result = liftResult(Sig.Result, Results);
+  BorrowActive = false;
+  return Result;
+}
+
+ComponentValue ComponentInstance::liftResult(
+    const ValueDesc &Type,
+    const std::vector<common::TypedValue> &Results) const {
+  if (Type.Kind == ValueType::Void) {
     return ComponentValue{};
   }
   const auto &Value = Results.front().Value;
-  switch (Sig.Result) {
+  switch (Type.Kind) {
+  case ValueType::Record:
+  case ValueType::Variant:
+    return liftAggregate(Type, Value.I32);
   case ValueType::String:
   case ValueType::ByteList:
-    return liftBuffer(*Core, Value.I32, Sig.Result == ValueType::String);
+    return liftBuffer(*Core, Value.I32, Type.Kind == ValueType::String);
   case ValueType::Bool:
     return ComponentValue(Value.I32 != 0);
   case ValueType::S32:

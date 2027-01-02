@@ -5,6 +5,7 @@
 
 import hashlib
 from pathlib import Path
+import platform
 import struct
 import subprocess
 import sys
@@ -20,7 +21,7 @@ def run(*args, reject=False):
 
 
 def test(folder):
-    # Cross the lazy threshold and exercise direct calls, external calls and
+    # Cross the x86 lazy threshold and exercise internal calls, imports and
     # absolute br_table labels. No main function: compile must not execute.
     wat = folder / "input.wat"
     wasm = folder / "input.wasm"
@@ -75,11 +76,29 @@ def test(folder):
     magic, version, size, code, count, slots = struct.unpack_from('<6I', data)
     assert magic == int.from_bytes(b'DTVM', 'little') and version == 1 and slots
     start = len(data) - 32 - code - 4 * (count + slots)
-    for offset in (0, 4, 8, 12, 16, 20, 24 + size, start, start + 4 * count):
+
+    def reject_word(offset, value, reason):
         payload = bytearray(data[:-32])
-        struct.pack_into('<I', payload, offset, 0xffffffff)
+        struct.pack_into('<I', payload, offset, value)
         second.write_bytes(payload + hashlib.blake2b(payload, digest_size=32).digest())
-        run(second, *load, reject=True)
+        assert reason in run(second, *load, reject=True)
+
+    key = 24 + size
+    arm = platform.machine().lower() in ('aarch64', 'arm64')
+    assert struct.unpack_from('<I', data, key)[0] == (2 if arm else 1)
+    reject_word(4, version + 1, 'unknown artifact format or version')
+    reject_word(key, 1 if arm else 2, 'incompatible target')
+    if arm:
+        os_id = 2 if sys.platform == 'darwin' else 1
+        assert struct.unpack_from('<I', data, key + 4)[0] == os_id
+        reject_word(key + 4, 3 - os_id, 'incompatible target')
+        features = struct.unpack_from('<I', data, key + 8)[0]
+        reject_word(key + 8, features ^ 1, 'incompatible target')
+        reject_word(start + 4, 1, 'unaligned ARM64 function offset')
+        reject_word(start + 4 * count, 1, 'unaligned ARM64 relocation offset')
+
+    for offset in (0, 8, 12, 16, 20, start, start + 4 * count):
+        reject_word(offset, 0xffffffff, 'failed to load module')
 
 
 if __name__ == '__main__':

@@ -6,6 +6,10 @@
 
 #include "compiler/common/common_defs.h"
 #include "compiler/lazy_initial_ra_policy.h"
+#if defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) &&   \
+    !defined(ZEN_ENABLE_DWASM) && !defined(ZEN_USE_LLVM_IR)
+#include "compiler/target/x86/walk_template_cache.h"
+#endif
 #ifdef ZEN_USE_LLVM_IR
 #include "compiler/target/llvm/backend.h"
 #else
@@ -188,6 +192,9 @@ public:
   }
 
 private:
+#ifndef ZEN_USE_LLVM_IR
+  uint8_t *resolveFunction(uint8_t *Stub, uint32_t FirstArg, bool DeepBatch);
+#endif
   bool tryDispatchCompileTask(uint32_t FuncIdx);
   uint32_t findDeferredWasiEntry() const;
   bool isExportedOrStartFunc(uint32_t RealFuncIdx) const;
@@ -328,16 +335,14 @@ private:
   std::atomic<uint64_t> LLVMOSREntries{0};
 #elif defined(ZEN_BUILD_TARGET_X86_64) && defined(ZEN_BUILD_PLATFORM_LINUX) && \
     !defined(ZEN_ENABLE_DWASM)
-  // Most recently used first, protected by ForegroundMutex. Pool
-  // offsets leave room for a rejection key without growing the table.
-  struct WalkTemplate {
-    uint64_t ExitPrefix : 24;
-    uint64_t GateEndPage : 20;
-    uint64_t EntryPage : 19;
-    uint64_t Reused : 1;
-  };
-  static_assert(sizeof(WalkTemplate) == 8);
-  std::array<WalkTemplate, 8> WalkTemplates{};
+  WalkTemplateCache WalkTemplates;
+  friend struct WalkFeedbackTestPeer;
+  // A published template outlives its directory entry. Never recycle a
+  // hint while its code can still execute. Only the foreground lock grows
+  // the cursor. Generated code uses aligned x86 loads/stores on the cells.
+  static constexpr unsigned FeedbackSlots = 256;
+  std::unique_ptr<uint8_t[]> WalkFeedback;
+  unsigned NextFeedback = 0;
 #endif
 };
 

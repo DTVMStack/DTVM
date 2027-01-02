@@ -274,16 +274,17 @@ allocation. These rules are disabled for dWasm.
     match restore the earliest cursor and its actual word. Consume the
     latch exactly once. Do not retain occupancy across requests.
   - After an exact history miss in either grouped search, allow up to
-    160 additional bytes to check and record a suffix of the newest completed
+    200 additional bytes to check and record a suffix of the newest completed
     search for the same full key. Let S and T be its start and terminal.
     For the new start D, require 0 < T-D < T-S using unsigned wrapping
     distances, with the ring mask applied to both differences for a
     ring. Require D itself in the ring before masking, and T-D divisible
     by four. This places D strictly after the first load and before T,
     including when S entered from outside the ring. A zero span proves
-    nothing. Exhaustion did not load T. Require at least 32 avoided
-    strides to pay for the renewed trial. Restore both the terminal and
-    the last word through the exact path. A failed check learns from D.
+    nothing. Exhaustion did not load T. Require at least eight avoided
+    strides. Give the history one request of credit per avoided scalar
+    advance, capped at 32, without counting the terminal load. Restore
+    the terminal and its last loaded word before committing the latch. A failed check learns from D.
     Record a proven D in lane one while keeping S in lane zero. Copy the
     key, terminal and last word from lane zero, shifting the two older
     entries and evicting the fourth. This preserves the original interval
@@ -611,13 +612,24 @@ allocation. These rules are disabled for dWasm.
   For local conditional link walks with a distinct cursor, first
   observe the guest scan in unused cold page space. Run two probes
   per request, including the original shallow exits and updates. A
-  non-null second successor arms the gate for a later batch of at
-  least 127. A batch of 1024 or more requests still enters the resolver
-  before the prologue, bounding lost opportunities on abrupt changes
-  in depth. Continue the sampling batch from the third probe in the
-  original loop. No guest query restarts. The only shared observation
-  is the stub transition, using locked compare-exchange from the
-  sampler address. A stale sampler cannot replace a newer entry.
+  non-null second successor proves demand for a third probe. With
+  fewer than 127 requests left after this one, arm the later batch gate
+  by locked compare-exchange from the sampler and resume at probe three.
+  Otherwise count demanded probes in a dead SIMD lane. Finish this
+  request including its edit and decrement. If fewer than eight links
+  led to another probe, continue in the ordinary scan for this batch.
+  Require two qualifying scans at most one initial bank trial (16
+  requests) apart, with at least 127 requests remaining after the
+  second. A distant qualifying scan starts a fresh observation. No
+  clocks, per-node guest checks or shared counters enter this decision.
+  Resolve under the foreground lock through one shared SysV bridge.
+  Each call site supplies an immutable record relative to its return
+  address. Preserve the red zone, volatile integer registers and FP
+  environment. Resume at the next request
+  after the prologue using a proven dead probe register. Failure retains
+  the ordinary scan at the same offset. Neither path replays a request.
+  A stale resolver without depth evidence returns the sampler even for
+  large arguments. A stale sampler cannot downgrade a promoted entry.
   If space or eligibility checks fail, including when the displacement
   spans cache lines, retain the original count-only gate.
   In this fallback, for the first batch of 127–1023 requests advance by one
@@ -632,8 +644,7 @@ allocation. These rules are disabled for dWasm.
   for in-flight calls. No proof contents survive the call. Background
   tiering, OSR and dWasm do not use this gate.
   Use the replacement price and capacity to limit the initial shared
-  proof trial to 16 requests. Without adding per-node instrumentation,
-  the existing eight-advance guard distinguishes a completed deep
+  proof trial to 16 requests. Before replay, the eight-advance guard distinguishes a completed deep
   reduction from shallow hits. The first such reduction into an empty
   tag queue earns a full reuse window. Subsequent renewals require
   an actual shortcut. A conflicting link can clear the queue, but
@@ -644,12 +655,81 @@ allocation. These rules are disabled for dWasm.
   the second cursor and resume before its link check. Shallow writes
   precede any bank state. Allow 192 additional bytes within the same
   page for this path.
+  For a local promoted template, reserve at most one byte in a lazily
+  allocated 256-byte module table. Do not recycle slots on eviction.
+  On unproductive retirement without credit, record the binary order
+  of the remaining work. For
+  subsequent eligible batches use the ordinary scan while the order
+  of the new batch is at most two above the hint, decreasing a positive
+  hint by one per bypass. On retry clear the hint. A successful trial
+  stays active until actual bank expiry. No keys, addresses, guest
+  results or proof validity bits cross the boundary. Concurrent calls
+  may lose a hint or delay a retry. Each single-byte access is atomic
+  on x86 and both routes preserve the full guest semantics. Keep the
+  prefix alignment and allow 96 bytes for entry and retirement together.
+  Absent storage, use the ordinary per-batch policy.
+  When the entire loop leaves R11 untouched, every exit kills it and
+  key repair does not need the pending root's high word, allow a total
+  of 384 bytes for metered feedback in place of the 96-byte allowance.
+  Count each completed replay in nodes, capped at 65535. Charge the
+  measured depth once for a free slot and twice for replacement.
+  Credit only actual avoided suffix scans at the
+  minimum observed depth. Both operations count a key and a link load
+  per node. An evicted minimum can understate savings. This is a load
+  estimate, not a cycle measurement. Every 2048 requests preserve the
+  bank only for a positive balance. Reset the balance either way.
+  Never delay conflict handling or carry a proof across invocations.
+  A positive final epoch sets the sign bit in the existing hint byte.
+  This grants one retry without a penalty. If the twelfth tag was
+  occupied, prefer the deeper suffix after eight demanded advances
+  on the next three profitable low-pressure batches. Within a batch
+  use the same twelfth-tag threshold for composition. A profitable drop
+  from at least twelve tags to two through eleven suggests a smaller
+  shared working set. Extend once for twelve batches, then retry
+  direct tagging. A single tag receives no extension. Check all the
+  usual candidate, fingerprint and write guards. Negative completion
+  forgets pressure. Races can affect the preference only.
+  Grouped arrays and open-addressed probes can use one distinct
+  byte from the same bounded table in the serial resolver. An unpaid
+  history trial requests one unassisted control per eligible batch.
+  Arrays measure the first query for up to three controls. Rings
+  rotate within the window. In a single nonzero byte snapshot, bit b
+  as the highest set bit selects position 8-b. Ignore bits below bit
+  five unless fewer than four trial lengths remain, in which case
+  rings also accept bits four and three. At eight trial lengths or more,
+  sample immediately to avoid a long scalar prefix. Commit preceding queries
+  normally without publishing their results to history. Shift in one
+  only on regular expiry and zero on a control. On a deep observation
+  consume two extra bits, or four for a small remaining ring batch.
+  Allow up to 168 additional
+  bytes for the ring control path before alignment.
+  Expiry is relative to the budget. A shorter next batch can still
+  consume a lower bit. Never carry positions, values or validity
+  bits across calls. Races can only perturb this preference. In the
+  shallow ring restart try two groups of four scalar steps before
+  switching to cold probes. The second group continues at the first
+  unvisited cursor. Budget one cache line and up to 24 additional bytes
+  for feedback. A cold array scan may compare two four-word groups
+  when both fit inside the initially proven bound. At the exact end,
+  replay the final scalar step to recover the last loaded word.
   Store only the live bytes of each fragment. The serial compiler
   remembers eight local templates per module in recency order. Page
   indices and a folded 24-bit exit prefix fit with a reuse bit in
   eight bytes per entry. Reusing a page earns one eviction credit.
   On insertion, scan from the oldest slot, consuming credits until an
   unprotected slot is found. If all were protected, evict the oldest.
+  After saturation, allocate 24 trial descriptors on demand. Grow to
+  88 and then 192 trials on overflow, covering 32, 96 and 200 shapes
+  including residents. Each five-byte trial keeps both page numbers
+  exact. When both fit in 16 bits the extension byte instead holds
+  a tagged seven-bit discriminator. Wide pages always require full
+  verification. Keep the old ring if allocation fails. At
+  capacity, overwrite pairs from the end, lower slot first within
+  each pair. This avoids evicting in the same order as a sequential
+  scan in either direction. Fresh misses enter history without
+  disturbing residents. A verified history hit exchanges positions
+  with a replacement victim, earning the same credit as a resident hit.
+  Losing a descriptor never unmaps a page or alters a published stub.
   Four bytes or fewer from the exit can reject a mismatch. Regardless
   of this prefix, to reuse an entry require equal
   packed recipes and equal complete cold bodies of at most 4096 bytes.

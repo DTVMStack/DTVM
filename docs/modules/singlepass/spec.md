@@ -411,8 +411,12 @@ application-level performance claim.
 
 ## Precompiled Wasm
 
-Linux x86-64 precompilation always emits eager code into a non-executable
-image. Preserve direct relative calls, encode absolute labels as image offsets
-with the base tag and use symbolic import indices and helper IDs in external
-call slots. The loader must rebase these before execution. Unknown relocations
+Linux x86-64 and native Linux/macOS ARM64 precompilation emit eager code
+into a non-executable image. On x86-64 preserve relative calls, encode absolute
+labels as tagged image offsets and use symbolic import indices and helper IDs
+in external call slots. Rebase these before execution. Unknown relocations
 fail compilation.
+
+On ARM64, imports and internal calls use the instance function table. Helper
+calls load inline symbolic slots with PC-relative addressing. Relocate these
+slots and absolute branch table labels before flushing the instruction cache.

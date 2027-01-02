@@ -7,7 +7,9 @@
 
 namespace {
 using zen::action::ComponentInstance;
+using zen::action::ComponentRecord;
 using zen::action::ComponentValue;
+using zen::action::ComponentVariant;
 using zen::common::Error;
 using zen::common::ErrorCode;
 using zen::common::RunMode;
@@ -88,9 +90,10 @@ protected:
   std::unique_ptr<ComponentInstance> load(const Bytes &Data) {
     return ComponentInstance::load(*RT, Data.data(), Data.size());
   }
-  void reject(const Bytes &Data, ErrorCode Code) {
+  void reject(const Bytes &Data, ErrorCode Code,
+              const ComponentInstance::WitWorld &World = {}) {
     try {
-      load(Data);
+      ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World);
       FAIL() << "accepted invalid component";
     } catch (const Error &Err) {
       EXPECT_EQ(Err.getCode(), Code) << Err.getFormattedMessage();
@@ -137,16 +140,241 @@ Bytes echo(uint8_t Type = 0, Bytes Options = {2, 3, 0, 4, 0},
   return Out;
 }
 
-TEST(ComponentLoader, CopiesStringsAndByteListsAcrossEngines) {
-  for (auto Mode : {
-           RunMode::InterpMode,
+const RunMode Engines[] = {
+    RunMode::InterpMode,
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
-           RunMode::SinglepassMode,
+    RunMode::SinglepassMode,
 #endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
-           RunMode::MultipassMode,
+    RunMode::MultipassMode,
 #endif
-       }) {
+};
+
+// Append to increment() (wasm-tools 1.239.0 parse, validate, component wit):
+//   (instance (export "next" (func 1)))
+//   (export "math" (instance 0))
+//   (export "other" (instance 1))
+void exportInterfaces(Bytes &Data) {
+  section(Data, 5, {1, 1, 1, 0, 4, 'n', 'e', 'x', 't', 1, 1});
+  section(Data, 11, {1, 0, 4, 'm', 'a', 't', 'h', 5, 0, 0});
+  section(Data, 11, {1, 0, 5, 'o', 't', 'h', 'e', 'r', 5, 1, 0});
+}
+
+using Kind = ComponentInstance::ValueType;
+const ComponentInstance::WitFunction Next{{{"x", Kind::U32}}, Kind::U32};
+
+// wasm-tools 1.239.0 parse + validate:
+// (component
+//   (core module (func (export "f") (param i32) (result i32) local.get 0))
+//   (core instance (instantiate 0))
+//   (alias core export 0 "f" (core func))
+//   (type (resource (rep i32)))
+//   (export "thing" (type 0))
+//   (type (own 1)) (type (borrow 1))
+//   (type (func (param "x" u32) (result 2)))
+//   (type (func (param "x" 3) (result u32)))
+//   (type (func (param "x" 2)))
+//   (core func (canon resource.new 0))
+//   (core func (canon resource.drop 0))
+//   (func (type 4) (canon lift (core func 1)))
+//   (func (type 5) (canon lift (core func 0)))
+//   (func (type 6) (canon lift (core func 2)))
+//   (export "make" (func 0))
+//   (export "read" (func 1))
+//   (export "close" (func 2)))
+Bytes resources(uint8_t R = 1, bool Trap = false) {
+  Bytes Core = CoreHeader;
+  section(Core, 1, {1, 0x60, 1, 0x7f, 1, 0x7f});
+  section(Core, 3, {1, 0});
+  section(Core, 7, {1, 1, 'f', 0, 0});
+  if (Trap) {
+    section(Core, 10, {1, 3, 0, 0, 0x0b}); // unreachable
+  } else {
+    section(Core, 10, {1, 4, 0, 0x20, 0, 0x0b});
+  }
+  Bytes Data = Header;
+  section(Data, 1, Core);
+  section(Data, 2, {1, 0, 0, 0});
+  section(Data, 6, {1, 0, 0, 1, 0, 1, 'f'});
+  section(Data, 7, {1, 0x3f, 0x7f, 0});
+  section(Data, 11, {1, 0, 5, 't', 'h', 'i', 'n', 'g', 3, 0, 0});
+  section(Data, 7, {5, 0x69, R,   0x68, R, 0x40, 1,    1, 'x', 0x79, 0, 2, 0x40,
+                    1, 1,    'x', 3,    0, 0x79, 0x40, 1, 1,   'x',  2, 1, 0});
+  section(Data, 8,
+          {5, 2, 0, 3, 0, 0, 0, 1, 0, 4, 0, 0, 0, 0, 5, 0, 0, 2, 0, 6});
+  section(Data, 11,
+          {3,   0, 4, 'm', 'a', 'k', 'e', 1,   0,   0,   0,   4, 'r', 'e', 'a',
+           'd', 1, 1, 0,   0,   5,   'c', 'l', 'o', 's', 'e', 1, 2,   0});
+  return Data;
+}
+
+TEST(ComponentLoader, BorrowsAndConsumesResourcesAcrossEngines) {
+  for (auto Mode : Engines) {
+    auto RT = runtimeFor(Mode);
+    auto Data = resources();
+    auto Inst = ComponentInstance::load(*RT, Data.data(), Data.size());
+    Bytes{}.swap(Data);
+    auto Owner = Inst->call("make", {UINT32_MAX});
+    auto Copy = Owner;
+    auto Other = Inst->call("make", {UINT32_MAX});
+    EXPECT_NE(Owner, Other);
+    EXPECT_EQ(Inst->call("read", {Copy}), ComponentValue(UINT32_MAX));
+    EXPECT_EQ(Inst->call("read", {Owner}), ComponentValue(UINT32_MAX));
+    EXPECT_THROW(Inst->call("close", {Owner, Other}), Error);
+    EXPECT_EQ(Inst->call("close", {Copy}), ComponentValue{});
+    EXPECT_THROW(Inst->call("read", {Owner}), Error);
+    EXPECT_THROW(Inst->call("close", {Copy}), Error);
+    EXPECT_EQ(Inst->call("read", {Other}), ComponentValue(UINT32_MAX));
+    EXPECT_EQ(Inst->call("close", {Other}), ComponentValue{});
+  }
+}
+
+TEST_F(ComponentTest, TrappingBorrowPreventsReentry) {
+  auto Inst = load(resources(1, true));
+  auto Owner = Inst->call("make", {uint32_t(42)});
+  EXPECT_THROW(Inst->call("read", {Owner}), Error);
+  EXPECT_THROW(Inst->call("make", {uint32_t(0)}), Error);
+  EXPECT_THROW(Inst->call("close", {Owner}), Error);
+}
+
+TEST_F(ComponentTest, RejectsForeignAndForgedOwners) {
+  auto Data = resources();
+  // A second local i32 resource and its own constructor.
+  section(Data, 7, {1, 0x3f, 0x7f, 0});
+  section(Data, 11, {1, 0, 1, 'b', 3, 7, 0});
+  section(Data, 7, {2, 0x69, 8, 0x40, 1, 1, 'x', 0x79, 0, 9});
+  section(Data, 8, {2, 2, 7, 0, 0, 3, 0, 10});
+  section(Data, 11, {1, 0, 5, 'o', 't', 'h', 'e', 'r', 1, 6, 0});
+  auto Inst = load(Data);
+  auto Wrong = Inst->call("other", {uint32_t(0)});
+  EXPECT_THROW(Inst->call("read", {Wrong}), Error);
+  EXPECT_THROW(Inst->call("close", {Wrong}), Error);
+  EXPECT_THROW(Inst->call("read", {uint32_t(0)}), Error);
+  EXPECT_THROW(Inst->call("close", {uint32_t(0)}), Error);
+  EXPECT_THROW(Inst->call("make", {int32_t(0)}), Error);
+  auto Owner = Inst->call("make", {uint32_t(0)});
+  auto Other = load(Data);
+  EXPECT_THROW(Other->call("close", {Owner}), Error);
+  EXPECT_EQ(Inst->call("read", {Owner}), ComponentValue(uint32_t(0)));
+  Inst.reset();
+  EXPECT_THROW(load(Data)->call("read", {Owner}), Error);
+}
+
+TEST_F(ComponentTest, ChecksResourceDefinitionsAndLifts) {
+  reject(resources(0), ErrorCode::InvalidType); // private type index
+  reject(resources(2), ErrorCode::UnknownTypeIdx);
+  auto Bad = [&](uint8_t Id, const Bytes &Payload, ErrorCode Code) {
+    auto Data = resources();
+    section(Data, Id, Payload);
+    reject(Data, Code);
+  };
+  const auto Unsupported = ErrorCode::UnsupportedComponentFeature;
+  Bad(7, {1, 0x3f, 0x7e, 0}, Unsupported);            // i64 rep
+  Bad(7, {1, 0x3f, 0x7f, 1, 0}, Unsupported);         // destructor
+  Bad(7, {1, 0x69, 2}, ErrorCode::InvalidType);       // own of own
+  Bad(7, {1, 0x40, 0, 0, 3}, ErrorCode::InvalidType); // borrow result
+  Bad(8, {1, 2, 4}, ErrorCode::InvalidType);          // new on function type
+  Bad(8, {1, 3, 7}, ErrorCode::UnknownTypeIdx);
+  Bad(8, {1, 4, 0}, Unsupported);             // resource.rep
+  Bad(8, {1, 0, 0, 0, 0, 4}, Unsupported);    // guest returning own
+  Bad(8, {1, 0, 0, 0, 0, 6}, Unsupported);    // guest taking own
+  Bad(8, {1, 0, 0, 1, 0, 5}, Unsupported);    // new as borrow -> u32
+  Bad(8, {1, 0, 0, 2, 0, 4}, Unsupported);    // drop as constructor
+  Bad(8, {1, 0, 0, 1, 1, 0, 4}, Unsupported); // new with option
+  Bad(8, {1, 0, 0, 0, 1, 4, 1, 5}, ErrorCode::TypeMismatch); // new as realloc
+  Bad(5, {1, 1, 1, 0, 1, 'f', 1, 1}, Unsupported);
+  auto Data = resources();
+  section(Data, 7, {1, 0x3f, 0x7f, 0});
+  section(Data, 8, {2, 2, 7, 0, 0, 3, 0, 4}); // new for wrong resource
+  reject(Data, Unsupported);
+  ComponentInstance::WitWorld World;
+  World.Functions["read"] = {{{"x", Kind::Borrow}}, Kind::U32};
+  reject(resources(), ErrorCode::TypeMismatch, World);
+}
+
+TEST(ComponentLoader, BindsWorldAcrossEngines) {
+  for (auto Mode : Engines) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    auto RT = runtimeFor(Mode);
+    ASSERT_TRUE(RT);
+    auto Data = increment();
+    exportInterfaces(Data);
+    // Same member name, distinct signed signature and function index.
+    section(Data, 7, {1, 0x40, 1, 1, 'x', 0x7a, 0, 0x7a});
+    section(Data, 8, {1, 0, 0, 0, 0, 1});
+    section(Data, 5, {1, 1, 1, 0, 4, 'n', 'e', 'x', 't', 1, 2});
+    section(Data, 11, {1, 0, 1, 's', 5, 3, 0});
+    ComponentInstance::WitWorld World;
+    World.Functions["increment"] = Next;
+    World.Interfaces["math"]["next"] = Next;
+    World.Interfaces["s"]["next"] = {{{"x", Kind::S32}}, Kind::S32};
+    auto Instance =
+        ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World);
+    Bytes{}.swap(Data);
+    EXPECT_EQ(Instance->call("increment", {uint32_t(41)}),
+              ComponentValue(uint32_t(42)));
+    EXPECT_EQ(Instance->callInterface("math", "next", {UINT32_MAX}),
+              ComponentValue(uint32_t(0)));
+    EXPECT_EQ(Instance->callInterface("other", "next", {uint32_t(1)}),
+              ComponentValue(uint32_t(2)));
+    EXPECT_EQ(Instance->callInterface("s", "next", {INT32_MAX}),
+              ComponentValue(INT32_MIN));
+    EXPECT_THROW(Instance->call("next", {uint32_t(1)}), Error);
+    EXPECT_THROW(Instance->callInterface("math", "increment", {uint32_t(1)}),
+                 Error);
+    EXPECT_THROW(Instance->callInterface("missing", "next", {uint32_t(1)}),
+                 Error);
+    EXPECT_THROW(Instance->callInterface("math", "next", {int32_t(1)}), Error);
+
+    Data = echo();
+    exportInterfaces(Data);
+    World = {};
+    World.Interfaces["math"]["next"] = {{{"x", Kind::ByteList}},
+                                        Kind::ByteList};
+    auto Lists =
+        ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World);
+    Bytes Binary{0xff, 0, 0x80};
+    EXPECT_EQ(Lists->callInterface("math", "next", {Binary}),
+              ComponentValue(Binary));
+    World.Interfaces["math"]["next"] = {{{"x", Kind::String}}, Kind::String};
+    EXPECT_THROW(
+        ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World),
+        Error);
+  }
+}
+
+TEST_F(ComponentTest, RejectsWorldMismatches) {
+  auto Data = increment();
+  exportInterfaces(Data);
+  ComponentInstance::WitWorld World;
+  World.Interfaces["missing"] = {};
+  reject(Data, ErrorCode::CannotFindFunction, World);
+  World = {};
+  World.Functions["next"] = Next;
+  reject(Data, ErrorCode::CannotFindFunction, World);
+  World = {};
+  World.Interfaces["math"]["increment"] = Next;
+  reject(Data, ErrorCode::CannotFindFunction, World);
+  World = {};
+  auto &Func = World.Interfaces["math"]["next"];
+  Func = Next;
+  Func.Result = Kind::S32;
+  reject(Data, ErrorCode::TypeMismatch, World);
+  Func = Next;
+  Func.Params.front().first = "y";
+  reject(Data, ErrorCode::TypeMismatch, World);
+  Func = Next;
+  Func.Params.front().second = Kind::Bool;
+  reject(Data, ErrorCode::TypeMismatch, World);
+  Func.Params.clear();
+  reject(Data, ErrorCode::TypeMismatch, World);
+  Func = Next;
+  EXPECT_NO_THROW(
+      ComponentInstance::loadWorld(*RT, Data.data(), Data.size(), World));
+}
+
+TEST(ComponentLoader, CopiesStringsAndByteListsAcrossEngines) {
+  for (auto Mode : Engines) {
     auto RT = runtimeFor(Mode);
     ASSERT_TRUE(RT);
     auto Data = echo();
@@ -166,6 +394,182 @@ TEST(ComponentLoader, CopiesStringsAndByteListsAcrossEngines) {
               ComponentValue(std::string{}));
     EXPECT_THROW(Strings->call("echo", {std::string("\xc0\x80")}), Error);
     EXPECT_THROW(Strings->call("echo", {Binary}), Error);
+  }
+}
+
+const Bytes Pair = {1, 0x72, 2, 1, 'a', 0x79, 1, 'b', 0x79};
+const Bytes Choice = {1, 0x71, 2, 1, 'a', 0, 0, 1, 'b', 1, 0x79, 0};
+
+// Reuse echo's two i32 stores for indirect results and increment's i32
+// addition for direct results. Exporting each type adds a fresh type index.
+Bytes aggregate(const Bytes &Param, const Bytes &Result, bool Direct = false,
+                Bytes Address = {0x41, 0}) {
+  Bytes Data =
+      Direct ? increment() : echo(0, {2, 3, 0, 4, 0}, {0x41, 16}, Address);
+  uint8_t Base = Direct ? 1 : 2;
+  section(Data, 7, Param);
+  section(Data, 11, {1, 0, 1, 'p', 3, Base, 0});
+  section(Data, 7, Result);
+  section(Data, 11, {1, 0, 1, 'r', 3, uint8_t(Base + 2), 0});
+  section(Data, 7,
+          {1, 0x40, 1, 1, 'x', uint8_t(Base + 1), 0, uint8_t(Base + 3)});
+  if (Direct) {
+    section(Data, 8, {1, 0, 0, 0, 0, 5});
+  } else {
+    section(Data, 8, {1, 0, 0, 1, 1, 3, 0, 6});
+  }
+  section(Data, 11, {1, 0, 1, 'f', 1, 2, 0});
+  return Data;
+}
+
+TEST_F(ComponentTest, ValidatesInterfaceDefinitions) {
+  auto Data = increment();
+  section(Data, 5, {1, 1, 2, 0, 1, 'x', 1, 0, 0, 1, 'x', 1, 1});
+  reject(Data, ErrorCode::DuplicateExportName);
+  Data = increment();
+  section(Data, 5, {1, 1, 1, 0, 1, 'x', 1, 2});
+  reject(Data, ErrorCode::UnknownFunction);
+  Data = increment();
+  section(Data, 11, {1, 0, 1, 'x', 5, 0, 0});
+  reject(Data, ErrorCode::InvalidType);
+  Data = increment();
+  exportInterfaces(Data);
+  section(Data, 11, {1, 0, 4, 'm', 'a', 't', 'h', 1, 0, 0});
+  reject(Data, ErrorCode::DuplicateExportName);
+  Data = increment();
+  section(Data, 5, {1, 1, 1, 0, 1, 'x', 1});
+  reject(Data, ErrorCode::UnexpectedEnd);
+  Data = Header;
+  section(Data, 5, {1, 1, 0x80, 0x80, 4});
+  reject(Data, ErrorCode::SectionSizeTooLarge);
+  for (const auto &Payload :
+       {Bytes{1, 0, 0, 0}, Bytes{1, 1, 1, 0, 1, 'x', 5, 0},
+        Bytes{1, 1, 1, 0, 1, '-', 1, 0}}) {
+    Data = increment();
+    section(Data, 5, Payload);
+    reject(Data, ErrorCode::UnsupportedComponentFeature);
+  }
+  Data = aggregate(Pair, Choice);
+  section(Data, 5, {1, 1, 1, 0, 1, 'x', 1, 2});
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
+}
+
+TEST(ComponentLoader, AggregateBoundariesAcrossEngines) {
+  const Bytes Single{1, 0x72, 1, 1, 'a', 0x79};
+  const Bytes EmptyCases{1, 0x71, 2, 1, 'a', 0, 0, 1, 'b', 0, 0};
+  for (auto Mode : Engines) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    auto RT = runtimeFor(Mode);
+    ASSERT_TRUE(RT);
+    auto Load = [&](const Bytes &Data) {
+      return ComponentInstance::load(*RT, Data.data(), Data.size());
+    };
+    auto Record = Load(aggregate(Single, Single, true));
+    EXPECT_EQ(Record->call("f", {ComponentRecord{{UINT32_MAX}}}),
+              ComponentValue(ComponentRecord{{0}}));
+    auto Direct = Load(aggregate(EmptyCases, EmptyCases, true));
+    EXPECT_EQ(Direct->call("f", {ComponentVariant{0, std::nullopt}}),
+              ComponentValue(ComponentVariant{1, std::nullopt}));
+    EXPECT_THROW(Direct->call("f", {ComponentVariant{1, std::nullopt}}), Error);
+
+    auto Pack = Load(aggregate(Choice, Pair));
+    EXPECT_EQ(Pack->call("f", {ComponentVariant{1, UINT32_MAX}}),
+              ComponentValue(ComponentRecord{{1, UINT32_MAX}}));
+    EXPECT_EQ(Pack->call("f", {ComponentVariant{0, std::nullopt}}),
+              ComponentValue(ComponentRecord{{0, 0}}));
+    EXPECT_THROW(Pack->call("f", {ComponentVariant{0, 0}}), Error);
+    EXPECT_THROW(Pack->call("f", {ComponentVariant{1, std::nullopt}}), Error);
+    EXPECT_THROW(Pack->call("f", {ComponentVariant{UINT32_MAX, 1}}), Error);
+    EXPECT_THROW(Pack->call("f", {ComponentRecord{{0, 0}}}), Error);
+
+    auto Unpack = Load(aggregate(Pair, Choice));
+    // Only the low byte is the tag; ignore padding and inactive payloads.
+    EXPECT_EQ(Unpack->call("f", {ComponentRecord{{0xffffff01u, UINT32_MAX}}}),
+              ComponentValue(ComponentVariant{1, UINT32_MAX}));
+    EXPECT_EQ(Unpack->call("f", {ComponentRecord{{0, 42}}}),
+              ComponentValue(ComponentVariant{0, std::nullopt}));
+    try {
+      Unpack->call("f", {ComponentRecord{{2, 0}}});
+      FAIL() << "accepted out-of-range guest tag";
+    } catch (const Error &Err) {
+      EXPECT_EQ(Err.getCode(), ErrorCode::InvalidType);
+    }
+    EXPECT_THROW(Unpack->call("f", {ComponentRecord{{1}}}), Error);
+    EXPECT_THROW(Unpack->call("f", {ComponentRecord{{1, 2, 3}}}), Error);
+    // A result ending exactly at the page boundary is valid.
+    auto End = Load(aggregate(Pair, Choice, false, {0x41, 0xf8, 0xff, 3}));
+    EXPECT_EQ(End->call("f", {ComponentRecord{{1, 42}}}),
+              ComponentValue(ComponentVariant{0, std::nullopt}));
+    for (auto Address :
+         {Bytes{0x41, 1}, Bytes{0x41, 0x7c}, Bytes{0x41, 0xfc, 0xff, 3}}) {
+      auto Bad = Load(aggregate(Pair, Choice, false, Address));
+      try {
+        Bad->call("f", {ComponentRecord{{0, 0}}});
+        FAIL() << "accepted invalid result address";
+      } catch (const Error &Err) {
+        EXPECT_EQ(Err.getCode(), ErrorCode::OutOfBoundsMemory);
+      }
+    }
+  }
+}
+
+TEST_F(ComponentTest, ValidatesAggregateTypesAndExports) {
+  auto RejectType = [&](const Bytes &Type, ErrorCode Code) {
+    Bytes Data = Header;
+    section(Data, 7, Type);
+    reject(Data, Code);
+  };
+  RejectType({1, 0x71, 0}, ErrorCode::InvalidType);
+  RejectType({1, 0x72, 17}, ErrorCode::UnsupportedComponentFeature);
+  RejectType({1, 0x72, 2, 1, 'x', 0x79, 1, 'x', 0x79}, ErrorCode::InvalidType);
+  RejectType({1, 0x71, 2, 1, 'x', 0, 0, 1, 'x', 0, 0}, ErrorCode::InvalidType);
+  RejectType({1, 0x71, 1, 1, 'x', 2}, ErrorCode::InvalidType);
+  RejectType({1, 0x71, 1, 1, 'x', 0, 1},
+             ErrorCode::UnsupportedComponentFeature);
+  RejectType({1, 0x71, 1, 1, 'x', 1, 0x79}, ErrorCode::UnexpectedEnd);
+  RejectType({1, 0x72, 1, 1, 'x', 0}, ErrorCode::UnknownTypeIdx);
+  RejectType({2, 0x70, 0x7d, 0x72, 1, 1, 'x', 0},
+             ErrorCode::UnsupportedComponentFeature);
+  RejectType({1, 0x71, 1, 1, 'x', 1, 0x73, 0},
+             ErrorCode::UnsupportedComponentFeature);
+  reject(aggregate(Pair, Choice, true), ErrorCode::UnsupportedComponentFeature);
+  reject(aggregate({1, 0x72, 1, 1, 'x', 0x79}, Choice),
+         ErrorCode::TypeMismatch);
+
+  auto Data = echo();
+  section(Data, 7, Pair);
+  section(Data, 7, {1, 0x40, 1, 1, 'x', 2, 0, 2});
+  section(Data, 8, {1, 0, 0, 1, 1, 3, 0, 3});
+  section(Data, 11, {1, 0, 1, 'f', 1, 2, 0});
+  reject(Data, ErrorCode::InvalidType);
+  Data = aggregate(Pair, Choice);
+  section(Data, 11, {1, 0, 1, 'f', 3, 2, 0});
+  reject(Data, ErrorCode::DuplicateExportName);
+  Data = aggregate(Pair, Choice);
+  Bytes Sig{1, 0x40, 9};
+  for (uint8_t C = 'a'; C <= 'i'; ++C) {
+    Sig.insert(Sig.end(), {1, C, 3});
+  }
+  Sig.insert(Sig.end(), {1, 0});
+  section(Data, 7, Sig);
+  section(Data, 8, {1, 0, 0, 1, 0, 7});
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
+}
+
+TEST_F(ComponentTest, ChecksAggregatesBeforeGuestAllocation) {
+  // Reuse the trapping allocator as a four-slot lift: (list<u8>, pair) -> u32.
+  auto Data = echo(0, {2, 3, 0, 4, 0}, {0});
+  section(Data, 7, Pair);
+  section(Data, 11, {1, 0, 1, 'p', 3, 2, 0});
+  section(Data, 7, {1, 0x40, 2, 1, 'x', 0, 1, 'y', 3, 0, 0x79});
+  section(Data, 8, {1, 0, 0, 0, 2, 3, 0, 4, 0, 4});
+  section(Data, 11, {1, 0, 1, 'f', 1, 2, 0});
+  auto Inst = load(Data);
+  try {
+    Inst->call("f", {Bytes{1}, ComponentRecord{{42}}});
+    FAIL() << "accepted incomplete record";
+  } catch (const Error &Err) {
+    EXPECT_EQ(Err.getCode(), ErrorCode::UnexpectedArgType);
   }
 }
 
@@ -307,6 +711,22 @@ TEST_F(ComponentTest, ChecksFramingAndCustomNames) {
   Data = increment();
   Data.pop_back();
   reject(Data, ErrorCode::UnexpectedEnd);
+}
+
+TEST_F(ComponentTest, RejectsMultiResultCoreFunctionForScalarLift) {
+  // The first result matches the lift, but the second cannot be discarded.
+  Bytes Core = CoreHeader;
+  section(Core, 1, {1, 0x60, 0, 2, 0x7f, 0x7f});
+  section(Core, 3, {1, 0});
+  section(Core, 7, {1, 1, 'f', 0, 0});
+  section(Core, 10, {1, 6, 0, 0x41, 1, 0x41, 2, 0x0b});
+  Bytes Data = Header;
+  section(Data, 1, Core);
+  section(Data, 2, {1, 0, 0, 0});
+  section(Data, 6, {1, 0, 0, 1, 0, 1, 'f'});
+  section(Data, 7, {1, 0x40, 0, 0, 0x79});
+  section(Data, 8, {1, 0, 0, 0, 0, 0});
+  reject(Data, ErrorCode::TypeMismatch);
 }
 
 TEST_F(ComponentTest, RejectsBadReferencesSignaturesAndUnsupportedForms) {

@@ -47,6 +47,14 @@ Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   const auto &F = Config.Features;
   Bytes Out;
   append(Out, Key.TargetArch);
+#ifdef ZEN_BUILD_TARGET_AARCH64
+#ifdef ZEN_BUILD_PLATFORM_DARWIN
+  append(Out, 2);
+#else
+  append(Out, 1);
+#endif
+  singlepass::NativeImage::appendCPUFeatures(Out);
+#endif
   append(Out, Key.BuildFlags);
   append(Out, Key.HostCPUFeatureDigest);
   append(Out, Key.HostCPUFeatureDigest >> 32);
@@ -140,6 +148,9 @@ void install(Module &Mod, const Bytes &Data, const RuntimeConfig &Config) {
           "inconsistent artifact sections");
   require(std::equal(Key.begin(), Key.end(), Data.data() + Start),
           "incompatible target, build or Wasm configuration");
+#ifdef ZEN_BUILD_TARGET_AARCH64
+  require(CodeSize % 4 == 0, "unaligned ARM64 code size");
+#endif
   const auto *Entries = Data.data() + Start + Key.size();
   const auto *Slots = Entries + 4 * Count;
   const auto *Code = Slots + 4 * Fixups;
@@ -148,6 +159,9 @@ void install(Module &Mod, const Bytes &Data, const RuntimeConfig &Config) {
   Artifact->JITCodeSize = CodeSize;
   for (size_t I = 0; I < Count; ++I) {
     auto Offset = readWord(Entries + I * 4);
+#ifdef ZEN_BUILD_TARGET_AARCH64
+    require(Offset % 4 == 0, "unaligned ARM64 function offset");
+#endif
     require(Offset < CodeSize &&
                 (I ? Offset > Artifact->FuncEntryOffsets.back() : Offset == 0),
             "invalid function offset");
@@ -164,6 +178,9 @@ void install(Module &Mod, const Bytes &Data, const RuntimeConfig &Config) {
     const size_t Offset = readWord(Slots + I * 4);
     require(Offset >= Next && Offset + sizeof(uint64_t) <= CodeSize,
             "invalid relocation offset");
+#ifdef ZEN_BUILD_TARGET_AARCH64
+    require(Offset % 4 == 0, "unaligned ARM64 relocation offset");
+#endif
     uint64_t Word;
     std::memcpy(&Word, Base + Offset, sizeof(Word));
     auto Address =
@@ -172,6 +189,10 @@ void install(Module &Mod, const Bytes &Data, const RuntimeConfig &Config) {
     std::memcpy(Base + Offset, &Address, sizeof(Address));
     Next = Offset + sizeof(Address);
   }
+#ifdef ZEN_BUILD_TARGET_AARCH64
+  __builtin___clear_cache(reinterpret_cast<char *>(Base),
+                          reinterpret_cast<char *>(Base + CodeSize));
+#endif
   platform::mprotect(Base, CodeSize, PROT_READ | PROT_EXEC);
   Artifact->CodePool = Mod.getJITCodeMemPoolPtr();
   Artifact->RetainedCodeBytes = Artifact->CodePool->getMemPageEnd() - Base;

@@ -153,8 +153,14 @@ You can include the `src/zetaengine.h` or `src/zetaengine-c.h` in you projects, 
 Refer to the `example/c_api/main.c` file for an example of how to incorporate ZetaEngine into a C project.
 
 The experimental [C++ component loader](docs/modules/action/spec.md#closed-component-loader)
-supports scalars, UTF-8 strings and `list<u8>` in synchronous exports from
-one self-contained core module. It does not provide general `wasm32-wasip2` support or change the CLI.
+supports scalars, UTF-8 strings, `list<u8>`, and named records and variants
+in synchronous exports from one self-contained core module. Records have
+1–16 `u32` fields; variants have 1–16 cases with optional `u32` payloads.
+Hosts can check a WIT world export subset and call inline interface functions
+with scalar, string or `list<u8>` signatures via C++ descriptors.
+Flat exports also support [local i32 resources](docs/modules/action/spec.md#local-resources):
+direct creation and drop, and synchronous borrows into the defining instance.
+This does not provide general `wasm32-wasip2` support or change the CLI.
 
 ### Wasm resource limits (C++)
 
@@ -220,8 +226,9 @@ Refer to [docs/user-guide.md](docs/user-guide.md) for command-line arguments.
 
 ### Precompiled Wasm
 
-On Linux x86-64, compile once with SinglePass and run the result in a new
-process. **Only load artifacts you trust as native executables.**
+On Linux x86-64, Linux ARM64 and Apple Silicon, compile once with SinglePass
+and run the result in a new process on the same target.
+**Only load artifacts you trust as native executables.**
 
 ```sh
 dtvm i32.wasm --precompile i32.dtvm

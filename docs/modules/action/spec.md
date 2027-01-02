@@ -65,8 +65,9 @@ assert(std::get<uint32_t>(result) == 42);
 - The loader accepts custom sections, at most one embedded core module
   (no imports or start), one argument-free instantiation, core function and default
   memory export aliases, synchronous function types, `canon lift` and
-  unannotated function exports. It checks indices in declaration order,
-  including across repeated sections, before creating a private isolation.
+  unannotated function, inline instance and record/variant/resource type exports. It checks indices
+  in declaration order, including across repeated sections, before creating
+  a private isolation.
   The embedded module follows the runtime's core validation profile.
 - Function and parameter labels use lowercase kebab-case. The Canonical ABI
   subset supports up to 16 flattened parameter slots and zero or one result.
@@ -86,12 +87,94 @@ assert(std::get<uint32_t>(result) == 42);
   little-endian u32s (address, byte length). The loader checks both ranges
   and returns an owning copy. The guest manages its memory, including reuse
   of return storage. Guest side effects are not rolled back on failure.
+- Records have 1–16 `u32` fields. Pass `ComponentRecord{{42, 7}}` in
+  declaration order, one i32 per field. Variants have 1–16 cases, each
+  empty or carrying one `u32`. Pass a zero-based case index and optional
+  payload, for example `ComponentVariant{0, std::nullopt}` or
+  `ComponentVariant{1, UINT32_MAX}`. The payload must match the selected
+  case. The i32 tag is followed by one i32 if **any** case has a payload;
+  the loader supplies zero in that slot for an empty case.
+- Member labels must be unique lowercase kebab-case within their type.
+  Export the aggregate type before using its **new** type index in an
+  exported function signature. Type and function export names cannot collide.
+- A one-field record or payload-free variant returns one i32 directly.
+  Other aggregate results require a memory alias but not realloc: the core
+  result points to four-byte-aligned storage containing consecutive
+  little-endian u32 fields or an eight-byte variant (byte tag, three padding
+  bytes, little-endian u32 payload). The loader checks the entire range and
+  tag, ignores inactive payloads, and returns an owning value.
 - Validation and call failures throw `common::Error`. Unsupported forms
-  such as imports, nested components, WIT world/interface bindings,
-  `canon lower`, post-return, other encodings or list elements, records,
-  variants and resources are rejected, not executed as core Wasm.
+  such as imports, nested components,
+  `canon lower`, post-return, other encodings or list elements, nested or
+  non-u32 aggregate members, case refinements and indirect parameters
+  are rejected, not executed as core Wasm.
   Neither the CLI nor
   `Runtime::loadModule` dispatches to this loader.
+
+#### Local resources
+
+For the `resources()` fixture in `src/tests/component_loader_tests.cpp`:
+
+```cpp
+auto owner = instance->call("make", {uint32_t{42}});
+auto alias = owner;
+auto result = instance->call("read", {alias}); // borrow, returns u32(42)
+instance->call("close", {owner});              // consumes the owner
+// A subsequent read or close through either copy throws common::Error.
+```
+
+- Define a local `(resource (rep i32))` without a destructor. Export the
+  type and use the resulting type index in `own` and `borrow` types for
+  flat exports. The alias retains the original resource identity.
+- Direct, option-free lifts of `canon resource.new` and `canon resource.drop`
+  must have signatures `u32 -> own<R>` and `own<R> -> ()` respectively,
+  for the same resource R as the operation. The loader combines the
+  intrinsic and lift without materializing a guest handle table.
+- Each creation returns a distinct opaque `ComponentResource`, even for
+  equal representations. Copies share one live state. Dropping it invalidates
+  all copies; releasing the last copy frees the host state without guest
+  execution. Handles do not keep the instance alive. Raw integers, consumed
+  owners and handles from another type or instance are not valid arguments.
+- A synchronous guest lift may take `borrow<R>` parameters. Pass a live
+  owner; the defining instance receives its i32 representation for the call.
+  No borrowed handle escapes. Calls on an instance must be serialized.
+  Argument validation failures do not start a borrow. Once a borrowing
+  call enters guest execution, a trap or failed result lift leaves the
+  instance unusable; discard it instead of retrying or dropping through it.
+- No borrowed results, guest functions taking or returning ownership,
+  `resource.rep`, imports, destructors, handle contracts or inline interface
+  handles. This is not a general resource ABI or WASI Preview 2 host.
+
+#### WIT world exports
+
+Describe required world exports in C++ rather than parsing WIT source.
+For example, to require `export math: interface { next: func(x: u32) -> u32; }`:
+
+```cpp
+using Component = zen::action::ComponentInstance;
+using Kind = Component::ValueType;
+Component::WitWorld world;
+world.Interfaces["math"]["next"] = {{{"x", Kind::U32}}, Kind::U32};
+auto bound = Component::loadWorld(RT, data, size, world);
+auto value = bound->callInterface("math", "next", {uint32_t{41}});
+```
+
+- Put freestanding functions in `world.Functions` and call them with `call`.
+  Before core instantiation, `loadWorld` checks each required name in its
+  own scope, ordered parameter names and types, and result type (default
+  `Void`). Missing exports raise `CannotFindFunction`; mismatched signatures
+  raise `TypeMismatch`. Extra exports remain accessible. Plain `load`
+  requires no particular exports.
+- An interface is a binary instance built from exports (section 5, form 1)
+  and exported as kind 5. Members reference existing component functions
+  without adding function indices. Instance exports add instance indices.
+  Each member counts against the shared definition limit. Interface and
+  member names follow the same label rules as freestanding functions.
+- Only the scalar and buffer types above are supported in contracts and
+  interface functions. Named aggregates remain available via flat calls
+  without a contract. No WIT source/package resolution, qualified or
+  versioned interface IDs, interface type members, nested instances,
+  component instance aliases or component instantiation are supported.
 
 ### 2. Interpretation Execution Model
 

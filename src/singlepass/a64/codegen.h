@@ -1223,7 +1223,17 @@ public:
         },
         [&]() {
           // generate call, emit call or record relocation for patching
-          if (Ctx->SelfContainedABI && !IsImport) {
+          if (Ctx->Precompile) {
+            // Both imports and internal functions are bound at instantiation.
+            // This also avoids embedding absolute targets for distant calls.
+            auto Callee = ABI.getCallTargetReg();
+            auto Index = ABI.getScratchReg();
+            _ ldr(Callee, asmjit::a64::ptr(ABI.getModuleInstReg(),
+                                           FunctionPointersOffset));
+            _ mov(Index, FuncIdx);
+            _ ldr(Callee, asmjit::a64::ptr(Callee, Index, asmjit::a64::lsl(3)));
+            _ blr(Callee);
+          } else if (Ctx->SelfContainedABI && !IsImport) {
             callAbsolute(
                 uintptr_t(Ctx->Mod->getCodeEntry(FuncIdx)->JITCodePtr));
           } else if (Target) {
@@ -1917,7 +1927,19 @@ private:
 
   void callAbsolute(uintptr_t Addr) {
     auto Target = ABI.getCallTargetReg();
-    _ mov(Target, Addr);
+    if (Ctx->Precompile) {
+      // Keep the literal within LDR range even in large functions.
+      auto Slot = _ newLabel();
+      auto Call = _ newLabel();
+      _ ldr(Target, asmjit::a64::ptr(Slot));
+      _ b(Call);
+      _ bind(Slot);
+      Ctx->HelperFixups->push_back(Ctx->ImageOffset + _ offset());
+      _ embedUInt64(NativeImage::helperIndex(Addr));
+      _ bind(Call);
+    } else {
+      _ mov(Target, Addr);
+    }
     _ blr(Target);
   }
 

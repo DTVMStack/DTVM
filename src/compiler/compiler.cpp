@@ -1113,7 +1113,22 @@ uint8_t *LazyJITCompiler::compileFunction(
       Ctx.getMCLowering().hasDirectText()) {
     Entry = LazyWalkGate::emit(
         JITFuncCodePtr, Ctx.CodeSize, TO_MPROTECT_CODE_SIZE(Ctx.CodeSize),
-        StubBuilder.getFuncStubCodePtr(FuncIdx), *DeferredWalk);
+        StubBuilder.getFuncStubCodePtr(FuncIdx), *DeferredWalk, this,
+        [](LazyJITCompiler *Owner, uint8_t *Stub, uint8_t *Cold) noexcept {
+          // Recheck publication under ForegroundMutex. Only complete
+          // page-aligned bodies have a compatible continuation offset.
+          try {
+            auto *Entry =
+                Owner->resolveFunction(Stub, LazyWalkGate::Threshold, true);
+            if (Entry && reinterpret_cast<uintptr_t>(Entry) %
+                                 zen::common::CodeMemPool::PageSize ==
+                             0)
+              return Entry;
+          } catch (...) {
+            // Optional compilation must never unwind through a guest frame.
+          }
+          return Cold;
+        });
   }
 #endif
   platform::mprotect(JITFuncCodePtr, TO_MPROTECT_CODE_SIZE(Ctx.CodeSize),
@@ -1574,15 +1589,21 @@ uint8_t *LazyJITCompiler::installPrivateEntryGate(
   return FastCodePtr;
 }
 
-uint8_t *
-LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
-                                          [[maybe_unused]] uint32_t FirstArg) {
+uint8_t *LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
+                                                   uint32_t FirstArg) {
+  return resolveFunction(FuncStubCodePtr, FirstArg, false);
+}
+
+uint8_t *LazyJITCompiler::resolveFunction(uint8_t *FuncStubCodePtr,
+                                          [[maybe_unused]] uint32_t FirstArg,
+                                          [[maybe_unused]] bool DeepBatch) {
   uint32_t FuncIdx = StubBuilder.getFuncIdxByStubCodePtr(FuncStubCodePtr);
   std::unique_lock<std::mutex> ForegroundGuard;
   WalkRegion *WalkRequest = nullptr;
   bool Serialize = CompactReactor || PrivateFunctions;
 #ifdef ZEN_LAZY_WALK_GATE
   WalkRegion Deferred;
+  WalkFeedbackSource Feedback{WalkFeedback, NextFeedback, FeedbackSlots};
   Serialize |= !ThreadPool;
 #endif
   if (Serialize)
@@ -1597,7 +1618,9 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
       const bool FirstDemand = LazyWalkGate::installed(Entry + 1);
       const bool Sampling =
           LazyWalkGate::installed(Entry + LazyWalkGate::SampleToGate);
-      if (Sampling && FirstArg < LazyWalkGate::Immediate)
+      // A racing call at the original stub has no depth evidence,
+      // regardless of the size of its argument.
+      if (Sampling && !DeepBatch)
         return Entry;
       auto *Gate = Sampling ? Entry + LazyWalkGate::SampleToGate
                             : (FirstDemand ? Entry + 1 : Entry);
@@ -1613,12 +1636,6 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
       constexpr size_t Page = zen::common::CodeMemPool::PageSize;
       static_assert(zen::common::CodeMemPool::MaxCodeSize / Page < (1u << 19));
       auto *Base = const_cast<uint8_t *>(Pool.getMemStart());
-      auto Remember = [&](WalkTemplate Template, size_t Distance) {
-        std::move_backward(WalkTemplates.begin(),
-                           WalkTemplates.begin() + Distance,
-                           WalkTemplates.begin() + Distance + 1);
-        WalkTemplates.front() = Template;
-      };
       uint32_t ExitPrefix = 0;
       if (Recipe.LocalBytes) {
         // Many helpers agree through the latch but compute different
@@ -1629,42 +1646,37 @@ LazyJITCompiler::compileFunctionOnRequest(uint8_t *FuncStubCodePtr,
                       std::min<size_t>(sizeof(ExitPrefix),
                                        Recipe.LocalBytes - Recipe.ExitOffset));
         ExitPrefix = (ExitPrefix ^ (ExitPrefix >> 24)) & 0xffffff;
-        for (size_t I = 0; I < WalkTemplates.size(); ++I) {
-          auto Slot = WalkTemplates[I];
-          if (!Slot.GateEndPage)
-            break;
-          if (Slot.ExitPrefix == ExitPrefix &&
-              LazyWalkGate::matches(
-                  Gate, Base + Slot.GateEndPage * Page - LazyWalkGate::Size,
-                  Recipe)) {
-            Slot.Reused = 1;
-            if (I)
-              Remember(Slot, I);
-            else
-              WalkTemplates.front() = Slot;
-            auto *Shared = Base + Slot.EntryPage * Page;
-            JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Shared);
-            return Shared;
-          }
+        auto SharedPage = WalkTemplates.find(ExitPrefix, [&](size_t End) {
+          return LazyWalkGate::matches(
+              Gate, Base + End * Page - LazyWalkGate::Size, Recipe);
+        });
+        if (SharedPage) {
+          auto *Shared = Base + SharedPage * Page;
+          JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Shared);
+          return Shared;
         }
       }
       auto Timer =
           Stats.startRecord(utils::StatisticPhase::JITLazyFgCompilation);
-      auto *Hot = LazyWalkGate::promote(Gate, Pool, Recipe);
+      uint8_t *Hint = nullptr;
+      if (Recipe.LocalBytes && Recipe.LinkIndex < 16 && Recipe.Predicate.Size)
+        Hint = Feedback.take();
+      auto *Hot = LazyWalkGate::promote(Gate, Pool, Recipe, Hint);
       Stats.stopRecord(Timer);
       if (Hot != LazyWalkGate::body(Gate)) {
         ForegroundCompileCount.fetch_add(1, std::memory_order_relaxed);
         if (Recipe.LocalBytes) {
-          const auto Victim = LoopProofPolicy::replacement(WalkTemplates);
-          Remember({ExitPrefix, size_t(Gate + LazyWalkGate::Size - Base) / Page,
-                    size_t(Hot - Base) / Page, 0},
-                   Victim);
+          WalkTemplates.insert({ExitPrefix,
+                                size_t(Gate + LazyWalkGate::Size - Base) / Page,
+                                size_t(Hot - Base) / Page, 0});
         }
       }
       JITStubBuilder::updateStubJmpTargetPtr(FuncStubCodePtr, Hot);
       return Hot;
-    } else if (FirstArg < LazyWalkGate::Threshold) {
+    } else {
       Deferred.ExitBlock = 0;
+      Deferred.CanDefer = FirstArg < LazyWalkGate::Threshold;
+      Deferred.ProbeFeedback = &Feedback;
       WalkRequest = &Deferred;
     }
   }
