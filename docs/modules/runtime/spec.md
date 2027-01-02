@@ -287,3 +287,49 @@ until the invocation returns. Only the atomic flag may be accessed concurrently;
 clear the flag and the instance error before retrying. Cancellation is cooperative,
 not a wall-clock timeout: an in-progress host call or bulk operation must return
 before the next check. Neither trap rolls back guest side effects.
+
+## Cooperative asynchronous host calls
+
+In C++ interpreter mode, link the module normally. Select one native import
+by its Wasm function index for the duration of a guest invocation. Instead of
+calling its synchronous binding, the interpreter returns a request to your
+event loop. All other imports remain synchronous.
+
+```cpp
+using Status = zen::runtime::AsyncCallResult::Status;
+auto Step = RT.startAsyncCall(Inst, GuestIndex, Args, ImportIndex);
+if (Step.State == Status::Pending) {
+  // Save this token with the I/O operation started using Token->Arguments.
+  auto Token = Step.Request;
+  // Later, on the instance owner thread, for an i32-returning import:
+  Step = RT.resumeAsyncCall(Inst, Token, {{42, zen::common::WASMType::I32}});
+  // Or, instead of resuming: RT.trapAsyncCall(Inst, Token, "cancelled");
+}
+```
+
+- **Pending**: handle each new request, including one returned by resume.
+  Arguments are copied; the token owns no guest pointers. Supply exactly
+  one value of the requested numeric type, or an empty vector for VOID.
+- **Completed**: read Results. Execution may finish without yielding.
+- **Trapped**: inspect Instance::getError() and clear it before reuse.
+  Explicit host failure records CustomHostError. No side effects roll back.
+- **Rejected**: invalid entry, signature, mode, busy instance, stale token
+  or invalid completion. A pending request remains valid after rejection.
+
+Serialize all operations on the owner thread. Keep the runtime, module and
+instance alive and unchanged until completion. The instance retains at most
+one ordinary interpreter stack and one request; dropping a token alone
+does not cancel it. Trap it or destroy the instance to abandon it. Never
+send a late completion to a destroyed instance. No same-instance reentry.
+
+The VM does not schedule I/O, wait, spawn threads or read clocks. Use
+WasmFuel to bound guest work between yields. Interruption is checked at
+the next dispatch, not while waiting. Deterministic hosts must provide
+deterministic responses and cancellation decisions. No guest feature flags
+change, including for dWasm and Wasm 1.0.
+
+This API requires a bytecode entry and a linked native import with numeric
+scalar parameters and zero or one numeric scalar result. It excludes
+instrumentation hooks, GDB tracing, JIT suspension, start functions,
+components, C/Rust bindings and stack serialization. Rebuild native clients
+and regenerate precompiled images after instance layout changes.

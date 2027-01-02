@@ -204,6 +204,9 @@ public:
                           uint32_t *LocalPtr);
   void freeFrame(runtime::FunctionInstance *FuncInst, InterpFrame *Frame);
 
+  runtime::FunctionInstance *AsyncImport = nullptr;
+  runtime::HostCallToken Pending;
+
   InterpFrame *getCurFrame() { return CurFrame; }
   void setCurFrame(InterpFrame *Frame) { CurFrame = Frame; }
 

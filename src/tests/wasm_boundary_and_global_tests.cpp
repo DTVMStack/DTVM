@@ -468,6 +468,185 @@ Bytes buildMemoryModule(uint32_t InitPages, bool HasMax, uint32_t MaxPages) {
   return Mod;
 }
 
+class AsyncHostTest : public testing::Test {
+protected:
+  using Status = zen::runtime::AsyncCallResult::Status;
+  unsigned SyncCalls = 0;
+  WASMType Types[2] = {WASMType::I32, WASMType::I32};
+  NativeFuncDesc Func{};
+  BuiltinModuleDesc Desc{};
+  Bytes Wasm;
+  RuntimeConfig Config = makeConfig({"interp", RunMode::InterpMode}, false);
+  std::unique_ptr<Runtime> RT;
+  Instance *Inst = nullptr;
+  Isolation *Iso = nullptr;
+  Module *Mod = nullptr;
+
+  static TypedValue i32(int32_t V) { return {V, WASMType::I32}; }
+
+  void load() {
+    RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    auto Identity = +[](Instance *Caller, int32_t Value) {
+      ++*static_cast<unsigned *>(Caller->getCustomData());
+      return Value;
+    };
+    Func = {RT->newSymbol("wait", 4),
+            reinterpret_cast<void *>(Identity),
+            1,
+            1,
+            Types,
+            false};
+    Desc._name = "async";
+    Desc.Functions = &Func;
+    Desc.NumFunctions = 1;
+    Desc._unload_func = [](VNMIEnv *Env, NativeFuncDesc *Funcs) {
+      Env->freeSymbol(Funcs[0]._name);
+    };
+    ASSERT_NE(RT->loadHostModule(Desc), nullptr);
+
+    appendHeader(Wasm);
+    Bytes Signatures{1};
+    addFuncType(Signatures, {kI32}, {kI32});
+    appendSection(Wasm, kSecType, Signatures);
+    Bytes Imports{1};
+    writeStr(Imports, "async");
+    writeStr(Imports, "wait");
+    Imports.insert(Imports.end(), {0, 0});
+    appendSection(Wasm, kSecImport, Imports);
+    appendSection(Wasm, kSecFunction, {4, 0, 0, 0, 0});
+    appendSection(Wasm, 4, {1, 0x70, 0, 1}); // table of one funcref
+    appendSection(Wasm, 9, {1, 0, kOpI32Const, 0, kOpEnd, 1, 0});
+    Bytes Code{4};
+    // Yield twice inside a result block with a live caller operand.
+    addCodeBody(
+        Code, {},
+        {kOpBlock, kI32, kOpLocalGet, 0, kOpCall, 0, kOpCall, 0, kOpEnd});
+    addCodeBody(Code, {},
+                {kOpI32Const, 5, kOpLocalGet, 0, kOpCall, 1, kOpI32Add});
+    addCodeBody(Code, {}, {kOpLocalGet, 0, kOpCall, 0, 0x00}); // unreachable
+    addCodeBody(Code, {},
+                {kOpLocalGet, 0, kOpI32Const, 0, 0x11, 0, 0}); // call_indirect
+    appendSection(Wasm, kSecCode, Code);
+    auto Loaded = RT->loadModule("guest", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Loaded));
+    Mod = *Loaded;
+    Iso = RT->createManagedIsolation();
+    auto Created = Iso->createInstance(*Mod);
+    ASSERT_TRUE(bool(Created));
+    Inst = *Created;
+    Inst->setCustomData(&SyncCalls);
+  }
+};
+
+TEST_F(AsyncHostTest, ResumeNestedCallsExactlyOnceWithWasm10) {
+  Config.Features = WasmFeatures::wasm1_0();
+  Config.WasmFuel = 11;
+  ASSERT_NO_FATAL_FAILURE(load());
+  auto First = RT->startAsyncCall(*Inst, 2, {i32(7)}, 0);
+  ASSERT_EQ(First.State, Status::Pending);
+  ASSERT_EQ(First.Request->Arguments.size(), 1u);
+  EXPECT_EQ(First.Request->Arguments[0].Value.I32, 7);
+  EXPECT_EQ(First.Request->ReturnType, WASMType::I32);
+  EXPECT_EQ(Inst->getRemainingFuel(), 5u);
+  std::vector<TypedValue> Results;
+  EXPECT_FALSE(RT->callWasmFunction(*Inst, 2, {i32(1)}, Results));
+  EXPECT_EQ(RT->startAsyncCall(*Inst, 2, {i32(1)}, 0).State, Status::Rejected);
+  EXPECT_EQ(RT->resumeAsyncCall(*Inst, First.Request, {}).State,
+            Status::Rejected);
+  EXPECT_EQ(
+      RT->resumeAsyncCall(*Inst, First.Request, {{1.0, WASMType::F64}}).State,
+      Status::Rejected);
+  auto Second = RT->resumeAsyncCall(*Inst, First.Request, {i32(15)});
+  ASSERT_EQ(Second.State, Status::Pending);
+  EXPECT_EQ(Second.Request->Arguments[0].Value.I32, 15);
+  EXPECT_EQ(Inst->getRemainingFuel(), 4u);
+  EXPECT_EQ(RT->resumeAsyncCall(*Inst, First.Request, {i32(1)}).State,
+            Status::Rejected);
+  EXPECT_EQ(RT->trapAsyncCall(*Inst, First.Request, "late").State,
+            Status::Rejected);
+  auto Done = RT->resumeAsyncCall(*Inst, Second.Request, {i32(37)});
+  ASSERT_EQ(Done.State, Status::Completed);
+  ASSERT_EQ(Done.Results.size(), 1u);
+  EXPECT_EQ(Done.Results[0].Value.I32, 42);
+  EXPECT_EQ(SyncCalls, 0u);
+  EXPECT_EQ(Inst->getRemainingFuel(), 0u);
+  EXPECT_EQ(RT->resumeAsyncCall(*Inst, Second.Request, {i32(0)}).State,
+            Status::Rejected);
+}
+
+TEST_F(AsyncHostTest, StrictHostAndGuestTrapsReleaseStack) {
+  Config.Features = WasmFeatures::dwasmStrict();
+  ASSERT_NO_FATAL_FAILURE(load());
+  EXPECT_EQ(RT->startAsyncCall(*Inst, UINT32_MAX, {}, 0).State,
+            Status::Rejected);
+  EXPECT_EQ(RT->startAsyncCall(*Inst, 2, {i32(7)}, 1).State, Status::Rejected);
+  auto First = RT->startAsyncCall(*Inst, 2, {i32(7)}, 0);
+  ASSERT_EQ(First.State, Status::Pending);
+  EXPECT_EQ(RT->trapAsyncCall(*Inst, First.Request, "cancelled").State,
+            Status::Trapped);
+  EXPECT_EQ(Inst->getError().getCode(), ErrorCode::CustomHostError);
+  EXPECT_EQ(Inst->getError().getExtraMessage(), "cancelled");
+  Inst->clearError();
+  auto Next = RT->startAsyncCall(*Inst, 3, {i32(7)}, 0);
+  ASSERT_EQ(Next.State, Status::Pending);
+  EXPECT_EQ(RT->resumeAsyncCall(*Inst, Next.Request, {i32(9)}).State,
+            Status::Trapped);
+  EXPECT_EQ(Inst->getError().getCode(),
+            getError(ErrorCode::Unreachable).getCode());
+#ifdef ZEN_ENABLE_DWASM
+  EXPECT_EQ(Inst->getStackCost(), 0u);
+  EXPECT_FALSE(Inst->inHostAPI());
+#endif
+  Inst->clearError();
+  std::vector<TypedValue> Results;
+  ASSERT_TRUE(RT->callWasmFunction(*Inst, 2, {i32(7)}, Results));
+  EXPECT_EQ(Results[0].Value.I32, 12);
+  EXPECT_EQ(SyncCalls, 2u);
+}
+
+TEST_F(AsyncHostTest, IndirectRequestIsBoundToItsInstance) {
+  ASSERT_NO_FATAL_FAILURE(load());
+  auto First = RT->startAsyncCall(*Inst, 4, {i32(11)}, 0);
+  ASSERT_EQ(First.State, Status::Pending);
+  EXPECT_EQ(First.Request->Arguments[0].Value.I32, 11);
+  auto Other = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Other));
+  (*Other)->setCustomData(&SyncCalls);
+  auto Second = RT->startAsyncCall(**Other, 4, {i32(9)}, 0);
+  ASSERT_EQ(Second.State, Status::Pending);
+  EXPECT_EQ(RT->resumeAsyncCall(**Other, First.Request, {i32(13)}).State,
+            Status::Rejected);
+  ASSERT_TRUE(Iso->deleteInstance(Inst));
+  EXPECT_EQ(First.Request->Arguments[0].Value.I32, 11);
+  auto Done = RT->resumeAsyncCall(**Other, Second.Request, {i32(17)});
+  ASSERT_EQ(Done.State, Status::Completed);
+  EXPECT_EQ(Done.Results[0].Value.I32, 17);
+}
+
+TEST_F(AsyncHostTest, ResumeCannotReplenishFuel) {
+  Config.WasmFuel = 6;
+  ASSERT_NO_FATAL_FAILURE(load());
+  auto First = RT->startAsyncCall(*Inst, 2, {i32(7)}, 0);
+  ASSERT_EQ(First.State, Status::Pending);
+  EXPECT_EQ(Inst->getRemainingFuel(), 0u);
+  EXPECT_EQ(RT->resumeAsyncCall(*Inst, First.Request, {i32(1)}).State,
+            Status::Trapped);
+  EXPECT_EQ(Inst->getError().getCode(),
+            getError(ErrorCode::GasLimitExceeded).getCode());
+}
+
+TEST_F(AsyncHostTest, InterruptWhilePending) {
+  Config.WasmInterrupt = std::make_shared<std::atomic<bool>>(false);
+  ASSERT_NO_FATAL_FAILURE(load());
+  auto First = RT->startAsyncCall(*Inst, 2, {i32(7)}, 0);
+  ASSERT_EQ(First.State, Status::Pending);
+  Config.WasmInterrupt->store(true);
+  EXPECT_EQ(RT->resumeAsyncCall(*Inst, First.Request, {i32(1)}).State,
+            Status::Trapped);
+  EXPECT_EQ(Inst->getError().getCode(), ErrorCode::WasmInterrupted);
+}
+
 class WasmExecutionControlTest : public testing::TestWithParam<EngineSpec> {
 protected:
   Bytes Wasm;
