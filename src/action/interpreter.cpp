@@ -715,6 +715,7 @@ private:
         break;
       case REF_NULL:
       case REF_FUNC:
+      case CALL_REF:
       case TABLE_GET:
       case TABLE_SET:
       case CALL: {
@@ -1663,7 +1664,7 @@ void BaseInterpreterImpl::interpret() {
   static_assert(static_cast<uint8_t>(LOCAL_LOAD64) ==
                 static_cast<uint8_t>(UNUSED_0x06));
   static_assert(static_cast<uint8_t>(LOCAL_COPY32) ==
-                static_cast<uint8_t>(UNUSED_0x14));
+                static_cast<uint8_t>(UNUSED_0x19));
   static_assert(static_cast<uint8_t>(LOCAL_COPY64) ==
                 static_cast<uint8_t>(UNUSED_0x15));
   static_assert(static_cast<uint8_t>(I64_GE_U_BR_IF) ==
@@ -3295,9 +3296,21 @@ void BaseInterpreterImpl::interpret() {
         LocalPtr = (uint32_t *)Frame->LocalPtr;
         BREAK;
       }
-      CASE(CALL) : {
+      CASE(CALL_REF) : CASE(CALL) : {
+        const bool ByRef = Ip[-1] == CALL_REF;
         uint32_t FuncIdx;
         Ip = readFastLEB(Ip, IpEnd, FuncIdx);
+        if (ZEN_UNLIKELY(ByRef)) {
+          const uint32_t TypeIdx = FuncIdx;
+          const auto Ref = Frame->valuePop<uint32_t>(ValStackPtr);
+          if (!Ref)
+            throwTrap(ErrorCode::UninitializedElement);
+          FuncIdx = Ref - 1;
+          if (!Mod->isValidFunc(FuncIdx) ||
+              !TypeEntry::isEqual(Mod->getFunctionType(FuncIdx),
+                                  Mod->getDeclaredType(TypeIdx)))
+            throwTrap(ErrorCode::IndirectCallTypeMismatch);
+        }
 #ifdef ZEN_ENABLE_DEBUG_INTERP
         ZEN_LOG_DEBUG("fidx: %d", FuncIdx);
 #endif

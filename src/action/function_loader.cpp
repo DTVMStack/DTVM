@@ -129,6 +129,8 @@ WASMType FunctionLoader::popValueType(WASMType Type) {
     throw getError(ErrorCode::TypeMismatchStackSize);
   }
   ValueTypes.pop_back();
+  if (Type == WASMType::FUNCREF)
+    forgetFunctionRefsAbove(ValueTypes.size());
 
   return Type;
 }
@@ -207,6 +209,8 @@ void FunctionLoader::checkTargetBlockStack(uint32_t NumTypes,
     }
     AvailStackSize -= TypeSize;
   }
+  // Block results and br_if fallthrough values have the label's types.
+  forgetFunctionRefsAbove(ValueTypes.size() - NumTypes);
 }
 
 void FunctionLoader::checkBlockStack() {
@@ -2157,6 +2161,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
           !Mod.DeclaredFunctions[Index])
         throw getError(ErrorCode::UnknownFunction);
       pushValueType(WASMType::FUNCREF);
+      FunctionRefs.push_back({ValueTypes.size(), Mod.getFunctionType(Index)});
       break;
     }
     case TABLE_GET:
@@ -2266,28 +2271,40 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
       break;
     }
+    case CALL_REF:
     case CALL_INDIRECT: {
+      if (Opcode == CALL_REF)
+        Mod.requireReferenceTypes();
       PreservesMemoryLayout = false;
       uint32_t TypeIdx = readU32();
       if (!Mod.isValidType(TypeIdx)) {
         throw getError(ErrorCode::UnknownTypeIdx);
       }
 
-      uint32_t TableIdx = 0;
-      if (Mod.getFeatures().ReferenceTypes) {
-        const auto *StartIndex = Ptr;
-        TableIdx = readU32();
-        if (TableIdx || Ptr != StartIndex + 1)
-          Mod.requireReferenceTypes();
-      } else if (readByte() != Byte(0)) {
-        throw getError(ErrorCode::ZeroFlagExpected);
-      }
-      if (Mod.getTableType(TableIdx) != WASMType::FUNCREF)
-        throw getError(ErrorCode::TypeMismatch);
-
-      popValueType(WASMType::I32);
-
       TypeEntry *CalleeFuncType = Mod.getDeclaredType(TypeIdx);
+      if (Opcode == CALL_REF) {
+        TypeEntry *Signature = nullptr;
+        if (!FunctionRefs.empty() &&
+            FunctionRefs.back().Depth == ValueTypes.size())
+          Signature = FunctionRefs.back().Signature;
+        if (popValueType(WASMType::FUNCREF) != WASMType::ANY &&
+            (!Signature || !TypeEntry::isEqual(Signature, CalleeFuncType)))
+          throw getError(ErrorCode::TypeMismatch);
+      } else {
+        uint32_t TableIdx = 0;
+        if (Mod.getFeatures().ReferenceTypes) {
+          const auto *StartIndex = Ptr;
+          TableIdx = readU32();
+          if (TableIdx || Ptr != StartIndex + 1)
+            Mod.requireReferenceTypes();
+        } else if (readByte() != Byte(0)) {
+          throw getError(ErrorCode::ZeroFlagExpected);
+        }
+        if (Mod.getTableType(TableIdx) != WASMType::FUNCREF)
+          throw getError(ErrorCode::TypeMismatch);
+        popValueType(WASMType::I32);
+        FuncCodeEntry.Stats |= Module::SF_table;
+      }
 
       int32_t NumParams = static_cast<int32_t>(CalleeFuncType->NumParams);
       for (int32_t I = NumParams; I > 0; --I) {
@@ -2298,7 +2315,6 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       for (uint32_t I = 0; I < CalleeFuncType->NumReturns; ++I) {
         pushValueType(CalleeFuncType->getReturnTypes()[I]);
       }
-      FuncCodeEntry.Stats |= Module::SF_table;
       if (SummaryReachable) {
         SummaryFlags |= FunctionSummary::FS_has_indirect_call;
         if (ZEN_UNLIKELY(SummaryLoopDepth != 0)) {

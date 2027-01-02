@@ -15,7 +15,7 @@ DTVM introduces:
    * Features a hybrid lazy-JIT compilation engine with dynamic optimization levels (O0~O2), optimizing both compilation efficiency and execution speed
 
 2. **EVM ABI Compatibility and Multi-Language Ecosystem Support**
-   * The community Wasm profile supports nullable funcref and externref values, multiple tables and indexed indirect calls. Modules using these extensions run in the interpreter even in JIT modes and cannot be precompiled. Use `--disable-reference-types` to opt out; Wasm 1.0 and strict dWasm keep the single MVP table.
+   * The community Wasm profile supports nullable funcref and externref values, multiple tables and indexed indirect calls. A declared `ref.func` can also be called with `call_ref` and a matching signature, without a table. General typed reference declarations are not supported. Modules using these extensions run in the interpreter even in JIT modes and cannot be precompiled. Use `--disable-reference-types` to opt out; Wasm 1.0 and strict dWasm keep the single MVP table.
    * Maintains compatibility with the latest Solidity 0.8.x specification while supporting six frontend programming languages (Solidity, C/C++, Rust, Java, Golang, and AssemblyScript)
    * Enables cross-language contract interaction capabilities
    * Offers Ethereum ABI compatibility for seamless integration with existing Ethereum ecosystem
