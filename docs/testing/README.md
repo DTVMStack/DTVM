@@ -34,6 +34,9 @@ extend the cross-architecture regression tests.
 
 ### dWasm conformance
 
+For differential Core workloads, strict CLI controls and WASI Preview 2
+commands, see the [Wasmtime comparison](../../tools/wasm_conformance/README.md).
+
 The x86 Linux CI contract has two builds. Each runs the interpreter once.
 Singlepass, single-threaded eager multipass and two-thread lazy multipass
 each run explicit software bounds checks. The CPU-exception build also runs
