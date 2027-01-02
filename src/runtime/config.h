@@ -138,12 +138,12 @@ struct RuntimeConfig {
 
   bool validate() {
 #ifdef ZEN_ENABLE_DWASM
-    if (Features.NonTrappingFloatToInt || Features.BulkMemory ||
-        Features.MutableGlobals || Features.ExtendedConst ||
-        Features.TypedSelect) {
+    // Keep the existing SignExt override without allowing new proposals.
+    auto Strict = common::WasmFeatures::dwasmStrict();
+    Strict.SignExt = Features.SignExt;
+    if (Features != Strict) {
       ZEN_LOG_FATAL("dWasm requires strict deterministic Wasm 1.0 profile; "
-                    "non-trapping-fptoint, bulk-memory, mutable-globals, "
-                    "extended-const, and typed-select cannot be enabled");
+                    "community feature overrides cannot be enabled");
       return false;
     }
 #endif

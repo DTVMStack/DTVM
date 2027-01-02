@@ -47,9 +47,9 @@ Implement **Phase 1** of the WebAssembly 2.0 Core Specification Multi-Value Prop
    - Covers `block`/`loop`/`if` with params+results, `>2`-return blocks (`ExtReturnTypes` and unwind-on-error cleanup), mixed `i32`/`i64`/`f32`/`f64`, loop-param Fibonacci & swaps, `FLAG_TEMP_MEM` chains, balanced `if` without `else` (with and without `br 0`), mixed-target `br_table`, polymorphic/unreachable stack & `skipCurrentBlock`, interpreter fusion guard, valid non-minimal positive `s33` (`0x80 0x00`, 5-byte `0x80*4 0x00`), and `assert_invalid` cases (type mismatches, unbalanced `if`, `br_table` mismatch, extra value after `unreachable`, OOB/negative/non-minimal-negative/overlong `s33`, Phase 1 multi-return function/import/`call_indirect` rejections).
    - Updated `src/tests/spec_unit_tests.cpp` (under `#ifndef ZEN_ENABLE_DWASM`) to run Wasm 1.0 MVP units `core/type` (`type.wast:52-59`) and `core/binary` (`binary.wast:761`, trailing `0x02 0x0b`) with `WasmFeatures::wasm1_0()`, leaving `tests/wast/spec.patch` untouched.
 
-## Follow-up Note (Out of Scope)
+## Follow-up: dWasm profile enforcement
 
-- `src/runtime/config.h:94-96` (unowned in this track): `RuntimeConfig::validate()` under `ZEN_ENABLE_DWASM` does not yet include `Features.MultiValue` when rejecting explicit feature overrides. `WasmFeatures::defaultForBuild()` sets `MultiValue = false` under dWasm, so default dWasm builds strictly reject multi-value; a follow-up should add `|| Features.MultiValue` to `config.h:96`.
+- `RuntimeConfig::validate()` now rejects individual community feature overrides, including `MultiValue`, under `ZEN_ENABLE_DWASM`. See the [runtime profile contract](../../modules/runtime/spec.md#wasm-feature-profiles).
 
 ## Verification
 
