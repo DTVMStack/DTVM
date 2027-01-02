@@ -25,6 +25,9 @@ enum class WASMType : uint8_t {
   I64,
   F32,
   F64,
+#ifdef ZEN_ENABLE_WASM_SIMD
+  V128,
+#endif
   FUNCREF,
   ANY,
   ERROR_TYPE
@@ -70,6 +73,14 @@ private:
 // ============================================================================
 template <WASMType type> struct WASMTypeAttr;
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+template <> struct WASMTypeAttr<WASMType::V128> {
+  using Type = V128;
+  static constexpr WASMTypeKind Kind = WASMTypeKind::VECTOR;
+  static constexpr uint32_t Size = 16;
+  static constexpr uint32_t NumCells = 4;
+};
+#endif
 template <> struct WASMTypeAttr<WASMType::I8> {
   typedef int8_t Type;
   static constexpr WASMTypeKind Kind = WASMTypeKind::INTEGER;
@@ -212,6 +223,10 @@ static inline WASMTypeKind getWASMTypeKind(WASMType Type) {
   case WASMType::I32:
   case WASMType::I64:
     return WASMTypeKind::INTEGER;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return WASMTypeKind::VECTOR;
+#endif
   case WASMType::F32:
   case WASMType::F64:
     return WASMTypeKind::FLOAT;
@@ -236,6 +251,10 @@ static inline uint32_t getWASMTypeSize(WASMType Type) {
   case WASMType::I64:
   case WASMType::F64:
     return 8;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return 16;
+#endif
   case WASMType::ANY:
     return 4;
   default:
@@ -259,6 +278,10 @@ static inline uint32_t getWASMTypeCellNum(WASMType Type) {
   case WASMType::I64:
   case WASMType::F64:
     return 2;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return 4;
+#endif
   default:
     ZEN_ABORT();
   }
@@ -289,6 +312,10 @@ getWASMTypeKindAndSize(WASMType Type) {
     return {WASMTypeKind::FLOAT, 4};
   case WASMType::F64:
     return {WASMTypeKind::FLOAT, 8};
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return {WASMTypeKind::VECTOR, 16};
+#endif
   default:
     ZEN_ABORT();
   }
@@ -409,6 +436,9 @@ public:
   int32_t I32;
   int64_t I64;
   float F32;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  V128 Vec;
+#endif
   double F64;
 };
 

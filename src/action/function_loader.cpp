@@ -4,6 +4,9 @@
 #include "action/function_loader.h"
 #include "action/interp_opcode.h"
 #include "runtime/runtime.h"
+#ifdef ZEN_ENABLE_WASM_SIMD
+#include "action/simd.h"
+#endif
 #include "utils/others.h"
 #include "utils/wasm.h"
 
@@ -537,7 +540,7 @@ WASMType FunctionLoader::readLocal([[maybe_unused]] uint8_t Opcode) {
   LastLocalDirect = false;
   if (PrepareInterpreter && Ptr == Immediate + 1) {
     const uint32_t LocalCell = FuncCodeEntry.LocalOffsets[LocalIdx];
-    if (LocalCell < 256) {
+    if (LocalCell < 256 && getWASMTypeCellNum(Type) <= 2) {
       LastLocalDirect = true;
       LastLocalCell = static_cast<uint8_t>(LocalCell);
       LastLocalWide = getWASMTypeCellNum(Type) == 2 ? 1 : 0;
@@ -2114,12 +2117,38 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
       break;
     }
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case SIMD_PREFIX: {
+      if (!Mod.getFeatures().SIMD)
+        throw getError(ErrorCode::UnsupportedOpcode);
+      auto *Ip = reinterpret_cast<const uint8_t *>(Ptr);
+      auto Inst = simd::decode(Ip, reinterpret_cast<const uint8_t *>(End));
+      Ptr = reinterpret_cast<const Byte *>(Ip);
+      if (Inst.Width) {
+        if (!hasMemory())
+          throw getError(ErrorCode::UnknownMemory);
+        FuncCodeEntry.Stats |= Module::SF_memory;
+      }
+      for (int I = 2; I >= 0; --I) {
+        if (Inst.Args[I] != WASMType::VOID)
+          popValueType(Inst.Args[I]);
+      }
+      if (Inst.Result != WASMType::VOID)
+        pushValueType(Inst.Result);
+      break;
+    }
+#endif
     case DROP: {
       WASMType Type = popValueType(WASMType::ANY);
       if (Type == WASMType::I64 || Type == WASMType::F64) {
         Byte *OpcodePtr = const_cast<Byte *>(Ptr - 1);
         *OpcodePtr = Byte(DROP_64);
       }
+#ifdef ZEN_ENABLE_WASM_SIMD
+      if (Type == WASMType::V128) {
+        *const_cast<Byte *>(Ptr - 1) = Byte(DROP_128);
+      }
+#endif
       break;
     }
     case SELECT: {
@@ -2137,6 +2166,11 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         Byte *OpcodePtr = const_cast<Byte *>(Ptr - 1);
         *OpcodePtr = Byte(SELECT_64);
       }
+#ifdef ZEN_ENABLE_WASM_SIMD
+      if (Type == WASMType::V128) {
+        *const_cast<Byte *>(Ptr - 1) = Byte(SELECT_128);
+      }
+#endif
       pushValueType(Type);
 
       break;

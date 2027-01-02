@@ -31,6 +31,9 @@ struct Config {
   std::map<Endpoint, std::string> TCP;
   // Exact (authority, path-with-query) -> HTTPS GET status.
   std::map<std::pair<std::string, std::string>, uint16_t> HTTPS;
+  bool StdinIsTerminal = false;
+  bool StdoutIsTerminal = false;
+  bool StderrIsTerminal = false;
 };
 
 struct Output {

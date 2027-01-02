@@ -576,6 +576,11 @@ bool Runtime::callWasmFunction(Instance &Inst, const std::string &FuncName,
     UntypedValue &Val = NumericArgs[I].Value;
     try {
       switch (Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case WASMType::V128:
+        Inst.setError(common::getError(ErrorCode::InvalidArgument));
+        return false;
+#endif
       case WASMType::I32: {
         int64_t I32 = static_cast<int64_t>(std::stoul(Args[I], nullptr, 0));
         if (I32 > UINT_MAX) {
@@ -744,6 +749,11 @@ void Runtime::callWasmFunctionInInterpMode(Instance &Inst, uint32_t FuncIdx,
   for (const TypedValue &Arg : Args) {
     const UntypedValue &Val = Arg.Value;
     switch (Arg.Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case WASMType::V128:
+      Stack->push(Val.Vec);
+      break;
+#endif
     case WASMType::I32: {
       Stack->push<int32_t>(Val.I32);
       break;

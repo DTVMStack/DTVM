@@ -391,6 +391,10 @@ const char *getOpcodeString(uint8_t Opcode) {
     return TEXT;
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case SIMD_PREFIX:
+    return "prefix_fd";
+#endif
   case PREFIX_FC:
     return "prefix_fc";
   default:

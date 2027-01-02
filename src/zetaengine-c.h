@@ -17,6 +17,9 @@ typedef enum {
   ZenTypeI64 = 1,
   ZenTypeF32 = 2,
   ZenTypeF64 = 3,
+#ifdef ZEN_ENABLE_WASM_SIMD
+  ZenTypeV128 = 4,
+#endif
 } ZenType;
 
 typedef struct ZenValue {
@@ -25,6 +28,9 @@ typedef struct ZenValue {
     int32_t I32;
     int64_t I64;
     float F32;
+#ifdef ZEN_ENABLE_WASM_SIMD
+    uint8_t V128[16];
+#endif
     double F64;
   } Value;
 } ZenValue;

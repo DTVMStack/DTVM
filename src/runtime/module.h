@@ -250,13 +250,20 @@ union InitExpr final {
   int32_t I32;
   int64_t I64;
   float F32;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  common::V128 Vec;
+#endif
   double F64;
   struct {
     uint32_t Offset;
     uint32_t Len;
   } Extended;
 };
+#ifdef ZEN_ENABLE_WASM_SIMD
+static_assert(sizeof(InitExpr) == 16);
+#else
 static_assert(sizeof(InitExpr) == 8);
+#endif
 
 struct GlobalEntry final {
   WASMType Type;
