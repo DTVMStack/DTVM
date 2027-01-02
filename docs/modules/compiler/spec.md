@@ -690,26 +690,29 @@ allocation. These rules are disabled for dWasm.
   usual candidate, fingerprint and write guards. Negative completion
   forgets pressure. Races can affect the preference only.
   Grouped arrays and open-addressed probes can use one distinct
-  byte from the same bounded table in the serial resolver. An unpaid
-  history trial requests one unassisted control per eligible batch.
-  Arrays measure the first query for up to three controls. Rings
-  rotate within the window. In a single nonzero byte snapshot, bit b
-  as the highest set bit selects position 8-b. Ignore bits below bit
-  five unless fewer than four trial lengths remain, in which case
-  rings also accept bits four and three. At eight trial lengths or more,
-  sample immediately to avoid a long scalar prefix. Commit preceding queries
-  normally without publishing their results to history. Shift in one
-  only on regular expiry and zero on a control. On a deep observation
-  consume two extra bits, or four for a small remaining ring batch.
-  Allow up to 168 additional
-  bytes for the ring control path before alignment.
-  Expiry is relative to the budget. A shorter next batch can still
-  consume a lower bit. Never carry positions, values or validity
-  bits across calls. Races can only perturb this preference. In the
-  shallow ring restart try two groups of four scalar steps before
-  switching to cold probes. The second group continues at the first
-  unvisited cursor. Budget one cache line and up to 24 additional bytes
-  for feedback. A cold array scan may compare two four-word groups
+  byte from the same bounded table in the serial resolver. Arrays
+  measure the first query for up to three controls after an unpaid
+  trial. A deep observation consumes two extra bits of that window.
+
+  For grouped rings, advance the high six bits by 16 modulo 63 at
+  each eligible entry, with end-around carry and 63 representing zero
+  after startup. The low bits record unpaid expiry and any deep
+  expiry since admission. The phase advances independently of both.
+  Phases 1 through 15 always admit a full history trial. With no debt
+  admit at any phase. After deep expiry also admit in phases 32 through
+  47 if a trial costs at most a quarter of the entry request count.
+  Clear debt on admission. A full trial prices the existing accumulated
+  new probe distances. A control prices only the local scan path with
+  its first query. It cannot by itself renew debt. A later productive
+  reuse can start another full trial. Do not revisit the entry budget
+  as the request count falls. Races and interrupted batches may change
+  scheduling. Never carry addresses, values or validity across calls.
+
+  In the shallow ring restart try two groups of four scalar steps
+  before switching to cold probes. The second group continues at the
+  first unvisited cursor. Budget one cache line for the feedback entry
+  block and up to 160 additional bytes for rings or 24 for arrays
+  before alignment. A cold array scan may compare two four-word groups
   when both fit inside the initially proven bound. At the exact end,
   replay the final scalar step to recover the last loaded word.
   Store only the live bytes of each fragment. The serial compiler

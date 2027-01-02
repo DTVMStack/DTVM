@@ -948,13 +948,14 @@ struct WalkVersion {
         PriceDepth,
         RetireTrial,
         ProbeAgain,
-        Standard,
         DeepSample,
-        SelectSample,
-        SkipQuery,
-        SkipWord,
-        SkipDone,
-        BeginControl,
+        Observe,
+        Admit,
+        Control,
+        MarkUnpaid,
+        MarkDeep,
+        CheckPhase,
+        CheckDebt,
         LastGroup,
         LastMiss,
         FinalWord
@@ -1101,28 +1102,29 @@ struct WalkVersion {
         Op(0xef, Upper, Upper);
       if (!Copy(Outer))
         return false;
-      // One bit per control batch. A full history trial takes at least
-      // a quarter of a small batch. Give shallow rings two more controls
-      // there. Recheck the remaining work at entry and on deep expiry.
-      constexpr unsigned SmallLimit = Plan.Trial * Plan.Capacity - 1;
-      static_assert(SmallLimit <= 127 && Plan.Trial >= 7);
-      constexpr unsigned SmallExtra = 4;
-      constexpr unsigned SmallFloor = 0x80 >> SmallExtra;
+      // The low two bits record an unpaid ring trial (bit 0) and
+      // any deep expiry since admission (bit 1). Advance the other
+      // six bits on every eligible entry, independently of admission.
+      // Add 16 modulo 63 with end-around carry, representing zero as
+      // 63 after startup. The period is coprime to power-of-two batch
+      // counts. A racing update only changes the next preference.
+      constexpr unsigned Unpaid = 1, Deep = 2;
+      constexpr unsigned PhaseStep = 16 << 2;
+      constexpr unsigned OddQuadrant = 0x40, UpperHalf = 0x80;
       constexpr unsigned ExtraSamples = 2;
       constexpr unsigned ControlFloor = 0x80 >> ExtraSamples;
       constexpr unsigned FeedbackBytes = 64;
       // V is dead on entry and before Reload(Result). Address one hint
       // byte with a zero disp8 (rbp/r13) and a SIB for r12.
-      auto HintOp = [&](unsigned Opcode, unsigned Extension) {
-        Code.push_back(char(0x48 | (V >> 3)));
-        Code.push_back(char(0xb8 | (V & 7)));
-        appendU64LE(Code, reinterpret_cast<uintptr_t>(Hint));
-        // MOVZX has a register destination (REX.R) as well as a base.
-        const bool Read = Opcode == 0xb6;
+      auto HintOp = [&](unsigned Opcode, unsigned Extension,
+                        bool ReuseAddress = false) {
+        if (!ReuseAddress) {
+          Code.push_back(char(0x48 | (V >> 3)));
+          Code.push_back(char(0xb8 | (V & 7)));
+          appendU64LE(Code, reinterpret_cast<uintptr_t>(Hint));
+        }
         if (V >= 8)
-          Code.push_back(Read ? 0x45 : 0x41);
-        if (Read)
-          Code.push_back(0x0f);
+          Code.push_back(0x41);
         Code.push_back(char(Opcode));
         Code.push_back(char(0x40 | (Extension << 3) | (V & 7)));
         if ((V & 7) == 4)
@@ -1132,34 +1134,35 @@ struct WalkVersion {
       if (Feedback) {
         const auto Start = Code.size();
         if (RingGroups) {
-          // Read once. A concurrent zero must not reach BSR after
-          // a nonzero test of a different snapshot.
-          HintOp(0xb6, V & 7); // movzx V, byte [V]
-          emitRR(Code, 0, 0, 0x83, 7, V, false);
-          Code.push_back(SmallFloor);
-          jump(SelectSample, X86::COND_AE);
+          HintOp(0x80, 0); // add byte [V], PhaseStep
+          Code.push_back(PhaseStep);
+          jump(Observe);
+          Labels[Control] = Code.size();
         } else {
           HintOp(0x80, 7); // cmp byte [V], ControlFloor
           Code.push_back(ControlFloor);
           Code.push_back(0x72); // jb Learn
           Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
-          emitRR(Code, 0, 0, 0x89, Trips, V, false);
-          emitRR(Code, 0, 0, 0x83, 0, V, false);
-          Code.push_back(Plan.Trial);
-          Save(Origin, V);
         }
+        emitRR(Code, 0, 0, 0x89, Trips, V, false);
+        emitRR(Code, 0, 0, 0x83, 0, V, false);
+        Code.push_back(Plan.Trial);
+        Save(Origin, V);
         Code.push_back(char(0xeb)); // jmp Learn
         Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
 
         Labels[RetireTrial] = Code.size();
         // CMP sets carry on ordinary expiry (age Trial-1) and clears
-        // it on a control (age Trial). RCR shifts that bit in, so a
-        // control can never renew itself. Older samples bypass the hint.
+        // it on a control (age Trial). Arrays shift it into the hint.
+        // Only full ring trials update debt. Skip older samples.
         // Concurrent byte updates can only change future sampling.
         emitRR(Code, 0, 0, 0x83, 7, V, false);
         Code.push_back(Plan.Trial);
         jump(Expired, X86::COND_A);
-        HintOp(0xd0, 3); // rcr byte [V], 1
+        if (RingGroups)
+          jump(MarkUnpaid, X86::COND_B);
+        else
+          HintOp(0xd0, 3); // rcr byte [V], 1
         jump(PriceDepth);
         if (Code.size() > Start + FeedbackBytes)
           return false;
@@ -1532,72 +1535,66 @@ struct WalkVersion {
         jump(Renewed);
         if (Feedback) {
           Labels[DeepSample] = Code.size();
-          // A deep expiry leaves at most one active bit at the current
-          // budget. A deep control consumes the remaining window.
           if (RingGroups) {
-            emitRR(Code, 0, 0, 0x83, 7, Trips, false);
-            Code.push_back(SmallLimit);
-            jump(Standard, X86::COND_A);
-            HintOp(0xc0, 5);
-            Code.push_back(SmallExtra);
+            // Only a regular expiry may publish a depth classification.
+            // Control depth still selects this batch's local scan.
             jump(Expired);
-            Labels[Standard] = Code.size();
-          }
-          HintOp(0xc0, 5); // shr byte [V], ExtraSamples
-          Code.push_back(ExtraSamples);
-          jump(Expired);
-          Budget += 24;
-          if (RingGroups) {
-            Labels[SelectSample] = Code.size();
+            Labels[MarkUnpaid] = Code.size();
+            Reload(Upper, V);
+            emitRR(Code, 0, 0, 0xf7, 0, V, false);
+            appendU32LE(Code, WrapMask & ~15u);
+            jump(MarkDeep, X86::COND_NE);
+            HintOp(0x80, 1); // or byte [V], 1
+            Code.push_back(Unpaid);
+            jump(GiveUp);
+            Labels[MarkDeep] = Code.size();
+            HintOp(0x80, 1);
+            Code.push_back(Unpaid | Deep);
+            jump(Expired);
+            // V still holds the cell address from the entry ADD.
+            // With no debt, try the full history. Otherwise quadrant
+            // zero admits a trial independently of previous results.
+            // Deep expiry may admit quadrant two. Clear debt on
+            // admission so productive batches stay on the full path.
+            Labels[Observe] = Code.size();
+            // The jump preserves ADD's carry. Keep the correction
+            // outside the fixed entry block even for extended GPRs.
+            jump(CheckDebt, X86::COND_AE);
+            HintOp(0x80, 0, true);
+            Code.push_back(4);
+            Labels[CheckDebt] = Code.size();
+            HintOp(0xf6, 0, true); // test byte [V], 1
+            Code.push_back(Unpaid);
+            jump(Learn, X86::COND_E);
+            HintOp(0xf6, 0, true);
+            Code.push_back(OddQuadrant);
+            jump(Control, X86::COND_NE);
+            // A second trial in the upper half is affordable only
+            // when a full trial consumes at most a quarter of the
+            // original batch. Never recompute this after the latch.
+            constexpr unsigned SmallLimit = 4 * Plan.Trial - 1;
+            static_assert(SmallLimit <= 127);
             emitRR(Code, 0, 0, 0x83, 7, Trips, false);
             Code.push_back(SmallLimit);
-            jump(BeginControl, X86::COND_BE);
-            emitRR(Code, 0, 0, 0x83, 7, V, false);
-            Code.push_back(ControlFloor);
-            jump(Learn, X86::COND_B);
-            // A trial that uses at most one eighth of the batch can
-            // afford another full retry. Avoid a scalar prefix and
-            // let the existing grouped path sample immediately.
-            emitRR(Code, 0, 0, 0x81, 7, Trips, false);
-            appendU32LE(Code, 2 * (SmallLimit + 1));
-            jump(BeginControl, X86::COND_B);
-            emitRR(Code, 0, 0, 0xc7, 0, V, false);
-            appendU32LE(Code, 0x80);
-            Labels[BeginControl] = Code.size();
-            // For bit b, commit 7-b plain queries in order. Bias the
-            // origin so only the selected search reaches Learn with
-            // age Trial. No prefix result enters the history or Upper.
-            emitRR(Code, 0, 0x0f, 0xbd, V, V, false); // bsr V, V
-            emitRR(Code, 0, 0, 0x01, Trips, V, false);
-            emitRR(Code, 0, 0, 0x83, 0, V, false);
-            Code.push_back(Plan.Trial - 7);
-            Save(Origin, V);
-            Labels[SkipQuery] = Code.size();
-            emitRR(Code, 0, 0, 0x29, Trips, V, false);
-            emitRR(Code, 0, 0, 0x83, 7, V, false);
-            Code.push_back(Plan.Trial);
-            jump(Learn, X86::COND_AE);
-            Labels[SkipWord] = Code.size();
-            if (!Copy(Scan))
-              return false;
-            jump(SkipDone, X86::COND_E);
-            if (!Copy(Next))
-              return false;
-            jump(SkipDone, X86::COND_E);
-            if (!Copy(Step))
-              return false;
-            jump(SkipWord, X86::COND_NE);
-            // A bound exit must commit the last loaded word before
-            // reloading the origin into V.
-            Labels[SkipDone] = Code.size();
-            if (!Copy(Latch))
-              return false;
-            jump(End, X86::COND_E);
-            if (!Copy(Outer))
-              return false;
-            Reload(Origin, V);
-            jump(SkipQuery);
-            Budget += 168;
+            jump(CheckPhase, X86::COND_BE);
+            HintOp(0xf6, 0, true);
+            Code.push_back(Deep);
+            jump(Admit, X86::COND_NE);
+            Labels[CheckPhase] = Code.size();
+            HintOp(0xf6, 0, true);
+            Code.push_back(UpperHalf);
+            jump(Control, X86::COND_NE);
+            Labels[Admit] = Code.size();
+            HintOp(0x80, 4, true); // and byte [V], ~3
+            Code.push_back(uint8_t(~(Unpaid | Deep)));
+            jump(Learn);
+            // Include the two debt updates and the entry selector.
+            Budget += 160;
+          } else {
+            HintOp(0xc0, 5); // shr byte [V], ExtraSamples
+            Code.push_back(ExtraSamples);
+            jump(Expired);
+            Budget += 24;
           }
         }
         Budget += WalkProofPolicy::ProbeSuffixBytes;

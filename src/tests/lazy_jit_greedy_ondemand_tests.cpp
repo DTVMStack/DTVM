@@ -1197,6 +1197,18 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
       // Only the high three bits schedule control searches.
       return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xe0u;
     };
+    if (std::strcmp(Name, "probe") == 0) {
+      Call(128, 0);
+      const auto State = COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy);
+      Call(1, 0);
+      EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy), State);
+      std::vector<TypedValue> Results;
+      ASSERT_TRUE(
+          LM.RT->callWasmFunction(*LM.Inst, "init", {"832", "9"}, Results));
+      for (unsigned I = 0; I < 8; ++I)
+        Call(128, 9344);
+      continue;
+    }
     // All requests initially match the first word. Short calls do not
     // consume feedback. A deferred batch cannot extend its own debt.
     EXPECT_EQ(Call(128, 0), 0x80u);
@@ -1212,13 +1224,13 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
         LM.RT->callWasmFunction(*LM.Inst, "init", {"832", "9"}, Results));
     // The first deferred search must observe the new table. Subsequent
     // requests can requalify using a newly measured interval.
-    const int Expected = std::strcmp(Name, "array") == 0 ? 131456 : 9344;
+    const int Expected = 131456;
     EXPECT_EQ(Call(128, Expected), 0u);
     EXPECT_EQ(Call(128, Expected), 0u);
   }
 }
 
-TEST(LazyJitGreedyOndemand, SerialWalkRotatesUnassistedControls) {
+TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
   const auto Bytes =
       loadWasmFile(LAZY_WALK_SPEC_DIR "/../linear_probes/linear_probes.2.wasm");
   ASSERT_FALSE(Bytes.empty());
@@ -1234,9 +1246,7 @@ TEST(LazyJitGreedyOndemand, SerialWalkRotatesUnassistedControls) {
   // The export selects the request by the low byte of the countdown.
   for (unsigned I = 0; I < 256; ++I)
     Store(2052 + 8 * I, 3);
-  auto Hint = [&] {
-    return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xe0u;
-  };
+  auto Hint = [&] { return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy); };
   auto Call = [&](int Count, unsigned Deep = 0) {
     // Only the selected request finds 9 at byte offset 240.
     if (Deep)
@@ -1248,47 +1258,36 @@ TEST(LazyJitGreedyOndemand, SerialWalkRotatesUnassistedControls) {
     return Hint();
   };
 
-  EXPECT_EQ(Call(128), 0x80u);
-  EXPECT_EQ(Call(128, 1), 0u);
-  // The large window has expired. A smaller next batch can still
-  // spend its fourth position, even if its first lookup is deep.
-  EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xf8u, 0x10u);
-  Call(64, 1);
-  EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xf8u, 0x08u);
-  Call(64, 5);
-  EXPECT_EQ(COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xf8u, 0u);
-  EXPECT_EQ(Call(128), 0x80u);
-  EXPECT_EQ(Call(128), 0x40u);
-  // A deep second request must end the window despite a shallow first.
-  EXPECT_EQ(Call(128, 2), 0u);
-  // A small batch may sample positions four and five too.
-  auto Short = [&](unsigned Deep = 0) {
-    Call(64, Deep);
-    return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xf8u;
-  };
-  EXPECT_EQ(Short(), 0x80u);
-  EXPECT_EQ(Short(), 0x40u);
-  EXPECT_EQ(Short(), 0x20u);
-  EXPECT_EQ(Short(), 0x10u);
-  EXPECT_EQ(Short(1), 0x08u);
-  EXPECT_EQ(Short(5), 0u);
+  // The first full trial finds no reuse worth maintaining. Varying
+  // lengths and first-query depth cannot change the control schedule.
+  EXPECT_EQ(Call(128), 65u);
+  EXPECT_EQ(Call(127, 1), 129u);
+  EXPECT_EQ(Call(129, 2), 193u);
+  // At wrap the full trial sees a deep second lookup even after a
+  // shallow first query. Deep debt permits the upper half retry.
+  EXPECT_EQ(Call(128, 2), 7u);
+  EXPECT_EQ(Call(64), 71u);
+  EXPECT_EQ(Call(256), 133u);
 
-  // At eight trial lengths avoid the scalar prefix. The first deep
-  // query should be selected even with the second hint bit active.
-  EXPECT_EQ(Call(256), 0x80u);
-  EXPECT_EQ(Call(256), 0x40u);
-  EXPECT_EQ(Call(256, 1), 0u);
-
-  EXPECT_EQ(Call(128), 0x80u);
-  EXPECT_EQ(Call(128), 0x40u);
-  // The first request must still commit but cannot price the second.
-  EXPECT_EQ(Call(128, 1), 0x20u);
-  // A trap in the third control must leave that sample unconsumed.
+  // Vary cost and length over two full periods. Check against modular
+  // arithmetic rather than the emitted carry sequence.
+  unsigned State = Hint();
+  for (unsigned I = 0; I < 126; ++I) {
+    unsigned Phase = 1 + ((State >> 2) + 15) % 63;
+    unsigned Debt = State & 3;
+    unsigned Count = 127 + I % 3;
+    bool Full =
+        Phase < 16 || (Count >= 128 && Debt == 3 && Phase >= 32 && Phase < 48);
+    unsigned Deep = I % 3 == 0 ? 0 : 1 + I % 32;
+    State = (Phase << 2) | (Full ? (Deep ? 3 : 1) : Debt);
+    EXPECT_EQ(Call(Count, Deep), State) << I;
+  }
+  // A trap consumes an entry phase but cannot finish the trial.
   Store(2048 + 8 * 126, 65536);
   std::vector<TypedValue> Results;
   EXPECT_FALSE(LM.RT->callWasmFunction(*LM.Inst, Name, {"128"}, Results));
   EXPECT_TRUE(LM.Inst->hasError());
-  EXPECT_EQ(Hint(), 0x20u);
+  EXPECT_EQ(Hint() >> 2, 1 + ((State >> 2) + 15) % 63);
 }
 
 TEST(LazyJitGreedyOndemand, SerialWalkResamplesAfterShallowBatches) {
