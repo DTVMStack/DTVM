@@ -928,6 +928,120 @@ TEST(WasmBoundaryGlobalTests, ImportedMutableGlobalsHostAndCrossFuncParity) {
 }
 #endif
 
+Bytes buildMemory64(const Bytes &Expr, const Bytes &Limits = {5, 1, 2},
+                    uint8_t Result = kI64) {
+  Bytes Mod;
+  appendHeader(Mod);
+  Bytes Types{1};
+  addFuncType(Types, {}, {Result});
+  appendSection(Mod, kSecType, Types);
+  appendSection(Mod, kSecFunction, {1, 0});
+  Bytes Memory{1};
+  Memory.insert(Memory.end(), Limits.begin(), Limits.end());
+  appendSection(Mod, kSecMemory, Memory);
+  Bytes Exports{1};
+  addFuncExport(Exports, "run", 0);
+  appendSection(Mod, kSecExport, Exports);
+  Bytes Code{1};
+  addCodeBody(Code, {}, Expr);
+  appendSection(Mod, kSecCode, Code);
+  return Mod;
+}
+
+TEST(WasmBoundaryGlobalTests, Memory64ProfilesAndEngines) {
+  const Bytes Wasm = buildMemory64({kOpMemorySize, 0}, {4, 1});
+  for (auto Features : {WasmFeatures::dwasmStrict(), WasmFeatures::wasm1_0()}) {
+    auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
+    Config.Features = Features;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    EXPECT_FALSE(bool(RT->loadModule("strict", Wasm.data(), Wasm.size())));
+  }
+#ifdef ZEN_ENABLE_DWASM
+  RuntimeConfig Config;
+  Config.Features.Memory64 = true;
+  EXPECT_FALSE(Config.validate());
+#else
+  for (const auto &Spec : getEngineMatrix()) {
+    auto RT = makeRuntime(Spec);
+    ASSERT_NE(RT, nullptr);
+    auto Mod = RT->loadModule("memory64", Wasm.data(), Wasm.size());
+    EXPECT_EQ(bool(Mod), Spec.Mode == RunMode::InterpMode) << Spec.Label;
+  }
+#endif
+}
+
+#ifndef ZEN_ENABLE_DWASM
+TEST(WasmBoundaryGlobalTests, Memory64Validation) {
+  auto RT = makeRuntime({"interp", RunMode::InterpMode});
+  ASSERT_NE(RT, nullptr);
+  auto Reject = [&](const Bytes &Mod) {
+    EXPECT_FALSE(bool(RT->loadModule("invalid", Mod.data(), Mod.size())));
+  };
+  const Bytes Size{kOpMemorySize, 0};
+  Reject(buildMemory64(Size, {5, 2, 1}));
+  Reject(buildMemory64(Size, {4, 0x80, 0x80, 0x80, 0x80, 0x10}));
+  Reject(buildMemory64(Size, {5, 0, 0x81, 0x80, 4}));
+  Reject(buildMemory64(
+      Size, {4, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2}));
+  Reject(buildMemory64({kOpI64Const, 0, kOpI32Load, 2, 0x80, 0x80, 0x80, 0x80,
+                        0x80, 0x80, 0x80, 0x80, 0x80, 2, 0xad}));
+  Reject(buildMemory64(Size, {4, 1}, kI32));
+  Reject(buildMemory64({kOpI32Const, 0, kOpMemoryGrow, 0}));
+  Reject(buildMemory64({kOpI32Const, 0, kOpI32Load, 2, 0}, {4, 1}, kI32));
+  Reject(buildMemory64(
+      {kOpI32Const, 0, kOpI32Const, 0, kOpI32Store, 2, 0, kOpMemorySize, 0}));
+  Reject(buildMemory64({kOpI32Const, 0, kOpI32Const, 0, kOpI32Const, 0, 0xfc,
+                        11, 0, kOpMemorySize, 0}));
+  Bytes Active = buildMemory64(Size);
+  appendSection(Active, 11, {1, 0, kOpI32Const, 0, kOpEnd, 0});
+  Reject(Active);
+}
+
+TEST(WasmBoundaryGlobalTests, Memory64Interpreter) {
+  auto Run = [](const Bytes &Expr, int64_t Expected, bool Trap = false) {
+    const Bytes Wasm = buildMemory64(Expr);
+    auto RT = makeRuntime({"interp", RunMode::InterpMode});
+    ASSERT_NE(RT, nullptr);
+    auto Mod = RT->loadModule("memory64", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Mod));
+    auto *Iso = RT->createManagedIsolation();
+    ASSERT_NE(Iso, nullptr);
+    auto Inst = Iso->createInstance(**Mod);
+    ASSERT_TRUE(bool(Inst));
+    std::vector<TypedValue> Results;
+    ASSERT_EQ(callCleared(*RT, **Inst, 0, {}, Results), !Trap);
+    if (Trap) {
+      EXPECT_EQ((*Inst)->getError().getCode(), ErrorCode::OutOfBoundsMemory);
+    } else {
+      ASSERT_EQ(Results.size(), 1u);
+      EXPECT_EQ(Results[0].Type, WASMType::I64);
+      EXPECT_EQ(Results[0].Value.I64, Expected);
+    }
+  };
+  Run({kOpMemorySize, 0}, 1);
+  Run({kOpI64Const, 1, kOpMemoryGrow, 0, kOpMemorySize, 0, kOpI64Add}, 3);
+  Run({kOpI64Const, 2, kOpMemoryGrow, 0}, -1);
+  // A delta of 2^32 must not narrow to zero.
+  Run({kOpI64Const, 0x80, 0x80, 0x80, 0x80, 0x10, kOpMemoryGrow, 0}, -1);
+  Run({kOpI64Const, 1, kOpI32Const, 42, kOpI32Store, 2, 3, kOpI64Const, 4,
+       kOpI32Load, 2, 0, 0xad},
+      42);
+  Run({kOpI64Const, 0x80, 0x80, 0x80, 0x80, 0x10, kOpI32Const, 1, kOpI32Store,
+       2, 0, kOpMemorySize, 0},
+      0, true);
+  // UINT64_MAX + 1 must trap, not wrap onto byte zero.
+  Run({kOpI64Const, 1, kOpI32Load, 2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+       0xff, 0xff, 1, 0xad},
+      0, true);
+  // Skipping a block still has to consume all ten offset bytes.
+  Run({kOpBlock, kVoid, kOpBr,   0,      kOpI64Const,   0,    kOpI32Load, 2,
+       0xff,     0xff,  0xff,    0xff,   0xff,          0xff, 0xff,       0xff,
+       0xff,     1,     kOpDrop, kOpEnd, kOpMemorySize, 0},
+      1);
+}
+#endif
+
 TEST(WasmBoundaryGlobalTests, Memory4GiBInstantiationAndAboveLimitRejected) {
   const Bytes Mem65536 = buildMemoryModule(65536, false, 0);
   const Bytes Mem65536Max = buildMemoryModule(65536, true, 65536);
