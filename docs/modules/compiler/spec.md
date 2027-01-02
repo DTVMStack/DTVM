@@ -696,11 +696,10 @@ allocation. These rules are disabled for dWasm.
 
   For grouped rings, advance the high six bits by 16 modulo 63 at
   each eligible entry, with end-around carry and 63 representing zero
-  after startup. The low bits record unpaid expiry and any deep
-  expiry since admission. The phase advances independently of both.
-  With no debt admit at any phase. Below eight trial lengths admit
-  even phases 2 through 14. Otherwise admit phases 1 through 15 and,
-  after deep expiry, also phases 32 through 47.
+  after startup. Bit zero records an unpaid expiry and does not
+  affect the phase. Admit a full trial with no debt or in even phases
+  2 through 14. This independent schedule bounds the next opportunity
+  to at most 15 eligible entries in uninterrupted serial execution.
   Clear debt on admission. A full trial prices the existing accumulated
   new probe distances. A control prices only the local scan path with
   its first query. It cannot by itself renew debt. A later productive
@@ -711,7 +710,7 @@ allocation. These rules are disabled for dWasm.
   In the shallow ring restart try two groups of four scalar steps
   before switching to cold probes. The second group continues at the
   first unvisited cursor. Budget one cache line for the feedback entry
-  block and up to 176 additional bytes for rings or 24 for arrays
+  block and up to 80 additional bytes for rings or 24 for arrays
   before alignment. A cold array scan may compare two four-word groups
   when both fit inside the initially proven bound. At the exact end,
   replay the final scalar step to recover the last loaded word.

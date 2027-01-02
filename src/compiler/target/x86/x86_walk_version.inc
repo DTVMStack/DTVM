@@ -950,11 +950,8 @@ struct WalkVersion {
         ProbeAgain,
         DeepSample,
         Observe,
-        Admit,
         Control,
         MarkUnpaid,
-        MarkDeep,
-        CheckDepth,
         CheckDebt,
         LastGroup,
         LastMiss,
@@ -1102,15 +1099,14 @@ struct WalkVersion {
         Op(0xef, Upper, Upper);
       if (!Copy(Outer))
         return false;
-      // The low two bits record an unpaid ring trial (bit 0) and
-      // any deep expiry since admission (bit 1). Advance the other
-      // six bits on every eligible entry, independently of admission.
-      // Add 16 modulo 63 with end-around carry, representing zero as
-      // 63 after startup. The period is coprime to power-of-two batch
-      // counts. A racing update only changes the next preference.
-      constexpr unsigned Unpaid = 1, Deep = 2;
-      constexpr unsigned PhaseStep = 16 << 2;
-      constexpr unsigned OddQuadrant = 0x40, UpperHalf = 0x80;
+      // Bit zero records an unpaid trial. Advance the high six bits
+      // independently on each eligible batch. Adding 16 modulo 63
+      // with end-around carry visits every phase before repeating.
+      // This avoids locking onto the same power-of-two replay window.
+      constexpr unsigned Unpaid = 1;
+      constexpr unsigned PhaseUnit = 1 << 2;
+      constexpr unsigned PhaseStep = 16 * PhaseUnit;
+      constexpr unsigned SkipMask = (0x30 | 1) * PhaseUnit;
       constexpr unsigned ExtraSamples = 2;
       constexpr unsigned ControlFloor = 0x80 >> ExtraSamples;
       constexpr unsigned FeedbackBytes = 64;
@@ -1536,64 +1532,35 @@ struct WalkVersion {
         if (Feedback) {
           Labels[DeepSample] = Code.size();
           if (RingGroups) {
-            // Only a regular expiry may publish a depth classification.
-            // Control depth still selects this batch's local scan.
+            // Both full and control probes use depth locally. Only
+            // expiry of a full trial can defer a future admission.
             jump(Expired);
             Labels[MarkUnpaid] = Code.size();
-            Reload(Upper, V);
-            emitRR(Code, 0, 0, 0xf7, 0, V, false);
-            appendU32LE(Code, WrapMask & ~15u);
-            jump(MarkDeep, X86::COND_NE);
-            HintOp(0x80, 1); // or byte [V], 1
+            HintOp(0x80, 1); // or byte [V], Unpaid
             Code.push_back(Unpaid);
-            jump(GiveUp);
-            Labels[MarkDeep] = Code.size();
-            HintOp(0x80, 1);
-            Code.push_back(Unpaid | Deep);
-            jump(Expired);
-            // V still holds the cell address from the entry ADD.
-            // With no debt, try the full history. Otherwise use the
-            // scheduled subset of quadrant zero for this batch size.
-            // Deep expiry may admit quadrant two. Clear debt on
-            // admission so productive batches stay on the full path.
+            jump(PriceDepth);
+
+            // Entry ADD left the cell address in V and carry in CF.
+            // Keep the correction outside the fixed entry block even
+            // for extended GPRs. Concurrent updates are advisory.
             Labels[Observe] = Code.size();
-            // The jump preserves ADD's carry. Keep the correction
-            // outside the fixed entry block even for extended GPRs.
             jump(CheckDebt, X86::COND_AE);
             HintOp(0x80, 0, true);
-            Code.push_back(4);
+            Code.push_back(PhaseUnit);
             Labels[CheckDebt] = Code.size();
-            HintOp(0xf6, 0, true); // test byte [V], 1
+            HintOp(0xf6, 0, true); // test byte [V], Unpaid
             Code.push_back(Unpaid);
             jump(Learn, X86::COND_E);
+            // Retry unpaid trials at even phases in the first quarter.
+            // Clear debt before the trial so a productive batch keeps
+            // its next admission. Never resample the shrinking trip count.
             HintOp(0xf6, 0, true);
-            Code.push_back(OddQuadrant);
+            Code.push_back(SkipMask);
             jump(Control, X86::COND_NE);
-            // Reserve full-rate retries for batches with at least
-            // eight trials of work at entry. A control never repeats
-            // this decision as its remaining trip count falls.
-            emitRR(Code, 0, 0, 0x81, 7, Trips, false);
-            appendU32LE(Code, 8 * Plan.Trial);
-            jump(CheckDepth, X86::COND_AE);
-            // The low phase bit alternates between quadrant-zero
-            // opportunities, spacing retries for short batches.
-            HintOp(0xf6, 0, true);
-            Code.push_back(UpperHalf | 4);
-            jump(Control, X86::COND_NE);
-            jump(Admit);
-            Labels[CheckDepth] = Code.size();
-            HintOp(0xf6, 0, true);
-            Code.push_back(Deep);
-            jump(Admit, X86::COND_NE);
-            HintOp(0xf6, 0, true);
-            Code.push_back(UpperHalf);
-            jump(Control, X86::COND_NE);
-            Labels[Admit] = Code.size();
-            HintOp(0x80, 4, true); // and byte [V], ~3
-            Code.push_back(uint8_t(~(Unpaid | Deep)));
+            HintOp(0x80, 4, true); // and byte [V], ~Unpaid
+            Code.push_back(uint8_t(~Unpaid));
             jump(Learn);
-            // Include the two debt updates and the entry selector.
-            Budget += 176;
+            Budget += 80;
           } else {
             HintOp(0xc0, 5); // shr byte [V], ExtraSamples
             Code.push_back(ExtraSamples);

@@ -1263,27 +1263,34 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
   EXPECT_EQ(Call(128), 65u);
   EXPECT_EQ(Call(127, 1), 129u);
   EXPECT_EQ(Call(129, 2), 193u);
-  // At wrap the full trial sees a deep second lookup even after a
-  // shallow first query. Deep debt permits the upper half retry.
-  EXPECT_EQ(Call(256, 2), 7u);
-  EXPECT_EQ(Call(64), 71u);
+  // At wrap the first quadrant's odd phases are still controls.
+  // Neither deep nor shallow controls can extend the retry interval.
+  EXPECT_EQ(Call(256, 2), 5u);
+  EXPECT_EQ(Call(64), 69u);
   EXPECT_EQ(Call(256), 133u);
 
-  // Vary cost and length over two full periods. Check against modular
-  // arithmetic rather than the emitted carry sequence.
-  unsigned State = Hint();
+  // Over two complete periods a successful, repeated deep lookup
+  // clears debt only on admission. Then an unpaid trial sets it again.
+  // On a control the first request is shallow so the rest of the
+  // batch uses the scalar fallback without any opportunity to renew.
   for (unsigned I = 0; I < 126; ++I) {
-    unsigned Phase = 1 + ((State >> 2) + 15) % 63;
-    unsigned Debt = State & 3;
     const unsigned Counts[] = {64, 127, 128, 129, 255, 256};
     unsigned Count = Counts[I % 6];
-    bool Full = Count < 256
-                    ? Phase < 16 && Phase % 2 == 0
-                    : Phase < 16 || (Debt == 3 && Phase >= 32 && Phase < 48);
-    unsigned Deep = I % 5 == 0 ? 0 : 1 + I % 32;
-    State = (Phase << 2) | (Full ? (Deep ? 3 : 1) : Debt);
-    EXPECT_EQ(Call(Count, Deep), State) << I;
+    unsigned Phase = 1 + ((Hint() >> 2) + 15) % 63;
+    bool Scheduled = Phase < 16 && Phase % 2 == 0;
+    bool Full = !(Hint() & 1) || Scheduled;
+    bool Productive = I % 5 != 0;
+    if (Productive)
+      for (unsigned J = 1; J < Count; ++J)
+        Store(2052 + 8 * ((Count - J) & 255), 9);
+    int Expected = Productive ? 3 + (Count - 1) * 249 : Count * 3;
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
+    EXPECT_EQ(Hint(), (Phase << 2) | unsigned(!(Full && Productive))) << I;
+    if (Productive)
+      for (unsigned J = 1; J < Count; ++J)
+        Store(2052 + 8 * ((Count - J) & 255), 3);
   }
+  unsigned State = Hint();
   // A trap consumes an entry phase but cannot finish the trial.
   Store(2048 + 8 * 126, 65536);
   std::vector<TypedValue> Results;

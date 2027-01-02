@@ -30,10 +30,15 @@ ordinary demand order, terminal values, trap behavior and dMIR output.
 Freeze retry eligibility at entry and advance a six-bit phase independently
 of prior outcomes. Observe unpaid work during existing history trials.
 Use a period of 63 to avoid synchronization with power-of-two replay
-lengths. Space retries farther apart below eight trial lengths to
-limit maintenance on short scans. A control query may select a local fallback but cannot shorten
-or extend the cross-call schedule. See the compiler specification for
-the admission rules.
+lengths. Limit unpaid retries to seven of the 63 phases. A control
+query may select a local fallback but cannot shorten or extend the
+cross-call schedule. See the compiler specification for the admission
+rules.
+
+A size-dependent second chance after deep probes helped some dense
+batches but increased cost on sparse long runs. The final policy
+freezes a single retry budget for all eligible sizes. A productive
+trial still earns immediate admission on the next batch.
 
 This estimates whether a trial encountered deep traversal. It does not
 estimate the fraction of all queries that were deep. Renewals, short
