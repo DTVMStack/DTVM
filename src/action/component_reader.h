@@ -80,6 +80,37 @@ public:
 
   // Accept only the lowercase kebab-case subset of component labels.
   std::string_view label() { return label(name()); }
+  // A plain label or namespace:package/interface[@major.minor.patch].
+  static void interfaceName(std::string_view Name) {
+    if (Name.find(':') == Name.npos) {
+      label(Name);
+      return;
+    }
+    auto Part = [&](char Separator) {
+      auto End = Name.find(Separator);
+      if (End == Name.npos) {
+        unsupported("qualified interface name");
+      }
+      auto Value = Name.substr(0, End);
+      Name.remove_prefix(End + 1);
+      return Value;
+    };
+    label(Part(':'));
+    label(Part('/'));
+    if (Name.find('@') == Name.npos) {
+      label(Name);
+      return;
+    }
+    label(Part('@'));
+    for (int I = 0; I < 3; ++I) {
+      auto Number = I == 2 ? Name : Part('.');
+      if (Number.empty() || (Number.size() > 1 && Number.front() == '0') ||
+          Number.find_first_not_of("0123456789") != Number.npos) {
+        unsupported("interface version");
+      }
+    }
+  }
+
   static std::string_view label(std::string_view Name) {
     bool NeedLetter = true;
     for (char C : Name) {

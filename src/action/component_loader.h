@@ -135,6 +135,12 @@ private:
   ComponentInstance(const ComponentInstance &) = delete;
   ComponentInstance &operator=(const ComponentInstance &) = delete;
   friend class ComponentLoader;
+  friend class ComponentLinker;
+
+  static std::unique_ptr<ComponentInstance>
+  loadImpl(runtime::Runtime &RT, const uint8_t *Data, size_t Size,
+           const WitWorld &Required, uint64_t GasLimit,
+           const host::p2::Config *Wasi, const class ComponentLinker *Linker);
 
   static bool isBuffer(ValueType Type) {
     return Type == ValueType::String || Type == ValueType::ByteList;
@@ -191,6 +197,11 @@ private:
   std::shared_ptr<const ComponentResource::Identity> Identity =
       std::make_shared<ComponentResource::Identity>();
   bool BorrowActive = false;
+  struct Provider {
+    std::shared_ptr<ComponentInstance> Instance;
+    std::string Interface, Name;
+  };
+  std::vector<Provider> Providers;
   std::shared_ptr<host::p2::Context> Wasi;
   runtime::ModuleUniquePtr Module, Allocator;
   runtime::IsolationUniquePtr Isolation;
@@ -202,6 +213,7 @@ private:
   const Functions &interfaceFunctions(const std::string &Name) const;
   void checkFunctions(const Functions &Actual,
                       const WitInterface &Required) const;
+  static void checkSignature(const Signature &Sig, const WitFunction &Expected);
   ComponentValue invoke(const Functions &Scope, const std::string &Name,
                         const std::vector<ComponentValue> &Args);
 

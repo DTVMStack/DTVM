@@ -3,6 +3,7 @@
 
 #include "action/component_loader.h"
 #include "action/component_imports.h"
+#include "action/component_linker.h"
 #include "action/component_reader.h"
 #include "action/module_loader.h"
 #include "runtime/codeholder.h"
@@ -83,6 +84,13 @@ class ComponentLoader {
   uint32_t MemoryAliases = 0;
   uint32_t RemainingDefs = 65536;
 
+  const ComponentLinker *Linker;
+  std::set<std::string_view> ImportNames;
+  using InterfaceType = std::map<std::string_view, uint32_t>;
+  std::map<uint32_t, InterfaceType> InterfaceTypes;
+  using Exports = std::map<std::string_view, const Binding *>;
+  std::map<uint32_t, Exports> BoundInstances;
+
   Interfaces Host;
   std::map<uint32_t, const Binding *> Imported;
   std::vector<const Binding *> Lowered;
@@ -98,7 +106,6 @@ class ComponentLoader {
   bool MemoryDefined = false, MemoryAliased = false;
   std::string_view GuestCode;
 
-  using Exports = std::map<std::string_view, const Binding *>;
   std::map<uint32_t, Exports> Bundles;
 
   struct Resolver final : ComponentImports {
@@ -185,7 +192,7 @@ class ComponentLoader {
     if (HasCoreInstance) {
       unsupported("multiple guest instances");
     }
-    if (Instance.Wasi && Form == 1) {
+    if ((Instance.Wasi || Linker) && Form == 1) {
       auto Count = R.u32();
       if (Count > 256) {
         unsupported("core export count");
@@ -219,7 +226,7 @@ class ComponentLoader {
         Count > 256) {
       unsupported("guest module");
     }
-    if (Instance.Wasi) {
+    if (Instance.Wasi || Linker) {
       if (GuestCode.empty()) {
         unsupported("missing guest module");
       }
@@ -273,15 +280,43 @@ class ComponentLoader {
     HasCoreInstance = true;
   }
 
+  void bindFunction(const Binding &B) {
+    Imported.emplace(Funcs.size(), &B);
+    Funcs.push_back({});
+  }
+
   void alias(Reader &R) {
     auto Kind = R.byte();
+    if ((Linker || !ForwardedInstances.empty()) && Kind == 1) {
+      R.expect(0);
+      auto Index = R.u32();
+      auto Name = R.label();
+      if (Index >= Instances.size() ||
+          (!Linker && !ForwardedInstances.count(Instances[Index].get()))) {
+        throw getError(ErrorCode::UnknownImport);
+      }
+      if (auto &Local = Instances[Index]) {
+        auto It = Local->find(std::string(Name));
+        if (It == Local->end()) {
+          throw getError(ErrorCode::UnknownFunction);
+        }
+        Funcs.push_back(It->second);
+      } else {
+        const auto &Members = BoundInstances.at(Index);
+        auto It = Members.find(Name);
+        if (It == Members.end()) {
+          throw getError(ErrorCode::UnknownImport);
+        }
+        bindFunction(*It->second);
+      }
+      return;
+    }
     if (Instance.Wasi && (Kind == 1 || Kind == 3)) {
       R.expect(0);
       if (Kind == 3) {
         Host.aliasType(R, TypeCount++);
       } else {
-        Imported.emplace(Funcs.size(), &Host.aliasFunction(R));
-        Funcs.push_back({});
+        bindFunction(Host.aliasFunction(R));
       }
       return;
     }
@@ -427,9 +462,9 @@ class ComponentLoader {
 
   ComponentInstance::TypeDef typeDef(Reader &R) {
     uint8_t FormCode = R.byte();
-    if (Instance.Wasi &&
+    if ((Instance.Wasi || Linker) &&
         (FormCode == 0x3f || FormCode == 0x69 || FormCode == 0x68)) {
-      unsupported("local resources in WASI components");
+      unsupported("local resources with imports");
     }
     if (FormCode == 0x3f) {
       if (R.byte() != 0x7f || R.byte() != 0) {
@@ -456,6 +491,16 @@ class ComponentLoader {
     if (FormCode != 0x40) {
       unsupported("type definition");
     }
+    return functionType(R, false);
+  }
+
+  Signature functionType(Reader &R, bool Interface) {
+    auto Value = [&] {
+      if (Interface && (R.peek() & 0xc0) != 0x40) {
+        unsupported("interface type reference");
+      }
+      return valueType(R);
+    };
     Signature Sig;
     std::set<std::string_view> Names;
     uint32_t Count = R.u32();
@@ -468,7 +513,7 @@ class ComponentLoader {
         throw getError(ErrorCode::InvalidType);
       }
       Sig.ParamNames.emplace_back(Name);
-      Sig.Params.push_back(valueType(R));
+      Sig.Params.push_back(Value());
     }
     uint8_t Form = R.byte();
     if (Form == 0) {
@@ -476,7 +521,7 @@ class ComponentLoader {
         R.byte();
         Sig.Result = {ValueType::CommandResult};
       } else {
-        Sig.Result = valueType(R);
+        Sig.Result = Value();
       }
       if (Sig.Result.Kind == ValueType::Borrow) {
         throw getError(ErrorCode::InvalidType);
@@ -487,6 +532,94 @@ class ComponentLoader {
     return Sig;
   }
 
+  uint32_t signatureIndex(uint32_t Index) const {
+    auto It = LocalTypes.find(Index);
+    if (It == LocalTypes.end() ||
+        !std::holds_alternative<Signature>(Instance.Types[It->second])) {
+      throw getError(ErrorCode::UnknownTypeIdx);
+    }
+    return It->second;
+  }
+
+  void interfaceType(Reader &R) {
+    R.expect(0x42);
+    auto &Members = InterfaceTypes[TypeCount++];
+    std::vector<uint32_t> Types;
+    for (auto N = definitionCount(R); N; --N) {
+      switch (R.byte()) {
+      case 1:
+        R.expect(0x40);
+        Types.push_back(Instance.Types.size());
+        Instance.Types.push_back(functionType(R, true));
+        break;
+      case 2: // alias outer 1 <type>
+        R.expect(3);
+        R.expect(2);
+        R.expect(1);
+        Types.push_back(signatureIndex(R.u32()));
+        break;
+      case 4: {
+        auto Name = exportName(R);
+        R.expect(1);
+        auto Index = R.u32();
+        if (Index >= Types.size() ||
+            !Members.emplace(Name, Types[Index]).second) {
+          throw getError(ErrorCode::InvalidType);
+        }
+        break;
+      }
+      default:
+        unsupported("interface declaration");
+      }
+    }
+  }
+
+  const Binding &resolve(const std::string &Scope, std::string_view Name,
+                         uint32_t Index) const {
+    auto S = Linker->Scopes.find(Scope);
+    if (S == Linker->Scopes.end()) {
+      throw getError(ErrorCode::UnknownImport);
+    }
+    auto F = S->second.find(std::string(Name));
+    if (F == S->second.end()) {
+      throw getError(ErrorCode::UnknownImport);
+    }
+    ComponentInstance::checkSignature(
+        std::get<Signature>(Instance.Types[Index]), F->second.Signature);
+    return F->second.Native;
+  }
+
+  void linkImport(Reader &R) {
+    R.expect(0);
+    auto Name = R.name();
+    if (!ImportNames.insert(Name).second) {
+      throw getError(ErrorCode::InvalidType);
+    }
+    auto Kind = R.byte();
+    auto Index = R.u32();
+    if (Kind == 1) {
+      Reader::label(Name);
+      bindFunction(resolve("", Name, signatureIndex(Index)));
+      return;
+    }
+    Reader::interfaceName(Name);
+    auto It = InterfaceTypes.find(Index);
+    if (Kind != 5 || It == InterfaceTypes.end() || It->second.empty()) {
+      unsupported("component import type");
+    }
+    const auto &Members = It->second;
+    if (Members.size() > RemainingDefs) {
+      throw getError(ErrorCode::SectionSizeTooLarge);
+    }
+    RemainingDefs -= Members.size();
+    auto &Bound = BoundInstances[Instances.size()];
+    std::string Scope(Name);
+    for (auto &[Field, Type] : Members) {
+      Bound.emplace(Field, &resolve(Scope, Field, Type));
+    }
+    Instances.push_back(nullptr);
+  }
+
   static WASMType flatten(ValueType Type) {
     return Type == ValueType::S64 || Type == ValueType::U64 ? WASMType::I64
                                                             : WASMType::I32;
@@ -494,10 +627,10 @@ class ComponentLoader {
 
   uint32_t reallocFunction(Reader &R) {
     uint32_t Index = R.u32();
-    if (Index >= CoreFuncs.size()) {
+    if (Index < Lowered.size() || Index - Lowered.size() >= CoreFuncs.size()) {
       throw getError(ErrorCode::UnknownFunction);
     }
-    auto Func = CoreFuncs[Index];
+    auto Func = CoreFuncs[Index - Lowered.size()];
     if (Func.Op != CoreFunc::Kind::Guest) {
       throw getError(ErrorCode::TypeMismatch);
     }
@@ -515,11 +648,11 @@ class ComponentLoader {
   }
 
   void canonical(Reader &R) {
-    if (Instance.Wasi && R.peek() != 0) {
+    if ((Instance.Wasi && R.peek() != 0) || (Linker && R.peek() == 1)) {
       return lower(R);
     }
     uint8_t Op = R.byte();
-    if (Op == 2 || Op == 3) {
+    if (!Linker && (Op == 2 || Op == 3)) {
       auto Resource = resourceType(R);
       CoreFuncs.push_back({Op == 2 ? CoreFunc::Kind::New : CoreFunc::Kind::Drop,
                            Resource.Index});
@@ -639,7 +772,7 @@ class ComponentLoader {
         unsupported("interface member kind");
       }
       uint32_t Index = R.u32();
-      if (Index >= Funcs.size()) {
+      if (Index >= Funcs.size() || Imported.count(Index)) {
         throw getError(ErrorCode::UnknownFunction);
       }
       const auto &Sig =
@@ -657,12 +790,147 @@ class ComponentLoader {
     Instances.push_back(std::move(Members));
   }
 
+  // A forwarding component has no executable code or state. Its functions
+  // refer to named instantiation arguments, not the parent's index spaces.
+  struct Forwarder {
+    std::map<uint32_t, ComponentInstance::WitFunction> Types;
+    std::map<std::string_view, uint32_t> Imports;
+    std::map<std::string_view, std::string_view> Exports;
+  };
+  std::vector<Forwarder> Components;
+  std::set<const Functions *> ForwardedInstances;
+
+  void forwarder(Reader Input) {
+    if (Components.size() >= 256 ||
+        Input.take(8) != std::string_view("\0asm\x0d\0\x01\0", 8)) {
+      unsupported("nested component");
+    }
+    auto &F = Components.emplace_back();
+    ComponentInstance Local;
+    ComponentLoader Decoder(Local, nullptr);
+    std::vector<std::string_view> Names;
+    while (!Input.empty()) {
+      auto Id = Input.byte();
+      Reader R(Input.take(Input.u32()));
+      if (Id == 0) {
+        R.name();
+        continue;
+      }
+      if (Id != 7 && Id != 10 && Id != 11) {
+        unsupported("non-forwarding component");
+      }
+      for (auto N = definitionCount(R); N; --N) {
+        if (Id == 7) {
+          auto Index = Decoder.TypeCount++;
+          if (Instance.Wasi && R.peek() == 0x6a) {
+            R.byte();
+            R.expect(0);
+            R.expect(0);
+            Decoder.CommandResults.insert(Index);
+            continue;
+          }
+          R.expect(0x40);
+          auto Sig = Decoder.functionType(R, true);
+          auto &Type = F.Types[Index];
+          Type.Result = Sig.Result.Kind;
+          for (size_t I = 0; I < Sig.Params.size(); ++I) {
+            Type.Params.emplace_back(std::move(Sig.ParamNames[I]),
+                                     Sig.Params[I].Kind);
+          }
+          continue;
+        }
+        auto Name = exportName(R);
+        R.expect(1);
+        auto Index = R.u32();
+        if (Id == 10) {
+          if (!F.Types.count(Index) || !F.Imports.emplace(Name, Index).second) {
+            throw getError(ErrorCode::InvalidType);
+          }
+          Names.push_back(Name);
+          continue;
+        }
+        if (Index >= Names.size() ||
+            !F.Exports.emplace(Name, Names[Index]).second) {
+          throw getError(ErrorCode::InvalidType);
+        }
+        if (R.peek()) {
+          R.expect(1);
+          R.expect(1);
+          auto It = F.Types.find(R.u32());
+          auto &Actual = F.Types.at(F.Imports.at(Names[Index]));
+          if (It == F.Types.end() || It->second.Result != Actual.Result ||
+              It->second.Params != Actual.Params) {
+            throw getError(ErrorCode::TypeMismatch);
+          }
+        } else {
+          R.byte();
+        }
+        Names.push_back(Names[Index]);
+      }
+      if (!R.empty()) {
+        throw getError(ErrorCode::SectionSizeMismath);
+      }
+    }
+    if (F.Exports.empty()) {
+      unsupported("empty forwarding component");
+    }
+  }
+
+  void instantiateComponent(Reader &R) {
+    R.expect(0);
+    auto Index = R.u32();
+    if (Index >= Components.size()) {
+      throw getError(ErrorCode::UnknownImport);
+    }
+    const auto &F = Components[Index];
+    auto Count = definitionCount(R);
+    if (Count != F.Imports.size() || F.Exports.size() > RemainingDefs) {
+      unsupported("component arguments or export count");
+    }
+    RemainingDefs -= F.Exports.size();
+    std::map<std::string_view, uint32_t> Args;
+    for (uint32_t I = 0; I < Count; ++I) {
+      auto Name = R.label();
+      R.expect(1);
+      auto Arg = R.u32();
+      auto It = F.Imports.find(Name);
+      if (Arg >= Funcs.size() || Imported.count(Arg) || It == F.Imports.end() ||
+          !Args.emplace(Name, Arg).second) {
+        throw getError(ErrorCode::UnknownImport);
+      }
+      ComponentInstance::checkSignature(
+          std::get<Signature>(Instance.Types[Funcs[Arg].TypeIdx]),
+          F.Types.at(It->second));
+    }
+    auto Members = std::make_shared<Functions>();
+    for (auto &[Name, Source] : F.Exports) {
+      Members->emplace(Name, Funcs[Args.at(Source)]);
+    }
+    if (Instance.Wasi) {
+      if (RunExport || Members->size() != 1 || !Members->count("run") ||
+          std::get<Signature>(Instance.Types[Members->at("run").TypeIdx])
+                  .Result.Kind != ValueType::CommandResult) {
+        unsupported("command forwarding");
+      }
+      RunExport = Members->at("run").Func.Index;
+    } else {
+      if (!Linker) {
+        ForwardedInstances.insert(Members.get());
+      }
+      Instances.push_back(std::move(Members));
+    }
+  }
+
   void definition(runtime::Runtime &RT, uint8_t Id, Reader &R) {
     switch (Id) {
     case 2:
       instantiate(RT, R);
       break;
     case 5: { // (instance (export "run" (func ...)))
+      if (!Components.empty() && R.peek() == 0) {
+        instantiateComponent(R);
+        break;
+      }
       if (!Instance.Wasi) {
         inlineInstance(R);
         break;
@@ -684,7 +952,9 @@ class ComponentLoader {
       alias(R);
       break;
     case 7:
-      if (Instance.Wasi && R.peek() == 0x42) {
+      if (Linker && R.peek() == 0x42) {
+        interfaceType(R);
+      } else if (Instance.Wasi && R.peek() == 0x42) {
         Host.define(R, TypeCount++);
       } else if (Instance.Wasi && R.peek() == 0x6a) {
         R.byte();
@@ -704,7 +974,11 @@ class ComponentLoader {
       if (RunExport) {
         unsupported("late instance import");
       }
-      Host.importInstance(R);
+      if (Linker) {
+        linkImport(R);
+      } else {
+        Host.importInstance(R);
+      }
       break;
     case 11: {
       if (R.byte() != 0) {
@@ -719,8 +993,12 @@ class ComponentLoader {
         Instance.Command = RunExport;
         break;
       }
-      Reader::label(Name);
       uint8_t Kind = R.byte();
+      if (Linker && Kind == 5) {
+        Reader::interfaceName(Name);
+      } else {
+        Reader::label(Name);
+      }
       if (Kind != 1 && Kind != 3 && Kind != 5) {
         unsupported("export kind");
       }
@@ -739,7 +1017,7 @@ class ComponentLoader {
       }
       // Exports also introduce a new entry into their own index space.
       if (Kind == 5) {
-        if (Index >= Instances.size()) {
+        if (Index >= Instances.size() || !Instances[Index]) {
           throw getError(ErrorCode::InvalidType);
         }
         Instance.Interfaces.emplace(Name, Instances[Index]);
@@ -791,7 +1069,8 @@ class ComponentLoader {
   }
 
 public:
-  explicit ComponentLoader(ComponentInstance &Instance) : Instance(Instance) {}
+  ComponentLoader(ComponentInstance &Instance, const ComponentLinker *Linker)
+      : Instance(Instance), Linker(Linker) {}
 
   void load(runtime::Runtime &RT, Reader Input, uint64_t GasLimit,
             const ComponentInstance::WitWorld &Required) {
@@ -809,6 +1088,12 @@ public:
         R.name();
         continue;
       }
+#ifndef ZEN_ENABLE_DWASM
+      if (Id == 4) {
+        forwarder(R);
+        continue;
+      }
+#endif
       if (Id == 1) {
         if (Instance.Module || !GuestCode.empty()) {
           unsupported("multiple core modules");
@@ -816,8 +1101,8 @@ public:
         if (Payload.size() < 8) {
           throw getError(ErrorCode::UnexpectedEnd);
         }
-        if (Instance.Wasi) {
-          if (!MemoryDefined && memoryProvider(R)) {
+        if (Instance.Wasi || Linker) {
+          if (Instance.Wasi && !MemoryDefined && memoryProvider(R)) {
             MemoryDefined = true;
           } else {
             GuestCode = Payload;
@@ -834,7 +1119,7 @@ public:
         continue;
       }
       if (Id != 2 && Id != 6 && Id != 7 && Id != 8 && Id != 11 && Id != 5 &&
-          !(Id == 10 && Instance.Wasi)) {
+          !(Id == 10 && (Instance.Wasi || Linker))) {
         unsupported("section");
       }
       uint32_t Count = definitionCount(R);
@@ -875,6 +1160,9 @@ public:
       Instance.Core = *Core;
       if (Instance.Wasi) {
         Instance.Core->setCustomData(Instance.Wasi.get());
+      } else if (Linker && !Linker->Providers.empty()) {
+        Instance.Providers = Linker->Providers;
+        Instance.Core->setCustomData(&Instance);
       }
     }
   }
@@ -890,6 +1178,31 @@ std::unique_ptr<ComponentInstance>
 ComponentInstance::loadWorld(runtime::Runtime &RT, const uint8_t *Data,
                              size_t Size, const WitWorld &Required,
                              uint64_t GasLimit, const host::p2::Config *Wasi) {
+  return loadImpl(RT, Data, Size, Required, GasLimit, Wasi, nullptr);
+}
+
+std::unique_ptr<ComponentInstance> ComponentLinker::instantiate(
+    runtime::Runtime &RT, const uint8_t *Data, size_t Size,
+    const ComponentInstance::WitWorld &Required, uint64_t GasLimit) const {
+  for (const auto &P : Providers) {
+    if (P.Instance->Module->getRuntime() != &RT) {
+      throw getError(ErrorCode::InvalidArgument);
+    }
+  }
+  return ComponentInstance::loadImpl(RT, Data, Size, Required, GasLimit,
+                                     nullptr, this);
+}
+
+std::unique_ptr<ComponentInstance>
+ComponentInstance::loadImpl(runtime::Runtime &RT, const uint8_t *Data,
+                            size_t Size, const WitWorld &Required,
+                            uint64_t GasLimit, const host::p2::Config *Wasi,
+                            const ComponentLinker *Linker) {
+#ifdef ZEN_ENABLE_DWASM
+  if (Linker) {
+    unsupported("component linking in dWasm");
+  }
+#endif
   if (Size > common::PresetMaxModuleSize) {
     throw getError(ErrorCode::ModuleSizeTooLarge);
   }
@@ -906,7 +1219,7 @@ ComponentInstance::loadWorld(runtime::Runtime &RT, const uint8_t *Data,
 #endif
     }
     Reader Input(std::string_view(reinterpret_cast<const char *>(Data), Size));
-    ComponentLoader(*Instance).load(RT, Input, GasLimit, Required);
+    ComponentLoader(*Instance, Linker).load(RT, Input, GasLimit, Required);
     return Instance;
   } catch (const common::Error &) {
     RT.getStatistics().clearAllTimers();
@@ -989,18 +1302,22 @@ void ComponentInstance::checkFunctions(const Functions &Actual,
     if (It == Actual.end()) {
       throw getError(ErrorCode::CannotFindFunction);
     }
-    const auto &Sig = std::get<Signature>(Types[It->second.TypeIdx]);
-    if (Sig.Result.aggregate() || Sig.Result.handle() ||
-        Sig.Result.Kind != Expected.Result ||
-        Sig.Params.size() != Expected.Params.size()) {
+    checkSignature(std::get<Signature>(Types[It->second.TypeIdx]), Expected);
+  }
+}
+
+void ComponentInstance::checkSignature(const Signature &Sig,
+                                       const WitFunction &Expected) {
+  if (Sig.Result.aggregate() || Sig.Result.handle() ||
+      Sig.Result.Kind != Expected.Result ||
+      Sig.Params.size() != Expected.Params.size()) {
+    throw getError(ErrorCode::TypeMismatch);
+  }
+  for (size_t I = 0; I < Sig.Params.size(); ++I) {
+    const auto &[Label, Kind] = Expected.Params[I];
+    if (Sig.Params[I].aggregate() || Sig.Params[I].handle() ||
+        Sig.Params[I].Kind != Kind || Sig.ParamNames[I] != Label) {
       throw getError(ErrorCode::TypeMismatch);
-    }
-    for (size_t I = 0; I < Sig.Params.size(); ++I) {
-      const auto &[Label, Kind] = Expected.Params[I];
-      if (Sig.Params[I].aggregate() || Sig.Params[I].handle() ||
-          Sig.Params[I].Kind != Kind || Sig.ParamNames[I] != Label) {
-        throw getError(ErrorCode::TypeMismatch);
-      }
     }
   }
 }

@@ -1,0 +1,28 @@
+(component
+  (type (func (param "x" u32) (result u32)))
+  (import "step" (func (type 0)))
+  (type (instance
+    (type (func (param "x" u32) (result u32)))
+    (export "step" (func (type 0)))))
+  (import "example:tools/math@0.2.12" (instance (type 1)))
+  (alias export 0 "step" (func))
+  (core func (canon lower (func 0)))
+  (core func (canon lower (func 1)))
+  (core module
+    (import "a" "f" (func (param i32) (result i32)))
+    (import "b" "f" (func (param i32) (result i32)))
+    (func (export "run") (param i32) (result i32)
+      local.get 0 call 0 call 1))
+  (core instance (export "f" (func 0)))
+  (core instance (export "f" (func 1)))
+  (core instance (instantiate 0 (with "a" (instance 0)) (with "b" (instance 1))))
+  (alias core export 2 "run" (core func))
+  (func (type 0) (canon lift (core func 2)))
+  (component
+    (type (func (param "x" u32) (result u32)))
+    (import "input" (func (type 0)))
+    (export "run" (func 0) (func (type 0))))
+  (instance (instantiate 0 (with "input" (func 2))))
+  (export "api" (instance 1))
+  (alias export 2 "run" (func))
+  (export "run" (func 3)))

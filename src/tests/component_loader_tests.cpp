@@ -1,6 +1,7 @@
 // Copyright (C) 2027 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "action/component_linker.h"
 #include "action/component_loader.h"
 #include "runtime/runtime.h"
 #include <algorithm>
@@ -10,6 +11,7 @@
 
 namespace {
 using zen::action::ComponentInstance;
+using zen::action::ComponentLinker;
 using zen::action::ComponentRecord;
 using zen::action::ComponentValue;
 using zen::action::ComponentVariant;
@@ -800,6 +802,199 @@ Bytes fixture(const char *Name = "wasi-p2.wasm") {
       std::filesystem::path(__FILE__).parent_path() / "components" / Name;
   std::ifstream File(Path, std::ios::binary);
   return {std::istreambuf_iterator<char>(File), {}};
+}
+
+constexpr auto Math = "example:tools/math@0.2.12";
+uint32_t step(uint32_t X) noexcept { return X + 1; }
+uint32_t twice(uint32_t X) noexcept { return X * 2; }
+int32_t signedStep(int32_t X) noexcept { return X; }
+
+TEST(ComponentLinking, CallsScopedImportsThroughCoreArguments) {
+  for (auto Mode : {
+           RunMode::InterpMode,
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+           RunMode::SinglepassMode,
+#endif
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+           RunMode::MultipassMode,
+#endif
+       }) {
+    auto RT = runtimeFor(Mode);
+    ASSERT_TRUE(RT);
+    std::unique_ptr<ComponentInstance> Instance;
+    {
+      auto Data = fixture("link.wasm");
+      ASSERT_FALSE(Data.empty());
+      ComponentLinker Linker;
+      Linker.define<step>("", "step", {"x"});
+      Linker.define<twice>(Math, "step", {"x"});
+      using K = ComponentInstance::ValueType;
+      ComponentInstance::WitWorld World;
+      World.Interfaces["api"]["run"] = {{{"x", K::U32}}, K::U32};
+      Instance = Linker.instantiate(*RT, Data.data(), Data.size(), World);
+    }
+    EXPECT_EQ(Instance->call("run", {uint32_t(20)}),
+              ComponentValue(uint32_t(42)));
+    EXPECT_EQ(Instance->callInterface("api", "run", {UINT32_MAX}),
+              ComponentValue(uint32_t(0)));
+  }
+}
+
+TEST(ComponentLinking, BindsComponentExportsAndPropagatesTraps) {
+  for (auto Mode : {
+           RunMode::InterpMode,
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+           RunMode::SinglepassMode,
+#endif
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+           RunMode::MultipassMode,
+#endif
+       }) {
+    auto RT = runtimeFor(Mode);
+    ASSERT_TRUE(RT);
+    auto Consumer = fixture("link.wasm");
+    auto Link = [&](bool Trap) {
+      auto Data = increment();
+      if (Trap) {
+        auto Add = std::find(Data.begin(), Data.end(), 0x6a);
+        *Add = 0; // unreachable
+      }
+      exportInterfaces(Data);
+      std::shared_ptr<ComponentInstance> Source =
+          ComponentInstance::load(*RT, Data.data(), Data.size());
+      ComponentLinker Linker;
+      EXPECT_THROW((Linker.defineExport<int32_t, uint32_t>("", "step", Source,
+                                                           "increment")),
+                   Error);
+      Linker.defineExport<uint32_t, uint32_t>("", "step", Source, "increment");
+      Linker.defineExport<uint32_t, uint32_t>(Math, "step", Source, "next",
+                                              "math");
+      return Linker.instantiate(*RT, Consumer.data(), Consumer.size());
+    };
+    auto Instance = Link(false);
+    EXPECT_EQ(Instance->call("run", {uint32_t(40)}),
+              ComponentValue(uint32_t(42)));
+    auto Trapping = Link(true);
+    try {
+      Trapping->call("run", {uint32_t(40)});
+      FAIL() << "lost provider trap";
+    } catch (const Error &E) {
+      EXPECT_EQ(E.getCode(), ErrorCode::ComponentTrap);
+    }
+  }
+}
+
+TEST_F(ComponentTest, RejectsMissingAndIncompatibleBindings) {
+  auto Data = fixture("link.wasm");
+  ASSERT_FALSE(Data.empty());
+  EXPECT_THROW(load(Data), Error);
+  ComponentLinker Linker;
+  auto Link = [&] { return Linker.instantiate(*RT, Data.data(), Data.size()); };
+  EXPECT_THROW(Linker.define<step>("", "step", {}), Error);
+  Linker.define<step>("", "step", {"x"});
+  EXPECT_THROW(Linker.define<twice>("", "step", {"x"}), Error);
+  EXPECT_THROW(Link(), Error);
+  auto Partial = Linker;
+  Linker.define<twice>("example:tools/math@0.2.0", "step", {"x"});
+  EXPECT_THROW(Link(), Error);
+  Linker = Partial;
+  Linker.define<signedStep>(Math, "step", {"x"});
+  EXPECT_THROW(Link(), Error);
+  Linker = Partial;
+  Linker.define<twice>(Math, "step", {"y"});
+  EXPECT_THROW(Link(), Error);
+  Linker = Partial;
+  Linker.define<twice>(Math, "step", {"x"});
+  for (const auto &[Pattern, Last] : std::vector<std::pair<Bytes, uint8_t>>{
+           {{0x60, 1, 0x7f, 1, 0x7f}, 0x7e},          // incorrect core result
+           {{1, 0, 0, 4, 's', 't', 'e', 'p'}, 'x'},   // missing member
+           {{1, 'b', 0x12, 1}, 2},                    // forward argument
+           {{1, 'b', 1, 'f'}, 'x'},                   // absent core export
+           {{1, 1, 1, 'f', 0, 1}, 2},                 // nonexistent lower
+           {{'i', 'n', 'p', 'u', 't', 1, 2}, 0},      // not a lifted argument
+           {{0, 3, 'r', 'u', 'n', 1, 0, 1, 1, 0}, 1}, // missing ascription type
+           {{0, 1, 5, 'i', 'n', 'p', 'u', 't'}, 'x'}, // wrong argument name
+           {{'@', '0', '.', '2', '.', '1'}, '0'},     // leading zero in version
+       }) {
+    auto It =
+        std::search(Data.begin(), Data.end(), Pattern.begin(), Pattern.end());
+    ASSERT_NE(It, Data.end());
+    It[Pattern.size() - 1] = Last;
+    EXPECT_THROW(Link(), Error);
+    It[Pattern.size() - 1] = Pattern.back();
+  }
+  EXPECT_NO_THROW(Link());
+}
+
+TEST(ComponentLinking, ForwardsClosedLiftWithWasmOneProfile) {
+  RuntimeConfig Config;
+  Config.Mode = RunMode::InterpMode;
+  Config.Features = zen::common::WasmFeatures::wasm1_0();
+#ifdef ZEN_ENABLE_BUILTIN_WASI
+  Config.DisableWASI = true;
+#endif
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  auto Data = fixture("forward.wasm");
+  ASSERT_FALSE(Data.empty());
+  auto Plain = ComponentInstance::load(*RT, Data.data(), Data.size());
+  auto Explicit = ComponentLinker{}.instantiate(*RT, Data.data(), Data.size());
+  EXPECT_EQ(Plain->call("run", {}), ComponentValue(uint32_t(42)));
+  EXPECT_EQ(Explicit->call("run", {}), ComponentValue(uint32_t(42)));
+}
+
+TEST_F(ComponentTest, RejectsCodeAndMissingArgumentsInClosedForwarders) {
+  auto Data = increment();
+  section(Data, 4, increment());
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
+
+  Bytes Inner = Header;
+  section(Inner, 7, {1, 0x40, 1, 1, 'x', 0x79, 0, 0x79});
+  section(Inner, 10, {1, 0, 1, 'f', 1, 0});
+  section(Inner, 11, {1, 0, 1, 'g', 1, 0, 0});
+  Data = increment();
+  section(Data, 4, Inner);
+  section(Data, 5, {1, 0, 0, 0});
+  reject(Data, ErrorCode::UnsupportedComponentFeature);
+}
+
+TEST_F(ComponentTest, ChecksWasiDurationAliasShapeAndOwner) {
+  auto Clock = [](uint8_t Type, const std::string &Interface) {
+    Bytes Data = Header;
+    section(Data, 7,
+            {1, 0x42, 2, 1, Type, 4, 0, 8, 'd', 'u', 'r', 'a', 't', 'i', 'o',
+             'n', 3, 0, 0});
+    Bytes Import = {1, 0, static_cast<uint8_t>(Interface.size())};
+    Import.insert(Import.end(), Interface.begin(), Interface.end());
+    Import.insert(Import.end(), {5, 0});
+    section(Data, 10, Import);
+    section(Data, 6, {1, 3, 0, 0, 8, 'd', 'u', 'r', 'a', 't', 'i', 'o', 'n'});
+    return Data;
+  };
+  auto Load = [&](const Bytes &Data) {
+    Config Options;
+    return ComponentInstance::load(*RT, Data.data(), Data.size(), 0, &Options);
+  };
+  constexpr auto Name = "wasi:clocks/monotonic-clock@0.2.0";
+  EXPECT_NO_THROW(Load(Clock(0x77, Name)));
+  EXPECT_THROW(Load(Clock(0x79, Name)), Error);
+  EXPECT_THROW(Load(Clock(0x77, "wasi:io/streams@0.2.0")), Error);
+}
+
+TEST_F(ComponentTest, ForwardsCommandWithDistinctEquivalentResultTypes) {
+  auto Data = fixture("command.wasm");
+  ASSERT_FALSE(Data.empty());
+  Config Options;
+  auto Load = [&] {
+    return ComponentInstance::load(*RT, Data.data(), Data.size(), 0, &Options);
+  };
+  EXPECT_EQ(Load()->runCommand(), 0u);
+  // Change the ascribed result of the nested export to u32.
+  const Bytes Result = {0x40, 0, 0, 2};
+  auto It = std::search(Data.begin(), Data.end(), Result.begin(), Result.end());
+  ASSERT_NE(It, Data.end());
+  It[3] = 0x79;
+  EXPECT_THROW(Load(), Error);
 }
 
 class WasiComponent : public testing::TestWithParam<RunMode> {
