@@ -635,7 +635,8 @@ static void callWasmFuncFromVirtualStack(VirtualStackInfo *StackInfo) {
 void Runtime::callWasmFunctionOnPhysStack(
     Instance &Inst, uint32_t FuncIdx, const std::vector<TypedValue> &Args,
     std::vector<common::TypedValue> &Results) noexcept {
-  if (getConfig().Mode == RunMode::InterpMode) {
+  if (getConfig().Mode == RunMode::InterpMode ||
+      Inst.getModule()->usesWideArithmetic()) {
     callWasmFunctionInInterpMode(Inst, FuncIdx, Args, Results);
   } else {
 #ifdef ZEN_ENABLE_JIT
@@ -717,8 +718,9 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
       Inst.clearError();
     } else {
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
-      if (Config.Mode == RunMode::SinglepassMode ||
-          Config.Mode == RunMode::MultipassMode) {
+      if (!Inst.getModule()->usesWideArithmetic() &&
+          (Config.Mode == RunMode::SinglepassMode ||
+           Config.Mode == RunMode::MultipassMode)) {
         Inst.dumpCallStackOnJIT();
       }
 #endif

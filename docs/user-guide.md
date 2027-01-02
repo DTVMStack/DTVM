@@ -48,6 +48,19 @@ Explanation:
 | --enable-multipass-lazy | Compile Wasm functions on demand with `--mode multipass`; EVM remains eager | false |
 | -repl | (REPL mode) type: bool | false |
 
+### Core Wasm wide arithmetic
+
+The community profile supports `i64.add128`, `i64.sub128`, `i64.mul_wide_s`
+and `i64.mul_wide_u`. Each result is two i64 words, low then high. Disable
+the proposal with `--disable-wide-arithmetic` or set
+`RuntimeConfig::Features.WideArithmetic` to false. The `wasm-1.0` and
+`dwasm-strict` profiles disable it, and dWasm builds reject it.
+
+A module containing any of these instructions runs entirely in the
+interpreter even when SinglePass or MultiPass is selected. This includes
+instructions in unreachable code. Such modules cannot be precompiled.
+Other modules continue to use the requested backend.
+
 ### Precompiled Wasm
 
 Version 1 supports native SinglePass on Linux x86-64, Linux ARM64 and

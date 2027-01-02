@@ -105,6 +105,11 @@ also clears the trace. Native frame walking is not used for LLVM bodies.
 
 ## External Contracts
 
+- **Wide arithmetic**: `Module::usesWideArithmetic()` selects whole-module
+  interpretation before native cache lookup or compilation and on every
+  invocation. Runtime mode and fuel settings remain unchanged. Precompiled
+  compatibility bit 13 records whether validation enables the feature;
+  native images containing wide instructions are rejected on save and load.
 - **Wasm results**: With `WasmFeatures::MultiValue`, the module's `TypeEntry`
   owns the full result vector. The interpreter copies packed cells. For two or
   more results, compiled functions and native imports return void and publish

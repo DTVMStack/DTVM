@@ -114,6 +114,8 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
   const char *CategoryName = UnitPair.first.c_str();
   const char *UnitName = UnitPair.second.c_str();
   printf("Testing unit name: %s/%s\n", CategoryName, UnitName);
+  const bool ExpectWide =
+      UnitPair.first == "proposals" && UnitPair.second == "wide-arithmetic";
   RuntimeConfig Config = T.getConfig();
 #ifndef ZEN_ENABLE_DWASM
   // These MVP cases require rejection of multi-value types.
@@ -168,6 +170,9 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
     } else {
       return ModRet.getError().getFormattedMessage();
     }
+    if (ExpectWide) {
+      EXPECT_TRUE(Mod->usesWideArithmetic());
+    }
     Isolation *Iso = Runtime->createManagedIsolation();
     ZEN_ASSERT(Iso);
     const auto &InstRet = Iso->createInstance(*Mod);
@@ -220,15 +225,21 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
       return {Results, "cannot find function " + MethodName, Inst.getGas()};
     }
 
+#ifdef ZEN_ENABLE_JIT
+    if (ExpectWide) {
+      EXPECT_EQ(Inst.getModule()->getJITCodeSize(), 0u);
+      EXPECT_EQ(Inst.getFunctionInst(FuncIdx)->JITCodePtr, nullptr);
+    }
+#endif
 #ifdef ZEN_ENABLE_SINGLEPASS_JIT
-    if (Config.Mode == RunMode::SinglepassMode &&
+    if (Config.Mode == RunMode::SinglepassMode && !ExpectWide &&
         FuncIdx >= Inst.getModule()->getNumImportFunctions()) {
       auto *Func = Inst.getFunctionInst(FuncIdx);
       EXPECT_TRUE(Func && Func->JITCodePtr) << MethodName;
     }
 #endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
-    if (Config.Mode == RunMode::MultipassMode &&
+    if (Config.Mode == RunMode::MultipassMode && !ExpectWide &&
         FuncIdx >= Inst.getModule()->getNumImportFunctions()) {
       auto *Func = Inst.getFunctionInst(FuncIdx);
       EXPECT_TRUE(Func && Func->JITCodePtr) << MethodName;
@@ -261,6 +272,74 @@ static RuntimeConfig quotaConfig() {
   Config.MaxWasmInstancesPerIsolation = 1;
   return Config;
 }
+
+TEST(WasmWideArithmetic, ScalarSignatureProfilesAndFuel) {
+  // () -> i64: (-1 *s 2) - (-1 *u 2) + (42, 2), then sum both words.
+  const uint8_t Bytes[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01,
+                           0x05, 0x01, 0x60, 0x00, 0x01, 0x7e, 0x03, 0x02, 0x01,
+                           0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00, 0x0a,
+                           0x19, 0x01, 0x17, 0x00, 0x42, 0x7f, 0x42, 0x02, 0xfc,
+                           0x15, 0x42, 0x7f, 0x42, 0x02, 0xfc, 0x16, 0xfc, 0x14,
+                           0x42, 0x2a, 0x42, 0x02, 0xfc, 0x13, 0x7c, 0x0b};
+  auto Config = quotaConfig();
+  for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict()}) {
+    Config.Features = Features;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_TRUE(RT);
+    EXPECT_FALSE(RT->loadModule("wide", Bytes, sizeof(Bytes)));
+  }
+#ifdef ZEN_ENABLE_DWASM
+  Config.Features.WideArithmetic = true;
+  EXPECT_FALSE(Config.validate());
+#else
+  Config.Features = WasmFeatures::communityDefault();
+  Config.WasmFuel = 12; // Six constants, four wide ops, add and end.
+  Config.EnableModuleCodeCache = true;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  auto Mod = RT->loadModule("wide", Bytes, sizeof(Bytes));
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE((*Mod)->usesWideArithmetic());
+#ifdef ZEN_ENABLE_JIT
+  EXPECT_EQ((*Mod)->getCodeEntry(0)->JITCodePtr, nullptr);
+  EXPECT_FALSE((*Mod)->getCachedJITArtifact());
+#endif
+  auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+  ASSERT_TRUE(Inst);
+  std::vector<TypedValue> Results;
+  ASSERT_TRUE(RT->callWasmFunction(**Inst, "f", {}, Results));
+  ASSERT_EQ(Results.size(), 1u);
+  EXPECT_EQ(Results[0].Value.I64, 42);
+  EXPECT_EQ((*Inst)->getRemainingFuel(), 0u);
+  Results.clear();
+  EXPECT_FALSE(RT->callWasmFunction(**Inst, "f", {}, Results));
+  EXPECT_EQ((*Inst)->getError().getCode(), ErrorCode::GasLimitExceeded);
+#endif
+}
+
+#ifndef ZEN_ENABLE_DWASM
+TEST(WasmWideArithmetic, PaddedSubopcodeInSkippedBranch) {
+  // if false { i64.const 1; i64.const 2; i64.mul_wide_u; drop; drop }; 3
+  uint8_t Bytes[] = {
+      0,    97,   115,  109,  1,    0, 0,    0,    1,  5,    1,    96,  0,    1,
+      126,  3,    2,    1,    0,    7, 8,    1,    4,  's',  'k',  'i', 'p',  0,
+      0,    10,   23,   1,    21,   0, 0x41, 0,    4,  0x40, 0x42, 1,   0x42, 2,
+      0xfc, 0x96, 0x80, 0x80, 0x80, 0, 0x1a, 0x1a, 11, 0x42, 3,    11};
+  auto RT = Runtime::newRuntime(quotaConfig());
+  ASSERT_TRUE(RT);
+  auto Mod = RT->loadModule("padded", Bytes, sizeof(Bytes));
+  ASSERT_TRUE(Mod);
+  auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+  ASSERT_TRUE(Inst);
+  std::vector<TypedValue> Results;
+  ASSERT_TRUE(RT->callWasmFunction(**Inst, "skip", {}, Results));
+  ASSERT_EQ(Results.size(), 1u);
+  EXPECT_EQ(Results[0].Value.I64, 3);
+
+  Bytes[sizeof(Bytes) - 7] = 0x10; // u32 overflow in the fifth byte.
+  EXPECT_FALSE(RT->loadModule("overflow", Bytes, sizeof(Bytes)));
+}
+#endif
 
 #ifdef ZEN_ENABLE_WASM_SIMD
 TEST(WasmSIMD, RejectMalformedAndPrivateInstructions) {

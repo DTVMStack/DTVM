@@ -209,6 +209,7 @@ int main(int argc, char *argv[]) {
 #endif
   bool EnableTypedSelect = false;
   bool DisableTypedSelect = false;
+  bool DisableWideArithmetic = false;
   bool EnableBenchmark = false;
   bool DeployMode = false;
   std::string ContractAddress;
@@ -456,6 +457,8 @@ int main(int argc, char *argv[]) {
     CLIParser->add_flag("--disable-simd", DisableSIMD,
                         "Disable fixed-width WebAssembly SIMD");
 #endif
+    CLIParser->add_flag("--disable-wide-arithmetic", DisableWideArithmetic,
+                        "Disable WebAssembly wide arithmetic");
     auto *EnableTSOpt =
         CLIParser->add_flag("--enable-typed-select", EnableTypedSelect,
                             "Enable WebAssembly typed select (0x1c)");
@@ -500,6 +503,9 @@ int main(int argc, char *argv[]) {
   if (DisableSIMD)
     Config.Features.SIMD = false;
 #endif
+  if (DisableWideArithmetic) {
+    Config.Features.WideArithmetic = false;
+  }
   if (EnableTypedSelect) {
     Config.Features.TypedSelect = true;
   }

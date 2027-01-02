@@ -527,6 +527,7 @@ public:
   }
   common::RunMode getControlledMode() const { return ControlledMode; }
 
+  bool usesWideArithmetic() const { return UsesWideArithmetic; }
   const common::WasmFeatures &getFeatures() const { return Features; }
 
   // ==================== Validating Methods ====================
@@ -919,6 +920,7 @@ private:
   // ==================== Platform Feature Members ====================
 
   common::RunMode ControlledMode = common::RunMode::UnknownMode;
+  bool UsesWideArithmetic = false;
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
 
   uint32_t GasFuncIdx = -1u;

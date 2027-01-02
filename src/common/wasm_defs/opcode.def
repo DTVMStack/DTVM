@@ -247,5 +247,9 @@ DEFINE_WASM_FC_OPCODE(MEMORY_FILL,         0x0b, "memory.fill")
 DEFINE_WASM_FC_OPCODE(TABLE_INIT,          0x0c, "table.init")
 DEFINE_WASM_FC_OPCODE(ELEM_DROP,           0x0d, "elem.drop")
 DEFINE_WASM_FC_OPCODE(TABLE_COPY,          0x0e, "table.copy")
+DEFINE_WASM_FC_OPCODE(I64_ADD128,          0x13, "i64.add128")
+DEFINE_WASM_FC_OPCODE(I64_SUB128,          0x14, "i64.sub128")
+DEFINE_WASM_FC_OPCODE(I64_MUL_WIDE_S,      0x15, "i64.mul_wide_s")
+DEFINE_WASM_FC_OPCODE(I64_MUL_WIDE_U,      0x16, "i64.mul_wide_u")
 
 #endif

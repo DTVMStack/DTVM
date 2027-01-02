@@ -2262,6 +2262,24 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       uint32_t SubOp = readU32();
       const auto &Features = Mod.getFeatures();
       switch (static_cast<WasmFCOpcode>(SubOp)) {
+#ifndef ZEN_ENABLE_DWASM
+      case WasmFCOpcode::I64_ADD128:
+      case WasmFCOpcode::I64_SUB128:
+      case WasmFCOpcode::I64_MUL_WIDE_S:
+      case WasmFCOpcode::I64_MUL_WIDE_U: {
+        if (!Features.WideArithmetic) {
+          throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                         "0xfc:" + std::to_string(SubOp));
+        }
+        const auto Op = static_cast<WasmFCOpcode>(SubOp);
+        const bool IsMul = Op == WasmFCOpcode::I64_MUL_WIDE_S ||
+                           Op == WasmFCOpcode::I64_MUL_WIDE_U;
+        popAndPushValueType(IsMul ? 2 : 4, WASMType::I64, WASMType::I64);
+        pushValueType(WASMType::I64);
+        Mod.UsesWideArithmetic = true;
+        break;
+      }
+#endif
       case WasmFCOpcode::I32_TRUNC_SAT_F32_S:
       case WasmFCOpcode::I32_TRUNC_SAT_F32_U:
         if (!Features.NonTrappingFloatToInt) {

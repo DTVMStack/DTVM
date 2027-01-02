@@ -67,6 +67,14 @@ def test(folder):
     run(first, *args, reject=True)
     run(first, *load, '-m', 'interpreter', reject=True)
     run(first, *load, '--disable-bulk-memory', reject=True)
+    run(first, *load, '--disable-wide-arithmetic', reject=True)
+
+    # Scalar signature, but the body uses i64.mul_wide_u and drops both words.
+    wide = folder / 'wide.wasm'
+    wide.write_bytes(bytes.fromhex(
+        '0061736d01000000 010401600000 03020100 0a0c010a00 42014202fc161a1a0b'))
+    assert 'wide arithmetic requires interpreter' in run(
+        wide, '--precompile', folder / 'wide.dtvm', reject=True)
 
     for bad in (data[:10], data[:-1], data + b'x', data[:-33] + bytes([data[-33] ^ 1]) + data[-32:]):
         second.write_bytes(bad)
