@@ -841,15 +841,34 @@ public:
     makeAssignment<ScopedTempReg0>(Local.getType(), Local, Val);
   }
 
+  Operand globalOperand(uint32_t GlobalIdx) {
+    auto Slot = Layout.getGlobal(ABI.getGlobalDataBase(), GlobalIdx);
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (Slot.getType() == WASMType::V128) {
+      // Registration can redirect a vector global after compilation.
+      const auto &InstLayout = Ctx->Mod->getLayout();
+      const auto Offset = InstLayout.GlobalVarBaseOffset -
+                          InstLayout.GlobalInstancesSize +
+                          GlobalIdx * sizeof(runtime::GlobalInstance) +
+                          offsetof(runtime::GlobalInstance, Address);
+      auto Addr = Layout.template getScopedTemp<I64, ScopedTempReg1>();
+      mov<I64>(Addr, Operand(WASMType::I64, ABI.getModuleInst(), Offset,
+                             Operand::FLAG_NONE));
+      return Operand(WASMType::V128, Addr, 0, Operand::FLAG_NONE);
+    }
+#endif
+    return Slot;
+  }
+
   Operand handleGetGlobal(uint32_t GlobalIdx) {
-    auto Val = Layout.getGlobal(ABI.getGlobalDataBase(), GlobalIdx);
+    auto Val = globalOperand(GlobalIdx);
     auto Ret = getTempOperand(Val.getType());
     makeAssignment<ScopedTempReg0>(Val.getType(), Ret, Val);
     return Ret;
   }
 
   void handleSetGlobal(uint32_t GlobalIdx, Operand Val) {
-    auto Local = Layout.getGlobal(ABI.getGlobalDataBase(), GlobalIdx);
+    auto Local = globalOperand(GlobalIdx);
     ZEN_ASSERT(Local.getType() == Val.getType());
     makeAssignment<ScopedTempReg0>(Local.getType(), Local, Val);
   }

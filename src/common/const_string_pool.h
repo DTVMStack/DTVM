@@ -45,7 +45,7 @@ public:
   WASMSymbol newSymbol(const char *Str, size_t Len);
   void freeSymbol(WASMSymbol Sym);
   int32_t getNumSymbols();
-  const char *dumpSymbolString(WASMSymbol Sym);
+  const char *dumpSymbolString(WASMSymbol Sym, size_t *Length = nullptr);
 
   // A little difference existes between findSymbol and probeSymol.
   // probeSymbol wouldn't increase the refcount, findSymbol would do it.
