@@ -149,7 +149,7 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
     case F32_STORE:
     case F64_STORE:
       Ip = skipLEBNumber<uint32_t>(Ip, End); // align
-      Ip = skipLEBNumber<uint32_t>(Ip, End); // offset
+      Ip = skipLEBNumber<uint64_t>(Ip, End); // offset
       break;
 
     case MEMORY_SIZE:

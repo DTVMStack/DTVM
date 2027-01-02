@@ -42,9 +42,40 @@ uint32_t readWord(const uint8_t *P) {
   return Value;
 }
 
+constexpr uint32_t wasmFeatureBits(const WasmFeatures &F) {
+  uint32_t Bits = F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
+                  F.MutableGlobals << 3 | F.ExtendedConst << 4 |
+                  F.TypedSelect << 5 | F.MultiValue << 6 | F.Memory64 << 10;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  Bits |= F.SIMD << 11;
+#endif
+  return Bits;
+}
+
+static_assert(
+    [] {
+      auto Features = WasmFeatures::communityDefault();
+      Features.Memory64 = false;
+      const auto Without = wasmFeatureBits(Features);
+      Features.Memory64 = true;
+      return (Without ^ wasmFeatureBits(Features)) == (1u << 10);
+    }(),
+    "memory64 must have a distinct precompiled compatibility bit");
+
+#ifdef ZEN_ENABLE_WASM_SIMD
+static_assert(
+    [] {
+      auto Features = WasmFeatures::communityDefault();
+      Features.SIMD = false;
+      const auto Without = wasmFeatureBits(Features);
+      Features.SIMD = true;
+      return (Without ^ wasmFeatureBits(Features)) == (1u << 11);
+    }(),
+    "SIMD must have a distinct precompiled compatibility bit");
+#endif
+
 Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   auto Key = ModuleCodeCache::buildConfigKey(Mod, Config);
-  const auto &F = Config.Features;
   Bytes Out;
   append(Out, Key.TargetArch);
 #ifdef ZEN_BUILD_TARGET_AARCH64
@@ -62,14 +93,7 @@ Bytes compatibility(const Module &Mod, const RuntimeConfig &Config) {
   append(Out, Key.Mode);
   append(Out, Key.UseSoftLinearMemoryCheck);
   append(Out, Key.HasCheckedArithmeticImports);
-  uint32_t Features = F.SignExt | F.NonTrappingFloatToInt << 1 |
-                      F.BulkMemory << 2 | F.MutableGlobals << 3 |
-                      F.ExtendedConst << 4 | F.TypedSelect << 5 |
-                      F.MultiValue << 6;
-#ifdef ZEN_ENABLE_WASM_SIMD
-  Features |= F.SIMD << 11;
-#endif
-  append(Out, Features);
+  append(Out, wasmFeatureBits(Config.Features));
   append(Out, sizeof(Instance));
   append(Out, sizeof(Module));
   constexpr char ABI[] = ZEN_IMAGE_ABI;
