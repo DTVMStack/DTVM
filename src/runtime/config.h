@@ -151,6 +151,12 @@ struct RuntimeConfig {
                     "are forbidden");
       return false;
     }
+#else
+    if (Features.MultiMemory && !Features.supportsMultiMemory()) {
+      ZEN_LOG_FATAL(
+          "multi-memory is forbidden by the selected strict Wasm profile");
+      return false;
+    }
 #endif
     // some cli options have relations
 #ifdef ZEN_ENABLE_MULTIPASS_JIT

@@ -30,6 +30,14 @@ struct WasmFeatures {
   bool TypedSelect = false;
   // Multi-value block types and function signatures.
   bool MultiValue = false;
+
+#ifdef ZEN_ENABLE_WASM_SIMD
+  bool SIMD = false;
+
+#endif
+  bool Memory64 = false;
+  // Preserve the preset even when callers override individual feature flags.
+  bool StrictPreset = false;
   // Opt-in: enabling this changes the validation of MVP reserved bytes.
   bool MultiMemory = false;
 
@@ -37,23 +45,17 @@ struct WasmFeatures {
 #ifdef ZEN_ENABLE_DWASM
     return false;
 #else
-    return MultiMemory;
+    return MultiMemory && !StrictPreset;
 #endif
   }
-
-#ifdef ZEN_ENABLE_WASM_SIMD
-  bool SIMD = false;
-
-#endif
-  bool Memory64 = false;
 
   static constexpr WasmFeatures dwasmStrict() {
-    return WasmFeatures{true, false, false, false, false, false, false};
+    WasmFeatures Features;
+    Features.StrictPreset = true;
+    return Features;
   }
 
-  static constexpr WasmFeatures wasm1_0() {
-    return WasmFeatures{true, false, false, false, false, false, false};
-  }
+  static constexpr WasmFeatures wasm1_0() { return dwasmStrict(); }
 
   static constexpr WasmFeatures communityDefault() {
     WasmFeatures Features{true, true, true, true, true, true, true};
@@ -95,7 +97,8 @@ struct WasmFeatures {
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
            TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
-           MultiMemory == Other.MultiMemory;
+           MultiMemory == Other.MultiMemory &&
+           StrictPreset == Other.StrictPreset;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

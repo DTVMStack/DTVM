@@ -928,6 +928,16 @@ TEST(WasmBoundaryGlobalTests, ImportedMutableGlobalsHostAndCrossFuncParity) {
 }
 #endif
 
+TEST(MultiMemory, StrictProfilesRejectExplicitOverride) {
+  for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict()}) {
+    auto Config = makeConfig(getEngineMatrix().front(), false);
+    Config.Features = Features;
+    Config.Features.MultiMemory = true;
+    EXPECT_FALSE(Config.Features.supportsMultiMemory());
+    EXPECT_EQ(Runtime::newRuntime(Config), nullptr);
+  }
+}
+
 TEST(MultiMemory, StrictProfilesKeepSingleMemory) {
   Bytes Wasm;
   appendHeader(Wasm);
