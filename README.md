@@ -188,6 +188,14 @@ a real limit. Oversized minima or a full isolation fail instantiation;
 denied `memory.grow` returns -1 without changing memory. See the
 [runtime contract](docs/modules/runtime/spec.md#wasm-resource-limits).
 
+### Wasm execution deadlines (C++)
+
+Outside dWasm builds, set `config.WasmDeadline` to an absolute
+`std::chrono::steady_clock` time point before creating the runtime. The
+interpreter and both JITs trap with `WasmDeadlineExceeded` at the next guest
+poll after expiry. This does not preempt a blocking host call. For repeatable
+limits, use [fuel](docs/modules/runtime/spec.md#wasm-execution-controls) instead.
+
 ## Use as a Rust library
 
 Refer to [rust_crate/README.md](rust_crate/README.md) for more details.

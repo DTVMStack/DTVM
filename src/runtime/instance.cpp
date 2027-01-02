@@ -186,6 +186,9 @@ InstanceUniquePtr Instance::newInstance(Isolation &Iso, const Module &Mod,
   Inst->setGas(GasLimit);
   Inst->RemainingFuel = RT->getConfig().WasmFuel;
   Inst->Interrupt = RT->getConfig().WasmInterrupt;
+#ifndef ZEN_ENABLE_DWASM
+  Inst->Deadline = RT->getConfig().WasmDeadline;
+#endif
 
   action::Instantiator Instantiator;
   Instantiator.instantiate(*Inst);

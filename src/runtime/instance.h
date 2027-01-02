@@ -9,6 +9,7 @@
 #include "runtime/module.h"
 #include "utils/backtrace.h"
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
 #ifdef ZEN_ENABLE_VIRTUAL_STACK
@@ -311,12 +312,24 @@ public:
 
   std::optional<uint64_t> getRemainingFuel() const { return RemainingFuel; }
 
-  bool hasExecutionControls() const { return RemainingFuel || Interrupt; }
+  bool hasExecutionControls() const {
+#ifndef ZEN_ENABLE_DWASM
+    if (Deadline) {
+      return true;
+    }
+#endif
+    return RemainingFuel || Interrupt;
+  }
 
   ErrorCode checkExecutionControls() {
     if (Interrupt && Interrupt->load(std::memory_order_relaxed)) {
       return ErrorCode::WasmInterrupted;
     }
+#ifndef ZEN_ENABLE_DWASM
+    if (Deadline && std::chrono::steady_clock::now() >= *Deadline) {
+      return ErrorCode::WasmDeadlineExceeded;
+    }
+#endif
     if (RemainingFuel) {
       if (*RemainingFuel == 0) {
         return ErrorCode::GasLimitExceeded;
@@ -398,6 +411,9 @@ private:
   uint64_t Gas = 0;
   std::optional<uint64_t> RemainingFuel;
   std::shared_ptr<std::atomic<bool>> Interrupt;
+#ifndef ZEN_ENABLE_DWASM
+  std::optional<std::chrono::steady_clock::time_point> Deadline;
+#endif
 
   // exit code set by Instance.exit(ExitCode)
   int32_t InstanceExitCode = 0;

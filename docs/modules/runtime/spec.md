@@ -254,7 +254,7 @@ AsmJit host feature bitmap immediately after the architecture ID in the key.
 Rebuild on incompatibility. Only validated, relocated, RX
 code is published. This path bypasses the process cache.
 V1 images do not encode execution controls. Precompilation and loading reject
-fuel or interruption; use the original Wasm for controlled execution.
+fuel, interruption or deadlines; use the original Wasm for controlled execution.
 
 ## Wasm execution controls
 
@@ -269,7 +269,7 @@ auto RT = zen::runtime::Runtime::newRuntime(Config);
 // Another thread can request cancellation with Cancel->store(true).
 ```
 
-Both options work in the interpreter, SinglePass and Multipass (including
+All controls work in the interpreter, SinglePass and Multipass (including
 lazy compilation). Configure them before loading: generated code for an
 uncontrolled module contains no polls. Calling a controlled instance in a
 different mode or on a module loaded without controls returns `InvalidArgument`.
@@ -283,6 +283,23 @@ separate counter: setting it alone does not meter raw Wasm.
 Instances sharing the flag observe a level-triggered interrupt. A true flag
 traps with `WasmInterrupted` before spending fuel, even at zero. Leave it set
 until the invocation returns. Only the atomic flag may be accessed concurrently;
-clear the flag and the instance error before retrying. Cancellation is cooperative,
-not a wall-clock timeout: an in-progress host call or bulk operation must return
-before the next check. Neither trap rolls back guest side effects.
+clear the flag and the instance error before retrying.
+
+Outside dWasm builds, set an optional **absolute** monotonic deadline before
+creating the runtime:
+
+```cpp
+Config.WasmDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+```
+
+Each instance copies the same time point before start. Loading and idle time
+count toward the deadline; calls do not reset it. At each poll, an explicit
+interrupt wins, then a reached deadline traps with `WasmDeadlineExceeded`
+before spending fuel. Clearing the error does not extend an expired deadline.
+An unset deadline incurs no clock reads. Host time is not deterministic: use
+fuel for repeatable limits. The deadline option and clock checks are compiled
+out of dWasm and do not affect Wasm feature selection.
+
+Controls are cooperative. They do not preempt compilation, a host call or a
+bulk operation; expiry is observed at the next poll, if any. Traps do not
+roll back guest side effects.
