@@ -27,6 +27,7 @@ using zen::common::RunMode;
 using zen::common::TypedValue;
 using zen::common::UntypedValue;
 using zen::common::WasmFeatures;
+using zen::common::WasmProfile;
 using zen::common::WASMType;
 using zen::runtime::Instance;
 using zen::runtime::Isolation;
@@ -3518,6 +3519,30 @@ buildWasm2FeatureProbeModules() {
     Out.emplace_back("datacount_only", M.finish());
   }
 
+  // 8. Multi-result function signature
+  {
+    ModuleBuilder M;
+    FuncDef F;
+    F.Name = "run";
+    F.Results = {kI32, kI32};
+    emitI32Const(F.Body, 1);
+    emitI32Const(F.Body, 2);
+    M.addFunc(std::move(F));
+    Out.emplace_back("multi_result", M.finish());
+  }
+  // 9. Typed select with an MVP value type
+  {
+    ModuleBuilder M;
+    FuncDef F;
+    F.Name = "run";
+    F.Results = {kI32};
+    emitI32Const(F.Body, 1);
+    emitI32Const(F.Body, 2);
+    emitI32Const(F.Body, 0);
+    F.Body.insert(F.Body.end(), {0x1c, 0x01, kI32});
+    M.addFunc(std::move(F));
+    Out.emplace_back("typed_select", M.finish());
+  }
   return Out;
 }
 
@@ -4195,16 +4220,15 @@ TEST(WasmOptDiff, Wasm2BulkMemoryParity) {
   }
 }
 
-// Verifies WasmFeatures::wasm1_0() and dwasmStrict() reject 0xFC, passive and
-// declarative segments, and DataCount while communityDefault() accepts them.
+// Both strict profiles reject the same modules accepted by community builds.
 TEST(WasmOptDiff, Wasm2FeatureGatingParity) {
   const auto Probes = buildWasm2FeatureProbeModules();
 
-  auto checkProfile = [&](const char *Label, WasmFeatures Features,
+  auto checkProfile = [&](const char *Label, WasmProfile Profile,
                           bool ExpectAccept) {
     RuntimeConfig Cfg;
     Cfg.Mode = RunMode::InterpMode;
-    Cfg.Features = Features;
+    Cfg.Features = WasmFeatures::fromProfile(Profile);
 #ifdef ZEN_ENABLE_BUILTIN_WASI
     Cfg.DisableWASI = true;
 #endif
@@ -4221,9 +4245,9 @@ TEST(WasmOptDiff, Wasm2FeatureGatingParity) {
     }
   };
 
-  checkProfile("wasm1_0", WasmFeatures::wasm1_0(), false);
-  checkProfile("dwasmStrict", WasmFeatures::dwasmStrict(), false);
-  checkProfile("communityDefault", WasmFeatures::communityDefault(), true);
+  checkProfile("wasm1_0", WasmProfile::Wasm1_0, false);
+  checkProfile("dwasmStrict", WasmProfile::DWasmStrict, false);
+  checkProfile("communityDefault", WasmProfile::CommunityDefault, true);
 }
 
 #else // ZEN_ENABLE_DWASM
@@ -4249,13 +4273,25 @@ TEST(WasmOptDiff, DWasmRejectsWasm2Proposals) {
   CommunityCfg.Features = WasmFeatures::communityDefault();
   EXPECT_FALSE(CommunityCfg.validate());
 
-  RuntimeConfig BulkCfg;
-  BulkCfg.Features.BulkMemory = true;
-  EXPECT_FALSE(BulkCfg.validate());
+  EXPECT_EQ(DefaultCfg.Features, WasmFeatures::dwasmStrict());
+  EXPECT_EQ(DefaultCfg.Features, WasmFeatures::wasm1_0());
+  EXPECT_TRUE(DefaultCfg.Features.SignExt);
+  auto NoSignExt = DefaultCfg;
+  NoSignExt.Features.SignExt = false;
+  EXPECT_TRUE(NoSignExt.validate());
 
-  RuntimeConfig TruncSatCfg;
-  TruncSatCfg.Features.NonTrappingFloatToInt = true;
-  EXPECT_FALSE(TruncSatCfg.validate());
+  // A combined community profile can mask an unguarded individual override.
+  auto checkOverride = [&](const char *Name, bool WasmFeatures::*Feature) {
+    auto Cfg = DefaultCfg;
+    Cfg.Features.*Feature = true;
+    EXPECT_EQ(Runtime::newRuntime(Cfg), nullptr) << Name;
+  };
+  checkOverride("non-trapping-fptoint", &WasmFeatures::NonTrappingFloatToInt);
+  checkOverride("bulk-memory", &WasmFeatures::BulkMemory);
+  checkOverride("mutable-globals", &WasmFeatures::MutableGlobals);
+  checkOverride("extended-const", &WasmFeatures::ExtendedConst);
+  checkOverride("typed-select", &WasmFeatures::TypedSelect);
+  checkOverride("multi-value", &WasmFeatures::MultiValue);
 }
 
 #endif // ZEN_ENABLE_DWASM

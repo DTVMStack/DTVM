@@ -29,6 +29,14 @@ Physical-stack calls cap the guest budget by the remaining pthread stack with
 returns append up to 16 guest indexes leaf-first; clearing the instance error
 also clears the trace. Native frame walking is not used for LLVM bodies.
 
+### Wasm feature profiles
+
+With `ZEN_ENABLE_DWASM`, runtime creation requires the strict Wasm 1.0
+feature set. The existing sign-extension flag may be turned off. A single
+community-only override (including `MultiValue`) fails validation before
+module loading. Community builds default to `communityDefault()` and can
+still select `wasm-1.0` or `dwasm-strict` for module validation.
+
 ### Module and Instance
 
 - **Module**: Parsed WASM bytecode; type table, import/export table, code segment, data segment, JIT metadata. `Module::InstanceLayout::getGlobalTypeAndOffset(GlobalIdx)` resolves both imported globals (`GlobalIdx < Mod.getNumImportGlobals()`) and module-defined globals within the unified contiguous `Instance::GlobalVarData` region across Interpreter, Singlepass, and Multipass JITs. Host globals are copied before evaluating constant expressions; repeated imports of the same mutable global alias within an instance. `ZEN_ENABLE_DWASM` strictly rejects mutable global imports.

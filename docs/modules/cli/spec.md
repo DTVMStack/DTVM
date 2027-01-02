@@ -34,6 +34,10 @@ The cli module is DTVM's **command-line entry point**, providing single-process,
 
 ## External Contracts
 
+Explicit `--wasm-profile wasm-1.0` and `--wasm-profile dwasm-strict` reject
+feature flags that change the strict feature set, regardless of argument order.
+Use `--wasm-profile community` in a community build for per-feature overrides.
+
 ### Dependent Runtime APIs
 
 ```cpp
