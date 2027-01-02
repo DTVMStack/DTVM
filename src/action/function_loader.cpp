@@ -2138,6 +2138,39 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
 #endif
       break;
     }
+    case REF_NULL:
+      Mod.requireReferenceTypes();
+      pushValueType(readRefType());
+      break;
+    case REF_IS_NULL: {
+      Mod.requireReferenceTypes();
+      auto Type = popValueType(WASMType::ANY);
+      if (Type != WASMType::ANY && !isReferenceType(Type))
+        throw getError(ErrorCode::TypeMismatch);
+      pushValueType(WASMType::I32);
+      break;
+    }
+    case REF_FUNC: {
+      Mod.requireReferenceTypes();
+      uint32_t Index = readU32();
+      if (Index >= Mod.DeclaredFunctions.size() ||
+          !Mod.DeclaredFunctions[Index])
+        throw getError(ErrorCode::UnknownFunction);
+      pushValueType(WASMType::FUNCREF);
+      break;
+    }
+    case TABLE_GET:
+    case TABLE_SET: {
+      Mod.requireReferenceTypes();
+      auto Type = Mod.getTableType(readU32());
+      if (Opcode == TABLE_SET)
+        popValueType(Type);
+      popValueType(WASMType::I32);
+      if (Opcode == TABLE_GET)
+        pushValueType(Type);
+      FuncCodeEntry.Stats |= Module::SF_table;
+      break;
+    }
     case SELECT: {
       popValueType(WASMType::I32);
 
@@ -2149,6 +2182,8 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
 
       WASMType Type = Type1 != WASMType::ANY ? Type1 : Type2;
+      if (isReferenceType(Type))
+        throw getError(ErrorCode::TypeMismatch);
       if (Type == WASMType::I64 || Type == WASMType::F64) {
         Byte *OpcodePtr = const_cast<Byte *>(Ptr - 1);
         *OpcodePtr = Byte(SELECT_64);
@@ -2238,13 +2273,17 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getError(ErrorCode::UnknownTypeIdx);
       }
 
-      uint8_t TableIdx = to_underlying(readByte());
-      if (TableIdx != 0) {
+      uint32_t TableIdx = 0;
+      if (Mod.getFeatures().ReferenceTypes) {
+        const auto *StartIndex = Ptr;
+        TableIdx = readU32();
+        if (TableIdx || Ptr != StartIndex + 1)
+          Mod.requireReferenceTypes();
+      } else if (readByte() != Byte(0)) {
         throw getError(ErrorCode::ZeroFlagExpected);
       }
-      if (!Mod.isValidTable(TableIdx)) {
-        throw getError(ErrorCode::UnknownTable);
-      }
+      if (Mod.getTableType(TableIdx) != WASMType::FUNCREF)
+        throw getError(ErrorCode::TypeMismatch);
 
       popValueType(WASMType::I32);
 
@@ -2401,6 +2440,23 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         }
         break;
       }
+      case WasmFCOpcode::TABLE_SIZE:
+      case WasmFCOpcode::TABLE_GROW:
+      case WasmFCOpcode::TABLE_FILL: {
+        Mod.requireReferenceTypes();
+        auto Type = Mod.getTableType(readU32());
+        auto Op = static_cast<WasmFCOpcode>(SubOp);
+        if (Op != WasmFCOpcode::TABLE_SIZE) {
+          popValueType(WASMType::I32);
+          popValueType(Type);
+        }
+        if (Op == WasmFCOpcode::TABLE_FILL)
+          popValueType(WASMType::I32);
+        else
+          pushValueType(WASMType::I32);
+        FuncCodeEntry.Stats |= Module::SF_table;
+        break;
+      }
       case WasmFCOpcode::TABLE_INIT: {
         if (!Features.BulkMemory) {
           throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
@@ -2411,9 +2467,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         if (ElemIdx >= Mod.getNumElementSegments()) {
           throw getError(ErrorCode::UnknownElemSegment);
         }
-        if (!Mod.isValidTable(TableIdx)) {
-          throw getError(ErrorCode::UnknownTable);
-        }
+        if (Mod.getTableType(TableIdx) !=
+            Mod.getElemEntry(ElemIdx)->ElementType)
+          throw getError(ErrorCode::TypeMismatch);
         popValueType(WASMType::I32);
         popValueType(WASMType::I32);
         popValueType(WASMType::I32);
@@ -2439,9 +2495,8 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         }
         uint32_t DstTable = readU32();
         uint32_t SrcTable = readU32();
-        if (!Mod.isValidTable(DstTable) || !Mod.isValidTable(SrcTable)) {
-          throw getError(ErrorCode::UnknownTable);
-        }
+        if (Mod.getTableType(DstTable) != Mod.getTableType(SrcTable))
+          throw getError(ErrorCode::TypeMismatch);
         popValueType(WASMType::I32);
         popValueType(WASMType::I32);
         popValueType(WASMType::I32);

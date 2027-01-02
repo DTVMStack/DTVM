@@ -19,7 +19,7 @@ namespace zen::action {
 
 void performJITCompile(runtime::Module &Mod) {
   const auto &Config = Mod.getRuntime()->getConfig();
-  if (Config.Mode == common::RunMode::InterpMode) {
+  if (Config.Mode == common::RunMode::InterpMode || Mod.usesReferenceTypes()) {
     return;
   }
 

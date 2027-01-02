@@ -47,6 +47,9 @@ enum Opcode {
 #ifdef ZEN_ENABLE_WASM_SIMD
   SIMD_PREFIX = 0xfd,
 #endif
+  REF_NULL = 0xd0,
+  REF_IS_NULL = 0xd1,
+  REF_FUNC = 0xd2,
   PREFIX_FC = 0xfc,
 }; // Opcode
 

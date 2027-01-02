@@ -132,13 +132,13 @@
   "invalid result arity"
 )
 
-;; select_t unsupported valtypes (funcref, externref, void)
+;; select_t reference types require matching operands; void is invalid
 (assert_invalid
   (module binary
     "\00\61\73\6d\01\00\00\00\01\08\01\60\03\7f\7f\7f\01\7f\03\02\01\00\0a"
     "\0d\01\0b\00\20\00\20\01\20\02\1c\01\70\0b"
   )
-  "invalid value type"
+  "type mismatch"
 )
 
 (assert_invalid
@@ -146,7 +146,7 @@
     "\00\61\73\6d\01\00\00\00\01\08\01\60\03\7f\7f\7f\01\7f\03\02\01\00\0a"
     "\0d\01\0b\00\20\00\20\01\20\02\1c\01\6f\0b"
   )
-  "invalid value type"
+  "type mismatch"
 )
 
 (assert_invalid

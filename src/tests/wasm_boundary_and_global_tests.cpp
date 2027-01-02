@@ -1268,3 +1268,155 @@ TEST(WasmBoundaryGlobalTests, DWasm256PageCapEnforced) {
   }
 }
 #endif
+namespace {
+
+Bytes referenceModule(const Bytes &Tables, const std::vector<Bytes> &Bodies,
+                      const Bytes &Elements = {}, const Bytes &Globals = {}) {
+  Bytes Wasm;
+  appendHeader(Wasm);
+  appendSection(Wasm, kSecType, {1, 0x60, 0, 1, kI32});
+  Bytes Functions(Bodies.size(), 0);
+  Functions.insert(Functions.begin(), static_cast<uint8_t>(Bodies.size()));
+  appendSection(Wasm, kSecFunction, Functions);
+  if (!Tables.empty())
+    appendSection(Wasm, 4, Tables);
+  if (!Globals.empty())
+    appendSection(Wasm, kSecGlobal, Globals);
+  if (!Elements.empty())
+    appendSection(Wasm, 9, Elements);
+  Bytes Code;
+  writeU32(Code, Bodies.size());
+  for (const auto &Body : Bodies)
+    addCodeBody(Code, {}, Body);
+  appendSection(Wasm, kSecCode, Code);
+  return Wasm;
+}
+
+TEST(WasmReferenceTypes, StrictProfilesKeepMvpTableOnly) {
+  const auto Legacy = referenceModule({1, 0x70, 0, 1}, {{0x41, 42}});
+  const std::vector<Bytes> Extensions = {
+      referenceModule({}, {{0x12, 0}}),
+      referenceModule({1, 0x70, 0, 1}, {{0x41, 0, 0x13, 0, 0}}),
+      referenceModule({2, 0x70, 0, 0, 0x70, 0, 0}, {{0x41, 0}}),
+      referenceModule({1, 0x6f, 0, 0}, {{0x41, 0}}),
+      referenceModule({}, {{0xd0, 0x70, 0xd1}}),
+      referenceModule({1, 0x70, 0, 0}, {{0xfc, 16, 0}}),
+      referenceModule({1, 0x70, 0, 1}, {{0x41, 0, 0x11, 0, 0x80, 0}})};
+  for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict()}) {
+    auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
+    Config.Features = Features;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    ASSERT_TRUE(bool(RT->loadModule("mvp", Legacy.data(), Legacy.size())));
+    for (const auto &Wasm : Extensions)
+      EXPECT_FALSE(bool(RT->loadModule("reject", Wasm.data(), Wasm.size())));
+  }
+#ifdef ZEN_ENABLE_DWASM
+  auto Config = makeConfig({"interp", RunMode::InterpMode}, false);
+  Config.Features.ReferenceTypes = true;
+  EXPECT_EQ(Runtime::newRuntime(Config), nullptr);
+#endif
+}
+
+#ifndef ZEN_ENABLE_DWASM
+TEST(WasmReferenceTypes, GrowFillCopyAndIndirectCall) {
+  const auto Wasm = referenceModule(
+      {2, 0x70, 0, 1, 0x70, 1, 1, 4},
+      {
+          {0x41, 42},
+          {0xd2, 0, 0x41, 1, 0xfc, 15, 1}, // grow table 1 with ref.func 0
+          {0x41, 1, 0x11, 0, 0x81, 0},     // call_indirect table 1 (padded)
+          {0x41, 0, 0x41, 1, 0x41, 1, 0xfc, 14, 0, 1, // copy 1 -> 0
+           0x41, 0, 0x11, 0, 0},
+          {0x41, 0, 0xd0, 0x70, 0x41, 2, 0xfc, 17, 1, 0x41, 1, 0x25, 1,
+           0xd1}, // fill null and read back
+          {0x41, 0, 0xd2, 0, 0x26, 1, 0x41, 0, 0x11, 0, 1},
+          {0xfc, 16, 1},
+          {0x41, 1, 0xd0, 0x70, 0x41, 2, 0xfc, 17, 1, 0x41, 0},
+          {0x41, 0, 0x41, 0, 0x41, 1, 0xfc, 12, 0, 1, 0x41, 0, 0x11, 0, 1},
+      },
+      {1, 5, 0x70, 1, 0xd2, 0, 0x0b}); // passive expression segment
+  for (const auto &Spec : getEngineMatrix()) {
+    SCOPED_TRACE(Spec.Label);
+    auto Config = makeConfig(Spec, false);
+    Config.MaxWasmTableElements = 2;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    auto Mod = RT->loadModule("tables", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Mod));
+    ASSERT_TRUE((*Mod)->usesReferenceTypes());
+    auto *Iso = RT->createManagedIsolation();
+    auto Inst = Iso->createInstance(**Mod);
+    ASSERT_TRUE(bool(Inst));
+    std::vector<TypedValue> Results;
+    for (auto [Index, Expected] :
+         std::vector<std::pair<uint32_t, int>>{{1, 1},
+                                               {2, 42},
+                                               {1, -1},
+                                               {6, 2},
+                                               {3, 42},
+                                               {4, 1},
+                                               {5, 42},
+                                               {8, 42}}) {
+      SCOPED_TRACE(Index);
+      ASSERT_TRUE(callCleared(*RT, **Inst, Index, {}, Results));
+      ASSERT_EQ(Results.size(), 1u);
+      EXPECT_EQ(Results[0].Value.I32, Expected);
+    }
+    ASSERT_TRUE(callCleared(*RT, **Inst, 4, {}, Results));
+    ASSERT_TRUE(callCleared(*RT, **Inst, 5, {}, Results));
+    EXPECT_FALSE(callCleared(*RT, **Inst, 7, {}, Results));
+    auto Other = Iso->createInstance(**Mod);
+    ASSERT_TRUE(bool(Other));
+    EXPECT_EQ((*Other)->getTableInst(1)->CurSize, 1u);
+    EXPECT_EQ((*Other)->getTableInst(0)->Elements[0], UINT32_MAX);
+  }
+}
+
+TEST(WasmReferenceTypes, ExternrefRoundTrip) {
+  Bytes Wasm;
+  appendHeader(Wasm);
+  appendSection(Wasm, kSecType, {1, 0x60, 1, 0x6f, 1, 0x6f});
+  appendSection(Wasm, kSecFunction, {1, 0});
+  appendSection(Wasm, 4, {1, 0x6f, 0, 1});
+  appendSection(Wasm, kSecGlobal, {1, 0x6f, 1, 0xd0, 0x6f, 0x0b});
+  Bytes Code{1};
+  addCodeBody(Code, {{1, 0x6f}},
+              {0x02, 0x6f, 0x20, 0, 0x24, 0, // block (result externref)
+               0x41, 0,    0x23, 0, 0x26, 0,    0x41, 0,    0x25, 0,
+               0x20, 1,    0x20, 1, 0xd1, 0x1c, 1,    0x6f, 0x0b});
+  appendSection(Wasm, kSecCode, Code);
+  for (const auto &Spec : getEngineMatrix()) {
+    auto RT = makeRuntime(Spec);
+    auto Mod = RT->loadModule("externref", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Mod));
+    auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+    ASSERT_TRUE(bool(Inst));
+    for (int32_t Handle : {42, 0, -1}) {
+      std::vector<TypedValue> Results;
+      ASSERT_TRUE(callCleared(*RT, **Inst, 0, {{Handle, WASMType::EXTERNREF}},
+                              Results));
+      ASSERT_EQ(Results.size(), 1u);
+      EXPECT_EQ(Results[0].Type, WASMType::EXTERNREF);
+      EXPECT_EQ(Results[0].Value.I32, Handle);
+    }
+  }
+}
+
+TEST(WasmReferenceTypes, RejectInvalidOperands) {
+  const Bytes Tables{2, 0x70, 0, 1, 0x6f, 0, 1};
+  auto RT = makeRuntime({"interp", RunMode::InterpMode});
+  for (const Bytes &Body : std::vector<Bytes>{
+           {0xd2, 0, 0xd1},       // undeclared ref.func
+           {0x41, 0, 0xd1},       // numeric ref.is_null
+           {0x41, 0, 0x11, 0, 1}, // indirect call through externref
+           {0x41, 0, 0xd0, 0x70, 0x26, 1, 0x41, 0},
+           {0x41, 0, 0x41, 0, 0x41, 1, 0xfc, 14, 0, 1, 0x41, 0},
+           {0xd0, 0x70, 0xd0, 0x70, 0x41, 0, 0x1b, 0xd1},
+           {0xfc, 16, 2}}) {
+    auto Wasm = referenceModule(Tables, {Body});
+    EXPECT_FALSE(bool(RT->loadModule("invalid", Wasm.data(), Wasm.size())));
+  }
+}
+#endif
+} // namespace

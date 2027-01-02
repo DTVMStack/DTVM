@@ -35,6 +35,16 @@ void printTypedValueArray(const std::vector<common::TypedValue> &Results) {
       break;
     }
 #endif
+    case WASMType::FUNCREF:
+    case WASMType::EXTERNREF: {
+      const char *Name =
+          Result.Type == WASMType::FUNCREF ? "funcref" : "externref";
+      if (Output.I32 == 0)
+        printf("null:%s\n", Name);
+      else
+        printf("%" PRIu32 ":%s\n", static_cast<uint32_t>(Output.I32), Name);
+      break;
+    }
     case WASMType::I32: {
       printf("0x%" PRIx32 ":i32\n", Output.I32);
       break;

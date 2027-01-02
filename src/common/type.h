@@ -29,9 +29,14 @@ enum class WASMType : uint8_t {
   V128,
 #endif
   FUNCREF,
+  EXTERNREF,
   ANY,
   ERROR_TYPE
 };
+
+constexpr bool isReferenceType(WASMType Type) {
+  return Type == WASMType::FUNCREF || Type == WASMType::EXTERNREF;
+}
 
 enum class WASMTypeKind { INTEGER, FLOAT, VECTOR };
 
@@ -220,6 +225,8 @@ static inline WASMTypeKind getWASMTypeKind(WASMType Type) {
   switch (Type) {
   case WASMType::I8:
   case WASMType::I16:
+  case WASMType::FUNCREF:
+  case WASMType::EXTERNREF:
   case WASMType::I32:
   case WASMType::I64:
     return WASMTypeKind::INTEGER;
@@ -245,6 +252,8 @@ static inline uint32_t getWASMTypeSize(WASMType Type) {
     return 1;
   case WASMType::I16:
     return 2;
+  case WASMType::FUNCREF:
+  case WASMType::EXTERNREF:
   case WASMType::I32:
   case WASMType::F32:
     return 4;
@@ -272,6 +281,8 @@ static inline uint32_t getWASMTypeCellNum(WASMType Type) {
     return 0;
   case WASMType::I8:
   case WASMType::I16:
+  case WASMType::FUNCREF:
+  case WASMType::EXTERNREF:
   case WASMType::I32:
   case WASMType::F32:
     return 1;
@@ -304,6 +315,8 @@ getWASMTypeKindAndSize(WASMType Type) {
     return {WASMTypeKind::INTEGER, 1};
   case WASMType::I16:
     return {WASMTypeKind::INTEGER, 2};
+  case WASMType::FUNCREF:
+  case WASMType::EXTERNREF:
   case WASMType::I32:
     return {WASMTypeKind::INTEGER, 4};
   case WASMType::I64:

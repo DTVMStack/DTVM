@@ -17,6 +17,8 @@ DEFINE_VALUE_TYPE(F32,      0x7d,   "f32")
 DEFINE_VALUE_TYPE(V128,     0x7b,   "v128")
 #endif
 DEFINE_VALUE_TYPE(F64,      0x7c,   "f64")
+DEFINE_VALUE_TYPE(FUNCREF,   0x70,   "funcref")
+DEFINE_VALUE_TYPE(EXTERNREF, 0x6f,   "externref")
 #endif
 
 
@@ -28,5 +30,6 @@ DEFINE_BLOCK_TYPE(VOID,     0x40,   "void")
 
 #ifdef DEFINE_REF_TYPE
 //                NAME      OPCODE  TEXT
+DEFINE_REF_TYPE(EXTERNREF, 0x6f,   "externref")
 DEFINE_REF_TYPE(FUNCREF,    0x70,	  "funcref")
 #endif

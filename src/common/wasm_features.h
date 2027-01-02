@@ -30,6 +30,7 @@ struct WasmFeatures {
   bool TypedSelect = false;
   // Multi-value block types and function signatures.
   bool MultiValue = false;
+  bool ReferenceTypes = false;
 
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool SIMD = false;
@@ -46,7 +47,7 @@ struct WasmFeatures {
   }
 
   static constexpr WasmFeatures communityDefault() {
-    WasmFeatures Features{true, true, true, true, true, true, true};
+    WasmFeatures Features{true, true, true, true, true, true, true, true};
 #ifdef ZEN_ENABLE_WASM_SIMD
     Features.SIMD = true;
 #endif
@@ -84,7 +85,8 @@ struct WasmFeatures {
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
-           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue;
+           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
+           ReferenceTypes == Other.ReferenceTypes;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

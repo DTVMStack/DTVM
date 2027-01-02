@@ -20,6 +20,9 @@ typedef enum {
 #ifdef ZEN_ENABLE_WASM_SIMD
   ZenTypeV128 = 4,
 #endif
+  // Value.I32: zero is null; function index + 1 or opaque host handle.
+  ZenTypeFuncRef = 5,
+  ZenTypeExternRef = 6,
 } ZenType;
 
 typedef struct ZenValue {

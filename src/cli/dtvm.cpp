@@ -207,6 +207,7 @@ int main(int argc, char *argv[]) {
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool DisableSIMD = false;
 #endif
+  bool DisableReferenceTypes = false;
   bool EnableTypedSelect = false;
   bool DisableTypedSelect = false;
   bool EnableBenchmark = false;
@@ -456,6 +457,8 @@ int main(int argc, char *argv[]) {
     CLIParser->add_flag("--disable-simd", DisableSIMD,
                         "Disable fixed-width WebAssembly SIMD");
 #endif
+    CLIParser->add_flag("--disable-reference-types", DisableReferenceTypes,
+                        "Disable reference types and multiple tables");
     auto *EnableTSOpt =
         CLIParser->add_flag("--enable-typed-select", EnableTypedSelect,
                             "Enable WebAssembly typed select (0x1c)");
@@ -500,6 +503,8 @@ int main(int argc, char *argv[]) {
   if (DisableSIMD)
     Config.Features.SIMD = false;
 #endif
+  if (DisableReferenceTypes)
+    Config.Features.ReferenceTypes = false;
   if (EnableTypedSelect) {
     Config.Features.TypedSelect = true;
   }
