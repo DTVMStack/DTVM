@@ -1058,6 +1058,82 @@ TEST_P(WasiComponent, CliListsReadPollAndSplice) {
   EXPECT_TRUE(Second->wasiOutput()->Stdout.empty());
 }
 
+TEST_P(WasiComponent, LinksFixedImportTable) {
+  Data = fixture("shim.wasm");
+  ASSERT_FALSE(Data.empty());
+  EXPECT_EQ(load()->runCommand(), 0u);
+  EXPECT_THROW(ComponentInstance::load(*RT, Data.data(), Data.size()), Error);
+}
+
+TEST_F(ComponentTest, ShimGuestAllocationSurvivesMemoryGrowth) {
+  auto Data = fixture("shim-io.wasm");
+  ASSERT_FALSE(Data.empty());
+  Config Options;
+  Options.Arguments = {"A", ""};
+  Options.Stdin = "B";
+  auto Load = [&] {
+    return ComponentInstance::load(*RT, Data.data(), Data.size(), 0, &Options);
+  };
+  EXPECT_EQ(Load()->runCommand(), 0u);
+  auto Settings = RT->getConfig();
+  Settings.DisableWasmMemoryMap = true;
+  RT = Runtime::newRuntime(Settings);
+  ASSERT_TRUE(RT);
+  EXPECT_EQ(Load()->runCommand(), 0u);
+
+  // Replace i32.const 1; memory.grow with call get-stdin or a bad pointer.
+  const Bytes Grow{0x41, 1, 0x40, 0, 0x41, 16, 0x74};
+  auto It = std::search(Data.begin(), Data.end(), Grow.begin(), Grow.end());
+  ASSERT_NE(It, Data.end());
+  for (Bytes Patch : {Bytes{0x10, 0, 1, 1}, Bytes{0x41, 0x7f, 1, 1}}) {
+    std::copy(Patch.begin(), Patch.end(), It);
+    auto Guest = Load();
+    EXPECT_THROW(Guest->runCommand(), Error);
+  }
+}
+
+TEST_F(ComponentTest, ChecksShimWidthAtEveryBoundary) {
+  const auto Original = fixture("shim-io.wasm");
+  const Bytes Sig{0x60, 3, 0x7f, 0x7e, 0x7f, 0};
+  // Guest, shim, fixup. Changing all three must still fail the WASI check.
+  for (unsigned Mask : {1u, 2u, 4u, 7u}) {
+    auto Data = Original;
+    auto It = Data.begin();
+    for (unsigned Bit : {1u, 2u, 4u}) {
+      It = std::search(It, Data.end(), Sig.begin(), Sig.end());
+      ASSERT_NE(It, Data.end());
+      if (Bit & Mask) {
+        It[3] = 0x7f;
+      }
+      It += Sig.size();
+    }
+    Config Options;
+    EXPECT_THROW(
+        ComponentInstance::load(*RT, Data.data(), Data.size(), 0, &Options),
+        Error);
+  }
+}
+
+TEST_P(WasiComponent, RejectsInvalidImportTable) {
+  const auto Original = fixture("shim.wasm");
+  auto Reject = [&](const Bytes &Pattern, size_t Offset, uint8_t Replacement) {
+    Data = Original;
+    auto It =
+        std::search(Data.begin(), Data.end(), Pattern.begin(), Pattern.end());
+    ASSERT_NE(It, Data.end());
+    It[Offset] = Replacement;
+    EXPECT_THROW(load(), Error);
+  };
+  // Forwarders must preserve arguments and call the corresponding slot.
+  Reject({0x20, 0, 0x41, 0, 0x11, 0, 0}, 0, 0x41);
+  Reject({0x20, 0, 0x41, 0, 0x11, 0, 0}, 3, 1);
+  // Wrong element offset, wrong allocator alias, cyclic binding, wrong bundle.
+  Reject({9, 7, 1, 0, 0x41, 0, 0x0b, 1, 0}, 5, 1);
+  Reject({3, 3, 0, 4, 1, 0}, 4, 0);
+  Reject({1, '0', 0, 2, 0, 2}, 3, 0);
+  Reject({0, 2, 1, 0, 0x12, 3}, 5, 1);
+}
+
 TEST_P(WasiComponent, NetworkCapabilitiesAreIndependent) {
   auto Denied = load();
   EXPECT_EQ(Denied->call("tcp", {}), ComponentValue(uint32_t(1)));
