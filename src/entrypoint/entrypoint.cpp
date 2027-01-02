@@ -75,6 +75,8 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
   for (size_t I = 0; I < Args.size(); ++I) {
     const auto &Value = Args[I].Value;
     switch (Args[I].Type) {
+    case WASMType::FUNCREF:
+    case WASMType::EXTERNREF:
     case WASMType::I32: {
       if (NumIntArgs < MaxIntRegs) {
         std::memcpy(Ints + NumIntArgs, &Value.I32, sizeof(int32_t));
@@ -139,6 +141,8 @@ void callNativeGeneral(Instance *Instance, GenericFunctionPointer FuncPtr,
   } else {
     UntypedValue &Value = Results[0].Value;
     switch (Results[0].Type) {
+    case WASMType::FUNCREF:
+    case WASMType::EXTERNREF:
     case WASMType::I32:
       Value.I32 = callNative_Int32(FuncPtr, ArgvNative, NumStackArgs,
                                    SkipInstanceProcessing);

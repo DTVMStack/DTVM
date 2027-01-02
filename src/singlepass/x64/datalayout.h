@@ -136,7 +136,7 @@ public:
     }
     const auto *ParamTypes = FuncType->getParamTypes();
     for (uint32_t I = 0; I < FuncType->NumParams; ++I) {
-      switch (ParamTypes[I]) {
+      switch (machineType(ParamTypes[I])) {
       case WASMType::I32:
         layoutParam<WASMType::I32>(IntParamCnt, StackTop, UpStackOffset);
         break;
@@ -170,7 +170,7 @@ public:
         Locals.emplace_back(Func->LocalTypes[I], Reg, 0);
         continue;
       }
-      switch (Func->LocalTypes[I]) {
+      switch (machineType(Func->LocalTypes[I])) {
       case WASMType::I32:
         layoutLocal<WASMType::I32>(StackTop);
         break;

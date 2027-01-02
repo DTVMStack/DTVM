@@ -749,52 +749,18 @@ private:
     _ ret();
   } // EmitEpilog
 
-  template <uint32_t SizeRegIndex>
-  void emitTableSize(uint32_t TblIdx, Operand EntryIdx) {
-    ZEN_ASSERT(EntryIdx.getType() == WASMType::I32);
-
-    ZEN_STATIC_ASSERT(sizeof(TableInstance::CurSize) == sizeof(uint32_t));
-    uint32_t SizeOffset = Ctx->Mod->getLayout().TableElemSizeOffset;
-    asmjit::x86::Mem SizeAddr(ABI.getModuleInstReg(), SizeOffset,
-                              sizeof(SizeOffset));
-    // compare entry_idx with sizeReg
-    if (EntryIdx.isReg()) {
-      ZEN_ASSERT(EntryIdx.isTempReg());
-      _ cmp(SizeAddr, EntryIdx.getRegRef<X64::I32>());
-    } else if (EntryIdx.isMem()) {
-      ZEN_ASSERT(EntryIdx.isTempMem());
-      auto SizeReg = Layout.getScopedTempReg<X64::I32, SizeRegIndex>();
-      _ mov(SizeReg, SizeAddr);
-      _ cmp(SizeReg, EntryIdx.getMem<X64::I32>());
-    } else if (EntryIdx.isImm()) {
-      _ cmp(SizeAddr, EntryIdx.getImm());
-    } else {
-      ZEN_ABORT();
-    }
-    _ jbe(getExceptLabel(ErrorCode::UndefinedElement));
-  }
-
   void emitTableGet(uint32_t TblIdx, Operand Elem, X64::GP ResRegNum) {
-    // place table[tbl_idx] to ScopedTempReg1
-    emitTableSize<ScopedTempReg0>(TblIdx, Elem);
-    auto InstReg = ABI.getModuleInstReg();
-    auto ResReg = X64Reg::getRegRef<X64::I32>(ResRegNum);
-    constexpr uint32_t Shift = 2;
-    uint32_t BaseOffset = Ctx->Mod->getLayout().TableElemBaseOffset;
-    // load table[tbl_idx].functions[elem] into register
-    if (Elem.isReg()) {
-      // elem is in reg, reuse this reg
-      _ mov(ResReg, asmjit::x86::ptr(InstReg, Elem.getRegRef<X64::I32>(), Shift,
-                                     BaseOffset));
-    } else if (Elem.isMem()) {
-      // elem  is on stack, load it and save to ScopedTempReg0
-      auto ElemReg = Layout.getScopedTempReg<X64::I32, ScopedTempReg0>();
-      _ mov(ElemReg, Elem.getMem<X64::I32>());
-      _ mov(ResReg, asmjit::x86::ptr(InstReg, ElemReg, Shift, BaseOffset));
-    } else if (Elem.isImm()) {
-      _ mov(ResReg, asmjit::x86::Mem(InstReg, Elem.getImm() * sizeof(uint32_t) +
-                                                  BaseOffset));
-    }
+    ZEN_ASSERT(Elem.getType() == WASMType::I32);
+    auto Tables = Layout.getScopedTempReg<X64::I64, ScopedTempReg1>();
+    auto Index = X64Reg::getRegRef<X64::I32>(ResRegNum);
+    const uint32_t Offset = sizeof(TableInstance) * TblIdx;
+    // Growth can relocate Elements even for table zero.
+    _ mov(Tables, asmjit::x86::ptr(ABI.getModuleInstReg(), TablesOffset));
+    mov<X64::I32>(ResRegNum, Elem);
+    _ cmp(Index, asmjit::x86::ptr(Tables, Offset + TableSizeOffset));
+    _ jae(getExceptLabel(ErrorCode::UndefinedElement));
+    _ mov(Tables, asmjit::x86::ptr(Tables, Offset + TableBaseOffset));
+    _ mov(Index, asmjit::x86::ptr(Tables, Index, 2));
   }
 
 public:

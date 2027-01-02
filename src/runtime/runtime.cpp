@@ -644,7 +644,8 @@ void Runtime::callWasmFunctionOnPhysStack(
     Instance &Inst, uint32_t FuncIdx, const std::vector<TypedValue> &Args,
     std::vector<common::TypedValue> &Results) noexcept {
   if (getConfig().Mode == RunMode::InterpMode ||
-      Inst.getModule()->usesReferenceTypes()) {
+      (getConfig().Mode == RunMode::MultipassMode &&
+       Inst.getModule()->usesReferenceTypes())) {
     callWasmFunctionInInterpMode(Inst, FuncIdx, Args, Results);
   } else {
 #ifdef ZEN_ENABLE_JIT
@@ -729,9 +730,9 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
       Inst.clearError();
     } else {
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
-      if (!Inst.getModule()->usesReferenceTypes() &&
-          (Config.Mode == RunMode::SinglepassMode ||
-           Config.Mode == RunMode::MultipassMode)) {
+      if (Config.Mode == RunMode::SinglepassMode ||
+          (Config.Mode == RunMode::MultipassMode &&
+           !Inst.getModule()->usesReferenceTypes())) {
         Inst.dumpCallStackOnJIT();
       }
 #endif

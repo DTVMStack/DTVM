@@ -450,10 +450,10 @@ void Instance::setExecutionError(const Error &NewErr, uint32_t IgnoredDepth,
   }
 
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
-  if (Mod->usesReferenceTypes())
-    return;
   auto Mode = getRuntime()->getConfig().Mode;
   using common::RunMode;
+  if (Mode == RunMode::MultipassMode && Mod->usesReferenceTypes())
+    return;
 #ifdef ZEN_USE_LLVM_IR
   // LLVM Wasm bodies record their own frames during explicit error returns.
   if (Mode == RunMode::MultipassMode) {
@@ -522,6 +522,37 @@ void Instance::memoryFillOnJIT(Instance *Inst, uint32_t Dst, uint32_t Val,
   if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
     triggerInstanceExceptionOnJIT(Inst, Err);
   }
+}
+
+// Stack handles use zero for null; table slots use UINT32_MAX.
+uint32_t Instance::tableGetOnJIT(Instance *Inst, uint32_t TableIdx,
+                                 uint32_t Index) {
+  auto *Table = Inst->getTableInst(TableIdx);
+  if (Index >= Table->CurSize) {
+    triggerInstanceExceptionOnJIT(Inst, ErrorCode::UndefinedElement);
+    return 0;
+  }
+  return Table->Elements[Index] + 1;
+}
+
+uint32_t Instance::tableSizeOnJIT(Instance *Inst, uint32_t TableIdx) {
+  return Inst->getTableInst(TableIdx)->CurSize;
+}
+
+uint32_t Instance::tableGrowOnJIT(Instance *Inst, uint32_t TableIdx,
+                                  uint32_t Value, uint32_t Delta) {
+  return Inst->tableGrow(TableIdx, Delta, Value - 1);
+}
+
+void Instance::tableFillOnJIT(Instance *Inst, uint32_t TableIdx, uint32_t Dst,
+                              uint32_t Value, uint32_t Len) {
+  auto *Table = Inst->getTableInst(TableIdx);
+  if (uint64_t(Dst) + Len > Table->CurSize) {
+    triggerInstanceExceptionOnJIT(Inst, ErrorCode::UndefinedElement);
+    return;
+  }
+  if (Len)
+    std::fill_n(Table->Elements + Dst, Len, Value - 1);
 }
 
 void Instance::tableInitOnJIT(Instance *Inst, uint32_t TableIdx,

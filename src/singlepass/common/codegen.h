@@ -47,7 +47,7 @@ public:
   ArgumentInfo(TypeEntry *Type) {
     ZEN_ASSERT(Type);
     uint32_t ArgNum = Type->NumParams;
-    RetType = Type->getNativeReturnType();
+    RetType = machineType(Type->getNativeReturnType());
     uint32_t GpNum = 0;
     uint32_t FpNum = 0;
     uint32_t StkSize = OnePassABI::ActualStackOffset;
@@ -65,7 +65,7 @@ public:
 
     const WASMType *ParamTypes = Type->getParamTypes();
     for (uint32_t I = 0; I < ArgNum; ++I) {
-      switch (ParamTypes[I]) {
+      switch (machineType(ParamTypes[I])) {
       case WASMType::I32:
         layoutArgument<WASMType::I32>(GpNum, StkSize);
         break;
@@ -338,7 +338,7 @@ public:
                          createLabel(), 0);
       return;
     }
-    WASMType RetType = Type->getNativeReturnType();
+    WASMType RetType = machineType(Type->getNativeReturnType());
     // Use stack operand instead of register operand, as return values of
     // function/block have relatively long lifetime and may hold registers
     // for too long.
@@ -504,7 +504,7 @@ public:
       ParamSlots.push_back(getTempStackOperand(ParamTypes[I]));
     }
     for (uint32_t I = 0; I < NumParams; ++I) {
-      makeAssignment<ScopedTempReg0>(ParamTypes[I], ParamSlots[I],
+      makeAssignment<ScopedTempReg0>(machineType(ParamTypes[I]), ParamSlots[I],
                                      EntryParams[I]);
     }
     // Defer entry FLAG_TEMP_MEM releases until block exit to preserve
@@ -773,6 +773,7 @@ public:
   }
 
   Operand loadResult(uint32_t Index, WASMType Type) {
+    Type = machineType(Type);
     Operand Ret = getTempOperand(Type);
     makeAssignment(Type, Ret, resultSlot(Index, Type));
     return Ret;
@@ -890,6 +891,69 @@ public:
 
   void handleMemoryFill(Operand Dst, Operand Val, Operand Len) {
     self().handleMemoryFillImpl(Dst, Val, Len);
+  }
+
+  Operand handleRefNull(WASMType) { return handleConst<WASMType::I32>(0); }
+  Operand handleRefFunc(uint32_t Index) {
+    return handleConst<WASMType::I32>(Index + 1);
+  }
+  Operand handleRefIsNull(Operand Value) {
+    return handleCompareOp<WASMType::I32, CompareOperator::CO_EQZ>(Value,
+                                                                   Operand());
+  }
+
+  template <typename Result, typename... Params>
+  Operand emitTableCall(Result (*Helper)(Instance *, Params...),
+                        const std::vector<Operand> &Args) {
+    static TypeEntry Sig = [] {
+      static_assert((std::is_same_v<Params, uint32_t> && ...));
+      static_assert(std::is_void_v<Result> || std::is_same_v<Result, uint32_t>);
+      TypeEntry T{};
+      static_assert(sizeof...(Params) <= std::size(T.ParamTypesVec));
+      T.NumParams = T.NumParamCells = sizeof...(Params);
+      for (unsigned I = 0; I < T.NumParams; ++I)
+        T.ParamTypesVec[I] = WASMType::I32;
+      if constexpr (!std::is_void_v<Result>) {
+        T.NumReturns = T.NumReturnCells = 1;
+        T.ReturnTypes[0] = WASMType::I32;
+      }
+      return T;
+    }();
+    static const ArgumentInfo Info(&Sig);
+    return emitCall(
+        Info, Args, [this] { self().saveGasVal(); },
+        [this, Helper] { self().callAbsolute(uintptr_t(Helper)); },
+        [this] {
+          self().loadGasVal();
+          self().checkCallException(true);
+        });
+  }
+
+  Operand handleTableGet(uint32_t Table, Operand Index) {
+    return emitTableCall(Instance::tableGetOnJIT,
+                         {handleConst<WASMType::I32>(Table), Index});
+  }
+
+  void handleTableSet(uint32_t Table, Operand Index, Operand Value) {
+    emitTableCall(Instance::tableFillOnJIT,
+                  {handleConst<WASMType::I32>(Table), Index, Value,
+                   handleConst<WASMType::I32>(1)});
+  }
+
+  Operand handleTableSize(uint32_t Table) {
+    return emitTableCall(Instance::tableSizeOnJIT,
+                         {handleConst<WASMType::I32>(Table)});
+  }
+
+  Operand handleTableGrow(uint32_t Table, Operand Value, Operand Delta) {
+    return emitTableCall(Instance::tableGrowOnJIT,
+                         {handleConst<WASMType::I32>(Table), Value, Delta});
+  }
+
+  void handleTableFill(uint32_t Table, Operand Dst, Operand Value,
+                       Operand Len) {
+    emitTableCall(Instance::tableFillOnJIT,
+                  {handleConst<WASMType::I32>(Table), Dst, Value, Len});
   }
 
   void handleTableInit(uint32_t TableIdx, uint32_t ElemIdx, Operand Dst,
@@ -1166,7 +1230,7 @@ protected:
   }
 
   Operand getTempStackOperand(WASMType Type) {
-    return getTempStackOperand(Type, getWASMTypeSize(Type));
+    return getTempStackOperand(machineType(Type), getWASMTypeSize(Type));
   }
 
   // Get return register operand

@@ -308,6 +308,17 @@ Update these assertions when changing `Instance` layout.
 | `GasLimitExceeded` | Gas exhausted | `handleGasCall` check |
 | `Unreachable` | Unreachable instruction | `handleUnreachableImpl` |
 
+## References and tables
+
+After validation, SinglePass uses the i32 ABI for nullable reference handles,
+including locals, globals, block values, parameters and results. Declared
+signatures remain distinct for indirect-call checks. Zero denotes null;
+the instance helpers convert between handles and zero-based table entries
+(null is UINT32_MAX in a table). Indirect calls reload the selected table's
+live size and element pointer, including table zero after growth. Modules
+using these extensions bypass precompilation and the code cache. Wasm 1.0
+and dWasm validation still permit only the MVP table model.
+
 ## Compatibility Strategy
 
 ### Build Options

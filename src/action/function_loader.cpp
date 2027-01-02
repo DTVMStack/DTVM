@@ -1318,7 +1318,7 @@ void FunctionLoader::selectLoopLocals() {
       }
       continue;
     }
-    if (Depth == 0) {
+    if (Depth == 0 || isReferenceType(Type)) {
       continue;
     }
 
