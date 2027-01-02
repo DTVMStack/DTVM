@@ -4,6 +4,9 @@
 #ifndef WASM_FRONTEND_WASM_MIR_COMPILER_H
 #define WASM_FRONTEND_WASM_MIR_COMPILER_H
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+#include "action/simd.h"
+#endif
 #include "compiler/context.h"
 #include "compiler/lazy_initial_ra_policy.h"
 #include "compiler/mir/constants.h"
@@ -312,6 +315,9 @@ public:
 
   // ==================== Parametric Instruction Handlers ====================
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+  Operand handleSIMD(const zen::action::simd::Instruction &Inst, Operand *Args);
+#endif
   Operand handleSelect(Operand CondOp, Operand LHSOp, Operand RHSOp);
 
   // ==================== Variable Instruction Handlers ====================
@@ -774,7 +780,23 @@ private:
 
   MInstruction *extractOperand(const Operand &Opnd);
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+  // A vector operand owns two consecutive i64 variables, low word first.
+  std::vector<uint32_t> LocalIndices;
+  MInstruction *readWord(Operand Vec, unsigned Word);
+  void writeWord(Operand Vec, unsigned Word, MInstruction *Value);
+  Operand loadVector(uint64_t Offset);
+  void storeVector(uint64_t Offset, Operand Vec);
+#endif
+
   Operand createTempStackOperand(WASMType Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (Type == WASMType::V128) {
+      auto *Lo = CurFunc->createVariable(&Ctx.I64Type);
+      CurFunc->createVariable(&Ctx.I64Type);
+      return Operand(Lo, Type);
+    }
+#endif
     MType *Mtype = Ctx.getMIRTypeFromWASMType(Type);
     Variable *TempVar = CurFunc->createVariable(Mtype);
     ZEN_ASSERT(TempVar->getVarIdx() < CurFunc->getNumVariables());
@@ -842,11 +864,19 @@ private:
                  const std::vector<Operand> &Args, bool IsImportOrIndirect,
                  [[maybe_unused]] MInstruction *IndirectFuncIdx = nullptr) {
     // ensure the first argument is the instance pointer
-    CompileVector<MInstruction *> MIRArgs(Args.size() + 1, Ctx.MemPool);
-    MIRArgs[0] =
-        createInstruction<DreadInstruction>(false, createVoidPtrType(), 0);
-    for (size_t I = 0, E = Args.size(); I < E; ++I) {
-      MIRArgs[I + 1] = extractOperand(Args[I]);
+    CompileVector<MInstruction *> MIRArgs(Ctx.MemPool);
+    MIRArgs.reserve(Args.size() + 1);
+    MIRArgs.push_back(
+        createInstruction<DreadInstruction>(false, createVoidPtrType(), 0));
+    for (const auto &Arg : Args) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+      if (Arg.getType() == WASMType::V128) {
+        MIRArgs.push_back(readWord(Arg, 0));
+        MIRArgs.push_back(readWord(Arg, 1));
+        continue;
+      }
+#endif
+      MIRArgs.push_back(extractOperand(Arg));
     }
     WASMType Wtype = ArgInfo.getReturnType();
     MType *Mtype = Ctx.getMIRTypeFromWASMType(Wtype);

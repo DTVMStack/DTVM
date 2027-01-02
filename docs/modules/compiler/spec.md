@@ -1943,3 +1943,12 @@ Both loop OSR and private tiering default to off on ARM64. When both are
 enabled, a successful SinglePass body with an OSR site owns promotion.
 Only if no such body is available may the resolver install a private
 entry gate. Repeated calls must retain the published optimized target.
+
+### Opt-in fixed-width SIMD
+
+With `ZEN_ENABLE_WASM_SIMD`, MultiPass represents each v128 as adjacent
+low/high i64 words, including parameters. Vector returns use the instance
+tuple ABI even at arity one. Complex lane operations call native helpers
+using three temporary result slots; snapshot live values before reusing
+the slots. Helpers must not re-enter guest code. No vector import ABI or
+relaxed SIMD is enabled.

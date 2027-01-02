@@ -165,3 +165,34 @@ jobs:
           for runner in ubuntu-24.04-arm macos-26; do
             diff -u native-evm-ubuntu-24.04/results.json "native-evm-$runner/results.json"
           done
+
+  multipass-simd:
+    name: MultiPass SIMD (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build and exercise native fixed-width SIMD
+        run: |
+          case "${{ matrix.runner }}:$(uname -m)" in
+            ubuntu-24.04:x86_64|ubuntu-24.04-arm:aarch64) ;;
+            *) exit 1 ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y llvm-15-dev libffi-dev libncurses-dev libxml2-dev libzstd-dev zlib1g-dev ninja-build wabt
+          git -C tests/wast/spec apply ../spec.patch
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DLLVM_DIR="$(llvm-config-15 --cmakedir)" \
+            -DZEN_ENABLE_SINGLEPASS_JIT=OFF -DZEN_ENABLE_MULTIPASS_JIT=ON \
+            -DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_CPU_EXCEPTION=OFF -DZEN_ENABLE_SPEC_TEST=ON
+          cmake --build build --target specUnitTests --parallel 3
+          file build/specUnitTests
+          build/specUnitTests --mode multipass --num-multipass-threads 2
+          build/specUnitTests --mode multipass --category simd --enable-multipass-lazy
+          python3 .ci/check_multipass_simd.py build

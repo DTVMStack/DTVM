@@ -3,6 +3,9 @@
 
 #include "action/simd.h"
 #include "common/errors.h"
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+#include "runtime/instance.h"
+#endif
 #include "utils/wasm.h"
 #include <algorithm>
 #include <cmath>
@@ -772,6 +775,36 @@ Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
   }
 }
 } // namespace
+
+#ifdef ZEN_ENABLE_MULTIPASS_JIT
+// Slots hold one value each. Never call guest code while borrowing them.
+void runCompiled(runtime::Instance *Instance, uint32_t Opcode, uint32_t Offset,
+                 uint32_t Lane) {
+  auto Inst = signature(Opcode);
+  Inst.Offset = Offset;
+  Inst.Lane = Lane;
+  auto *Slots = Instance->getResultSlots();
+  Vector Args[3];
+  for (unsigned I = 0; I < 3; ++I)
+    std::memcpy(Args[I].Data, Slots + I * sizeof(UntypedValue),
+                getWASMTypeCellNum(Inst.Args[I]) * 4);
+  if (Opcode == I8X16_SHUFFLE)
+    Inst.Bytes = Slots + 2 * sizeof(UntypedValue);
+  Vector Result;
+  if (Inst.Width) {
+    auto &Mem = Instance->getDefaultMemoryInst();
+    if (uint64_t(Args[0].get<uint32_t>()) + Offset + Inst.Width > Mem.MemSize) {
+      runtime::Instance::triggerInstanceExceptionOnJIT(
+          Instance, ErrorCode::OutOfBoundsMemory);
+      return;
+    }
+    Result = memoryOp(Inst, Args[0], Args[1], Mem.MemBase, Mem.MemSize);
+  } else {
+    Result = evaluate(Inst, Args[0], Args[1], Args[2]);
+  }
+  std::memcpy(Slots, Result.Data, sizeof(Result.Data));
+}
+#endif
 
 void execute(const Instruction &Inst, uint32_t *&Stack, uint8_t *Memory,
              uint64_t Size) {

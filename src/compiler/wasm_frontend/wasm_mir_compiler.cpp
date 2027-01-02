@@ -13,6 +13,7 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/DivisionByConstantInfo.h"
 #include "llvm/Support/MathExtras.h"
+#include <functional>
 
 namespace COMPILER {
 
@@ -76,12 +77,19 @@ void buildAllMIRFuncTypes(WasmFrontendContext &Context, MModule &MMod,
 
   for (uint32_t I = 0; I < NumInternalFunctions; ++I) {
     TypeEntry *FuncType = WasmMod.getFunctionType(I + NumImportFunctions);
-    CompileVector<MType *> MParamTypes(FuncType->NumParams + 1,
-                                       Context.ThreadMemPool);
-    MParamTypes[0] = MPointerType::create(Context, Context.VoidType);
+    CompileVector<MType *> MParamTypes(Context.ThreadMemPool);
+    MParamTypes.reserve(FuncType->NumParams + 1);
+    MParamTypes.push_back(MPointerType::create(Context, Context.VoidType));
     const WASMType *ParamTypes = FuncType->getParamTypes();
     for (uint32_t J = 0; J < FuncType->NumParams; ++J) {
-      MParamTypes[J + 1] = Context.getMIRTypeFromWASMType(ParamTypes[J]);
+#ifdef ZEN_ENABLE_WASM_SIMD
+      if (ParamTypes[J] == WASMType::V128) {
+        MParamTypes.push_back(&Context.I64Type);
+        MParamTypes.push_back(&Context.I64Type);
+        continue;
+      }
+#endif
+      MParamTypes.push_back(Context.getMIRTypeFromWASMType(ParamTypes[J]));
     }
     MType *MRetType =
         Context.getMIRTypeFromWASMType(FuncType->getNativeReturnType());
@@ -246,8 +254,30 @@ void FunctionMirBuilder::initFunction(
     return;
   }
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (Ctx.getWasmMod().getFeatures().SIMD) {
+    uint32_t Index = wasmLocalVarOffset();
+    for (uint32_t I = 0; I < Type.NumParams + Code.NumLocals; ++I) {
+      LocalIndices.push_back(Index);
+      auto Ty =
+          I < Type.NumParams
+              ? Type.getParamTypes()[I]
+              : static_cast<WASMType>(Code.LocalTypes[I - Type.NumParams]);
+      Index += Ty == WASMType::V128 ? 2 : 1;
+    }
+    LocalIndices.push_back(Index);
+  }
+#endif
   for (uint32_t I = 0; I < Code.NumLocals; ++I) {
     WASMType Type = (WASMType)Code.LocalTypes[I];
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (Type == WASMType::V128) {
+      Operand Local = createTempStackOperand(Type);
+      for (unsigned J = 0; J < 2; ++J)
+        writeWord(Local, J, createIntConstInstruction(&Ctx.I64Type, 0));
+      continue;
+    }
+#endif
     MType *MTy = Ctx.getMIRTypeFromWASMType(Type);
 
     Variable *Var = CurFunc->createVariable(MTy);
@@ -503,6 +533,13 @@ void FunctionMirBuilder::makeAssignment(WASMType Type, const Operand &LHS,
                                         const Operand &RHS) {
   ZEN_ASSERT(Type == LHS.getType());
   ZEN_ASSERT(Type == RHS.getType());
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (Type == WASMType::V128) {
+    for (unsigned I = 0; I < 2; ++I)
+      writeWord(LHS, I, readWord(RHS, I));
+    return;
+  }
+#endif
   Variable *Var = LHS.getVar();
   ZEN_ASSERT(Var);
   MInstruction *Val = extractOperand(RHS);
@@ -603,6 +640,14 @@ void FunctionMirBuilder::pushParamReads(
     std::vector<Operand> &OutPushedParams) {
   OutPushedParams.reserve(ParamVars.size());
   for (const Operand &Param : ParamVars) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (Param.getType() == WASMType::V128) {
+      auto Snapshot = createTempStackOperand(Param.getType());
+      makeAssignment(Param.getType(), Snapshot, Param);
+      OutPushedParams.push_back(Snapshot);
+      continue;
+    }
+#endif
     MType *MTy = Param.getVar()->getType();
     MInstruction *Val = extractOperand(Param);
     MInstruction *SafeVal = protectUnsafeValue(Val, MTy);
@@ -897,6 +942,10 @@ void FunctionMirBuilder::handleBranchTable(
 FunctionMirBuilder::Operand FunctionMirBuilder::loadResult(uint32_t Index,
                                                            WASMType Type) {
   const auto &Layout = Ctx.getWasmMod().getLayout();
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (Type == WASMType::V128)
+    return loadVector(Layout.GlobalVarBaseOffset + Layout.resultOffset(Index));
+#endif
   MType *Ty = Ctx.getMIRTypeFromWASMType(Type);
   auto *Value = getInstanceElement(Ty, Layout.GlobalVarBaseOffset +
                                            Layout.resultOffset(Index));
@@ -905,6 +954,11 @@ FunctionMirBuilder::Operand FunctionMirBuilder::loadResult(uint32_t Index,
 
 void FunctionMirBuilder::storeResult(uint32_t Index, Operand Value) {
   const auto &Layout = Ctx.getWasmMod().getLayout();
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (Value.getType() == WASMType::V128)
+    return storeVector(Layout.GlobalVarBaseOffset + Layout.resultOffset(Index),
+                       Value);
+#endif
   setInstanceElement(Ctx.getMIRTypeFromWASMType(Value.getType()),
                      extractOperand(Value),
                      Layout.GlobalVarBaseOffset + Layout.resultOffset(Index));
@@ -1209,11 +1263,144 @@ void FunctionMirBuilder::checkCallException(bool IsImportOrIndirect) {
 #endif // ZEN_ENABLE_CPU_EXCEPTION
 }
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+MInstruction *FunctionMirBuilder::readWord(Operand Vec, unsigned Word) {
+  return createInstruction<DreadInstruction>(false, &Ctx.I64Type,
+                                             Vec.getVar()->getVarIdx() + Word);
+}
+
+void FunctionMirBuilder::writeWord(Operand Vec, unsigned Word,
+                                   MInstruction *Value) {
+  createInstruction<DassignInstruction>(true, &Ctx.VoidType, Value,
+                                        Vec.getVar()->getVarIdx() + Word);
+}
+
+FunctionMirBuilder::Operand FunctionMirBuilder::loadVector(uint64_t Offset) {
+  Operand Result = createTempStackOperand(WASMType::V128);
+  for (unsigned I = 0; I < 2; ++I)
+    writeWord(Result, I, getInstanceElement(&Ctx.I64Type, Offset + 8 * I));
+  return Result;
+}
+
+void FunctionMirBuilder::storeVector(uint64_t Offset, Operand Vec) {
+  for (unsigned I = 0; I < 2; ++I)
+    setInstanceElement(&Ctx.I64Type, readWord(Vec, I), Offset + 8 * I);
+}
+
+// Select the packed operation at compile time. Keep the helper ABI independent
+// of host vector calling conventions and avoid alignment assumptions on slots.
+template <typename Lane, typename Op> static void packedBinary(Instance *Inst) {
+  typedef Lane Packed __attribute__((vector_size(16)));
+  Packed A, B;
+  auto *Slots = Inst->getResultSlots();
+  std::memcpy(&A, Slots, sizeof(A));
+  std::memcpy(&B, Slots + sizeof(common::UntypedValue), sizeof(B));
+  Packed Result = Op{}(A, B);
+  std::memcpy(Slots, &Result, sizeof(Result));
+}
+
+FunctionMirBuilder::Operand
+FunctionMirBuilder::handleSIMD(const zen::action::simd::Instruction &Inst,
+                               Operand *Args) {
+  enum : uint32_t {
+#define SIMD_OP(Name, Code, ...) Name = Code,
+#include "common/wasm_defs/simd.def"
+#undef SIMD_OP
+  };
+
+  if (Inst.Bytes) {
+    Operand Literal = createTempStackOperand(WASMType::V128);
+    for (unsigned I = 0; I < 2; ++I) {
+      uint64_t Word;
+      std::memcpy(&Word, Inst.Bytes + 8 * I, sizeof(Word));
+      writeWord(Literal, I, createIntConstInstruction(&Ctx.I64Type, Word));
+    }
+    if (Inst.Opcode == V128_CONST)
+      return Literal;
+    storeResult(2, Literal); // shuffle mask
+  }
+
+  auto Binary = [&](auto Op) {
+    Operand Result = createTempStackOperand(WASMType::V128);
+    for (unsigned I = 0; I < 2; ++I)
+      writeWord(Result, I,
+                createInstruction<BinaryInstruction>(false, Op, &Ctx.I64Type,
+                                                     readWord(Args[0], I),
+                                                     readWord(Args[1], I)));
+    return Result;
+  };
+  auto Packed = [&](void (*Fn)(Instance *)) {
+    storeResult(0, Args[0]);
+    storeResult(1, Args[1]);
+    emitRuntimeVoidCall(uint64_t(Fn), {}, false);
+    return loadResult(0, WASMType::V128);
+  };
+  switch (Inst.Opcode) {
+  case I8X16_ADD:
+    return Packed(packedBinary<uint8_t, std::plus<>>);
+  case I8X16_SUB:
+    return Packed(packedBinary<uint8_t, std::minus<>>);
+  case I16X8_ADD:
+    return Packed(packedBinary<uint16_t, std::plus<>>);
+  case I16X8_SUB:
+    return Packed(packedBinary<uint16_t, std::minus<>>);
+  case I16X8_MUL:
+    return Packed(packedBinary<uint16_t, std::multiplies<>>);
+  case I32X4_ADD:
+    return Packed(packedBinary<uint32_t, std::plus<>>);
+  case I32X4_SUB:
+    return Packed(packedBinary<uint32_t, std::minus<>>);
+  case I32X4_MUL:
+    return Packed(packedBinary<uint32_t, std::multiplies<>>);
+  case V128_AND:
+    return Binary(OP_and);
+  case V128_OR:
+    return Binary(OP_or);
+  case V128_XOR:
+    return Binary(OP_xor);
+  case I64X2_ADD:
+    return Binary(OP_add);
+  case I64X2_SUB:
+    return Binary(OP_sub);
+  case I64X2_MUL:
+    return Binary(OP_mul);
+  case I64X2_EXTRACT_LANE:
+    return Operand(readWord(Args[0], Inst.Lane), WASMType::I64);
+  default:
+    break;
+  }
+
+  // Complex lanes share the validated arithmetic and memory semantics. Each
+  // operand has already been snapshotted, so no helper result aliases a call.
+  for (unsigned I = 0; I < 3; ++I)
+    if (Inst.Args[I] != WASMType::VOID)
+      storeResult(I, Args[I]);
+  emitRuntimeVoidCall(uint64_t(zen::action::simd::runCompiled),
+                      {createIntConstInstruction(&Ctx.I32Type, Inst.Opcode),
+                       createIntConstInstruction(&Ctx.I32Type, Inst.Offset),
+                       createIntConstInstruction(&Ctx.I32Type, Inst.Lane)},
+                      Inst.Width != 0);
+  return Inst.Result == WASMType::VOID ? Operand() : loadResult(0, Inst.Result);
+}
+#endif
+
 // ==================== Parametric Instruction Handlers ====================
 
 FunctionMirBuilder::Operand
 FunctionMirBuilder::handleSelect(Operand CondOp, Operand LHSOp, Operand RHSOp) {
   WASMType Wtype = LHSOp.getType();
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (Wtype == WASMType::V128) {
+    auto Result = createTempStackOperand(Wtype);
+    auto *Cond = makeReusableValue(extractOperand(CondOp), &Ctx.I32Type);
+    for (unsigned I = 0; I < 2; ++I)
+      writeWord(Result, I,
+                createInstruction<SelectInstruction>(false, &Ctx.I64Type, Cond,
+                                                     readWord(LHSOp, I),
+                                                     readWord(RHSOp, I)));
+    return Result;
+  }
+#endif
   MType *MTy = Ctx.getMIRTypeFromWASMType(Wtype);
 
   MInstruction *Cond = extractOperand(CondOp);
@@ -1246,8 +1433,21 @@ void FunctionMirBuilder::handleSetLocalVar(Variable *Var, Operand Val) {
 
 FunctionMirBuilder::Operand
 FunctionMirBuilder::handleGetLocal(uint32_t LocalIdx) {
-  // skip instance (and LiveLocals* in OSR mode)
-  LocalIdx += wasmLocalVarOffset();
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (!LocalIndices.empty()) {
+    auto Index = LocalIndices[LocalIdx];
+    if (LocalIndices[LocalIdx + 1] == Index + 2) {
+      auto Result = createTempStackOperand(WASMType::V128);
+      for (unsigned I = 0; I < 2; ++I)
+        writeWord(Result, I,
+                  createInstruction<DreadInstruction>(false, &Ctx.I64Type,
+                                                      Index + I));
+      return Result;
+    }
+    LocalIdx = Index;
+  } else
+#endif
+    LocalIdx += wasmLocalVarOffset();
   ZEN_ASSERT(LocalIdx < CurFunc->getNumVariables());
   MType *MTy = CurFunc->getVariableType(LocalIdx);
   WASMType Wtype = Ctx.getWASMTypeFromMIRType(MTy);
@@ -1258,18 +1458,51 @@ FunctionMirBuilder::handleGetLocal(uint32_t LocalIdx) {
 }
 
 void FunctionMirBuilder::handleSetLocal(uint32_t LocalIdx, Operand Val) {
-  // skip instance (and LiveLocals* in OSR mode)
-  LocalIdx += wasmLocalVarOffset();
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (!LocalIndices.empty()) {
+    auto Index = LocalIndices[LocalIdx];
+    if (Val.getType() == WASMType::V128) {
+      for (unsigned I = 0; I < 2; ++I)
+        createInstruction<DassignInstruction>(true, &Ctx.VoidType,
+                                              readWord(Val, I), Index + I);
+      return;
+    }
+    LocalIdx = Index;
+  } else
+#endif
+    LocalIdx += wasmLocalVarOffset();
   ZEN_ASSERT(LocalIdx < CurFunc->getNumVariables());
 
   createInstruction<DassignInstruction>(true, &(Ctx.VoidType),
                                         extractOperand(Val), LocalIdx);
 }
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+// Resolve the global at execution time: a linked mutable global may refer
+// to a cell outside the instance's inline globals.
+static void readVectorGlobal(Instance *Inst, uint32_t Index) {
+  std::memcpy(Inst->getResultSlots(), Inst->getGlobalAddr(Index),
+              sizeof(common::V128));
+}
+
+static void writeVectorGlobal(Instance *Inst, uint32_t Index) {
+  std::memcpy(Inst->getGlobalAddr(Index), Inst->getResultSlots(),
+              sizeof(common::V128));
+}
+#endif
+
 FunctionMirBuilder::Operand
 FunctionMirBuilder::handleGetGlobal(uint32_t GlobalIdx) {
   const auto [WType, Offset] =
       Ctx.getWasmMod().getLayout().getGlobalTypeAndOffset(GlobalIdx);
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (WType == WASMType::V128) {
+    emitRuntimeVoidCall(uint64_t(readVectorGlobal),
+                        {createIntConstInstruction(&Ctx.I32Type, GlobalIdx)},
+                        false);
+    return loadResult(0, WType);
+  }
+#endif
   MType *ValType = Ctx.getMIRTypeFromWASMType(WType);
   MInstruction *GlobalVal = getInstanceElement(ValType, Offset);
   MInstruction *SafeGlobalVal = protectUnsafeValue(GlobalVal, ValType);
@@ -1279,6 +1512,15 @@ FunctionMirBuilder::handleGetGlobal(uint32_t GlobalIdx) {
 void FunctionMirBuilder::handleSetGlobal(uint32_t GlobalIdx, Operand Val) {
   const auto [WType, Offset] =
       Ctx.getWasmMod().getLayout().getGlobalTypeAndOffset(GlobalIdx);
+#ifdef ZEN_ENABLE_WASM_SIMD
+  if (WType == WASMType::V128) {
+    storeResult(0, Val);
+    emitRuntimeVoidCall(uint64_t(writeVectorGlobal),
+                        {createIntConstInstruction(&Ctx.I32Type, GlobalIdx)},
+                        false);
+    return;
+  }
+#endif
   MType *ValType = Ctx.getMIRTypeFromWASMType(WType);
   MInstruction *Value = extractOperand(Val);
   setInstanceElement(ValType, Value, Offset);

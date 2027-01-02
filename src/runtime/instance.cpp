@@ -99,6 +99,11 @@ void Module::InstanceLayout::compute() {
   for (uint32_t I = 0; I < Mod.NumTypes; ++I) {
     MaxResults = std::max(MaxResults, Mod.TypeTable[I].NumReturns);
   }
+#if defined(ZEN_ENABLE_WASM_SIMD) && defined(ZEN_ENABLE_MULTIPASS_JIT)
+  // Compiled SIMD helpers borrow three slots between guest calls.
+  if (Mod.getFeatures().SIMD)
+    MaxResults = std::max<uint16_t>(MaxResults, 3);
+#endif
   GlobalVarSize = resultOffset(MaxResults > 1 ? MaxResults : 0);
   TableInstancesSize = ZEN_ALIGN(sizeof(TableInstance) * NumTables, Alignment);
   TableElemsSize = 0;

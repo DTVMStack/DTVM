@@ -170,6 +170,10 @@ struct TypeEntry final {
 
   // Multi-result functions use instance slots, not a native return register.
   WASMType getNativeReturnType() const {
+#if defined(ZEN_ENABLE_WASM_SIMD) && defined(ZEN_ENABLE_MULTIPASS_JIT)
+    if (NumReturns == 1 && ReturnTypes[0] == WASMType::V128)
+      return WASMType::VOID;
+#endif
     return NumReturns == 1 ? ReturnTypes[0] : WASMType::VOID;
   }
 
