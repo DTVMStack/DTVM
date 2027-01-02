@@ -134,8 +134,10 @@ bounded sample; the budget is elapsed compilation time, not a hard deadline.
 
 ## Precompiled Wasm
 
-On supported builds, `--precompile OUTPUT` and `--load-precompiled` are
-mutually exclusive. Only explicit load accepts native artifacts; optional
+On supported builds, `compile INPUT -o OUTPUT` and `run-precompiled INPUT`
+select the same paths as the mutually exclusive `--precompile OUTPUT` and
+`--load-precompiled` flags. The command must come first, immediately followed
+by the input. Only explicit load accepts native artifacts; optional
 `--expected-wasm PATH` validates cache freshness. See the
 [user guide](../../user-guide.md#precompiled-wasm) for the trust boundary.
 

@@ -247,8 +247,8 @@ and run the result in a new process on the same target.
 **Only load artifacts you trust as native executables.**
 
 ```sh
-dtvm i32.wasm --precompile i32.dtvm
-dtvm i32.dtvm --load-precompiled -f add --args 2 3
+dtvm compile i32.wasm -o i32.dtvm
+dtvm run-precompiled i32.dtvm -f add --args 2 3
 ```
 
 See [artifact compatibility and the C++ API](docs/user-guide.md#precompiled-wasm).
