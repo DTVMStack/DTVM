@@ -83,10 +83,11 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
       break;
     case REF_NULL:
     case REF_FUNC:
+    case CALL_REF:
     case TABLE_SET:
     case TABLE_GET:
     case CALL:
-      Ip = skipLEBNumber<uint32_t>(Ip, End); // skip func_idx
+      Ip = skipLEBNumber<uint32_t>(Ip, End); // skip index
       break;
 
     case CALL_INDIRECT:

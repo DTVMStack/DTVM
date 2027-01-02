@@ -127,11 +127,17 @@ private:
     ControlBlocks.pop_back();
   }
 
+  void forgetFunctionRefsAbove(size_t Depth) {
+    while (!FunctionRefs.empty() && FunctionRefs.back().Depth > Depth)
+      FunctionRefs.pop_back();
+  }
+
   void resetStack() {
     ZEN_ASSERT(!ControlBlocks.empty());
     const ControlBlock &Block = ControlBlocks.back();
     StackSize = Block.InitStackSize;
     ValueTypes.resize(Block.InitNumValues);
+    forgetFunctionRefsAbove(Block.InitNumValues);
   }
 
   void setStackPolymorphic(bool Polymorphic) {
@@ -209,6 +215,12 @@ private:
   uint32_t MaxBlockDepth = 0;
   std::vector<ControlBlock> &ControlBlocks;
   std::vector<WASMType> &ValueTypes;
+  // Keep the ordinary operand stack compact for numeric modules.
+  struct FunctionRef {
+    size_t Depth;
+    runtime::TypeEntry *Signature;
+  };
+  std::vector<FunctionRef> FunctionRefs;
 };
 
 } // namespace zen::action

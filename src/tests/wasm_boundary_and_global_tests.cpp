@@ -1295,6 +1295,8 @@ Bytes referenceModule(const Bytes &Tables, const std::vector<Bytes> &Bodies,
 TEST(WasmReferenceTypes, StrictProfilesKeepMvpTableOnly) {
   const auto Legacy = referenceModule({1, 0x70, 0, 1}, {{0x41, 42}});
   const std::vector<Bytes> Extensions = {
+      referenceModule({}, {{0x00, 0x14, 0}}), // call_ref on polymorphic stack
+      referenceModule({}, {{0x41, 42}, {0xd2, 0, 0x14, 0}}, {1, 3, 0, 1, 0}),
       referenceModule({}, {{0x12, 0}}),
       referenceModule({1, 0x70, 0, 1}, {{0x41, 0, 0x13, 0, 0}}),
       referenceModule({2, 0x70, 0, 0, 0x70, 0, 0}, {{0x41, 0}}),
@@ -1319,6 +1321,67 @@ TEST(WasmReferenceTypes, StrictProfilesKeepMvpTableOnly) {
 }
 
 #ifndef ZEN_ENABLE_DWASM
+Bytes callRefModule(const Bytes &Caller) {
+  Bytes Wasm;
+  appendHeader(Wasm);
+  // Two equivalent (i32) -> i32 types and a () -> i32 caller.
+  Bytes Types{3};
+  addFuncType(Types, {kI32}, {kI32});
+  addFuncType(Types, {kI32}, {kI32});
+  addFuncType(Types, {}, {kI32});
+  appendSection(Wasm, kSecType, Types);
+  appendSection(Wasm, kSecFunction, {2, 0, 2});
+  appendSection(Wasm, 9, {1, 3, 0, 1, 0});
+  Bytes Code{2};
+  // Exercise both prepared local.copy32 and i64.ne + br_if in the callee.
+  addCodeBody(Code, {{1, kI32}},
+              {kOpBlock,    kVoid,   kOpLoop,     kVoid, kOpLocalGet, 0,
+               kOpLocalSet, 1,       kOpI64Const, 0,     kOpI64Const, 1,
+               0x52,        kOpBrIf, 1,           0x00,  kOpEnd,      kOpEnd,
+               kOpLocalGet, 1,       kOpI32Const, 1,     kOpI32Add});
+  addCodeBody(Code, {}, Caller);
+  appendSection(Wasm, kSecCode, Code);
+  return Wasm;
+}
+
+TEST(WasmReferenceTypes, CallRefUsesDeclaredSignatureWithoutTable) {
+  // Preserve the target across a nested block and consume a padded type index.
+  const auto Wasm =
+      callRefModule({0x41, 41, 0xd2, 0, 0x02, 0x40, 0x0b, 0x14, 0x81, 0});
+  for (const auto &Spec : getEngineMatrix()) {
+    SCOPED_TRACE(Spec.Label);
+    auto RT = makeRuntime(Spec);
+    ASSERT_NE(RT, nullptr);
+    auto Mod = RT->loadModule("call_ref", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Mod));
+    EXPECT_TRUE((*Mod)->usesReferenceTypes());
+    auto *Iso = RT->createManagedIsolation();
+    auto Inst = Iso->createInstance(**Mod);
+    ASSERT_TRUE(bool(Inst));
+    std::vector<TypedValue> Results;
+    ASSERT_TRUE(callCleared(*RT, **Inst, 1, {}, Results));
+    ASSERT_EQ(Results.size(), 1u);
+    EXPECT_EQ(Results[0].Value.I32, 42);
+    RT->deleteManagedIsolation(Iso);
+    RT->unloadModule(*Mod);
+  }
+}
+
+TEST(WasmReferenceTypes, CallRefRejectsInvalidTargetsAndArguments) {
+  auto RT = makeRuntime({"interp", RunMode::InterpMode});
+  for (const Bytes &Body : std::vector<Bytes>{
+           {0xd2, 0, 0x14, 2}, // incompatible signature
+           {0xd2, 0, 0x14, 3}, // unknown type
+           {0xd2, 0, 0x14, 0}, // missing argument
+           {0xd2, 1, 0x14, 2}, // undeclared target
+           {0x41, 1, 0x14, 2}, // numeric handle
+           {0x41, 1, 0xd2, 0, 0x1a, 0xd0, 0x70, 0x14, 0},    // reused slot
+           {0x41, 1, 0x02, 0x70, 0xd2, 0, 0x0b, 0x14, 0}}) { // widened
+    auto Wasm = callRefModule(Body);
+    EXPECT_FALSE(bool(RT->loadModule("invalid", Wasm.data(), Wasm.size())));
+  }
+}
+
 TEST(WasmReferenceTypes, GrowFillCopyAndIndirectCall) {
   const auto Wasm = referenceModule(
       {2, 0x70, 0, 1, 0x70, 1, 1, 4},
