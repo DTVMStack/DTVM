@@ -653,6 +653,72 @@ TEST_P(WasmExecutionControlTest, InterruptRawConditionalLoopFromAnotherThread) {
   EXPECT_FALSE((*Created)->getRemainingFuel().has_value());
 }
 
+#ifndef ZEN_ENABLE_DWASM
+TEST_P(WasmExecutionControlTest, DeadlineStopsRawLoopWithoutFuel) {
+  Config.Features = WasmFeatures::wasm1_0();
+  Config.WasmDeadline = std::chrono::steady_clock::time_point::max();
+  ASSERT_NO_FATAL_FAILURE(load({kOpLoop, kVoid, kOpBr, 0, kOpEnd}));
+  // Arm after compilation so that the loop can run before expiration.
+  Config.WasmDeadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+  RT->setConfig(Config);
+  auto Created = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Created));
+  EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
+  EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::WasmDeadlineExceeded);
+  EXPECT_FALSE((*Created)->getRemainingFuel().has_value());
+}
+
+TEST_P(WasmExecutionControlTest, ExpiredDeadlineStopsStart) {
+  Config.WasmDeadline = std::chrono::steady_clock::time_point::min();
+  ASSERT_NO_FATAL_FAILURE(load({}, true));
+  auto Created = Iso->createInstance(*Mod);
+  ASSERT_FALSE(bool(Created));
+  EXPECT_EQ(Created.getError().getCode(), ErrorCode::WasmDeadlineExceeded);
+}
+
+TEST_P(WasmExecutionControlTest, InterruptThenDeadlineBeforeFuel) {
+  Config.WasmFuel = 1;
+  Config.WasmInterrupt = std::make_shared<std::atomic<bool>>(true);
+  Config.WasmDeadline = std::chrono::steady_clock::time_point::min();
+  ASSERT_NO_FATAL_FAILURE(load({}));
+  auto Created = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Created));
+  EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
+  EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::WasmInterrupted);
+
+  Config.WasmInterrupt->store(false);
+  Config.WasmDeadline = std::chrono::steady_clock::time_point::max();
+  RT->setConfig(Config);
+  (*Created)->clearError();
+  EXPECT_FALSE(RT->callWasmFunction(**Created, 0, {}, Results));
+  EXPECT_EQ((*Created)->getError().getCode(), ErrorCode::WasmDeadlineExceeded);
+  EXPECT_EQ((*Created)->getRemainingFuel(), 1u);
+
+  auto Fresh = Iso->createInstance(*Mod);
+  ASSERT_TRUE(bool(Fresh));
+  EXPECT_TRUE(RT->callWasmFunction(**Fresh, 0, {}, Results));
+  EXPECT_EQ((*Fresh)->getRemainingFuel(), 0u);
+}
+
+#ifdef ZEN_HAS_WASM_PRECOMPILATION
+TEST(WasmBoundaryGlobalTests, DeadlineRejectsPrecompiledImages) {
+  RuntimeConfig Config;
+  Config.Mode = RunMode::SinglepassMode;
+  Config.WasmDeadline = std::chrono::steady_clock::time_point::max();
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_NE(RT, nullptr);
+  Bytes Artifact;
+  auto Err = RT->precompileModule("unused.wasm", Artifact);
+  EXPECT_NE(Err.getExtraMessage().find("execution controls"), std::string::npos);
+  auto Loaded = RT->loadPrecompiledModule("unused.image");
+  ASSERT_FALSE(bool(Loaded));
+  EXPECT_NE(Loaded.getError().getExtraMessage().find("execution controls"),
+            std::string::npos);
+}
+#endif
+#endif
+
 INSTANTIATE_TEST_SUITE_P(Engines, WasmExecutionControlTest,
                          testing::ValuesIn(getEngineMatrix()));
 

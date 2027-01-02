@@ -8,6 +8,7 @@
 #include "common/wasm_features.h"
 #include "utils/logging.h"
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
 
@@ -135,6 +136,20 @@ struct RuntimeConfig {
   // Each instance gets its own budget but shares the cancellation flag.
   std::optional<uint64_t> WasmFuel;
   std::shared_ptr<std::atomic<bool>> WasmInterrupt;
+
+#ifndef ZEN_ENABLE_DWASM
+  // Absolute host deadline, shared across calls and instances.
+  std::optional<std::chrono::steady_clock::time_point> WasmDeadline;
+#endif
+
+  bool hasWasmExecutionControls() const {
+#ifndef ZEN_ENABLE_DWASM
+    if (WasmDeadline) {
+      return true;
+    }
+#endif
+    return WasmFuel || WasmInterrupt;
+  }
 
   bool validate() {
 #ifdef ZEN_ENABLE_DWASM

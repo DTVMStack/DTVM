@@ -331,8 +331,9 @@ maxima without changing module declarations. Order:
 ## Controlled Wasm dispatch
 
 With [execution controls](../runtime/spec.md#wasm-execution-controls), both
-interpreter dispatchers and the JIT visitor check interruption and then
-charge one fuel unit before each executed Wasm operator. A direct import
+interpreter dispatchers and the JIT visitor check interruption, then
+the optional deadline (outside dWasm), then charge one fuel unit if metered
+before each executed Wasm operator. A direct import
 entry also costs one unit. Calls charge the call and any executed callee
 operators. Loop backedges resume after `loop`. Fallthrough `end` counts;
 an `end` used only to unwind a branch target or skip an else arm does not.

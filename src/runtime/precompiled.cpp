@@ -76,7 +76,7 @@ void checkConfig(const RuntimeConfig &Config) {
   require(Config.Format == InputFormat::WASM &&
               Config.Mode == RunMode::SinglepassMode,
           "precompiled modules require Wasm SinglePass");
-  require(!Config.WasmFuel && !Config.WasmInterrupt,
+  require(!Config.hasWasmExecutionControls(),
           "precompiled modules do not support Wasm execution controls");
 }
 
