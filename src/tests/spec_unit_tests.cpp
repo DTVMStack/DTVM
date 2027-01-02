@@ -234,7 +234,6 @@ void testWithUnitName(const std::pair<std::string, std::string> &UnitPair) {
 #endif
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
     if (Config.Mode == RunMode::MultipassMode &&
-        !Inst.getModule()->usesReferenceTypes() &&
         FuncIdx >= Inst.getModule()->getNumImportFunctions()) {
       auto *Func = Inst.getFunctionInst(FuncIdx);
       EXPECT_TRUE(Func && Func->JITCodePtr) << MethodName;

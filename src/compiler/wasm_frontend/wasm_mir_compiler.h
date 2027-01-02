@@ -389,6 +389,22 @@ public:
   void handleDataDrop(uint32_t DataIdx);
   void handleMemoryCopy(Operand Dst, Operand Src, Operand Len);
   void handleMemoryFill(Operand Dst, Operand Val, Operand Len);
+  Operand handleRefNull(WASMType Type) {
+    return Operand(createIntConstInstruction(&Ctx.I32Type, 0), Type);
+  }
+  Operand handleRefFunc(uint32_t Index) {
+    return Operand(createIntConstInstruction(&Ctx.I32Type, Index + 1),
+                   WASMType::FUNCREF);
+  }
+  Operand handleRefIsNull(Operand Value) {
+    return handleCompareOp<WASMType::I32, CompareOperator::CO_EQZ>(Value, {});
+  }
+  Operand handleTableGet(uint32_t TableIdx, Operand Index);
+  void handleTableSet(uint32_t TableIdx, Operand Index, Operand Value);
+  Operand handleTableSize(uint32_t TableIdx);
+  Operand handleTableGrow(uint32_t TableIdx, Operand Value, Operand Delta);
+  void handleTableFill(uint32_t TableIdx, Operand Dst, Operand Value,
+                       Operand Len);
   void handleTableInit(uint32_t TableIdx, uint32_t ElemIdx, Operand Dst,
                        Operand Src, Operand Len);
   void handleElemDrop(uint32_t ElemIdx);
@@ -919,6 +935,8 @@ private:
   std::tuple<MInstruction *, MInstruction *, int32_t>
   getMemoryLocation(MInstruction *Base, uint32_t Offset, MType *Type);
 
+  MInstruction *loadTableElement(uint32_t TableIdx, Operand Index);
+  MInstruction *loadTableSize(uint32_t TableIdx);
   MInstruction *getMemoryBase();
   MInstruction *getMemorySize();
 

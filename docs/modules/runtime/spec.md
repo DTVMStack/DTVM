@@ -253,6 +253,9 @@ preceding bytes. ARM64 inserts a u32 OS ID (Linux 1, Darwin 2) and the
 AsmJit host feature bitmap immediately after the architecture ID in the key.
 Rebuild on incompatibility. Only validated, relocated, RX
 code is published. This path bypasses the process cache.
+Reference-type modules are excluded from the process cache and rejected
+during both V1 precompilation and loading. Native MultiPass support does not
+change the SinglePass image ABI.
 V1 images do not encode execution controls. Precompilation and loading reject
 fuel or interruption; use the original Wasm for controlled execution.
 

@@ -31,6 +31,8 @@ MType *WasmFrontendContext::getMIRTypeFromWASMType(WASMType Type) {
     return &I8Type;
   case WASMType::I16:
     return &I16Type;
+  case WASMType::FUNCREF:
+  case WASMType::EXTERNREF:
   case WASMType::I32:
     return &I32Type;
   case WASMType::I64:
@@ -253,7 +255,8 @@ void FunctionMirBuilder::initFunction(
     Variable *Var = CurFunc->createVariable(MTy);
 
     MConstant *Constant = nullptr;
-    if (Type == WASMType::I32 || Type == WASMType::I64) {
+    if (Type == WASMType::I32 || Type == WASMType::I64 ||
+        isReferenceType(Type)) {
       Constant = MConstantInt::get(Ctx, *MTy, 0);
     } else if (Type == WASMType::F32) {
       Constant = MConstantFloat::get(Ctx, *MTy, float(0));
@@ -405,6 +408,10 @@ void FunctionMirBuilder::finalizeFunctionBase() {
     Operand Ret;
     WASMType WType = Ctx.getWasmFuncType().getNativeReturnType();
     switch (WType) {
+    case WASMType::FUNCREF:
+    case WASMType::EXTERNREF:
+      Ret = handleRefNull(WType);
+      break;
     case WASMType::I32:
       Ret = handleConst<WASMType::I32>(0);
       break;
@@ -1072,7 +1079,8 @@ FunctionMirBuilder::Operand FunctionMirBuilder::handleCall(
     uint32_t FuncIdx, uintptr_t Target, bool IsImport, bool FarCall,
     const ArgumentInfo &ArgInfo, const std::vector<Operand> &Args) {
 #if !defined(ZEN_USE_LLVM_IR) || !defined(ZEN_ENABLE_DUMP_CALL_STACK)
-  if (!IsImport && !IsOSR && !getWasmMod().hasJITExecutionControls()) {
+  if (!IsImport && !IsOSR && !getWasmMod().hasJITExecutionControls() &&
+      !getWasmMod().usesReferenceTypes()) {
     Operand InlineResult;
     if (tryInlineCall(FuncIdx, ArgInfo, Args, InlineResult)) {
       return InlineResult;
@@ -1095,6 +1103,102 @@ FunctionMirBuilder::Operand FunctionMirBuilder::handleCall(
   }
 }
 
+static size_t tableOffset(const runtime::Module &Mod, uint32_t TableIdx) {
+  return Mod.getLayout().TableElemSizeOffset -
+         offsetof(runtime::TableInstance, CurSize) +
+         sizeof(runtime::TableInstance) * TableIdx;
+}
+
+MInstruction *FunctionMirBuilder::loadTableSize(uint32_t TableIdx) {
+  return getInstanceElement(&Ctx.I32Type,
+                            tableOffset(getWasmMod(), TableIdx) +
+                                offsetof(runtime::TableInstance, CurSize));
+}
+
+MInstruction *FunctionMirBuilder::loadTableElement(uint32_t TableIdx,
+                                                   Operand Index) {
+  auto *Offset = makeReusableValue(extractOperand(Index), &Ctx.I32Type);
+  auto *Outside = createInstruction<CmpInstruction>(
+      false, CmpInstruction::ICMP_UGE, &Ctx.I8Type, Offset,
+      loadTableSize(TableIdx));
+  auto *Trap = getOrCreateExceptionSetBB(ErrorCode::UndefinedElement);
+  createInstruction<BrIfInstruction>(true, Ctx, Outside, Trap);
+  addUniqueSuccessor(Trap);
+
+  MInstruction *Element;
+  if (getWasmMod().usesReferenceTypes()) {
+    // Growth can replace Elements even for table zero.
+    auto *Elements =
+        getInstanceElement(MPointerType::create(Ctx, Ctx.I32Type),
+                           tableOffset(getWasmMod(), TableIdx) +
+                               offsetof(runtime::TableInstance, Elements));
+    Element = createInstruction<LoadInstruction>(false, &Ctx.I32Type, Elements,
+                                                 sizeof(uint32_t), Offset, 0);
+  } else {
+    Element = getInstanceElement(&Ctx.I32Type, sizeof(uint32_t), Offset,
+                                 getWasmMod().getLayout().TableElemBaseOffset);
+  }
+  return makeReusableValue(Element, &Ctx.I32Type);
+}
+
+// Table storage uses raw indices and UINT32_MAX for null. Wasm values use
+// one-based handles and zero for null, including opaque externref handles.
+FunctionMirBuilder::Operand
+FunctionMirBuilder::handleTableGet(uint32_t TableIdx, Operand Index) {
+  auto *Value = createInstruction<BinaryInstruction>(
+      false, OP_add, &Ctx.I32Type, loadTableElement(TableIdx, Index),
+      createIntConstInstruction(&Ctx.I32Type, 1));
+  return Operand(Value, getWasmMod().getTableType(TableIdx));
+}
+
+FunctionMirBuilder::Operand
+FunctionMirBuilder::handleTableSize(uint32_t TableIdx) {
+  return Operand(makeReusableValue(loadTableSize(TableIdx), &Ctx.I32Type),
+                 WASMType::I32);
+}
+
+static uint32_t growTable(Instance *Inst, uint32_t TableIdx, uint32_t Value,
+                          uint32_t Delta) {
+  return Inst->tableGrow(TableIdx, Delta, Value - 1);
+}
+
+FunctionMirBuilder::Operand
+FunctionMirBuilder::handleTableGrow(uint32_t TableIdx, Operand Value,
+                                    Operand Delta) {
+  CompileVector<MInstruction *> Args{
+      {InstanceAddr, createIntConstInstruction(&Ctx.I32Type, TableIdx),
+       extractOperand(Value), extractOperand(Delta)},
+      Ctx.MemPool};
+  auto *Addr = createIntConstInstruction(&Ctx.I64Type, uint64_t(growTable));
+  auto *Result =
+      createInstruction<ICallInstruction>(false, &Ctx.I32Type, Addr, Args);
+  return Operand(makeReusableValue(Result, &Ctx.I32Type), WASMType::I32);
+}
+
+static void fillTable(Instance *Inst, uint32_t TableIdx, uint32_t Dst,
+                      uint32_t Value, uint32_t Len) {
+  auto *Table = Inst->getTableInst(TableIdx);
+  if (uint64_t(Dst) + Len > Table->CurSize) {
+    Instance::triggerInstanceExceptionOnJIT(Inst, ErrorCode::UndefinedElement);
+    return;
+  }
+  std::fill_n(Table->Elements + Dst, Len, Value - 1);
+}
+
+void FunctionMirBuilder::handleTableFill(uint32_t TableIdx, Operand Dst,
+                                         Operand Value, Operand Len) {
+  emitRuntimeVoidCall(uint64_t(fillTable),
+                      {createIntConstInstruction(&Ctx.I32Type, TableIdx),
+                       extractOperand(Dst), extractOperand(Value),
+                       extractOperand(Len)},
+                      true);
+}
+
+void FunctionMirBuilder::handleTableSet(uint32_t TableIdx, Operand Index,
+                                        Operand Value) {
+  handleTableFill(TableIdx, Index, Value, handleConst<WASMType::I32>(1));
+}
+
 FunctionMirBuilder::Operand FunctionMirBuilder::handleCallIndirect(
     uint32_t TypeIdx, Operand IndirectFuncIdxOp, uint32_t TblIdx,
     const ArgumentInfo &ArgInfo, const std::vector<Operand> &Args) {
@@ -1102,39 +1206,7 @@ FunctionMirBuilder::Operand FunctionMirBuilder::handleCallIndirect(
   if (CollectInitialRAHints)
     ControlStack.back().noteGuestCall();
 
-  MInstruction *IndirectFuncIdx = extractOperand(IndirectFuncIdxOp);
-  MInstruction *ResuableIndirectFuncIdx =
-      makeReusableValue(IndirectFuncIdx, &Ctx.I32Type);
-
-  /**
-   *  br_if cmp iuge ($indirect_func_idx, table_size), @undefined_element
-   */
-
-  MInstruction *TableSize = getInstanceElement(
-      &Ctx.I32Type, Ctx.getWasmMod().getLayout().TableElemSizeOffset);
-  MInstruction *IsUndefined = createInstruction<CmpInstruction>(
-      false, CmpInstruction::ICMP_UGE, &Ctx.I8Type, ResuableIndirectFuncIdx,
-      TableSize);
-
-  MBasicBlock *UndefinedElementBB =
-      getOrCreateExceptionSetBB(ErrorCode::UndefinedElement);
-  createInstruction<BrIfInstruction>(true, Ctx, IsUndefined,
-                                     UndefinedElementBB);
-  addUniqueSuccessor(UndefinedElementBB);
-
-  /**
-   *  $func_idx = load (
-   *    base = instance,
-   *    scale = 4,
-   *    index = $indirect_func_idx,
-   *    offset = TableElemBaseOffset
-   *  )
-   */
-
-  MInstruction *FuncIdx = getInstanceElement(
-      &Ctx.I32Type, sizeof(uint32_t), ResuableIndirectFuncIdx,
-      Ctx.getWasmMod().getLayout().TableElemBaseOffset);
-  MInstruction *ReusableFuncIdx = makeReusableValue(FuncIdx, &Ctx.I32Type);
+  MInstruction *ReusableFuncIdx = loadTableElement(TblIdx, IndirectFuncIdxOp);
 
   /**
    *  br_if cmp ieq ($func_idx, -1), @uninitialized_element
@@ -1246,11 +1318,15 @@ void FunctionMirBuilder::handleSetLocalVar(Variable *Var, Operand Val) {
 
 FunctionMirBuilder::Operand
 FunctionMirBuilder::handleGetLocal(uint32_t LocalIdx) {
-  // skip instance (and LiveLocals* in OSR mode)
+  const auto &Type = Ctx.getWasmFuncType();
+  WASMType Wtype =
+      LocalIdx < Type.NumParams
+          ? Type.getParamTypes()[LocalIdx]
+          : static_cast<WASMType>(
+                Ctx.getWasmFuncCode().LocalTypes[LocalIdx - Type.NumParams]);
   LocalIdx += wasmLocalVarOffset();
   ZEN_ASSERT(LocalIdx < CurFunc->getNumVariables());
   MType *MTy = CurFunc->getVariableType(LocalIdx);
-  WASMType Wtype = Ctx.getWASMTypeFromMIRType(MTy);
   MInstruction *LocalVal =
       createInstruction<DreadInstruction>(false, MTy, LocalIdx);
   MInstruction *SafeLocalVal = protectUnsafeValue(LocalVal, MTy);

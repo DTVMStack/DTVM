@@ -56,6 +56,14 @@ with modular displacement arithmetic, then restore the exit induction
 value and flags. Any unaccounted induction use, branch or store prevents
 the expansion. Preserve dMIR and the machine CFG.
 
+### Wasm reference values and tables
+
+MultiPass lowers validated funcref and externref values to i32 handles (zero
+is null). Table elements store handle minus one. Load the selected table's
+current size and elements at access time; growth may relocate the storage.
+Indirect calls check bounds, null and the canonical type before dispatch.
+Only MVP-style modules may assume inline, fixed table zero storage.
+
 ### Wasm branch tables
 
 Decode every branch depth before removing a suffix that targets the default.
