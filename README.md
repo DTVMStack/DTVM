@@ -158,6 +158,8 @@ in synchronous exports from one self-contained core module. Records have
 1–16 `u32` fields; variants have 1–16 cases with optional `u32` payloads.
 Hosts can check a WIT world export subset and call inline interface functions
 with scalar, string or `list<u8>` signatures via C++ descriptors.
+Flat exports also support [local i32 resources](docs/modules/action/spec.md#local-resources):
+direct creation and drop, and synchronous borrows into the defining instance.
 This does not provide general `wasm32-wasip2` support or change the CLI.
 
 ### Wasm resource limits (C++)
