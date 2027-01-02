@@ -1269,27 +1269,41 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
   EXPECT_EQ(Call(64), 69u);
   EXPECT_EQ(Call(256), 133u);
 
-  // Over two complete periods a successful, repeated deep lookup
-  // clears debt only on admission. Then an unpaid trial sets it again.
-  // On a control the first request is shallow so the rest of the
-  // batch uses the scalar fallback without any opportunity to renew.
+  // Isolated costly lookups around the last sample earn no credit.
+  EXPECT_EQ(Call(128, 126), 197u);
+  EXPECT_EQ(Call(128, 125), 9u);
+
+  // Over two periods vary the start of a productive run. Both a deep
+  // control and a late change in depth can expose genuine reuse. Neither
+  // can move the independent phase or keep credit after an unpaid batch.
   for (unsigned I = 0; I < 126; ++I) {
     const unsigned Counts[] = {64, 127, 128, 129, 255, 256};
     unsigned Count = Counts[I % 6];
     unsigned Phase = 1 + ((Hint() >> 2) + 15) % 63;
-    bool Scheduled = Phase < 16 && Phase % 2 == 0;
-    bool Full = !(Hint() & 1) || Scheduled;
     bool Productive = I % 5 != 0;
+    unsigned Prefix = I % 3;
     if (Productive)
-      for (unsigned J = 1; J < Count; ++J)
+      for (unsigned J = Prefix; J < Count; ++J)
         Store(2052 + 8 * ((Count - J) & 255), 9);
-    int Expected = Productive ? 3 + (Count - 1) * 249 : Count * 3;
+    int Expected = Productive ? Prefix * 3 + (Count - Prefix) * 249 : Count * 3;
     EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
-    EXPECT_EQ(Hint(), (Phase << 2) | unsigned(!(Full && Productive))) << I;
+    EXPECT_EQ(Hint(), (Phase << 2) | unsigned(!Productive)) << I;
     if (Productive)
-      for (unsigned J = 1; J < Count; ++J)
+      for (unsigned J = Prefix; J < Count; ++J)
         Store(2052 + 8 * ((Count - J) & 255), 3);
   }
+  // Fill all four positions with distinct misses on the cold sample,
+  // then finish with three identical deep hits. A lucky late match
+  // under pressure must not pay for another batch.
+  EXPECT_EQ(Call(128), 73u);
+  for (unsigned I = 64; I <= 67; ++I)
+    Store(2052 + 8 * I, 10 + I);
+  for (unsigned I = 1; I <= 3; ++I)
+    Store(2052 + 8 * I, 9);
+  EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 121 * 3 + 4 * 244 + 3 * 249);
+  EXPECT_EQ(Hint(), 137u);
+  for (unsigned I = 1; I <= 128; ++I)
+    Store(2052 + 8 * I, 3);
   unsigned State = Hint();
   // A trap consumes an entry phase but cannot finish the trial.
   Store(2048 + 8 * 126, 65536);

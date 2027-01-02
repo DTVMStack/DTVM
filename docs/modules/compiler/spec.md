@@ -703,15 +703,20 @@ allocation. These rules are disabled for dWasm.
   Clear debt on admission. A full trial prices the existing accumulated
   new probe distances. A control prices only the local scan path with
   its first query. It cannot by itself renew debt. A later productive
-  reuse can start another full trial. Do not revisit the entry budget
-  as the request count falls. Races and interrupted batches may change
-  scheduling. Never carry addresses, values or validity across calls.
+  reuse can start another full trial. At normal completion through
+  a still-active trial, clear debt if a history lane remains empty.
+  The unrenewed trial expires by the final request. A spare lane
+  bounds insertions since entry, including suffix copies. A full
+  bank leaves the existing debt bit untouched. This filter cannot
+  validate a lookup or change the independent phase. Do not revisit
+  the entry budget as the request count falls. Races and interrupted
+  batches may change scheduling. Never carry addresses, values or validity across calls.
 
   In the shallow ring restart try two groups of four scalar steps
   before switching to cold probes. The second group continues at the
   first unvisited cursor. Budget one cache line for the feedback entry
-  block and up to 80 additional bytes for rings or 24 for arrays
-  before alignment. A cold array scan may compare two four-word groups
+  block and up to 120 additional bytes for rings (40 at exit) or 24
+  for arrays before alignment. A cold array scan may compare two four-word groups
   when both fit inside the initially proven bound. At the exact end,
   replay the final scalar step to recover the last loaded word.
   Store only the live bytes of each fragment. The serial compiler
