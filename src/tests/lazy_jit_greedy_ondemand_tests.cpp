@@ -1194,7 +1194,7 @@ TEST(LazyJitGreedyOndemand, SerialWalkRetriesUnpaidLinearSearches) {
     auto LM = loadModule(Bytes, Name, true, false, true);
     auto Call = [&](int Count, int Expected) {
       EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
-      // Only the high three bits schedule control searches.
+      // Check the high three control bits for arrays.
       return COMPILER::WalkFeedbackTestPeer::hint(*LM.Lazy) & 0xe0u;
     };
     if (std::strcmp(Name, "probe") == 0) {
@@ -1258,20 +1258,21 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
     return Hint();
   };
 
+  // Low bits encode active (0), provisional (2) and unpaid (3).
   // The first full trial finds no reuse worth maintaining. Varying
   // lengths and first-query depth cannot change the control schedule.
-  EXPECT_EQ(Call(128), 65u);
-  EXPECT_EQ(Call(127, 1), 129u);
-  EXPECT_EQ(Call(129, 2), 193u);
+  EXPECT_EQ(Call(128), 67u);
+  EXPECT_EQ(Call(127, 1), 131u);
+  EXPECT_EQ(Call(129, 2), 195u);
   // At wrap the first quadrant's odd phases are still controls.
   // Neither deep nor shallow controls can extend the retry interval.
-  EXPECT_EQ(Call(256, 2), 5u);
-  EXPECT_EQ(Call(64), 69u);
-  EXPECT_EQ(Call(256), 133u);
+  EXPECT_EQ(Call(256, 2), 7u);
+  EXPECT_EQ(Call(64), 71u);
+  EXPECT_EQ(Call(256), 135u);
 
   // Isolated costly lookups around the last sample earn no credit.
-  EXPECT_EQ(Call(128, 126), 197u);
-  EXPECT_EQ(Call(128, 125), 9u);
+  EXPECT_EQ(Call(128, 126), 199u);
+  EXPECT_EQ(Call(128, 125), 11u);
 
   // Over two periods vary the start of a productive run. Both a deep
   // control and a late change in depth can expose genuine reuse. Neither
@@ -1282,7 +1283,8 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
     unsigned Phase = 1 + ((Hint() >> 2) + 15) % 63;
     // With only 64 requests, a control has no full sampling window.
     bool Scheduled = Phase < 16 && Phase % 2 == 0;
-    bool CanRenew = Count > 64 || Scheduled || !(Hint() & 1);
+    bool Control = !Scheduled && (Hint() & 1);
+    bool CanRenew = Count > 64 || !Control;
     bool Productive = I % 5 != 0;
     unsigned Prefix = I % 3;
     if (Productive)
@@ -1290,7 +1292,8 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
         Store(2052 + 8 * ((Count - J) & 255), 9);
     int Expected = Productive ? Prefix * 3 + (Count - Prefix) * 249 : Count * 3;
     EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count), Expected);
-    EXPECT_EQ(Hint(), (Phase << 2) | unsigned(!(CanRenew && Productive))) << I;
+    unsigned State = !CanRenew || !Productive ? 3u : Control ? 2u : 0u;
+    EXPECT_EQ(Hint(), (Phase << 2) | State) << I;
     if (Productive)
       for (unsigned J = Prefix; J < Count; ++J)
         Store(2052 + 8 * ((Count - J) & 255), 3);
@@ -1298,16 +1301,32 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
   // Fill the bank with a deep control and three distinct misses.
   // The last sampled key repeats a deep miss, then keeps paying to
   // the end. A full history must still leave the debt unchanged.
-  EXPECT_EQ(Call(128), 73u);
+  EXPECT_EQ(Call(128), 75u);
   Store(2052 + 8 * 128, 100);
   for (unsigned I = 65; I <= 67; ++I)
     Store(2052 + 8 * I, 10 + I);
   for (unsigned I = 1; I <= 64; ++I)
     Store(2052 + 8 * I, 75);
   EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, 128), 60 * 3 + 68 * 244);
-  EXPECT_EQ(Hint(), 137u);
+  EXPECT_EQ(Hint(), 139u);
   for (unsigned I = 1; I <= 128; ++I)
     Store(2052 + 8 * I, 3);
+  // A compact recovery earns a provisional window. Reuse after
+  // that window must not save the trial on a short batch with no
+  // additional cold samples. A fourth-request renewal still qualifies.
+  auto Hot = [&](unsigned Count, unsigned Prefix) {
+    for (unsigned J = Prefix; J < Count; ++J)
+      Store(2052 + 8 * (Count - J), 9);
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, Name, Count),
+              int(Prefix * 3 + (Count - Prefix) * 249));
+    for (unsigned J = Prefix; J < Count; ++J)
+      Store(2052 + 8 * (Count - J), 3);
+    return Hint() & 3u;
+  };
+  EXPECT_EQ(Hot(128, 1), 2u);
+  EXPECT_EQ(Hot(64, 3), 3u);
+  EXPECT_EQ(Hot(128, 1), 2u);
+  EXPECT_EQ(Hot(64, 2), 0u);
   unsigned State = Hint();
   // A trap consumes an entry phase but cannot finish the trial.
   Store(2048 + 8 * 126, 65536);
@@ -1315,6 +1334,48 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
   EXPECT_FALSE(LM.RT->callWasmFunction(*LM.Inst, Name, {"128"}, Results));
   EXPECT_TRUE(LM.Inst->hasError());
   EXPECT_EQ(Hint() >> 2, 1 + ((State >> 2) + 15) % 63);
+}
+
+TEST(LazyJitGreedyOndemand, SerialWalkPreservesMixedProbeExits) {
+  const auto Bytes =
+      loadWasmFile(LAZY_WALK_SPEC_DIR "/../linear_probes/linear_probes.2.wasm");
+  ASSERT_FALSE(Bytes.empty());
+  auto LM = loadModule(Bytes, "probe", true, false, true);
+  auto *Mem = LM.Inst->getDefaultMemoryInst().MemBase;
+  auto Store = [&](unsigned Offset, uint32_t Value) {
+    std::memcpy(Mem + Offset, &Value, sizeof(Value));
+  };
+
+  // Finish a direct run, see an empty word and a real match, then
+  // exercise both exits in the mixed path. The post-step stop at 256
+  // returns the last loaded word, even though 256 itself is empty.
+  for (unsigned I = 0; I < 64; ++I)
+    Store(4 * I, 3);
+  Store(32, 9);
+  Store(40, 0);
+  Store(1020, 7);
+  for (unsigned Depth : {1u, 3u, 4u, 5u, 7u, 8u}) {
+    int Expected = 0;
+    unsigned Count = 128;
+    auto Request = [&](unsigned Start, unsigned Key, int Result) {
+      Store(2048 + 8 * Count, Start);
+      Store(2052 + 8 * Count, Key);
+      Expected += Result;
+      --Count;
+    };
+    while (Count > 12)
+      Request(0, 3, 3);
+    Request(40, 9, 40);
+    Request(32 - 4 * Depth, 9, 41);
+    Request(32, 9, 41);
+    Request(40, 0, 40);
+    Request(40, 3, 40);
+    Request(1020, 3, 3);
+    Request(252, 9, 259);
+    while (Count)
+      Request(36, 9, 40);
+    EXPECT_EQ(callI32(*LM.RT, *LM.Inst, "probe", 128), Expected) << Depth;
+  }
 }
 
 TEST(LazyJitGreedyOndemand, SerialWalkResamplesAfterShallowBatches) {

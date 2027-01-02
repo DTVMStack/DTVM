@@ -696,15 +696,17 @@ allocation. These rules are disabled for dWasm.
 
   For grouped rings, advance the high six bits by 16 modulo 63 at
   each eligible entry, with end-around carry and 63 representing zero
-  after startup. Bit zero records an unpaid expiry and does not
-  affect the phase. Admit a full trial with no debt or in even phases
-  2 through 14. This independent schedule bounds the next opportunity
-  to at most 15 eligible entries in uninterrupted serial execution.
-  Clear debt on admission. A full trial prices the existing accumulated
-  new probe distances. A control prices only the local scan path with
-  its first query. It cannot by itself renew debt. A later productive
-  reuse can start another full trial. At normal completion through
-  a still-active trial, clear debt if a history lane remains empty.
+  after startup. An expiry sets both low bits (unpaid). A normal
+  active exit with a spare lane clears only bit zero. This changes
+  unpaid to provisional and leaves an active batch active.
+  Even phases 2 through 14 always admit a full trial. This independent
+  schedule bounds the next opportunity to at most 15 eligible entries
+  in uninterrupted serial execution. At other phases, active (00)
+  admits a full trial, provisional (10) admits four requests and
+  unpaid (11) takes a control. Treat 01 as unpaid. Admission clears
+  both low bits. A qualifying reuse in the provisional window earns
+  the same renewal as in a full trial. A control prices its first
+  query locally and does not set debt. A later sample can earn reuse.
   In cold grouped scans skip the final partial sampling window
   (fewer remaining requests than lanes). It cannot provide a
   full bank of new observations.
@@ -717,9 +719,17 @@ allocation. These rules are disabled for dWasm.
 
   In the shallow ring restart try two groups of four scalar steps
   before switching to cold probes. The second group continues at the
-  first unvisited cursor. Budget one cache line for the feedback entry
-  block and up to 120 additional bytes for rings (40 at exit) or 24
-  for arrays before alignment. A cold array scan may compare two four-word groups
+  first unvisited cursor. When the latch immediately overwrites the
+  key without reading it, retain ordinary comparisons through the
+  second key test. After two mismatches, continue at the second
+  sentinel test and prefer empty exits on subsequent probes.
+  On a later key match, allow a conditional move
+  to combine the key and sentinel exits at the start of each group.
+  A collision preserves the full key. The optional layout gets a
+  second 224-byte restart budget. Retry the regular layout on overflow.
+  Budget one cache line for the feedback entry block and up to 160
+  additional bytes for rings (40 at exit) or 24 for arrays before
+  alignment. A cold array scan may compare two four-word groups
   when both fit inside the initially proven bound. At the exact end,
   replay the final scalar step to recover the last loaded word.
   Store only the live bytes of each fragment. The serial compiler
