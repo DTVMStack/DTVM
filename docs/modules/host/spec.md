@@ -94,11 +94,35 @@ backslash, colon or NUL. Invalid configuration fails at load. There is no
 path normalization, host lookup or link resolution.
 
 `get-directories` and `descriptor.open-at` return independently owned
-descriptors. Request exactly read access; write, directory mutation, create
-and truncate return `read-only`. Neither symlink-follow setting can reach
+descriptors. By default request exactly read access; write, directory mutation,
+create and truncate return `read-only`. Neither symlink-follow setting can reach
 outside the map. `get-type` distinguishes directories from regular files.
 Positional `read` returns at most 16 KiB per call and signals EOF on a
-zero-byte result. No writes, directory iteration or file streams are bound.
+zero-byte result. No directory iteration, stat, file streams, sync flags,
+subdirectories, unlink or rename are supported.
+
+For an independent writable snapshot on each load:
+
+```cpp
+zen::host::p2::Config options;
+options.PreopenedFiles.emplace();
+options.WritablePreopen = true;
+```
+
+Writable mode requires the map. It allows up to 64 files, 255 bytes per
+leaf name and 65,536 bytes of total logical contents including initial files
+and zero-filled gaps. Invalid seeds fail at load. These are storage limits,
+not cumulative I/O limits or a bound on allocator overhead. They do not use
+`OutputLimit`. Changes are visible across descriptors in the instance, not
+written back to the configuration, captured output or host disk.
+
+Request read, write or both. Create and truncate require write; exclusive
+requires create and returns `exist` for an existing file. A positional
+`descriptor.write` replaces the specified bytes without truncating the tail.
+An empty write does not extend the file. Missing descriptor rights return
+`bad-descriptor`. Nonempty writes past 65,536 return `file-too-large`;
+aggregate storage or file-count exhaustion returns `quota`. Rejected writes
+do not partially modify contents; an earlier successful open still applies.
 
 Each DNS name grants one IPv4 answer, each IPv4 address/port grants a TCP
 connection with canned input, and each exact authority/path-with-query grants

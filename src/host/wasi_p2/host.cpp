@@ -17,6 +17,8 @@ using common::ErrorCode;
 using common::WASMType;
 using runtime::Instance;
 using runtime::TypeEntry;
+constexpr size_t MaxFiles = 64, MaxNameBytes = 255, MaxFileBytes = 65536;
+constexpr U FileRead = 1, FileWrite = 2;
 enum class Kind {
   Descriptor,
   Input,
@@ -46,6 +48,9 @@ struct Resource {
   size_t Permit = 0;
   Wide RemainingNs = 0;
   bool Directory = false;
+  // Map nodes survive insertions; the string's buffer may move on write.
+  std::string *File = nullptr;
+  U Rights = 0;
   explicit Resource(Kind Type) : Type(Type) {}
 };
 
@@ -143,9 +148,20 @@ std::shared_ptr<Context> create(Config Options) {
   if (Options.InitialCwd) {
     Validate(*Options.InitialCwd);
   }
+  if (Options.WritablePreopen &&
+      (!Options.PreopenedFiles || Options.PreopenedFiles->size() > MaxFiles)) {
+    throw common::getError(ErrorCode::InvalidArgument);
+  }
   if (Options.PreopenedFiles) {
+    size_t Remaining = MaxFileBytes;
     for (const auto &[Name, Data] : *Options.PreopenedFiles) {
       Validate(Name);
+      if (Options.WritablePreopen) {
+        if (Name.size() > MaxNameBytes || Data.size() > Remaining) {
+          throw common::getError(ErrorCode::InvalidArgument);
+        }
+        Remaining -= Data.size();
+      }
       if (!leafName(Name)) {
         throw common::getError(ErrorCode::InvalidArgument);
       }
@@ -300,15 +316,19 @@ void directories(Context &C, Memory M, U Result) {
 
 enum class FileError : uint8_t {
   BadDescriptor = 3,
+  Quota = 6,
+  Exist = 7,
+  FileTooLarge = 8,
   Invalid = 12,
+  NameTooLong = 18,
   NoEntry = 20,
   NotDirectory = 24,
   NotPermitted = 31,
   ReadOnly = 33
 };
-void fileError(uint8_t *Ret, FileError Error) {
+void fileError(uint8_t *Ret, FileError Error, unsigned Payload = 4) {
   Ret[0] = 1;
-  Ret[4] = static_cast<uint8_t>(Error);
+  Ret[Payload] = static_cast<uint8_t>(Error);
 }
 void openAt(Context &C, Memory M, U Id, U PathFlags, U Ptr, U Size, U OpenFlags,
             U Flags, U Result) {
@@ -321,25 +341,49 @@ void openAt(Context &C, Memory M, U Id, U PathFlags, U Ptr, U Size, U OpenFlags,
   if (PathFlags > 1 || OpenFlags > 15 || Flags > 63) {
     return fileError(Ret, FileError::Invalid);
   }
-  constexpr U Read = 1, Write = 2, MutateDirectory = 32;
-  constexpr U Create = 1, Directory = 2, Truncate = 8;
-  if ((Flags & (Write | MutateDirectory)) ||
-      (OpenFlags & (Create | Truncate))) {
+  constexpr U MutateDirectory = 32;
+  constexpr U Create = 1, Directory = 2, Exclusive = 4, Truncate = 8;
+  const bool Mutating = OpenFlags & (Create | Truncate);
+  if (!C.Options.WritablePreopen &&
+      ((Flags & (FileWrite | MutateDirectory)) || Mutating)) {
     return fileError(Ret, FileError::ReadOnly);
   }
-  if (!leafName(Path) || (OpenFlags & ~Directory) || Flags != Read) {
+  if (!leafName(Path) || !Flags || (Flags & ~(FileRead | FileWrite)) ||
+      (Mutating && !(Flags & FileWrite)) ||
+      ((OpenFlags & Exclusive) && !(OpenFlags & Create))) {
     return fileError(Ret, FileError::NotPermitted);
   }
-  const auto &Files = *C.Options.PreopenedFiles;
+  if (C.Options.WritablePreopen && Path.size() > MaxNameBytes) {
+    return fileError(Ret, FileError::NameTooLong);
+  }
+  if ((OpenFlags & Directory) && Mutating) {
+    return fileError(Ret, FileError::Invalid);
+  }
+  auto &Files = *C.Options.PreopenedFiles;
   auto It = Files.find(Path);
   if (It == Files.end()) {
-    return fileError(Ret, FileError::NoEntry);
+    if (!(OpenFlags & Create)) {
+      return fileError(Ret, FileError::NoEntry);
+    }
+    if (Files.size() >= MaxFiles) {
+      return fileError(Ret, FileError::Quota);
+    }
+  } else if (OpenFlags & Exclusive) {
+    return fileError(Ret, FileError::Exist);
   }
   if (OpenFlags & Directory) {
     return fileError(Ret, FileError::NotDirectory);
   }
   U File = C.add(Kind::Descriptor);
-  C.get(File, Kind::Descriptor).Input = It->second;
+  if (It == Files.end()) {
+    It = Files.try_emplace(std::move(Path)).first;
+  }
+  if (OpenFlags & Truncate) {
+    std::string().swap(It->second);
+  }
+  auto &Handle = C.get(File, Kind::Descriptor);
+  Handle.File = &It->second;
+  Handle.Rights = Flags;
   Ret[0] = 0;
   store(Ret + 4, File);
 }
@@ -351,14 +395,44 @@ void descriptorType(Context &C, Memory M, U Id, U Result) {
 void fileRead(Context &C, Memory M, U Id, Wide Length, Wide Offset, U Result) {
   auto &File = C.get(Id, Kind::Descriptor);
   auto *Ret = M.range(Result, 16, 4);
-  if (File.Directory) {
+  if (!(File.Rights & FileRead)) {
     return fileError(Ret, FileError::BadDescriptor);
   }
-  auto Data = File.Input.substr(std::min<Wide>(Offset, File.Input.size()),
-                                std::min<Wide>(Length, 16384));
+  std::string_view Contents = *File.File;
+  auto Data = Contents.substr(std::min<Wide>(Offset, Contents.size()),
+                              std::min<Wide>(Length, 16384));
   Ret[0] = 0;
   lowerBytes(C, M, Ret + 4, Data);
   Ret[12] = Data.empty();
+}
+void fileWrite(Context &C, Memory M, U Id, U Ptr, U Size, Wide Offset,
+               U Result) {
+  auto &Handle = C.get(Id, Kind::Descriptor);
+  auto Data = M.bytes(Ptr, Size);
+  auto *Ret = M.range(Result, 16, 8);
+  if (!(Handle.Rights & FileWrite)) {
+    return fileError(Ret, FileError::BadDescriptor, 8);
+  }
+  if (Size) {
+    if (Offset > MaxFileBytes || Size > MaxFileBytes - Offset) {
+      return fileError(Ret, FileError::FileTooLarge, 8);
+    }
+    auto &File = *Handle.File;
+    size_t End = Offset + Size;
+    if (End > File.size()) {
+      size_t Remaining = MaxFileBytes;
+      for (const auto &Entry : *C.Options.PreopenedFiles) {
+        Remaining -= Entry.second.size();
+      }
+      if (End - File.size() > Remaining) {
+        return fileError(Ret, FileError::Quota, 8);
+      }
+      File.resize(End);
+    }
+    std::memcpy(File.data() + Offset, Data.data(), Size);
+  }
+  Ret[0] = 0;
+  store(Ret + 8, Size, 8);
 }
 
 void cwd(Context &C, Memory M, U Result) {
@@ -683,6 +757,10 @@ const FunctionExport Functions[] = {
      bind<fileRead>("(self:&descriptor,length:u64,offset:u64)->result<tuple<"
                     "list<u8>,bool>,fs-error-code>",
                     CanonicalOptions::Realloc)},
+    {Filesystem, "[method]descriptor.write",
+     bind<fileWrite>("(self:&descriptor,buffer:list<u8>,offset:u64)->result<"
+                     "u64,fs-error-code>",
+                     CanonicalOptions::Memory)},
     {"wasi:clocks/monotonic-clock@0.2.0", "subscribe-duration",
      bind<subscribeDuration>("(when:u64)->+pollable")},
     {"wasi:cli/terminal-stdin@0.2.0", "get-terminal-stdin",
