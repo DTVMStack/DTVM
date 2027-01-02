@@ -1265,7 +1265,7 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
   EXPECT_EQ(Call(129, 2), 193u);
   // At wrap the full trial sees a deep second lookup even after a
   // shallow first query. Deep debt permits the upper half retry.
-  EXPECT_EQ(Call(128, 2), 7u);
+  EXPECT_EQ(Call(256, 2), 7u);
   EXPECT_EQ(Call(64), 71u);
   EXPECT_EQ(Call(256), 133u);
 
@@ -1275,10 +1275,12 @@ TEST(LazyJitGreedyOndemand, SerialWalkSchedulesProbeTrialsIndependently) {
   for (unsigned I = 0; I < 126; ++I) {
     unsigned Phase = 1 + ((State >> 2) + 15) % 63;
     unsigned Debt = State & 3;
-    unsigned Count = 127 + I % 3;
-    bool Full =
-        Phase < 16 || (Count >= 128 && Debt == 3 && Phase >= 32 && Phase < 48);
-    unsigned Deep = I % 3 == 0 ? 0 : 1 + I % 32;
+    const unsigned Counts[] = {64, 127, 128, 129, 255, 256};
+    unsigned Count = Counts[I % 6];
+    bool Full = Count < 256
+                    ? Phase < 16 && Phase % 2 == 0
+                    : Phase < 16 || (Debt == 3 && Phase >= 32 && Phase < 48);
+    unsigned Deep = I % 5 == 0 ? 0 : 1 + I % 32;
     State = (Phase << 2) | (Full ? (Deep ? 3 : 1) : Debt);
     EXPECT_EQ(Call(Count, Deep), State) << I;
   }

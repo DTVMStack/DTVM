@@ -954,7 +954,7 @@ struct WalkVersion {
         Control,
         MarkUnpaid,
         MarkDeep,
-        CheckPhase,
+        CheckDepth,
         CheckDebt,
         LastGroup,
         LastMiss,
@@ -1552,8 +1552,8 @@ struct WalkVersion {
             Code.push_back(Unpaid | Deep);
             jump(Expired);
             // V still holds the cell address from the entry ADD.
-            // With no debt, try the full history. Otherwise quadrant
-            // zero admits a trial independently of previous results.
+            // With no debt, try the full history. Otherwise use the
+            // scheduled subset of quadrant zero for this batch size.
             // Deep expiry may admit quadrant two. Clear debt on
             // admission so productive batches stay on the full path.
             Labels[Observe] = Code.size();
@@ -1569,18 +1569,22 @@ struct WalkVersion {
             HintOp(0xf6, 0, true);
             Code.push_back(OddQuadrant);
             jump(Control, X86::COND_NE);
-            // A second trial in the upper half is affordable only
-            // when a full trial consumes at most a quarter of the
-            // original batch. Never recompute this after the latch.
-            constexpr unsigned SmallLimit = 4 * Plan.Trial - 1;
-            static_assert(SmallLimit <= 127);
-            emitRR(Code, 0, 0, 0x83, 7, Trips, false);
-            Code.push_back(SmallLimit);
-            jump(CheckPhase, X86::COND_BE);
+            // Reserve full-rate retries for batches with at least
+            // eight trials of work at entry. A control never repeats
+            // this decision as its remaining trip count falls.
+            emitRR(Code, 0, 0, 0x81, 7, Trips, false);
+            appendU32LE(Code, 8 * Plan.Trial);
+            jump(CheckDepth, X86::COND_AE);
+            // The low phase bit alternates between quadrant-zero
+            // opportunities, spacing retries for short batches.
+            HintOp(0xf6, 0, true);
+            Code.push_back(UpperHalf | 4);
+            jump(Control, X86::COND_NE);
+            jump(Admit);
+            Labels[CheckDepth] = Code.size();
             HintOp(0xf6, 0, true);
             Code.push_back(Deep);
             jump(Admit, X86::COND_NE);
-            Labels[CheckPhase] = Code.size();
             HintOp(0xf6, 0, true);
             Code.push_back(UpperHalf);
             jump(Control, X86::COND_NE);
@@ -1589,7 +1593,7 @@ struct WalkVersion {
             Code.push_back(uint8_t(~(Unpaid | Deep)));
             jump(Learn);
             // Include the two debt updates and the entry selector.
-            Budget += 160;
+            Budget += 176;
           } else {
             HintOp(0xc0, 5); // shr byte [V], ExtraSamples
             Code.push_back(ExtraSamples);
