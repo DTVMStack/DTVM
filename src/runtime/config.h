@@ -144,13 +144,18 @@ struct RuntimeConfig {
 #ifdef ZEN_ENABLE_DWASM
     if (Features.NonTrappingFloatToInt || Features.BulkMemory ||
         Features.MutableGlobals || Features.ExtendedConst ||
-        Features.TypedSelect || Features.Memory64) {
-      ZEN_LOG_FATAL("dWasm requires strict deterministic Wasm 1.0 profile; "
-                    "non-trapping-fptoint, bulk-memory, mutable-globals, "
-                    "extended-const, typed-select and memory64 are disabled");
+        Features.TypedSelect || Features.TailCall || Features.Memory64) {
+      ZEN_LOG_FATAL(
+          "dWasm requires strict deterministic Wasm 1.0 profile; "
+          "non-trapping-fptoint, bulk-memory, mutable-globals, "
+          "extended-const, typed-select, tail-call and memory64 are disabled");
       return false;
     }
 #endif
+    if (Features.TailCall && !Features.allowsTailCall()) {
+      ZEN_LOG_ERROR("tail calls require the community Wasm profile");
+      return false;
+    }
     // some cli options have relations
 #ifdef ZEN_ENABLE_MULTIPASS_JIT
     if (EnableGdbTracingHook && !DisableMultipassMultithread) {

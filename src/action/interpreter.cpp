@@ -44,12 +44,12 @@ InterpFrame *InterpreterExecContext::allocFrame(FunctionInstance *FuncInst,
   // alloc locals
   if (LocalSize > 0) {
     if (LocalSize <= 16) {
-      uint32_t *P = reinterpret_cast<uint32_t *>(Stack->top());
+      uint32_t *P = LocalPtr + FuncInst->NumParamCells;
       for (uint32_t I = 0; I < FuncInst->NumLocalCells; ++I) {
         P[I] = 0;
       }
     } else {
-      std::memset(Stack->top(), 0, LocalSize);
+      std::memset(LocalPtr + FuncInst->NumParamCells, 0, LocalSize);
     }
     Stack->Top += LocalSize;
   }
@@ -88,12 +88,11 @@ InterpFrame *InterpreterExecContext::allocFrame(FunctionInstance *FuncInst,
 
 void InterpreterExecContext::freeFrame(FunctionInstance *FuncInst,
                                        InterpFrame *Frame) {
-  uint8_t *NewTop = reinterpret_cast<uint8_t *>(Frame);
-  uint32_t LocalSize = FuncInst->NumLocalCells << 2;
-  NewTop -= LocalSize;
-
-  InterpFrame::interpAssert(NewTop >= Stack->Bottom);
-  Stack->Top = NewTop;
+  // A tail callee may have a wider parameter area than its predecessor.
+  Stack->Top =
+      Frame->PrevFrame
+          ? reinterpret_cast<uint8_t *>(Frame->PrevFrame->ValueBoundary)
+          : Stack->Bottom;
 
 #ifdef ZEN_ENABLE_DWASM
   uint32_t CurFuncStackCost =
@@ -711,13 +710,15 @@ private:
         break;
       case RETURN:
         break;
+      case RETURN_CALL:
       case CALL: {
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
         break;
       }
+      case RETURN_CALL_INDIRECT:
       case CALL_INDIRECT: {
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
-        Ptr++;
+        Ptr = skipLEBNumber<uint32_t>(Ptr, End);
         break;
       }
       case PREFIX_FC: {
@@ -762,15 +763,16 @@ private:
     return {};
   }
 
-  void updateFrame(InterpState &S, bool IsReturn);
+  void updateFrame(InterpState &S);
 
   void syncFrame(const InterpState &S);
 
   [[gnu::noinline]] bool callFuncInst(FunctionInstance *FuncInstCallee,
                                       InterpState &S);
 
-  [[gnu::noinline]] bool handleCallIndirect(InterpState &S, const Module *Mod,
-                                            Instance *ModInst);
+  [[gnu::noinline]] uint32_t resolveIndirect(InterpState &S, const Module *Mod,
+                                             Instance *ModInst);
+  [[gnu::noinline]] void replaceFrame(FunctionInstance *Callee, InterpState &S);
 
   [[gnu::noinline]] void handleBrTable(InterpState &S);
 
@@ -1305,15 +1307,11 @@ private:
   }
 };
 
-void BaseInterpreterImpl::updateFrame(InterpState &S, bool IsReturn) {
+void BaseInterpreterImpl::updateFrame(InterpState &S) {
   // update frame
   S.Ip = S.Frame->Ip;
   S.IpEnd = S.Frame->FuncInst->CodePtr + S.Frame->FuncInst->CodeSize;
   S.ValStackPtr = S.Frame->ValueStackPtr;
-  if (IsReturn) {
-    S.ValStackPtr -= S.FuncInst->NumParamCells;
-    S.ValStackPtr += S.FuncInst->NumReturnCells;
-  }
   S.ControlStackPtr = S.Frame->CtrlStackPtr;
 
   S.LocalPtr = (uint32_t *)S.Frame->LocalPtr;
@@ -1486,12 +1484,33 @@ bool BaseInterpreterImpl::callFuncInst(FunctionInstance *Callee,
   ZEN_ASSERT_TODO();
 }
 
-bool BaseInterpreterImpl::handleCallIndirect(InterpState &S, const Module *Mod,
-                                             Instance *ModInst) {
+void BaseInterpreterImpl::replaceFrame(FunctionInstance *Callee,
+                                       InterpState &S) {
+  // The argument area can extend into the discarded frame. Save its
+  // continuation first, and keep the original result destination.
+  InterpFrame *Parent = S.Frame->PrevFrame;
+  InterpStack *Stack = Context.getInterpStack();
+  uint32_t *Args = S.ValStackPtr - Callee->NumParamCells;
+  std::memmove(S.LocalPtr, Args, Callee->NumParamCells * sizeof(uint32_t));
+  Stack->Top = reinterpret_cast<uint8_t *>(S.LocalPtr + Callee->NumParamCells);
+  if (Parent && Parent->ValueBoundary > S.LocalPtr + Callee->NumParamCells) {
+    Stack->Top = reinterpret_cast<uint8_t *>(Parent->ValueBoundary);
+  }
+  Context.setCurFrame(Parent);
+  S.Frame = Context.allocFrame(Callee, S.LocalPtr);
+  if (!S.Frame) {
+    throwTrap(ErrorCode::CallStackExhausted);
+  }
+  updateFrame(S);
+  S.Frame->blockPush(S.ControlStackPtr, S.IpEnd - 1, S.ValStackPtr,
+                     Callee->NumReturnCells, LABEL_FUNCTION);
+}
+
+uint32_t BaseInterpreterImpl::resolveIndirect(InterpState &S, const Module *Mod,
+                                              Instance *ModInst) {
   uint32_t TypeIdx = 0, TableIdx = 0;
   S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, TypeIdx);
-  // Skip the fixed byte for `table 0`
-  ++S.Ip;
+  S.Ip = readSafeLEBNumber(S.Ip, S.IpEnd, TableIdx);
   auto *ExpectedFuncType = Mod->getDeclaredType(TypeIdx);
 
   int32_t IndirectFuncIdx = S.Frame->valuePop<int32_t>(S.ValStackPtr);
@@ -1513,7 +1532,7 @@ bool BaseInterpreterImpl::handleCallIndirect(InterpState &S, const Module *Mod,
   if (ZEN_UNLIKELY(!TypeEntry::isEqual(ActualFuncType, ExpectedFuncType))) {
     throwTrap(ErrorCode::IndirectCallTypeMismatch);
   }
-  return callFuncInst(FuncInstCallee, S);
+  return FuncIdx;
 }
 
 // WebAssembly 2.0 Core Specification (Multi-Value Proposal): pack ParamCells
@@ -1651,9 +1670,13 @@ template <bool Controlled>
 __attribute__((optimize("no-reorder-blocks-and-partition")))
 #endif
 void BaseInterpreterImpl::interpret() {
+#define DEFINE_INTERP_OPCODE(Name, Value)                                      \
+  static_assert(Value != RETURN_CALL && Value != RETURN_CALL_INDIRECT);
+#include "action/interp_opcode.def"
+#undef DEFINE_INTERP_OPCODE
 #ifdef ZEN_THREADED_WASM_INTERPRETER
   static_assert(static_cast<uint8_t>(I64_GE_U_BR_IF) ==
-                static_cast<uint8_t>(UNUSED_0x12));
+                static_cast<uint8_t>(UNUSED_0x27));
   static_assert(PREFIX_FC == 0xfc);
   static_assert([] {
     constexpr uint8_t Values[] = {
@@ -1674,7 +1697,7 @@ void BaseInterpreterImpl::interpret() {
   }());
   const auto *Invalid = static_cast<const char *>(&&InvalidOpcode);
   // opcode.def lists bytes in order. Reserved bytes land on InvalidOpcode
-  // except slot 0x12, which holds prepared opcode I64_GE_U_BR_IF so raw 0xfc
+  // except slot 0x27, which holds prepared opcode I64_GE_U_BR_IF so raw 0xfc
   // dispatches to PREFIX_FC. Relative offsets need no relocations.
   static const int32_t OpcodeOffsets[256] = {
 #define DEFINE_INTERP_OPCODE(Name, Value)                                      \
@@ -3240,19 +3263,10 @@ void BaseInterpreterImpl::interpret() {
         binaryOp<uint64_t, BO_ROTR>(Frame, ValStackPtr);
         BREAK;
       }
-      CASE(RETURN) : {
+      CASE(RETURN) : ReturnFromFunction : {
         uint32_t RetCells = FuncInst->NumReturnCells;
-        uint32_t ParamCells = FuncInst->NumParamCells;
-        uint32_t LocalCells = FuncInst->NumLocalCells;
-        InterpStack *Stack = Context.getInterpStack();
-        uint8_t *NewTop =
-            reinterpret_cast<uint8_t *>(Frame) - (LocalCells << 2);
-        InterpFrame::interpAssert(NewTop >= Stack->Bottom);
-        Stack->Top = NewTop;
-#ifdef ZEN_ENABLE_DWASM
-        ModInst->updateStackCost(-((ParamCells + LocalCells) << 2));
-#endif // ZEN_ENABLE_DWASM
         InterpFrame *PrevFrame = Frame->PrevFrame;
+        Context.freeFrame(FuncInst, Frame);
         ValStackPtr -= RetCells;
         copyReturnValues(LocalPtr, ValStackPtr, RetCells);
         if (ZEN_UNLIKELY(PrevFrame == nullptr || !PrevFrame->Ip)) {
@@ -3263,46 +3277,63 @@ void BaseInterpreterImpl::interpret() {
         Ip = Frame->Ip;
         FuncInst = Frame->FuncInst;
         IpEnd = FuncInst->CodePtr + FuncInst->CodeSize;
-        ValStackPtr = Frame->ValueStackPtr - ParamCells + RetCells;
+        ValStackPtr = LocalPtr + RetCells;
         ControlStackPtr = Frame->CtrlStackPtr;
         LocalPtr = (uint32_t *)Frame->LocalPtr;
         BREAK;
       }
-      CASE(CALL) : {
+      CASE(CALL) : CASE(RETURN_CALL) : CASE(RETURN_CALL_INDIRECT) : {
+        const uint8_t Op = Ip[-1];
+        const bool Tail = Op != CALL;
+        InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
+                      LocalPtr, FuncInst};
         uint32_t FuncIdx;
-        Ip = readFastLEB(Ip, IpEnd, FuncIdx);
+        if (Op == RETURN_CALL_INDIRECT) {
+          FuncIdx = resolveIndirect(S, Mod, ModInst);
+        } else {
+          S.Ip = readFastLEB(Ip, IpEnd, FuncIdx);
+        }
 #ifdef ZEN_ENABLE_DEBUG_INTERP
         ZEN_LOG_DEBUG("fidx: %d", FuncIdx);
 #endif
         if (ZEN_UNLIKELY(FuncIdx == Mod->getGasFuncIdx())) {
-          uint64_t Delta = Frame->valuePop<uint64_t>(ValStackPtr);
+          uint64_t Delta = Frame->valuePop<uint64_t>(S.ValStackPtr);
           uint64_t GasLeft = ModInst->getGas();
           if (ZEN_UNLIKELY(GasLeft < Delta)) {
             ModInst->setGas(0);
             throwTrap(ErrorCode::GasLimitExceeded);
           }
           ModInst->setGas(GasLeft - Delta);
-
+          Ip = S.Ip;
+          ValStackPtr = S.ValStackPtr;
+          if (Tail) {
+            goto ReturnFromFunction;
+          }
           BREAK;
         }
-#if defined(ZEN_THREADED_WASM_INTERPRETER) ||                                  \
-    !defined(ZEN_ENABLE_CHECKED_ARITHMETIC)
-        // The checked arithmetic hook breaks out before a normal call.
-        do {
-#endif
 #ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
-          Frame->ValueStackPtr = ValStackPtr;
+        Frame->ValueStackPtr = S.ValStackPtr;
 #define HANDLE_CHECKED_ARITHMETIC_CALL_POSTHOOK                                \
-  ValStackPtr = Frame->ValueStackPtr;
-
+  Ip = S.Ip;                                                                   \
+  ValStackPtr = Frame->ValueStackPtr;                                          \
+  if (Tail)                                                                    \
+    goto ReturnFromFunction;
+        do {
           HANDLE_CHECKED_ARITHMETIC_CALL(Mod, FuncIdx)
-#undef HANDLE_CHECKED_ARITHMETIC_CALL_POSTHOOK
-#endif // ZEN_ENABLE_CHECKED_ARITHMETIC
-
-          FunctionInstance *FuncInstCallee = ModInst->getFunctionInst(FuncIdx);
-          InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
-                        LocalPtr, FuncInst};
-          bool WasNative = callFuncInst(FuncInstCallee, S);
+#endif
+          auto *Callee = ModInst->getFunctionInst(FuncIdx);
+          if (Tail && Callee->Kind == FunctionKind::ByteCode) {
+            replaceFrame(Callee, S);
+          } else if (callFuncInst(Callee, S)) {
+            if (Memory) {
+              LinearMemSize = Memory->MemSize;
+              MemBase = Memory->MemBase;
+            }
+            if (Tail) {
+              ValStackPtr = S.ValStackPtr;
+              goto ReturnFromFunction;
+            }
+          }
           Ip = S.Ip;
           IpEnd = S.IpEnd;
           Frame = S.Frame;
@@ -3310,20 +3341,17 @@ void BaseInterpreterImpl::interpret() {
           ControlStackPtr = S.ControlStackPtr;
           LocalPtr = S.LocalPtr;
           FuncInst = S.FuncInst;
-          if (ZEN_UNLIKELY(WasNative && Memory != nullptr)) {
-            LinearMemSize = Memory->MemSize;
-            MemBase = Memory->MemBase;
-          }
-#if defined(ZEN_THREADED_WASM_INTERPRETER) ||                                  \
-    !defined(ZEN_ENABLE_CHECKED_ARITHMETIC)
+#ifdef ZEN_ENABLE_CHECKED_ARITHMETIC
         } while (false);
+#undef HANDLE_CHECKED_ARITHMETIC_CALL_POSTHOOK
 #endif
         BREAK;
       }
       CASE(CALL_INDIRECT) : {
         InterpState S{Ip,       IpEnd,   Frame, ValStackPtr, ControlStackPtr,
                       LocalPtr, FuncInst};
-        bool WasNative = handleCallIndirect(S, Mod, ModInst);
+        uint32_t Idx = resolveIndirect(S, Mod, ModInst);
+        bool WasNative = callFuncInst(ModInst->getFunctionInst(Idx), S);
         Ip = S.Ip;
         IpEnd = S.IpEnd;
         Frame = S.Frame;
@@ -3338,40 +3366,10 @@ void BaseInterpreterImpl::interpret() {
         BREAK;
       }
       CASE(END) : {
-        if (ZEN_LIKELY(ControlStackPtr > Frame->CtrlBasePtr + 1)) {
-          Frame->blockPop(ControlStackPtr);
-        } else {
-          // return
-          uint32_t RetCells = FuncInst->NumReturnCells;
-          uint32_t ParamCells = FuncInst->NumParamCells;
-          uint32_t LocalCells = FuncInst->NumLocalCells;
-          InterpStack *Stack = Context.getInterpStack();
-          uint8_t *NewTop =
-              reinterpret_cast<uint8_t *>(Frame) - (LocalCells << 2);
-          InterpFrame::interpAssert(NewTop >= Stack->Bottom);
-          Stack->Top = NewTop;
-#ifdef ZEN_ENABLE_DWASM
-          ModInst->updateStackCost(-((ParamCells + LocalCells) << 2));
-#endif // ZEN_ENABLE_DWASM
-          InterpFrame *PrevFrame = Frame->PrevFrame;
-          ValStackPtr -= RetCells;
-          // copy return value to value stack of prev_frame, frame may
-          // be overwrited
-          copyReturnValues(LocalPtr, ValStackPtr, RetCells);
-          Frame = PrevFrame;
-          Context.setCurFrame(Frame);
-
-          if (ZEN_UNLIKELY(Frame == nullptr)) {
-            return;
-          }
-
-          Ip = Frame->Ip;
-          FuncInst = Frame->FuncInst;
-          IpEnd = FuncInst->CodePtr + FuncInst->CodeSize;
-          ValStackPtr = Frame->ValueStackPtr - ParamCells + RetCells;
-          ControlStackPtr = Frame->CtrlStackPtr;
-          LocalPtr = (uint32_t *)Frame->LocalPtr;
+        if (ControlStackPtr <= Frame->CtrlBasePtr + 1) {
+          goto ReturnFromFunction;
         }
+        Frame->blockPop(ControlStackPtr);
         BREAK;
       }
       CASE(PREFIX_FC) : {

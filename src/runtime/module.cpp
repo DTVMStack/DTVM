@@ -224,7 +224,7 @@ ModuleUniquePtr Module::newModule(Runtime &RT, CodeHolderUniquePtr CodeHolder,
                                   const std::string &EntryHint,
                                   action::ComponentImports *Imports) {
   auto Mod = parseModule(RT, std::move(CodeHolder), EntryHint, Imports);
-  if (Mod->NumInternalFunctions > 0) {
+  if (Mod->NumInternalFunctions > 0 && !Mod->hasTailCalls()) {
     action::performJITCompile(*Mod);
   }
 

@@ -30,23 +30,34 @@ struct WasmFeatures {
   bool TypedSelect = false;
   // Multi-value block types and function signatures.
   bool MultiValue = false;
+  bool TailCall = false;
+
+  constexpr bool allowsTailCall() const {
+#ifdef ZEN_ENABLE_DWASM
+    return false;
+#else
+    return TailCall && !StrictPreset;
+#endif
+  }
 
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool SIMD = false;
 
 #endif
   bool Memory64 = false;
+  // Keep the preset constraint even when individual flags are overridden.
+  bool StrictPreset = false;
 
-  static constexpr WasmFeatures dwasmStrict() {
-    return WasmFeatures{true, false, false, false, false, false, false};
-  }
+  static constexpr WasmFeatures dwasmStrict() { return wasm1_0(); }
 
   static constexpr WasmFeatures wasm1_0() {
-    return WasmFeatures{true, false, false, false, false, false, false};
+    WasmFeatures Features{};
+    Features.StrictPreset = true;
+    return Features;
   }
 
   static constexpr WasmFeatures communityDefault() {
-    WasmFeatures Features{true, true, true, true, true, true, true};
+    WasmFeatures Features{true, true, true, true, true, true, true, true};
 #ifdef ZEN_ENABLE_WASM_SIMD
     Features.SIMD = true;
 #endif
@@ -84,7 +95,8 @@ struct WasmFeatures {
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
-           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue;
+           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
+           TailCall == Other.TailCall && StrictPreset == Other.StrictPreset;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

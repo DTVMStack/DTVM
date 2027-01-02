@@ -106,6 +106,9 @@ also clears the trace. Native frame walking is not used for LLVM bodies.
 
 ## External Contracts
 
+- **Tail calls**: After validation, `Module::hasTailCalls()` selects interpreter
+  execution for the entire module, including in SinglePass and MultiPass modes.
+  These modules bypass the native code cache and cannot use precompiled images.
 - **Wasm results**: With `WasmFeatures::MultiValue`, the module's `TypeEntry`
   owns the full result vector. The interpreter copies packed cells. For two or
   more results, compiled functions and native imports return void and publish

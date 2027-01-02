@@ -21,6 +21,53 @@ def run(*args, reject=False):
 
 
 def test(folder):
+    tail = folder / 'tail.wasm'
+    source = folder / 'tail.wat'
+    source.write_text('''(module
+        (func $answer (result i32) i32.const 42)
+        (func (export "run") (result i32) return_call $answer))''')
+    subprocess.run(['wat2wasm', '--enable-tail-call', source, '-o', tail],
+                   check=True)
+    assert '0x2a:i32' in run(tail, '-f', 'run')
+    assert '0x2a:i32' in run(tail, '-f', 'run', '--wasm-profile', 'community',
+                             '--enable-tail-call')
+    run(tail, '-f', 'run', '--disable-tail-call', reject=True)
+    for profile in ['wasm-1.0', 'dwasm-strict']:
+        run(tail, '-f', 'run', '--wasm-profile', profile, reject=True)
+        assert 'tail calls require the community Wasm profile' in run(
+            tail, '-f', 'run', '--wasm-profile', profile, '--enable-tail-call',
+            reject=True)
+    assert 'do not support tail calls' in run(
+        tail, '--precompile', folder / 'tail.dtvm', reject=True)
+
+    # Exercise both tail opcodes alongside prepared local loads and branches.
+    indexed = b'--disable-reference-types' in subprocess.check_output([sys.argv[1], '--help'])
+    source.write_text(f'''(module
+        (type $t (func (param i32) (result i32)))
+        (memory 1)
+        {'(table 1 funcref)' if indexed else ''}
+        (table $targets 1 funcref)
+        (elem (table $targets) (i32.const 0) func $answer)
+        (func $answer (type $t)
+          block
+            local.get 0 i64.load i64.const 0 i64.ge_u br_if 0
+            unreachable
+          end
+          i32.const 42)
+        (func $forward (type $t)
+          local.get 0 i32.const 0 call_indirect $targets (type $t))
+        (func (export "run") (result i32) i32.const 0 return_call $forward))''')
+    subprocess.run(['wat2wasm', '--enable-tail-call', source, '-o', tail],
+                   check=True)
+    # Older WABT cannot encode an explicit table on return_call_indirect.
+    indirect = bytes([0x11, 0, int(indexed)])
+    binary = tail.read_bytes()
+    assert binary.count(indirect) == 1
+    tail.write_bytes(binary.replace(indirect, bytes([0x13]) + indirect[1:]))
+    assert '0x2a:i32' in run(tail, '-m', 'interpreter', '-f', 'run')
+    if indexed:
+        run(tail, '-f', 'run', '--disable-reference-types', reject=True)
+
     # Cross the x86 lazy threshold and exercise internal calls, imports and
     # absolute br_table labels. No main function: compile must not execute.
     wat = folder / "input.wat"
@@ -67,6 +114,7 @@ def test(folder):
     run(first, *args, reject=True)
     run(first, *load, '-m', 'interpreter', reject=True)
     run(first, *load, '--disable-bulk-memory', reject=True)
+    assert 'incompatible target' in run(first, *load, '--disable-tail-call', reject=True)
 
     for bad in (data[:10], data[:-1], data + b'x', data[:-33] + bytes([data[-33] ^ 1]) + data[-32:]):
         second.write_bytes(bad)

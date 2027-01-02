@@ -61,6 +61,11 @@ This keeps the requested interpreter or JIT mode. C++ embedders can
 also [cancel execution from another thread](docs/modules/runtime/spec.md#wasm-execution-controls).
 Additionally, it offers native support for Intel SGX enclaves, ensuring secure execution in trusted environments.
 
+The community profile supports [Core Wasm tail calls](docs/user-guide.md#core-wasm-tail-calls)
+without growing the call stack. DTVM runs modules containing `return_call` or
+`return_call_indirect` in the interpreter, even in JIT modes. Wasm 1.0 and
+strict dWasm profiles reject these instructions even with `--enable-tail-call`.
+
 With the community Wasm feature profile, functions can return multiple numeric
 values in declaration order in all three modes. C callers can query the arity
 with `ZenGetWasmResultCount` and use `ZenCallWasmFuncByNameWithCapacity` or

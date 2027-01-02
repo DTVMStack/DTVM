@@ -1,9 +1,9 @@
 // Copyright (C) 2026 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Reassigned from 0xfc (Wasm PREFIX_FC) to unused reserved slot 0x12.
+// Reassigned from 0xfc (Wasm PREFIX_FC) to unused reserved slot 0x27.
 #ifndef ZEN_INTERP_OPCODE_TABLE_ONLY
-DEFINE_INTERP_OPCODE(I64_GE_U_BR_IF, 0x12)
+DEFINE_INTERP_OPCODE(I64_GE_U_BR_IF, 0x27)
 #endif
 
 // These encodings are private to prepared interpreter bodies.
