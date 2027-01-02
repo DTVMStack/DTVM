@@ -114,6 +114,10 @@ ModuleLoader::MemoryType ModuleLoader::readMemoryType(bool Defined) {
       throw getErrorWithExtraMessage(ErrorCode::InvalidLimitsFlag,
                                      "memory64 requires interpreter mode");
     }
+    // The index type is module-wide until memories carry individual types.
+    if (Mod.getNumTotalMemories() != 1) {
+      throw getError(ErrorCode::TooManyMemories);
+    }
     const bool HasMax = readByte() == Byte(5);
     const uint64_t Min = readU64();
     const uint64_t Max = HasMax ? readU64() : PresetMaxMemoryPages;

@@ -979,6 +979,17 @@ TEST(WasmBoundaryGlobalTests, Memory64Validation) {
     EXPECT_FALSE(bool(RT->loadModule("invalid", Mod.data(), Mod.size())));
   };
   const Bytes Size{kOpMemorySize, 0};
+  for (const Bytes &Memories :
+       {Bytes{2, 4, 1, 0, 1}, Bytes{2, 0, 1, 4, 1}, Bytes{2, 4, 1, 4, 1}}) {
+    Bytes Mixed;
+    appendHeader(Mixed);
+    appendSection(Mixed, kSecMemory, Memories);
+    Reject(Mixed);
+  }
+  // Even an explicit index of zero uses an unsupported memarg encoding.
+  Reject(buildMemory64({kOpI64Const, 0, kOpI32Load, 0x42, 0, 0, 0xad}));
+  Reject(buildMemory64({kOpI64Const, 0, kOpI32Const, 1, kOpI32Store, 0x42, 0, 0,
+                        kOpMemorySize, 0}));
   Reject(buildMemory64(Size, {5, 2, 1}));
   Reject(buildMemory64(Size, {4, 0x80, 0x80, 0x80, 0x80, 0x10}));
   Reject(buildMemory64(Size, {5, 0, 0x81, 0x80, 4}));

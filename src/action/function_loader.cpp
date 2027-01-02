@@ -2028,6 +2028,11 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       }
 
       uint32_t Align = readU32();
+      // Reject indexed memory64 before consuming an index or masking bit 6.
+      if (Mod.isMemory64() && (Align & 0x40)) {
+        throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                       "indexed memory64 access");
+      }
       if (Mod.isMemory64()) {
         readU64();
       } else {
