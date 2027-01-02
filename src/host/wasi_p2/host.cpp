@@ -319,13 +319,15 @@ void fillRandom(Context &C, Memory M, uint8_t *Dest, U Size) {
 }
 template <bool SecureSource>
 void randomBytes(Context &C, Memory M, Wide Len, U Result) {
-  auto *Ret = M.range(Result, 8, 4);
+  M.range(Result, 8, 4);
   require(Len <= 65536);
   U Size = U(Len);
   U Ptr = allocate(C, M, Size, 1);
   if (Size) {
     fillRandom<SecureSource>(C, M, M.range(Ptr, Size), Size);
   }
+  // Guest allocation may have moved linear memory.
+  auto *Ret = M.range(Result, 8, 4);
   store(Ret, Ptr);
   store(Ret + 4, Size);
 }
