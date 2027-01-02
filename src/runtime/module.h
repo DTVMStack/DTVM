@@ -204,6 +204,7 @@ struct ImportTableEntry final : ImportEntryBase {
 
 struct ImportMemoryEntry final : ImportEntryBase {
   const HostMemory *Host = nullptr;
+  uint32_t StorageIndex = 0;
   uint32_t InitPages;
   uint32_t MaxPages;
   /// \note constructor is required to initialize under C++14
@@ -540,6 +541,14 @@ public:
 
   bool isValidTable(uint32_t TableIdx) const {
     return TableIdx < getNumTotalTables();
+  }
+
+  size_t memoryLimit() const {
+    return Features.supportsMultiMemory() ? 100 : common::PresetMaxNumMemories;
+  }
+
+  bool requiresMemoryInterpreter() const {
+    return getNumTotalMemories() > 1 || HasExtendedMemoryEncoding;
   }
 
   bool isValidMem(uint32_t MemIdx) const {
@@ -920,6 +929,7 @@ private:
   // ==================== Platform Feature Members ====================
 
   common::RunMode ControlledMode = common::RunMode::UnknownMode;
+  bool HasExtendedMemoryEncoding = false;
   bool Memory64 = false;
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
 

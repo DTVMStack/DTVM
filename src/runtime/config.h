@@ -144,10 +144,17 @@ struct RuntimeConfig {
 #ifdef ZEN_ENABLE_DWASM
     if (Features.NonTrappingFloatToInt || Features.BulkMemory ||
         Features.MutableGlobals || Features.ExtendedConst ||
-        Features.TypedSelect || Features.Memory64) {
+        Features.TypedSelect || Features.MultiMemory || Features.Memory64) {
       ZEN_LOG_FATAL("dWasm requires strict deterministic Wasm 1.0 profile; "
                     "non-trapping-fptoint, bulk-memory, mutable-globals, "
-                    "extended-const, typed-select and memory64 are disabled");
+                    "extended-const, typed-select, multi-memory and memory64 "
+                    "are forbidden");
+      return false;
+    }
+#else
+    if (Features.MultiMemory && !Features.supportsMultiMemory()) {
+      ZEN_LOG_FATAL(
+          "multi-memory is forbidden by the selected strict Wasm profile");
       return false;
     }
 #endif

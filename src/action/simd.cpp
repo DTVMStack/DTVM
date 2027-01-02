@@ -34,7 +34,7 @@ Instruction signature(uint32_t Code) {
 }
 } // namespace
 
-Instruction decode(const uint8_t *&Ip, const uint8_t *End) {
+Instruction decode(const uint8_t *&Ip, const uint8_t *End, bool MultiMemory) {
   auto readU32 = [&]() {
     if (Ip == End)
       throw getError(ErrorCode::UnexpectedEnd);
@@ -48,6 +48,10 @@ Instruction decode(const uint8_t *&Ip, const uint8_t *End) {
   Instruction Inst = signature(readU32());
   if (Inst.Width) {
     uint32_t Align = readU32();
+    if (MultiMemory && (Align & 0x40)) {
+      Align &= ~0x40u;
+      Inst.MemoryIndex = readU32();
+    }
     if (Align > 4 || (1u << Align) > Inst.Width)
       throw getError(ErrorCode::AlignMustLargerThanNatural);
     Inst.Offset = readU32();

@@ -45,7 +45,7 @@ uint32_t readWord(const uint8_t *P) {
 constexpr uint32_t wasmFeatureBits(const WasmFeatures &F) {
   return F.SignExt | F.NonTrappingFloatToInt << 1 | F.BulkMemory << 2 |
          F.MutableGlobals << 3 | F.ExtendedConst << 4 | F.TypedSelect << 5 |
-         F.MultiValue << 6 | F.Memory64 << 10;
+         F.MultiValue << 6 | F.MultiMemory << 9 | F.Memory64 << 10;
 }
 
 static_assert(
@@ -220,6 +220,8 @@ Error Runtime::precompileModule(const std::string &Filename, Bytes &Artifact) {
     require(!Filename.empty(), "missing Wasm file");
     auto Mod = Module::parseModule(
         *this, CodeHolder::newFileCodeHolder(*this, Filename), "");
+    require(!Mod->requiresMemoryInterpreter(),
+            "indexed memories require the interpreter");
     Artifact = encode(*Mod, Config);
     return getError(ErrorCode::NoError);
   } catch (const Error &Err) {
@@ -274,6 +276,8 @@ Runtime::loadPrecompiledModule(const std::string &Filename,
     }
     auto Mod = Module::parseModule(
         *this, CodeHolder::newRawDataCodeHolder(*this, Wasm, WasmSize), "");
+    require(!Mod->requiresMemoryInterpreter(),
+            "indexed memories require the interpreter");
     install(*Mod, Data, Config);
     Mod->getMemoryAllocator();
     Mod->setName(Name->release());

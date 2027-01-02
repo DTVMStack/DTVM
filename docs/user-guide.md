@@ -48,6 +48,22 @@ Explanation:
 | --enable-multipass-lazy | Compile Wasm functions on demand with `--mode multipass`; EVM remains eager | false |
 | -repl | (REPL mode) type: bool | false |
 
+### Multiple Wasm memories
+
+The community profile enables multiple memories by default. For legacy
+single-memory validation, pass `--disable-multi-memory` or set
+`RuntimeConfig::Features.MultiMemory` to false before creating a runtime.
+Both strict presets (`wasm-1.0` and `dwasm-strict`) and dedicated dWasm builds
+remain single-memory and reject `--enable-multi-memory`.
+Precompiled artifacts must match the runtime's multi-memory setting.
+The combined limit is 100 imported and defined Wasm32 memories. Page limits
+apply per memory. Host pointer APIs and WASI still address memory zero.
+
+A module with multiple memories, an explicit memarg index (even zero), or
+a padded instruction memory index runs in the interpreter regardless of the
+selected JIT. Native precompilation rejects these modules. Bulk instructions
+also require the bulk-memory feature.
+
 ### Precompiled Wasm
 
 Version 1 supports native SinglePass on Linux x86-64, Linux ARM64 and

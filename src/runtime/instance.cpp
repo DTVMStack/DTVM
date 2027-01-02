@@ -302,7 +302,7 @@ bool Instance::growLinearMemory(uint32_t MemIdx, uint32_t GrowPagesDelta) {
     return true;
   }
 
-  MemoryInstance *Mem = &Memories[MemIdx];
+  MemoryInstance *Mem = &getMemoryInst(MemIdx);
   uint32_t NewMemPages = Mem->CurPages + GrowPagesDelta;
   if (NewMemPages < Mem->CurPages /* integer overflow */
       || NewMemPages > Mem->MaxPages) {
@@ -369,12 +369,11 @@ bool Instance::validatedNativeAddr(uint8_t *NativeAddr, uint32_t Size) {
 // ==================== Bulk Memory / Table Methods ====================
 
 ErrorCode Instance::memoryInit(uint32_t DataIdx, uint32_t Dst, uint32_t Src,
-                               uint32_t Len) {
+                               uint32_t Len, uint32_t MemIdx) {
   ZEN_ASSERT(DataIdx < Mod->getNumDataSegments());
-  ZEN_ASSERT(NumTotalMemories > 0);
   const DataEntry &Seg = *Mod->getDataEntry(DataIdx);
   const uint64_t SrcSize = DataSegDropped[DataIdx] ? 0ULL : uint64_t(Seg.Size);
-  MemoryInstance &Mem = Memories[0];
+  MemoryInstance &Mem = getMemoryInst(MemIdx);
   if (uint64_t(Src) + uint64_t(Len) > SrcSize ||
       uint64_t(Dst) + uint64_t(Len) > Mem.MemSize) {
     return ErrorCode::OutOfBoundsMemory;
@@ -391,22 +390,23 @@ void Instance::dataDrop(uint32_t DataIdx) {
   DataSegDropped[DataIdx] = 1;
 }
 
-ErrorCode Instance::memoryCopy(uint32_t Dst, uint32_t Src, uint32_t Len) {
-  ZEN_ASSERT(NumTotalMemories > 0);
-  MemoryInstance &Mem = Memories[0];
-  if (uint64_t(Src) + uint64_t(Len) > Mem.MemSize ||
-      uint64_t(Dst) + uint64_t(Len) > Mem.MemSize) {
+ErrorCode Instance::memoryCopy(uint32_t Dst, uint32_t Src, uint32_t Len,
+                               uint32_t DstMem, uint32_t SrcMem) {
+  MemoryInstance &From = getMemoryInst(SrcMem);
+  MemoryInstance &To = getMemoryInst(DstMem);
+  if (uint64_t(Src) + uint64_t(Len) > From.MemSize ||
+      uint64_t(Dst) + uint64_t(Len) > To.MemSize) {
     return ErrorCode::OutOfBoundsMemory;
   }
   if (Len > 0) {
-    std::memmove(Mem.MemBase + Dst, Mem.MemBase + Src, Len);
+    std::memmove(To.MemBase + Dst, From.MemBase + Src, Len);
   }
   return ErrorCode::NoError;
 }
 
-ErrorCode Instance::memoryFill(uint32_t Dst, uint32_t Val, uint32_t Len) {
-  ZEN_ASSERT(NumTotalMemories > 0);
-  MemoryInstance &Mem = Memories[0];
+ErrorCode Instance::memoryFill(uint32_t Dst, uint32_t Val, uint32_t Len,
+                               uint32_t MemIdx) {
+  MemoryInstance &Mem = getMemoryInst(MemIdx);
   if (uint64_t(Dst) + uint64_t(Len) > Mem.MemSize) {
     return ErrorCode::OutOfBoundsMemory;
   }
@@ -475,6 +475,9 @@ void Instance::setExecutionError(const Error &NewErr, uint32_t IgnoredDepth,
   }
 
 #ifdef ZEN_ENABLE_DUMP_CALL_STACK
+  if (Mod->requiresMemoryInterpreter()) {
+    return;
+  }
   auto Mode = getRuntime()->getConfig().Mode;
   using common::RunMode;
 #ifdef ZEN_USE_LLVM_IR

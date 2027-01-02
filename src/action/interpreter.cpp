@@ -702,6 +702,9 @@ private:
       case I64_STORE8:
       case I64_STORE16:
       case I64_STORE32:
+        if (*Ptr & 0x40) {
+          Ptr = skipLEBNumber<uint32_t>(Ptr, End);
+        }
         Ptr = skipLEBNumber<uint32_t>(Ptr, End);
         Ptr = skipLEBNumber<uint64_t>(Ptr, End);
         break;
@@ -774,7 +777,7 @@ private:
 
   [[gnu::noinline]] void handleBrTable(InterpState &S);
 
-  [[gnu::noinline]] uint32_t *handleMemoryGrow(MemoryInstance *Memory,
+  [[gnu::noinline]] uint32_t *handleMemoryGrow(uint32_t MemIdx,
                                                Instance *ModInst,
                                                InterpFrame *Frame,
                                                uint32_t *ValStackPtr);
@@ -1135,6 +1138,22 @@ private:
     return Res.Ip;
   }
 
+  [[gnu::always_inline]] static inline const uint8_t *
+  readMemArg(Instance *Inst, const uint8_t *Ip, const uint8_t *IpEnd,
+             uint8_t *&Base, uint64_t &Size, uint32_t &Offset) {
+    // Bit 6 is in the first byte even for padded unsigned LEBs.
+    if (ZEN_LIKELY((*Ip & 0x40) == 0)) {
+      return readMemoryOffsetFast(Ip, IpEnd, Offset);
+    }
+    uint32_t Align, Index;
+    Ip = readFastLEB(Ip, IpEnd, Align);
+    Ip = readFastLEB(Ip, IpEnd, Index);
+    auto &Mem = Inst->getMemoryInst(Index);
+    Base = Mem.MemBase;
+    Size = Mem.MemSize;
+    return readFastLEB(Ip, IpEnd, Offset);
+  }
+
   // The backing store is at most 4 GiB. Check both components before
   // narrowing so the existing widened bounds check cannot wrap.
   [[gnu::noinline]] static void
@@ -1153,26 +1172,30 @@ private:
     Offset = static_cast<uint32_t>(WideOffset);
   }
 
-  static inline void readMemoryAddress(const uint8_t *&Ip, const uint8_t *IpEnd,
-                                       InterpFrame *Frame,
-                                       uint32_t *&ValStackPtr, bool Memory64,
-                                       uint32_t &Addr, uint32_t &Offset) {
-    if (ZEN_UNLIKELY(Memory64)) {
+  static inline uint32_t
+  readMemoryAddress(Instance *Inst, const uint8_t *&Ip, const uint8_t *IpEnd,
+                    InterpFrame *Frame, uint32_t *&ValStackPtr,
+                    uint8_t *&MemBase, uint64_t &LinearMemSize,
+                    uint32_t &Offset) {
+    uint32_t Addr;
+    if (ZEN_UNLIKELY(Inst->getModule()->isMemory64())) {
       readMemory64Address(Ip, IpEnd, Frame, ValStackPtr, Addr, Offset);
     } else {
-      Ip = readMemoryOffsetFast(Ip, IpEnd, Offset);
+      Ip = readMemArg(Inst, Ip, IpEnd, MemBase, LinearMemSize, Offset);
       Addr = Frame->valuePop<uint32_t>(ValStackPtr);
     }
+    return Addr;
   }
 
   template <typename SrcType, typename DestType>
   [[gnu::always_inline]] static inline void
-  storeOp(uint8_t *MemBase, const uint8_t *&Ip, const uint8_t *IpEnd,
-          InterpFrame *Frame, uint32_t *&ValStackPtr, uint64_t LinearMemSize,
-          bool Memory64) {
-    uint32_t Addr, Offset;
+  storeOp(Instance *Inst, uint8_t *MemBase, const uint8_t *&Ip,
+          const uint8_t *IpEnd, InterpFrame *Frame, uint32_t *&ValStackPtr,
+          uint64_t LinearMemSize) {
+    uint32_t Offset;
     SrcType Val = Frame->valuePop<SrcType>(ValStackPtr);
-    readMemoryAddress(Ip, IpEnd, Frame, ValStackPtr, Memory64, Addr, Offset);
+    uint32_t Addr = readMemoryAddress(Inst, Ip, IpEnd, Frame, ValStackPtr,
+                                      MemBase, LinearMemSize, Offset);
     if (ZEN_UNLIKELY((uint64_t)Offset + sizeof(DestType) + Addr >
                      LinearMemSize)) {
       throwTrap(ErrorCode::OutOfBoundsMemory);
@@ -1188,11 +1211,12 @@ private:
 
   template <typename DestType, typename SrcType>
   [[gnu::always_inline]] static inline void
-  loadOp(uint8_t *MemBase, const uint8_t *&Ip, const uint8_t *IpEnd,
-         InterpFrame *Frame, uint32_t *&ValStackPtr, uint64_t LinearMemSize,
-         bool Memory64) {
-    uint32_t Addr, Offset;
-    readMemoryAddress(Ip, IpEnd, Frame, ValStackPtr, Memory64, Addr, Offset);
+  loadOp(Instance *Inst, uint8_t *MemBase, const uint8_t *&Ip,
+         const uint8_t *IpEnd, InterpFrame *Frame, uint32_t *&ValStackPtr,
+         uint64_t LinearMemSize) {
+    uint32_t Offset;
+    uint32_t Addr = readMemoryAddress(Inst, Ip, IpEnd, Frame, ValStackPtr,
+                                      MemBase, LinearMemSize, Offset);
     pushMemoryValue<DestType, SrcType>(MemBase, Frame, ValStackPtr,
                                        LinearMemSize, Addr, Offset);
   }
@@ -1616,15 +1640,15 @@ void BaseInterpreterImpl::handleBrTable(InterpState &S) {
   interpBlockPop(S.ControlStackPtr, S.ValStackPtr, S.Ip, Depth, S.Frame);
 }
 
-uint32_t *BaseInterpreterImpl::handleMemoryGrow(MemoryInstance *Memory,
+uint32_t *BaseInterpreterImpl::handleMemoryGrow(uint32_t MemIdx,
                                                 Instance *ModInst,
                                                 InterpFrame *Frame,
                                                 uint32_t *ValStackPtr) {
-  uint32_t GrowOldPageCount = Memory->CurPages;
+  uint32_t GrowOldPageCount = ModInst->getMemoryInst(MemIdx).CurPages;
   if (ModInst->getModule()->isMemory64()) {
     const uint64_t Delta = Frame->valuePop<uint64_t>(ValStackPtr);
     const bool Grew =
-        Delta <= Memory->MaxPages &&
+        Delta <= ModInst->getMemoryInst(MemIdx).MaxPages &&
         ModInst->growLinearMemory(0, static_cast<uint32_t>(Delta));
     Frame->valuePush<uint64_t>(ValStackPtr,
                                Grew ? GrowOldPageCount : UINT64_MAX);
@@ -1632,7 +1656,7 @@ uint32_t *BaseInterpreterImpl::handleMemoryGrow(MemoryInstance *Memory,
   }
   uint32_t GrowPageCount = Frame->valuePop<uint32_t>(ValStackPtr);
 
-  if (ModInst->growLinearMemory(0, GrowPageCount)) {
+  if (ModInst->growLinearMemory(MemIdx, GrowPageCount)) {
     Frame->valuePush<uint32_t>(ValStackPtr, GrowOldPageCount);
   } else {
     Frame->valuePush<int32_t>(ValStackPtr, -1);
@@ -1787,7 +1811,12 @@ void BaseInterpreterImpl::interpret() {
 #ifdef ZEN_ENABLE_WASM_SIMD
       CASE(SIMD_PREFIX) : {
         auto Inst = simd::decode(Ip, IpEnd);
-        simd::execute(Inst, ValStackPtr, MemBase, LinearMemSize);
+        if (Inst.MemoryIndex) {
+          auto &Mem = ModInst->getMemoryInst(Inst.MemoryIndex);
+          simd::execute(Inst, ValStackPtr, Mem.MemBase, Mem.MemSize);
+        } else {
+          simd::execute(Inst, ValStackPtr, MemBase, LinearMemSize);
+        }
         BREAK;
       }
       CASE(DROP_128) : {
@@ -2626,7 +2655,7 @@ void BaseInterpreterImpl::interpret() {
       CASE(MEMORY_GROW) : {
         uint32_t MemIdx;
         Ip = readFastLEB(Ip, IpEnd, MemIdx);
-        ValStackPtr = handleMemoryGrow(Memory, ModInst, Frame, ValStackPtr);
+        ValStackPtr = handleMemoryGrow(MemIdx, ModInst, Frame, ValStackPtr);
         LinearMemSize = Memory->MemSize;
         MemBase = Memory->MemBase;
         BREAK;
@@ -2635,105 +2664,107 @@ void BaseInterpreterImpl::interpret() {
         uint32_t MemIdx;
         Ip = readFastLEB(Ip, IpEnd, MemIdx);
         if (Mod->isMemory64()) {
-          Frame->valuePush<uint64_t>(ValStackPtr, Memory->CurPages);
+          Frame->valuePush<uint64_t>(ValStackPtr,
+                                     ModInst->getMemoryInst(MemIdx).CurPages);
         } else {
-          Frame->valuePush(ValStackPtr, Memory->CurPages);
+          Frame->valuePush(ValStackPtr,
+                           ModInst->getMemoryInst(MemIdx).CurPages);
         }
         BREAK;
       }
       CASE(F32_STORE) : CASE(I32_STORE) : {
-        storeOp<uint32_t, uint32_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                    LinearMemSize, Mod->isMemory64());
+        storeOp<uint32_t, uint32_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                    ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(F64_STORE) : CASE(I64_STORE) : {
-        storeOp<uint64_t, uint64_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                    LinearMemSize, Mod->isMemory64());
+        storeOp<uint64_t, uint64_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                    ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I32_STORE8) : {
-        storeOp<uint32_t, uint8_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                   LinearMemSize, Mod->isMemory64());
+        storeOp<uint32_t, uint8_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                   ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I32_STORE16) : {
-        storeOp<uint32_t, uint16_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                    LinearMemSize, Mod->isMemory64());
+        storeOp<uint32_t, uint16_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                    ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_STORE8) : {
-        storeOp<uint64_t, uint8_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                   LinearMemSize, Mod->isMemory64());
+        storeOp<uint64_t, uint8_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                   ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_STORE16) : {
-        storeOp<uint64_t, uint16_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                    LinearMemSize, Mod->isMemory64());
+        storeOp<uint64_t, uint16_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                    ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_STORE32) : {
-        storeOp<uint64_t, uint32_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                    LinearMemSize, Mod->isMemory64());
+        storeOp<uint64_t, uint32_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                    ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(F32_LOAD) : CASE(I32_LOAD) : {
-        loadOp<uint32_t, uint32_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                   LinearMemSize, Mod->isMemory64());
+        loadOp<uint32_t, uint32_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                   ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(F64_LOAD) : CASE(I64_LOAD) : {
-        loadOp<uint64_t, uint64_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                   LinearMemSize, Mod->isMemory64());
+        loadOp<uint64_t, uint64_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                   ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I32_LOAD8_S) : {
-        loadOp<uint32_t, int8_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                 LinearMemSize, Mod->isMemory64());
+        loadOp<uint32_t, int8_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                 ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I32_LOAD8_U) : {
-        loadOp<uint32_t, uint8_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                  LinearMemSize, Mod->isMemory64());
+        loadOp<uint32_t, uint8_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                  ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I32_LOAD16_S) : {
-        loadOp<uint32_t, int16_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                  LinearMemSize, Mod->isMemory64());
+        loadOp<uint32_t, int16_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                  ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I32_LOAD16_U) : {
-        loadOp<uint32_t, uint16_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                   LinearMemSize, Mod->isMemory64());
+        loadOp<uint32_t, uint16_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                   ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_LOAD8_S) : {
-        loadOp<uint64_t, int8_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                 LinearMemSize, Mod->isMemory64());
+        loadOp<uint64_t, int8_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                 ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_LOAD8_U) : {
-        loadOp<uint64_t, uint8_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                  LinearMemSize, Mod->isMemory64());
+        loadOp<uint64_t, uint8_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                  ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_LOAD16_S) : {
-        loadOp<uint64_t, int16_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                  LinearMemSize, Mod->isMemory64());
+        loadOp<uint64_t, int16_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                  ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_LOAD16_U) : {
-        loadOp<uint64_t, uint16_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                   LinearMemSize, Mod->isMemory64());
+        loadOp<uint64_t, uint16_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                   ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_LOAD32_S) : {
-        loadOp<uint64_t, int32_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                  LinearMemSize, Mod->isMemory64());
+        loadOp<uint64_t, int32_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                  ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_LOAD32_U) : {
-        loadOp<uint64_t, uint32_t>(MemBase, Ip, IpEnd, Frame, ValStackPtr,
-                                   LinearMemSize, Mod->isMemory64());
+        loadOp<uint64_t, uint32_t>(ModInst, MemBase, Ip, IpEnd, Frame,
+                                   ValStackPtr, LinearMemSize);
         BREAK;
       }
       CASE(I64_LT_U) : {
@@ -3405,11 +3436,12 @@ void BaseInterpreterImpl::interpret() {
         case WasmFCOpcode::MEMORY_INIT: {
           uint32_t DataIdx = 0;
           Ip = readFastLEB(Ip, IpEnd, DataIdx);
-          ++Ip; // memidx (0x00)
+          uint32_t MemIdx;
+          Ip = readFastLEB(Ip, IpEnd, MemIdx);
           uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
           uint32_t Src = Frame->valuePop<uint32_t>(ValStackPtr);
           uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
-          ErrorCode Err = ModInst->memoryInit(DataIdx, Dst, Src, Len);
+          ErrorCode Err = ModInst->memoryInit(DataIdx, Dst, Src, Len, MemIdx);
           if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
             throwTrap(Err);
           }
@@ -3422,22 +3454,25 @@ void BaseInterpreterImpl::interpret() {
           break;
         }
         case WasmFCOpcode::MEMORY_COPY: {
-          Ip += 2; // dstmem (0x00), srcmem (0x00)
+          uint32_t DstMem, SrcMem;
+          Ip = readFastLEB(Ip, IpEnd, DstMem);
+          Ip = readFastLEB(Ip, IpEnd, SrcMem);
           uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
           uint32_t Src = Frame->valuePop<uint32_t>(ValStackPtr);
           uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
-          ErrorCode Err = ModInst->memoryCopy(Dst, Src, Len);
+          ErrorCode Err = ModInst->memoryCopy(Dst, Src, Len, DstMem, SrcMem);
           if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
             throwTrap(Err);
           }
           break;
         }
         case WasmFCOpcode::MEMORY_FILL: {
-          ++Ip; // memidx (0x00)
+          uint32_t MemIdx;
+          Ip = readFastLEB(Ip, IpEnd, MemIdx);
           uint32_t Len = Frame->valuePop<uint32_t>(ValStackPtr);
           uint32_t Val = Frame->valuePop<uint32_t>(ValStackPtr);
           uint32_t Dst = Frame->valuePop<uint32_t>(ValStackPtr);
-          ErrorCode Err = ModInst->memoryFill(Dst, Val, Len);
+          ErrorCode Err = ModInst->memoryFill(Dst, Val, Len, MemIdx);
           if (ZEN_UNLIKELY(Err != ErrorCode::NoError)) {
             throwTrap(Err);
           }

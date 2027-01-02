@@ -52,6 +52,22 @@ def test(folder):
     assert data == second.read_bytes()
     load = ['--load-precompiled', *args]
     assert '0x2a:i32' in run(first, *load, '--expected-wasm', wasm)
+    # With all other community flags unchanged, only feature bit 9 differs.
+    single = folder / 'single.dtvm'
+    run(wasm, '--disable-multi-memory', '--precompile', single)
+    assert '0x2a:i32' in run(single, *load, '--disable-multi-memory')
+    mismatch = 'incompatible target, build or Wasm configuration'
+    assert mismatch in run(single, *load, reject=True)
+    assert mismatch in run(first, *load, '--disable-multi-memory', reject=True)
+    disabled = single.read_bytes()
+    assert len(disabled) == len(data)
+    # Compatibility words follow the embedded Wasm; skip the final checksum.
+    key_start = 24 + wasm.stat().st_size
+    def word(image, offset):
+        return struct.unpack_from('<I', image, offset)[0]
+    delta = [word(data, i) ^ word(disabled, i)
+             for i in range(key_start, len(data) - 35, 4)]
+    assert [bits for bits in delta if bits] == [1 << 9]
     # An unchecked image must not run under a fuel budget, even a zero one.
     unsupported = 'do not support Wasm execution controls'
     assert unsupported in run(first, *load, '--gas-limit', '0', reject=True)

@@ -117,6 +117,8 @@ private:
   static std::string getTypeErrorMsg(WASMType ExpectedType,
                                      WASMType ActualType);
 
+  void readMemoryIndex();
+
   bool hasMemory() { return Mod.getNumTotalMemories() != 0; }
 
   void pushBlock(common::LabelType LabelType, ControlBlockType BlockType,

@@ -67,6 +67,19 @@ std::string FunctionLoader::getTypeErrorMsg(WASMType ExpectedType,
   return ErrMsg;
 }
 
+void FunctionLoader::readMemoryIndex() {
+  if (Mod.getFeatures().supportsMultiMemory()) {
+    const auto *Begin = Ptr;
+    if (!Mod.isValidMem(readU32())) {
+      throw getError(ErrorCode::UnknownMemory);
+    }
+    // Native decoders skip a single reserved byte, even for index zero.
+    Mod.HasExtendedMemoryEncoding |= Ptr - Begin != 1;
+  } else if (to_underlying(readByte()) != 0) {
+    throw getError(ErrorCode::ZeroFlagExpected);
+  }
+}
+
 bool FunctionLoader::checkMemoryAlign(uint8_t Opcode, uint32_t Align) {
   static constexpr uint8_t Aligns[] = {
 #define DEFINE_WASM_OPCODE(NAME, OPCODE, TEXT, ALIGN) ALIGN,
@@ -1363,6 +1376,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
     !defined(ZEN_ENABLE_SGX)
   constexpr size_t MaxPreparedBodySize = 256 * 1024;
   PrepareInterpreter =
+      !Mod.requiresMemoryInterpreter() &&
       Mod.getRuntime()->getConfig().Mode == RunMode::InterpMode &&
       Mod.getControlledMode() != RunMode::InterpMode &&
       FuncCodeEntry.CodeSize <= MaxPreparedBodySize &&
@@ -1732,10 +1746,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getError(ErrorCode::UnknownMemory);
       }
 
-      uint8_t MemIdx = to_underlying(readByte());
-      if (MemIdx != 0x00) {
-        throw getError(ErrorCode::ZeroFlagExpected);
-      }
+      readMemoryIndex();
 
       pushValueType(AddressType);
 
@@ -1752,10 +1763,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getError(ErrorCode::UnknownMemory);
       }
 
-      uint8_t MemIdx = to_underlying(readByte());
-      if (MemIdx != 0x00) {
-        throw getError(ErrorCode::ZeroFlagExpected);
-      }
+      readMemoryIndex();
 
       popAndPushValueType(1, AddressType, AddressType);
 
@@ -2034,6 +2042,11 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                        "indexed memory64 access");
       }
+      if (Mod.getFeatures().supportsMultiMemory() && (Align & 0x40)) {
+        Align &= ~0x40u;
+        readMemoryIndex();
+        Mod.HasExtendedMemoryEncoding = true;
+      }
       if (Mod.isMemory64()) {
         readU64();
       } else {
@@ -2110,10 +2123,11 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
       if (!Mod.getFeatures().SIMD || Mod.isMemory64())
         throw getError(ErrorCode::UnsupportedOpcode);
       auto *Ip = reinterpret_cast<const uint8_t *>(Ptr);
-      auto Inst = simd::decode(Ip, reinterpret_cast<const uint8_t *>(End));
+      auto Inst = simd::decode(Ip, reinterpret_cast<const uint8_t *>(End),
+                               Mod.getFeatures().supportsMultiMemory());
       Ptr = reinterpret_cast<const Byte *>(Ip);
       if (Inst.Width) {
-        if (!hasMemory())
+        if (!Mod.isValidMem(Inst.MemoryIndex))
           throw getError(ErrorCode::UnknownMemory);
         FuncCodeEntry.Stats |= Module::SF_memory;
       }
@@ -2322,10 +2336,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
         if (DataIdx >= Mod.getDataCount()) {
           throw getError(ErrorCode::UnknownDataSegment);
         }
-        uint8_t MemIdx = to_underlying(readByte());
-        if (MemIdx != 0x00) {
-          throw getError(ErrorCode::ZeroFlagExpected);
-        }
+        readMemoryIndex();
         if (!hasMemory()) {
           throw getError(ErrorCode::UnknownMemory);
         }
@@ -2360,11 +2371,8 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
           throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                          "0xfc:memory.copy");
         }
-        uint8_t DstMem = to_underlying(readByte());
-        uint8_t SrcMem = to_underlying(readByte());
-        if (DstMem != 0x00 || SrcMem != 0x00) {
-          throw getError(ErrorCode::ZeroFlagExpected);
-        }
+        readMemoryIndex();
+        readMemoryIndex();
         if (!hasMemory()) {
           throw getError(ErrorCode::UnknownMemory);
         }
@@ -2384,10 +2392,7 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
           throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
                                          "0xfc:memory.fill");
         }
-        uint8_t MemIdx = to_underlying(readByte());
-        if (MemIdx != 0x00) {
-          throw getError(ErrorCode::ZeroFlagExpected);
-        }
+        readMemoryIndex();
         if (!hasMemory()) {
           throw getError(ErrorCode::UnknownMemory);
         }
@@ -2539,7 +2544,9 @@ size_t FunctionLoader::load([[maybe_unused]] size_t InterpreterByteBudget) {
 
   FuncCodeEntry.MaxStackSize = MaxStackSize;
   FuncCodeEntry.MaxBlockDepth = MaxBlockDepth;
-  if (ShouldCommitPrepared && !InterpreterPatches.empty()) {
+  // An explicit index (even zero) can first appear inside this function.
+  if (ShouldCommitPrepared && !Mod.requiresMemoryInterpreter() &&
+      !InterpreterPatches.empty()) {
     // Keep the validated body available to the JIT and share the prepared
     // copy read-only across interpreter instances.
     uint8_t *Body =
