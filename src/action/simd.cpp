@@ -3,6 +3,9 @@
 
 #include "action/simd.h"
 #include "common/errors.h"
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+#include "runtime/instance.h"
+#endif
 #include "utils/wasm.h"
 #include <algorithm>
 #include <cmath>
@@ -14,12 +17,6 @@ namespace zen::action::simd {
 using namespace common;
 
 namespace {
-enum Opcode : uint32_t {
-#define SIMD_OP(Name, Code, ...) Name = Code,
-#include "common/wasm_defs/simd.def"
-#undef SIMD_OP
-};
-
 Instruction signature(uint32_t Code) {
   using T = WASMType;
   switch (Code) {
@@ -772,6 +769,34 @@ Vector evaluate(const Instruction &Inst, Vector A, Vector B, Vector C) {
   }
 }
 } // namespace
+
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+void runHelper(runtime::Instance *Instance, uint8_t *Slots, uint32_t Code,
+               uint32_t Offset, uint32_t Lane) {
+  auto Inst = signature(Code);
+  Inst.Offset = Offset;
+  Inst.Lane = Lane;
+  Inst.Bytes = Slots + 32;
+  Vector Args[3];
+  for (unsigned I = 0; I < 3; ++I)
+    if (Inst.Args[I] != WASMType::VOID)
+      std::memcpy(Args[I].Data, Slots + 16 * I, getWASMTypeSize(Inst.Args[I]));
+  Vector Result;
+  if (Inst.Width) {
+    auto &Mem = Instance->getDefaultMemoryInst();
+    uint64_t Start = uint64_t(Args[0].get<uint32_t>()) + Offset;
+    if (Start + Inst.Width > Mem.MemSize) {
+      runtime::Instance::triggerInstanceExceptionOnJIT(
+          Instance, ErrorCode::OutOfBoundsMemory);
+      return;
+    }
+    Result = memoryOp(Inst, Args[0], Args[1], Mem.MemBase, Mem.MemSize);
+  } else {
+    Result = evaluate(Inst, Args[0], Args[1], Args[2]);
+  }
+  std::memcpy(Slots, Result.Data, 16);
+}
+#endif
 
 void execute(const Instruction &Inst, uint32_t *&Stack, uint8_t *Memory,
              uint64_t Size) {

@@ -278,6 +278,32 @@ static RuntimeConfig quotaConfig() {
 }
 
 #ifdef ZEN_ENABLE_WASM_SIMD
+#ifdef ZEN_ENABLE_SINGLEPASS_JIT
+TEST(WasmSIMD, EmitsPackedAdd) {
+  auto Config = quotaConfig();
+  Config.Mode = RunMode::SinglepassMode;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  ASSERT_EQ(RT->getConfig().Mode, RunMode::SinglepassMode);
+  // (func (param v128) (result v128) local.get 0 local.get 0 i32x4.add)
+  const uint8_t Bytes[] = {0,  97, 115, 109, 1,   0,  0, 0,   1,   6,  1,
+                           96, 1,  123, 1,   123, 3,  2, 1,   0,   10, 11,
+                           1,  9,  0,   32,  0,   32, 0, 253, 174, 1,  11};
+  auto Loaded = RT->loadModule("packed", Bytes, sizeof(Bytes));
+  ASSERT_TRUE(Loaded);
+  const auto *Code = (*Loaded)->getCodeEntry(0)->JITCodePtr;
+  ASSERT_NE(Code, nullptr);
+  const auto *End = static_cast<const uint8_t *>((*Loaded)->getJITCode()) +
+                    (*Loaded)->getJITCodeSize();
+#ifdef ZEN_BUILD_TARGET_X86_64
+  const uint8_t Add[] = {0x66, 0x0f, 0xfe, 0xc1}; // paddd xmm0, xmm1
+#else
+  const uint8_t Add[] = {0x00, 0x84, 0xa1, 0x4e}; // add v0.4s, v0.4s, v1.4s
+#endif
+  EXPECT_NE(std::search(Code, End, std::begin(Add), std::end(Add)), End);
+}
+#endif
+
 TEST(WasmSIMD, RejectMalformedAndPrivateInstructions) {
   auto RT = Runtime::newRuntime(quotaConfig());
   ASSERT_TRUE(RT);

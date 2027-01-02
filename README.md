@@ -126,8 +126,8 @@ imports, active data segments, bulk memory operations and SIMD instructions
 are not supported. Both JITs, Wasm 1.0 and strict dWasm reject memory64.
 
 Fixed-width Core Wasm SIMD is experimental. Configure with
-`-DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=OFF` for the
-community interpreter. Both JITs and dWasm must be off. The Wasm 1.0 and
+`-DZEN_ENABLE_WASM_SIMD=ON` for the
+community interpreter and SinglePass. MultiPass and dWasm must be off. The Wasm 1.0 and
 dWasm strict profiles reject SIMD even in this build. See the
 [build options](docs/user-guide.md) for embedding requirements.
 

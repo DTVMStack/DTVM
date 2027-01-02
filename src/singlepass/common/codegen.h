@@ -11,6 +11,9 @@
 //
 // ============================================================================
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+#include "action/simd.h"
+#endif
 #include "singlepass/common/definitions.h"
 
 namespace zen::singlepass {
@@ -75,6 +78,11 @@ public:
       case WASMType::F32:
         layoutArgument<WASMType::F32>(FpNum, StkSize);
         break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case WASMType::V128:
+        layoutArgument<WASMType::V128>(FpNum, StkSize);
+        break;
+#endif
       case WASMType::F64:
         layoutArgument<WASMType::F64>(FpNum, StkSize);
         break;
@@ -431,6 +439,11 @@ public:
     case WASMType::F32:
       mov<F32, TempRegIndex>(LHS, RHS);
       break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case WASMType::V128:
+      mov<V128, TempRegIndex>(LHS, RHS);
+      break;
+#endif
     case WASMType::F64:
       mov<F64, TempRegIndex>(LHS, RHS);
       break;
@@ -878,6 +891,115 @@ public:
 
   Operand handleMemorySize() { return self().handleMemorySizeImpl(); }
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+  Operand handleSIMD(const action::simd::Instruction &Inst, Operand *Args) {
+    Operand Result;
+    auto Left = Layout.template getScopedTemp<V128, ScopedTempReg0>();
+    auto Right = Layout.template getScopedTemp<V128, ScopedTempReg1>();
+    auto L = Layout.template getScopedTempReg<V128, ScopedTempReg0>();
+    auto R = Layout.template getScopedTempReg<V128, ScopedTempReg1>();
+#ifdef ZEN_BUILD_TARGET_X86_64
+#define PACKED_OP(X86, ARM, Shape) _ X86(L, R)
+#else
+#define PACKED_OP(X86, ARM, Shape) _ ARM(L.Shape(), L.Shape(), R.Shape())
+#endif
+#define PACKED_BINARY(Name, X86, ARM, Shape)                                   \
+  case action::simd::Name:                                                     \
+    mov<V128>(Left, Args[0]);                                                  \
+    mov<V128>(Right, Args[1]);                                                 \
+    PACKED_OP(X86, ARM, Shape);                                                \
+    Result = getTempOperand(WASMType::V128);                                   \
+    mov<V128>(Result, Left);                                                   \
+    return Result
+    switch (Inst.Opcode) {
+      PACKED_BINARY(V128_AND, pand, and_, b16);
+      PACKED_BINARY(V128_OR, por, orr, b16);
+      PACKED_BINARY(V128_XOR, pxor, eor, b16);
+      PACKED_BINARY(I16X8_MUL, pmullw, mul, h8);
+      PACKED_BINARY(I8X16_ADD, paddb, add, b16);
+      PACKED_BINARY(I8X16_ADD_SAT_S, paddsb, sqadd, b16);
+      PACKED_BINARY(I8X16_ADD_SAT_U, paddusb, uqadd, b16);
+      PACKED_BINARY(I8X16_SUB, psubb, sub, b16);
+      PACKED_BINARY(I8X16_SUB_SAT_S, psubsb, sqsub, b16);
+      PACKED_BINARY(I8X16_SUB_SAT_U, psubusb, uqsub, b16);
+      PACKED_BINARY(I8X16_EQ, pcmpeqb, cmeq, b16);
+      PACKED_BINARY(I8X16_GT_S, pcmpgtb, cmgt, b16);
+      PACKED_BINARY(I16X8_ADD, paddw, add, h8);
+      PACKED_BINARY(I16X8_ADD_SAT_S, paddsw, sqadd, h8);
+      PACKED_BINARY(I16X8_ADD_SAT_U, paddusw, uqadd, h8);
+      PACKED_BINARY(I16X8_SUB, psubw, sub, h8);
+      PACKED_BINARY(I16X8_SUB_SAT_S, psubsw, sqsub, h8);
+      PACKED_BINARY(I16X8_SUB_SAT_U, psubusw, uqsub, h8);
+      PACKED_BINARY(I16X8_EQ, pcmpeqw, cmeq, h8);
+      PACKED_BINARY(I16X8_GT_S, pcmpgtw, cmgt, h8);
+      PACKED_BINARY(I32X4_ADD, paddd, add, s4);
+      PACKED_BINARY(I32X4_SUB, psubd, sub, s4);
+      PACKED_BINARY(I32X4_EQ, pcmpeqd, cmeq, s4);
+      PACKED_BINARY(I32X4_GT_S, pcmpgtd, cmgt, s4);
+      PACKED_BINARY(I64X2_ADD, paddq, add, d2);
+      PACKED_BINARY(I64X2_SUB, psubq, sub, d2);
+    default:
+      break;
+    }
+#undef PACKED_BINARY
+#undef PACKED_OP
+
+    // Three fixed-width scratch slots. Shuffle's mask occupies the third;
+    // no pointer into the source module survives compilation.
+    static TypeEntry Sig{};
+    static const ArgumentInfo Info(&Sig);
+    auto Slot = [&](WASMType Type, unsigned Offset) {
+      return Operand(Type, ABI.getStackPointer(), Offset, Operand::FLAG_NONE);
+    };
+    auto Prepare = [&] {
+      self().subStackPointer(48);
+      for (unsigned I = 0; I < 3; ++I)
+        if (Inst.Args[I] != WASMType::VOID)
+          makeAssignment(Inst.Args[I], Slot(Inst.Args[I], I * 16), Args[I]);
+      if (Inst.Bytes) {
+        unsigned Start = Inst.Opcode == action::simd::V128_CONST ? 0 : 32;
+        for (unsigned I = 0; I < 16; I += 4) {
+          int32_t Bits;
+          std::memcpy(&Bits, Inst.Bytes + I, sizeof(Bits));
+          movImm<I32, ScopedTempReg0>(Slot(WASMType::I32, Start + I), Bits);
+        }
+      }
+    };
+    auto Finish = [&] {
+      if (Inst.Result != WASMType::VOID) {
+        Result = getTempOperand(Inst.Result);
+        makeAssignment(Inst.Result, Result, Slot(Inst.Result, 0));
+      }
+      self().addStackPointer(48);
+    };
+    if (Inst.Opcode == action::simd::V128_CONST) {
+      Prepare();
+      Finish();
+      return Result;
+    }
+    emitCall(
+        Info, {},
+        [&] {
+          self().saveGasVal();
+          Prepare();
+        },
+        [&] {
+          _ mov(ABI.template getParamReg<I64, 1>(), ABI.getStackPointerReg());
+          movImm<I32>(ABI.template getParamRegNum<I32, 2>(), Inst.Opcode);
+          movImm<I32>(ABI.template getParamRegNum<I32, 3>(), Inst.Offset);
+          movImm<I32>(ABI.template getParamRegNum<I32, 4>(), Inst.Lane);
+          self().callAbsolute(uintptr_t(action::simd::runHelper));
+          Finish();
+        },
+        [&] {
+          self().loadGasVal();
+          if (Inst.Width)
+            self().checkCallException(true);
+        });
+    return Result;
+  }
+
+#endif
   void handleExecutionControls() {
     static TypeEntry Sig{};
     static const ArgumentInfo Args(&Sig);
@@ -1193,7 +1315,7 @@ protected:
     RegNum Reg;
     if (Type == WASMType::I32 || Type == WASMType::I64) {
       Reg = ABI.template getRetRegNum<I64>();
-    } else if (Type == WASMType::F32 || Type == WASMType::F64) {
+    } else if (getWASMTypeKind(Type) != WASMTypeKind::INTEGER) {
       Reg = ABI.template getRetRegNum<F64>();
     } else {
       ZEN_ABORT();
@@ -1389,6 +1511,12 @@ private:
           FpAvailMask |= (1 << Info.getReg());
           self().template storeRegToMem<F32>(Info.getReg(), Addr);
           break;
+#ifdef ZEN_ENABLE_WASM_SIMD
+        case WASMType::V128:
+          FpAvailMask |= (1 << Info.getReg());
+          self().template storeRegToMem<V128>(Info.getReg(), Addr);
+          break;
+#endif
         case WASMType::F64:
           FpAvailMask |= (1 << Info.getReg());
           self().template storeRegToMem<F64>(Info.getReg(), Addr);

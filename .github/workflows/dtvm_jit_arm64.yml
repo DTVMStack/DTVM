@@ -165,3 +165,32 @@ jobs:
           for runner in ubuntu-24.04-arm macos-26; do
             diff -u native-evm-ubuntu-24.04/results.json "native-evm-$runner/results.json"
           done
+
+  singlepass-simd:
+    name: SinglePass SIMD (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Verify native architecture and install Wasm tools
+        run: |
+          case "${{ matrix.runner }}:$(uname -m)" in
+            ubuntu-24.04:x86_64|ubuntu-24.04-arm:aarch64) ;;
+            *) exit 1 ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y ninja-build wabt
+          git -C tests/wast/spec apply ../spec.patch
+      - name: Verify native code and run interpreter and SinglePass specs
+        run: |
+          cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Debug -DZEN_ENABLE_SPEC_TEST=ON \
+            -DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=ON
+          cmake --build build --target specUnitTests -j 2
+          build/specUnitTests -m interpreter
+          build/specUnitTests -m singlepass

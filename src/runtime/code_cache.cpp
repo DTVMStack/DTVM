@@ -217,6 +217,9 @@ uint32_t getCompileBuildFlags() {
 #ifdef ZEN_ENABLE_BUILTIN_WASI
   Flags |= 1u << 8;
 #endif
+#ifdef ZEN_ENABLE_WASM_SIMD
+  Flags |= 1u << 9;
+#endif
   return Flags;
 }
 

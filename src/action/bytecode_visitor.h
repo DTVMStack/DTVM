@@ -8,6 +8,9 @@
 #if defined(ZEN_BUILD_TARGET_X86_64) && !defined(ZEN_ENABLE_DWASM)
 #include "action/bit_affine.h"
 #endif
+#ifdef ZEN_ENABLE_WASM_SIMD
+#include "action/simd.h"
+#endif
 #include "common/enums.h"
 #include "common/operators.h"
 #include "common/type.h"
@@ -430,11 +433,28 @@ private:
         handleCallIndirect(U32, 0);
         break;
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case Opcode::SIMD_PREFIX: {
+        auto Inst = simd::decode(Ip, IpEnd);
+        Operand Args[3];
+        for (int I = 2; I >= 0; --I)
+          if (Inst.Args[I] != WASMType::VOID)
+            Args[I] = pop();
+        auto Result = Builder.handleSIMD(Inst, Args);
+        if (Inst.Result != WASMType::VOID)
+          push(Result);
+        break;
+      }
+      case Opcode::DROP_128:
+#endif
       case Opcode::DROP:
       case Opcode::DROP_64:
         handleDrop();
         break;
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+      case Opcode::SELECT_128:
+#endif
       case Opcode::SELECT:
       case Opcode::SELECT_64:
         handleSelect();

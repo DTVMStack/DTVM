@@ -60,6 +60,12 @@ def test(folder):
                               '--gas-limit', '100', reject=True)
     assert not controlled.exists()
     run(first, *load, '--expected-wasm', wat, reject=True)
+    if '--disable-simd' in run('--help'):
+        without_simd = folder / 'without-simd.dtvm'
+        run(wasm, '--precompile', without_simd, '--disable-simd')
+        assert 'incompatible target' in run(first, *load, '--disable-simd', reject=True)
+        assert 'incompatible target' in run(without_simd, *load, reject=True)
+        assert '0x2a:i32' in run(without_simd, *load, '--disable-simd')
     wasm.unlink()
     output = run(first, *load, '--enable-statistics')
     assert '0x2a:i32' in output and 'JIT Compilation:' not in output
