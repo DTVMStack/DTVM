@@ -49,6 +49,7 @@ struct WasmFeatures {
     WasmFeatures Features{true, true, true, true, true, true, true};
 #ifdef ZEN_ENABLE_WASM_SIMD
     Features.SIMD = true;
+    Features.RelaxedSIMD = true;
 #endif
     Features.Memory64 = true;
     return Features;

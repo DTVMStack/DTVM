@@ -1,4 +1,4 @@
-# Change: Opt-in Core Wasm relaxed SIMD
+# Change: Core Wasm relaxed SIMD in community SIMD builds
 
 - **Status**: Implemented
 - **Date**: 2027-01-02
@@ -7,12 +7,12 @@
 ## Overview and motivation
 
 Run binaries using the twenty relaxed vector operations without relying on
-host-specific backend choices or changing existing module acceptance by default.
+host-specific backend choices or changing either scalar profile.
 
 ## Impact and compatibility
 
-Common exposes a separate runtime flag in SIMD builds. The CLI opts in only
-when SIMD is active. Action validates and executes the additional subopcodes.
+Community SIMD builds enable relaxed SIMD by default like Wasmtime. Embedders
+and CLI users can disable it separately to retain fixed-width-only validation.
 Neither scalar profile enables vectors. The dWasm build remains incompatible
 with SIMD; the fixed-width instruction set and value ABI are unchanged.
 

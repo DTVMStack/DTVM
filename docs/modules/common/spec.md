@@ -34,7 +34,7 @@ The common module is DTVM's core infrastructure layer, providing project-wide sh
 
 ## External Contracts
 
-In SIMD builds `WasmFeatures::RelaxedSIMD` defaults to false for every profile.
+In SIMD builds only the community profile enables `WasmFeatures::RelaxedSIMD`.
 It participates in feature equality and never implies `SIMD`.
 
 ### Errors and Optionals

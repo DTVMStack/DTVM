@@ -128,8 +128,8 @@ are not supported. Both JITs, Wasm 1.0 and strict dWasm reject memory64.
 Core Wasm SIMD is experimental. Configure with
 `-DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=OFF` for the
 community interpreter. Both JITs and dWasm must be off. The Wasm 1.0 and
-dWasm strict profiles reject SIMD even in this build. Relaxed SIMD additionally
-requires `--enable-relaxed-simd` or `Config.Features.RelaxedSIMD = true`. See the
+dWasm strict profiles reject SIMD even in this build. The community profile
+includes relaxed SIMD. Use `--disable-relaxed-simd` for fixed-width only. See the
 [build options](docs/user-guide.md) for embedding requirements.
 
 DTVM also provides a standalone singlepass JIT and an interpreter by default. User can try this simple version via below instructions

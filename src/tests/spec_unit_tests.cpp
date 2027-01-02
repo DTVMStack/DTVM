@@ -354,7 +354,8 @@ TEST(WasmSIMD, RelaxedRequiresBothFeatures) {
                        WasmProfile::DWasmStrict}) {
     auto Config = quotaConfig();
     Config.Features = WasmFeatures::fromProfile(Profile);
-    EXPECT_FALSE(Config.Features.RelaxedSIMD);
+    EXPECT_EQ(Config.Features.RelaxedSIMD,
+              Profile == WasmProfile::CommunityDefault);
     for (bool Enable : {false, true}) {
       Config.Features.RelaxedSIMD = Enable;
       auto RT = Runtime::newRuntime(Config);
@@ -368,7 +369,7 @@ TEST(WasmSIMD, RelaxedRequiresBothFeatures) {
 
 TEST(WasmSIMD, RelaxedInstructions) {
   auto Config = quotaConfig();
-  Config.Features.RelaxedSIMD = true;
+  ASSERT_TRUE(Config.Features.RelaxedSIMD);
   for (auto Bytes :
        {relaxedModule(0x105, {{}, {}}), relaxedModule(0x114, {{}, {}})}) {
     auto RT = Runtime::newRuntime(Config);

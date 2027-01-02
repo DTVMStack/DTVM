@@ -207,6 +207,7 @@ int main(int argc, char *argv[]) {
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool DisableSIMD = false;
   bool EnableRelaxedSIMD = false;
+  bool DisableRelaxedSIMD = false;
 #endif
   bool EnableTypedSelect = false;
   bool DisableTypedSelect = false;
@@ -456,10 +457,14 @@ int main(int argc, char *argv[]) {
 #ifdef ZEN_ENABLE_WASM_SIMD
     auto *DisableSIMDOpt = CLIParser->add_flag(
         "--disable-simd", DisableSIMD, "Disable WebAssembly SIMD");
+    auto *EnableRelaxedOpt = CLIParser->add_flag(
+        "--enable-relaxed-simd", EnableRelaxedSIMD,
+        "Enable relaxed SIMD when SIMD is active (community default)");
+    EnableRelaxedOpt->excludes(DisableSIMDOpt);
     CLIParser
-        ->add_flag("--enable-relaxed-simd", EnableRelaxedSIMD,
-                   "Enable relaxed SIMD in the community profile")
-        ->excludes(DisableSIMDOpt);
+        ->add_flag("--disable-relaxed-simd", DisableRelaxedSIMD,
+                   "Disable relaxed SIMD without disabling fixed-width SIMD")
+        ->excludes(EnableRelaxedOpt);
 #endif
     auto *EnableTSOpt =
         CLIParser->add_flag("--enable-typed-select", EnableTypedSelect,
@@ -504,7 +509,10 @@ int main(int argc, char *argv[]) {
 #ifdef ZEN_ENABLE_WASM_SIMD
   if (DisableSIMD)
     Config.Features.SIMD = false;
-  Config.Features.RelaxedSIMD = Config.Features.SIMD && EnableRelaxedSIMD;
+  if (!Config.Features.SIMD || DisableRelaxedSIMD)
+    Config.Features.RelaxedSIMD = false;
+  else if (EnableRelaxedSIMD)
+    Config.Features.RelaxedSIMD = true;
 #endif
   if (EnableTypedSelect) {
     Config.Features.TypedSelect = true;
