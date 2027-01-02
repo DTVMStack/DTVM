@@ -8,7 +8,14 @@
 #include "runtime/destroyer.h"
 #include "runtime/object.h"
 #include "runtime/wni.h"
+#ifdef ZEN_ENABLE_WASM_SIMD
+#include <deque>
+#endif
 #include <unordered_map>
+
+namespace zen::action {
+class Instantiator;
+}
 
 namespace zen::runtime {
 
@@ -50,6 +57,13 @@ private:
 
   WNIEnvInternal WniEnv;
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+  friend class Instance;
+  friend class action::Instantiator;
+  // Cells survive deletion of the exporting instance, but not the isolation.
+  std::deque<common::V128> VectorCells;
+  std::unordered_map<const HostGlobal *, common::V128 *> LinkedGlobals;
+#endif
   std::unordered_map<Instance *, InstanceUniquePtr> InstancePool;
   size_t PendingInstances = 0;
 #ifdef ZEN_ENABLE_EVM

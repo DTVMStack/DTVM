@@ -17,6 +17,63 @@ namespace zen::runtime {
 
 using namespace common;
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+bool Instance::registerVectorGlobals(const std::string &ModuleName) {
+  auto &RT = *getRuntime();
+  const auto Alias = probeSymbol(ModuleName.data(), ModuleName.size());
+  std::vector<const ExportEntry *> Exports;
+  for (uint32_t I = 0; I < Mod->NumExports; ++I) {
+    const auto &Export = Mod->ExportTable[I];
+    if (Export.Kind != EXPORT_GLOBAL ||
+        getGlobalType(Export.ItemIdx) != WASMType::V128) {
+      continue;
+    }
+    // Check the whole registration before publishing any field.
+    if (Alias != WASM_SYMBOL_NULL &&
+        (RT.resolveHostModule(Alias) ||
+         RT.resolveHostImport(Alias, Export.Name))) {
+      return false;
+    }
+    Exports.push_back(&Export);
+  }
+
+  std::unordered_map<uint32_t, V128 *> ImportedCells;
+  for (const auto *Entry : Exports) {
+    const auto &Export = *Entry;
+    auto &Global = Globals[Export.ItemIdx];
+    HostGlobal Host{{UntypedValue{}, WASMType::V128}, Global.Mutable, true};
+    std::memcpy(&Host.Value.Value.Vec, getGlobalAddr(Export.ItemIdx),
+                sizeof(V128));
+    size_t Length = 0;
+    const char *Name =
+        RT.getSymbolPool()->dumpSymbolString(Export.Name, &Length);
+    if (!RT.registerHostImport(ModuleName, std::string(Name, Length), Host)) {
+      return false;
+    }
+    const auto *Import = RT.resolveHostImport(
+        probeSymbol(ModuleName.data(), ModuleName.size()), Export.Name);
+    if (!Global.Linked && Export.ItemIdx < Mod->NumImportGlobals) {
+      // The loader assigns the same offset to repeated mutable imports.
+      auto &Cell = ImportedCells[Global.Offset];
+      if (!Cell) {
+        Cell = &Iso->VectorCells.emplace_back(Host.Value.Value.Vec);
+      }
+      Global.Linked = Cell;
+    } else if (!Global.Linked) {
+      Global.Linked = &Iso->VectorCells.emplace_back(Host.Value.Value.Vec);
+    }
+    Iso->LinkedGlobals.emplace(&std::get<HostGlobal>(*Import), Global.Linked);
+  }
+  for (uint32_t I = 0; I < Mod->NumImportGlobals; ++I) {
+    auto It = ImportedCells.find(Globals[I].Offset);
+    if (It != ImportedCells.end()) {
+      Globals[I].Linked = It->second;
+    }
+  }
+  return true;
+}
+#endif
+
 WasmMemoryData MemoryInstance::getWasmMemoryData() {
   return WasmMemoryData{
       .Type = Kind,
