@@ -44,6 +44,9 @@ enum Opcode {
 #define DEFINE_WASM_OPCODE(NAME, OPCODE, TEXT) NAME = OPCODE,
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+#ifdef ZEN_ENABLE_WASM_SIMD
+  SIMD_PREFIX = 0xfd,
+#endif
   PREFIX_FC = 0xfc,
 }; // Opcode
 

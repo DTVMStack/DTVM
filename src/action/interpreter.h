@@ -176,8 +176,7 @@ public:
   }
 
   template <typename T> inline void push(T V) {
-    // TODO: align for 64 bit read
-    *(T *)(Top) = V;
+    std::memcpy(Top, &V, sizeof(V));
     Top += sizeof(V);
     ZEN_ASSERT(Top <= TopBoundary);
   }

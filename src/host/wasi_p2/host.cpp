@@ -20,6 +20,8 @@ using runtime::TypeEntry;
 enum class Kind {
   Input,
   Output,
+  TerminalInput,
+  TerminalOutput,
   Pollable,
   Error,
   Network,
@@ -41,6 +43,7 @@ struct Resource {
   std::string Authority, Path;
   U Status = 0;
   size_t Permit = 0;
+  Wide RemainingNs = 0;
   explicit Resource(Kind Type) : Type(Type) {}
 };
 
@@ -153,11 +156,34 @@ template <Kind K> U subscribe(Context &C, Memory, U Id) {
   C.get(Id, K);
   return C.add(Kind::Pollable, Id);
 }
-U ready(Context &C, Memory, U Id) {
-  C.get(Id, Kind::Pollable);
-  return 1;
+U subscribeDuration(Context &C, Memory, Wide When) {
+  auto Id = C.add(Kind::Pollable);
+  C.get(Id, Kind::Pollable).RemainingNs = When;
+  return Id;
 }
-void block(Context &C, Memory M, U Id) { ready(C, M, Id); }
+// Relative countdowns avoid overflow even for a full u64 duration.
+void advanceTimers(Context &C, Wide Elapsed) {
+  if (Elapsed) {
+    for (auto &Entry : C.Handles) {
+      auto &Remaining = Entry.second.RemainingNs;
+      Remaining -= std::min(Remaining, Elapsed);
+    }
+  }
+}
+U ready(Context &C, Memory, U Id) {
+  return C.get(Id, Kind::Pollable).RemainingNs == 0;
+}
+void block(Context &C, Memory, U Id) {
+  advanceTimers(C, C.get(Id, Kind::Pollable).RemainingNs);
+}
+template <Kind K, bool Config::*Enabled>
+void terminal(Context &C, Memory M, U Result) {
+  auto *Ret = M.range(Result, 8, 4);
+  Ret[0] = C.Options.*Enabled;
+  if (Ret[0]) {
+    store(Ret + 4, C.add(K));
+  }
+}
 template <bool Stderr> U getOutput(Context &C, Memory) {
   auto Id = C.add(Kind::Output);
   C.get(Id, Kind::Output).Sink =
@@ -270,18 +296,28 @@ void poll(Context &C, Memory M, U Ptr, U Count, U Result) {
   require(Count && Count <= 65536 / 4);
   auto *Ret = M.range(Result, 8, 4);
   auto *List = M.range(Ptr, Count * 4, 4);
+  Wide Wait = UINT64_MAX;
+  std::vector<U> Indices;
   for (U I = 0; I < Count; ++I) {
     U Id = 0;
     for (U J = 0; J < 4; ++J) {
       Id |= U(List[I * 4 + J]) << (8 * J);
     }
-    C.get(Id, Kind::Pollable);
+    auto Remaining = C.get(Id, Kind::Pollable).RemainingNs;
+    if (Remaining < Wait) {
+      Wait = Remaining;
+      Indices.clear();
+    }
+    if (Remaining == Wait) {
+      Indices.push_back(I);
+    }
   }
-  // All in-memory operations complete synchronously, including EOF.
+  advanceTimers(C, Wait);
+  Count = static_cast<U>(Indices.size());
   auto Out = allocate(C, M, Count * 4, 4);
   auto *Items = M.range(Out, Count * 4, 4);
   for (U I = 0; I < Count; ++I) {
-    store(Items + 4 * I, I);
+    store(Items + 4 * I, Indices[I]);
   }
   store(Ret, Out);
   store(Ret + 4, Count);
@@ -513,6 +549,10 @@ struct ResourceExport {
   Binding Drop;
 };
 const ResourceExport Resources[] = {
+    {"wasi:cli/terminal-input@0.2.0", "terminal-input",
+     bind<release<Kind::TerminalInput>>("")},
+    {"wasi:cli/terminal-output@0.2.0", "terminal-output",
+     bind<release<Kind::TerminalOutput>>("")},
     {"wasi:io/error@0.2.0", "error", bind<release<Kind::Error>>("")},
     {Streams, "output-stream", bind<release<Kind::Output>>("")},
     {Streams, "input-stream", bind<release<Kind::Input>>("")},
@@ -532,6 +572,17 @@ struct FunctionExport {
   Binding Function;
 };
 const FunctionExport Functions[] = {
+    {"wasi:clocks/monotonic-clock@0.2.0", "subscribe-duration",
+     bind<subscribeDuration>("(when:u64)->+pollable")},
+    {"wasi:cli/terminal-stdin@0.2.0", "get-terminal-stdin",
+     bind<terminal<Kind::TerminalInput, &Config::StdinIsTerminal>>(
+         "()->option<+terminal-input>", CanonicalOptions::Memory)},
+    {"wasi:cli/terminal-stdout@0.2.0", "get-terminal-stdout",
+     bind<terminal<Kind::TerminalOutput, &Config::StdoutIsTerminal>>(
+         "()->option<+terminal-output>", CanonicalOptions::Memory)},
+    {"wasi:cli/terminal-stderr@0.2.0", "get-terminal-stderr",
+     bind<terminal<Kind::TerminalOutput, &Config::StderrIsTerminal>>(
+         "()->option<+terminal-output>", CanonicalOptions::Memory)},
     {"wasi:cli/environment@0.2.0", "get-arguments",
      bind<strings<false>>("()->list<string>", CanonicalOptions::Realloc)},
     {"wasi:cli/environment@0.2.0", "get-environment",
