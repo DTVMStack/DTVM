@@ -5,6 +5,7 @@
 #include "action/component_imports.h"
 #include "action/component_linker.h"
 #include "action/component_reader.h"
+#include "action/component_shim.h"
 #include "action/module_loader.h"
 #include "runtime/codeholder.h"
 #include "runtime/instance.h"
@@ -187,10 +188,81 @@ class ComponentLoader {
     return Stage == 2;
   }
 
+  std::string_view ShimCode;
+  ImportShim Shim;
+  std::optional<Resolver> Pending;
+  bool TableAliased = false;
+  uint32_t FirstLate = UINT32_MAX;
+  uint32_t FixupBundle = UINT32_MAX;
+
+  static void checkRealloc(const runtime::TypeEntry *Type) {
+    if (Type->NumParams != 4 || Type->NumReturns != 1 ||
+        Type->getReturnTypes()[0] != WASMType::I32) {
+      throw getError(ErrorCode::TypeMismatch);
+    }
+    for (unsigned I = 0; I < 4; ++I) {
+      if (Type->getParamTypes()[I] != WASMType::I32) {
+        throw getError(ErrorCode::TypeMismatch);
+      }
+    }
+  }
+
+  void fixup(runtime::Runtime &RT, uint8_t Form, Reader &R) {
+    if (!Pending || !TableAliased || !MemoryAliased) {
+      unsupported("multiple guest instances");
+    }
+    if (Form == 1 && FixupBundle == UINT32_MAX) {
+      if (R.u32() != Shim.size() + 1 || R.name() != "$imports") {
+        unsupported("fixup table");
+      }
+      R.expect(1);
+      R.expect(0);
+      for (uint32_t I = 0; I < Shim.size(); ++I) {
+        if (R.name() != std::to_string(I)) {
+          unsupported("fixup slot");
+        }
+        R.expect(0);
+        auto Index = R.u32();
+        if (Index < FirstLate || Index >= Lowered.size() || !Lowered[Index]) {
+          unsupported("fixup lowering");
+        }
+        Shim.bind(I, *Lowered[Index]);
+      }
+      FixupBundle = CoreInstances++;
+      return;
+    }
+    if (Form != 0 || FixupBundle == UINT32_MAX || R.u32() != 2 ||
+        R.u32() != 1 || !R.name().empty() || R.byte() != 0x12 ||
+        R.u32() != FixupBundle) {
+      unsupported("fixup instance");
+    }
+    auto Code = runtime::CodeHolder::newRawDataCodeHolder(RT, GuestCode.data(),
+                                                          GuestCode.size());
+    Instance.Module =
+        runtime::Module::newModule(RT, std::move(Code), "", &*Pending);
+    auto &Mod = *Instance.Module;
+    if (Mod.getStartFuncIdx() != UINT32_MAX ||
+        !Mod.exportsDefaultMemory("memory")) {
+      unsupported("shim guest memory or start");
+    }
+    if (ReallocAlias != UINT32_MAX) {
+      if (!Mod.getExportFunc("cabi_realloc", ReallocIndex) ||
+          ReallocIndex < Mod.getNumImportFunctions()) {
+        throw getError(ErrorCode::UnknownFunction);
+      }
+      checkRealloc(Mod.getFunctionType(ReallocIndex));
+    }
+    Pending.reset();
+    ++CoreInstances;
+  }
+
   void instantiate(runtime::Runtime &RT, Reader &R) {
     auto Form = R.byte();
     if (HasCoreInstance) {
-      unsupported("multiple guest instances");
+      return fixup(RT, Form, R);
+    }
+    if (!ShimCode.empty() && !CoreInstances && Form != 0) {
+      unsupported("expected shim instance");
     }
     if ((Instance.Wasi || Linker) && Form == 1) {
       auto Count = R.u32();
@@ -214,6 +286,14 @@ class ComponentLoader {
     }
     auto Module = R.u32();
     auto Count = R.u32();
+    if (!ShimCode.empty() && !CoreInstances && Module == 1 && !Count &&
+        Shim.size()) {
+      ++CoreInstances;
+      return;
+    }
+    if (!ShimCode.empty() && (!CoreInstances || !Shim.size())) {
+      unsupported("shim instance");
+    }
     if (MemoryDefined && Module == 0) {
       if (Count || MemoryInstance != UINT32_MAX) {
         unsupported("memory instance");
@@ -244,6 +324,15 @@ class ComponentLoader {
           unsupported("duplicate argument");
         }
       }
+      if (Shim.size()) {
+        // The guest precedes its memory-dependent lowerings. Keep the
+        // arguments, not an executable instance with unresolved targets.
+        Pending.emplace(std::move(Imports));
+        FirstLate = Lowered.size();
+        GuestInstance = CoreInstances++;
+        HasCoreInstance = true;
+        return;
+      }
       auto Code = runtime::CodeHolder::newRawDataCodeHolder(
           RT, GuestCode.data(), GuestCode.size());
       auto Mod = runtime::Module::newModule(RT, std::move(Code), "", &Imports);
@@ -253,16 +342,7 @@ class ComponentLoader {
           !Mod->hasImports() && !Mod->getNumTotalMemories() &&
           Mod->getStartFuncIdx() == UINT32_MAX &&
           Mod->getExportFunc("cabi_realloc", ReallocIndex)) {
-        auto *Type = Mod->getFunctionType(ReallocIndex);
-        if (Type->NumParams != 4 || Type->NumReturns != 1 ||
-            Type->getReturnTypes()[0] != WASMType::I32) {
-          throw getError(ErrorCode::TypeMismatch);
-        }
-        for (unsigned I = 0; I < 4; ++I) {
-          if (Type->getParamTypes()[I] != WASMType::I32) {
-            throw getError(ErrorCode::TypeMismatch);
-          }
-        }
+        checkRealloc(Mod->getFunctionType(ReallocIndex));
         Instance.Allocator = std::move(Mod);
         AllocatorInstance = CoreInstances++;
         GuestCode = {};
@@ -325,6 +405,27 @@ class ComponentLoader {
     auto CoreKind = R.byte();
     R.expect(1);
     auto Source = R.u32();
+    if (Shim.size() && CoreInstances && Source == 0 && !HasCoreInstance &&
+        CoreKind == 0) {
+      Lowered.push_back(Shim.alias(R.name()));
+      return;
+    }
+    if (Pending) {
+      auto Name = R.name();
+      if (CoreKind == 1 && Source == 0 && Name == "$imports" && !TableAliased) {
+        TableAliased = true;
+      } else if (CoreKind == 2 && Source == GuestInstance && Name == "memory" &&
+                 !MemoryAliased) {
+        MemoryAliased = true;
+      } else if (CoreKind == 0 && Source == GuestInstance &&
+                 Name == "cabi_realloc" && ReallocAlias == UINT32_MAX) {
+        ReallocAlias = Lowered.size();
+        Lowered.push_back(nullptr);
+      } else {
+        unsupported("shim alias");
+      }
+      return;
+    }
     if (CoreKind == 2 && Source < CoreInstances && Source == MemoryInstance &&
         R.name() == "memory" && !MemoryAliased) {
       MemoryAliased = true;
@@ -357,7 +458,8 @@ class ComponentLoader {
   }
 
   void lower(Reader &R) {
-    if (HasCoreInstance) {
+    if (HasCoreInstance &&
+        (!Pending || FixupBundle != UINT32_MAX || R.peek() != 1)) {
       unsupported("late lowering");
     }
     auto Op = R.byte();
@@ -377,10 +479,13 @@ class ComponentLoader {
     auto Options = It->second->Options;
     bool NeedsMemory = Options != host::p2::CanonicalOptions::None;
     bool NeedsRealloc = Options == host::p2::CanonicalOptions::Realloc;
-    if (Count != uint32_t(NeedsMemory) + uint32_t(NeedsRealloc) ||
+    bool UTF8 = Pending && NeedsRealloc && Count == 3;
+    if (Count !=
+            uint32_t(UTF8) + uint32_t(NeedsMemory) + uint32_t(NeedsRealloc) ||
         (NeedsMemory && (!MemoryAliased || R.byte() != 3 || R.u32() != 0)) ||
         (NeedsRealloc && (ReallocAlias == UINT32_MAX || R.byte() != 4 ||
-                          R.u32() != ReallocAlias))) {
+                          R.u32() != ReallocAlias)) ||
+        (UTF8 && R.byte() != 0)) {
       unsupported("lower options");
     }
     Lowered.push_back(It->second);
@@ -633,16 +738,7 @@ class ComponentLoader {
     if (Func.Op != CoreFunc::Kind::Guest) {
       throw getError(ErrorCode::TypeMismatch);
     }
-    auto *Type = Instance.Module->getFunctionType(Func.Index);
-    if (Type->NumParams != 4 || Type->NumReturns != 1 ||
-        Type->getReturnTypes()[0] != WASMType::I32) {
-      throw getError(ErrorCode::TypeMismatch);
-    }
-    for (unsigned I = 0; I < 4; ++I) {
-      if (Type->getParamTypes()[I] != WASMType::I32) {
-        throw getError(ErrorCode::TypeMismatch);
-      }
-    }
+    checkRealloc(Instance.Module->getFunctionType(Func.Index));
     return Func.Index;
   }
 
@@ -1085,11 +1181,20 @@ public:
         continue;
       }
       if (Id == 1) {
-        if (Instance.Module || !GuestCode.empty()) {
-          unsupported("multiple core modules");
-        }
         if (Payload.size() < 8) {
           throw getError(ErrorCode::UnexpectedEnd);
+        }
+        if (Instance.Wasi && !GuestCode.empty() && !MemoryDefined &&
+            !CoreInstances && !Instance.Module && !Shim.size()) {
+          if (ShimCode.empty()) {
+            ShimCode = Payload;
+          } else {
+            Shim.parse(Reader(ShimCode), R);
+          }
+          continue;
+        }
+        if (Instance.Module || !GuestCode.empty()) {
+          unsupported("multiple core modules");
         }
         if (Instance.Wasi || Linker) {
           if (Instance.Wasi && !MemoryDefined && memoryProvider(R)) {
@@ -1124,7 +1229,7 @@ public:
     for (const auto &[Name, Members] : Required.Interfaces) {
       Instance.checkFunctions(Instance.interfaceFunctions(Name), Members);
     }
-    if (!GuestCode.empty() && !HasCoreInstance) {
+    if (Pending || (!GuestCode.empty() && !HasCoreInstance)) {
       unsupported("unused guest module");
     }
     if (HasCoreInstance) {

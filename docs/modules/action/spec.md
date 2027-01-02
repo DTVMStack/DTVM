@@ -231,13 +231,23 @@ signatures. A command returns 0 for success and 1 for failure, including
 explicit CLI exit. Do not reuse an instance after a trap or exit.
 
 The supported layout has one executable guest with no start function.
-Memory-backed calls use a preceding memory-only module exporting one fixed
+In the original layout, memory-backed calls use a memory-only module exporting one fixed
 64 KiB page as `memory`. Returned lists and strings additionally require
 a standalone import-free, memoryless allocator exporting `cabi_realloc`.
+
+In the [three-module layout](../../../src/tests/components/shim.wat), the
+guest defines and exports its own memory. The second module exports numbered
+forwarders and a fixed `$imports` table. The third imports the table and
+initializes each slot once in order. The loader checks the forwarding code,
+signatures (up to four i32 arguments, no results), and element segment before
+binding the guest directly to the lowered functions. It accepts 1–63 slots.
+Guest `cabi_realloc` aliases are type-checked but never invoked recursively:
+a host result requiring a nonempty allocation traps in this layout.
 This does not support general toolchain adapters, arbitrary worlds or dWasm.
 See the [host contract](../host/spec.md#wasi-020-fixtures) for capabilities.
 
-Regenerate the test binary from the repository root with wasm-tools 1.239.0:
+Regenerate the test binary from the repository root with wasm-tools 1.239.0
+(substitute `shim` for `wasi-p2` for the three-module fixture):
 
 ```sh
 wasm-tools parse src/tests/components/wasi-p2.wat -o /tmp/p2.wasm

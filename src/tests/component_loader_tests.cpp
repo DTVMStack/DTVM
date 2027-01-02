@@ -982,6 +982,33 @@ protected:
   }
 };
 
+TEST_P(WasiComponent, LinksFixedImportTable) {
+  Data = fixture("shim.wasm");
+  ASSERT_FALSE(Data.empty());
+  EXPECT_EQ(load()->runCommand(), 0u);
+  EXPECT_THROW(ComponentInstance::load(*RT, Data.data(), Data.size()), Error);
+}
+
+TEST_P(WasiComponent, RejectsInvalidImportTable) {
+  const auto Original = fixture("shim.wasm");
+  auto Reject = [&](const Bytes &Pattern, size_t Offset, uint8_t Replacement) {
+    Data = Original;
+    auto It =
+        std::search(Data.begin(), Data.end(), Pattern.begin(), Pattern.end());
+    ASSERT_NE(It, Data.end());
+    It[Offset] = Replacement;
+    EXPECT_THROW(load(), Error);
+  };
+  // Forwarders must preserve arguments and call the corresponding slot.
+  Reject({0x20, 0, 0x41, 0, 0x11, 0, 0}, 0, 0x41);
+  Reject({0x20, 0, 0x41, 0, 0x11, 0, 0}, 3, 1);
+  // Wrong element offset, wrong allocator alias, cyclic binding, wrong bundle.
+  Reject({9, 7, 1, 0, 0x41, 0, 0x0b, 1, 0}, 5, 1);
+  Reject({3, 3, 0, 4, 1, 0}, 4, 0);
+  Reject({1, '0', 0, 2, 0, 2}, 3, 0);
+  Reject({0, 2, 1, 0, 0x12, 3}, 5, 1);
+}
+
 TEST_P(WasiComponent, CliListsReadPollAndSplice) {
   // The component's fixed page must win over this incompatible ambient binding.
   ASSERT_TRUE(RT->registerHostImport("mem", "memory",
