@@ -242,7 +242,7 @@ void Interfaces::define(Reader &R, uint32_t Index) {
   }
 }
 
-void Interfaces::importInstance(Reader &R) {
+void Interfaces::importInstance(Reader &R, const host::p2::Context &Ctx) {
   R.expect(0);
   auto Name = R.name();
   R.expect(5);
@@ -266,6 +266,7 @@ void Interfaces::importInstance(Reader &R) {
   for (auto &[Field, Sig] : Def.Functions) {
     check(host::p2::lookup(Name, Field).Signature == Sig);
   }
+  host::p2::checkInterface(Ctx, Name);
   Imports.emplace_back(Name, &Def);
 }
 void Interfaces::aliasType(Reader &R, uint32_t Index) {

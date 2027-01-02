@@ -1,6 +1,9 @@
 // Copyright (C) 2021-2026 the DTVM authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#ifdef ZEN_ENABLE_DWASM
+#include "action/component_loader.h"
+#endif
 #include "common/defines.h"
 #include "common/errors.h"
 #include "common/wasm_features.h"
@@ -16,6 +19,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
@@ -40,6 +45,28 @@ using zen::runtime::RuntimeConfig;
 using zen::runtime::WasmMemoryAllocator;
 using zen::runtime::WasmMemoryAllocatorMmapSize;
 using zen::runtime::WasmMemoryData;
+
+#ifdef ZEN_ENABLE_DWASM
+TEST(WasmBoundary, RejectsPreview2EvenWithRandomProvider) {
+  RuntimeConfig Config;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT);
+  zen::host::p2::Config Options;
+  Options.SecureRandom = [](size_t N) { return std::vector<uint8_t>(N); };
+  auto Path = std::filesystem::path(__FILE__).parent_path() / "components" /
+              "wasi-p2-secure-random.wasm";
+  std::ifstream File(Path, std::ios::binary);
+  std::vector<uint8_t> Data{std::istreambuf_iterator<char>(File), {}};
+  ASSERT_FALSE(Data.empty());
+  try {
+    zen::action::ComponentInstance::load(*RT, Data.data(), Data.size(), 0,
+                                         &Options);
+    FAIL() << "dWasm accepted a Preview 2 component";
+  } catch (const zen::common::Error &E) {
+    EXPECT_EQ(E.getCode(), ErrorCode::UnsupportedComponentFeature);
+  }
+}
+#endif
 
 namespace {
 

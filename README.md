@@ -175,7 +175,9 @@ Flat exports also support [local i32 resources](docs/modules/action/spec.md#loca
 direct creation and drop, and synchronous borrows into the defining instance.
 An opt-in [WASI 0.2.0 subset](docs/modules/action/spec.md#wasi-020-component-imports)
 adds CLI, streams, polling, virtual duration timers, opt-in terminal handles
-and deterministic DNS, TCP and HTTP fixtures.
+and deterministic DNS, TCP and HTTP fixtures. Its [fixture host](docs/modules/host/spec.md#wasi-020-fixtures)
+also supports bounded arguments and environment data, seeded insecure random
+and secure random only with an explicit entropy provider.
 This does not provide general `wasm32-wasip2` support or change the CLI.
 
 ### Wasm resource limits (C++)

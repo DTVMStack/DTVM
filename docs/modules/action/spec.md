@@ -218,6 +218,22 @@ wasm-tools strip /tmp/p2.wasm -o src/tests/components/wasi-p2.wasm
 wasm-tools validate src/tests/components/wasi-p2.wasm
 ```
 
+The CLI/random command fixtures use the same single-page layout. Compare the
+unmodified binaries with Wasmtime v52.0.1 (both commands exit 0; omitting
+the CLI inputs exits 1). Compare random list lengths and seed stability,
+not random values. DTVM uses an explicit test provider for the secure command.
+
+```sh
+cd src/tests/components
+for name in wasi-p2-cli-random wasi-p2-secure-random; do
+  wasm-tools parse "$name.wat" -o "/tmp/$name.wasm"
+  cmp "/tmp/$name.wasm" "$name.wasm"
+  wasm-tools validate "$name.wasm"
+done
+wasmtime run --env K=v wasi-p2-cli-random.wasm é ""
+wasmtime run wasi-p2-secure-random.wasm
+```
+
 ### 2. Interpretation Execution Model
 
 - **InterpStack**: Interpreter value stack (`Bottom`/`Top`/`TopBoundary`), holds locals, frames, control stack, and value stack.

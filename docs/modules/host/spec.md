@@ -86,6 +86,27 @@ timers nor terminal detection access the OS.
 At most 1,024 live handles are allowed. Drop children before their parent;
 wrong-kind and stale handles trap.
 
+CLI input must be valid UTF-8. At load time the total byte length of
+arguments, environment keys and values, and initial cwd, plus 8 bytes per
+argument and 16 per environment entry, must fit in 64 KiB. This is a
+configuration ceiling, not a guarantee that guest allocation will succeed.
+Order, duplicates and empty strings are preserved. Supply argv[0] explicitly.
+
+- `wasi:random/insecure-seed` returns the configured pair of u64s, stable
+  across calls (default both zero). `wasi:random/insecure` consumes a
+  per-instance MT19937-64 stream seeded via `std::seed_seq` from the low
+  and high halves of each word in order. Byte calls consume whole words,
+  low byte first, discarding unused high bytes. Never use this for secrets.
+- `wasi:random/random` requires `Config::SecureRandom` to link. The embedder
+  must provide fresh cryptographically secure bytes, not a deterministic
+  test generator. A word consumes eight bytes, low byte first. Provider
+  exceptions and incorrect byte counts trap. Built-in WASI deterministic
+  mode rejects a configured provider at load and blocks subsequent use.
+  No random interface reads OS entropy implicitly.
+- Both byte interfaces check the u64 length against 64 KiB before narrowing
+  and validate guest allocation before consuming randomness. Empty lists
+  consume nothing. These are functions, not owned resource handles.
+
 Each DNS name grants one IPv4 answer, each IPv4 address/port grants a TCP
 connection with canned input, and each exact authority/path-with-query grants
 a GET response status. Permissions are independent and empty by default.
