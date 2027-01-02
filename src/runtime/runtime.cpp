@@ -659,7 +659,8 @@ bool Runtime::callWasmFunction(Instance &Inst, uint32_t FuncIdx,
 
   // setConfig can bypass validation after instantiation. Never enter
   // unmetered native code with a controlled instance.
-  if (Inst.hasExecutionControls() && Config.Mode != RunMode::InterpMode) {
+  if (Inst.hasExecutionControls() &&
+      Config.Mode != Inst.getModule()->getControlledMode()) {
     Inst.setError(common::getError(ErrorCode::InvalidArgument));
     return false;
   }
@@ -919,6 +920,14 @@ void Runtime::callWasmFunctionInJITMode(Instance &Inst, uint32_t FuncIdx,
     Inst.setJITStackSize(PresetReservedStackSize);
   }
   bool IsImport = FuncIdx < Inst.getModule()->getNumImportFunctions();
+  // A direct import entry has no generated caller to charge its call.
+  if (IsImport && Inst.hasExecutionControls()) {
+    auto Err = Inst.checkExecutionControls();
+    if (Err != ErrorCode::NoError) {
+      Inst.setError(common::getError(Err));
+      return;
+    }
+  }
   auto FuncPtr =
       GenericFunctionPointer(IsImport ? Func->CodePtr : Func->JITCodePtr);
 

@@ -514,6 +514,12 @@ public:
 
   bool hasDataCount() const { return DataCount.has_value(); }
 
+  bool hasJITExecutionControls() const {
+    return ControlledMode == common::RunMode::SinglepassMode ||
+           ControlledMode == common::RunMode::MultipassMode;
+  }
+  common::RunMode getControlledMode() const { return ControlledMode; }
+
   const common::WasmFeatures &getFeatures() const { return Features; }
 
   // ==================== Validating Methods ====================
@@ -905,6 +911,7 @@ private:
 
   // ==================== Platform Feature Members ====================
 
+  common::RunMode ControlledMode = common::RunMode::UnknownMode;
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
 
   uint32_t GasFuncIdx = -1u;

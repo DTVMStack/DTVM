@@ -574,7 +574,8 @@ private:
 
     uint32_t ReadOnEntry = 0;
     bool HasCall = false;
-    const bool Retain = canRetainParams(Ctx, ReadOnEntry, HasCall);
+    const bool Retain = !Ctx->Mod->hasJITExecutionControls() &&
+                        canRetainParams(Ctx, ReadOnEntry, HasCall);
     KeepUntilCall = Retain && HasCall;
     WrapperRegs = 0;
     SkipFixedRegs = Retain && !HasCall;

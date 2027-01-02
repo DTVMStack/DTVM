@@ -331,8 +331,13 @@ maxima without changing module declarations. Order:
 ## Controlled Wasm dispatch
 
 With [execution controls](../runtime/spec.md#wasm-execution-controls), both
-threaded and switch interpreters poll before each prepared opcode and charge
-one fuel unit, including taken branches, calls and executed ends. A direct
-import entry also costs one unit. Fused opcodes count once; fuel is not a stable
-cross-version gas schedule. Uncontrolled runs use a separate specialization
-without per-dispatch polling.
+interpreter dispatchers and the JIT visitor check interruption and then
+charge one fuel unit before each executed Wasm operator. A direct import
+entry also costs one unit. Calls charge the call and any executed callee
+operators. Loop backedges resume after `loop`. Fallthrough `end` counts;
+an `end` used only to unwind a branch target or skip an else arm does not.
+
+Controlled interpreter loads skip opcode fusion. Native code uses a trapping
+runtime call; folding, compare fusion and inline decoding that could skip a
+check are disabled. Uncontrolled runs keep their optimizations and omit polls.
+Fuel is not a stable cross-version gas schedule.

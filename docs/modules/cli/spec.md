@@ -142,6 +142,6 @@ mutually exclusive. Only explicit load accepts native artifacts; optional
 ## Wasm gas limit
 
 Explicit `--gas-limit N` sets both the existing instrumented gas balance and
-[interpreter fuel](../runtime/spec.md#wasm-execution-controls) to N independently.
-It overrides JIT mode; omitting the option keeps the requested execution mode
-and adds no fuel checks. EVM gas accounting is unchanged.
+[Wasm fuel](../runtime/spec.md#wasm-execution-controls) to N independently.
+It preserves the requested execution mode. Omitting the option adds no fuel
+checks. EVM gas accounting is unchanged.

@@ -59,6 +59,12 @@ public:
     ZEN_ASSERT(Code != nullptr);
     CodeGenImpl CodeGen(Layout, Patcher, Code, Ctx);
 #ifdef ZEN_BUILD_TARGET_X86_64
+    // Folding and inline expansion consume opcodes outside the dispatch loop.
+    if (Ctx->Mod->hasJITExecutionControls()) {
+      action::WASMByteCodeVisitor<CodeGenImpl, false, true> Visitor(CodeGen,
+                                                                    Ctx);
+      return Visitor.compile();
+    }
     action::WASMByteCodeVisitor<CodeGenImpl, true, true> Visitor(CodeGen, Ctx);
 #else
     action::WASMByteCodeVisitor<CodeGenImpl, false, true> Visitor(CodeGen, Ctx);

@@ -137,11 +137,6 @@ struct RuntimeConfig {
   std::shared_ptr<std::atomic<bool>> WasmInterrupt;
 
   bool validate() {
-    if ((WasmFuel || WasmInterrupt) && Mode != common::RunMode::InterpMode) {
-      ZEN_LOG_WARN("Wasm execution controls require interpreter mode; "
-                   "disabling JIT");
-      Mode = common::RunMode::InterpMode;
-    }
 #ifdef ZEN_ENABLE_DWASM
     if (Features.NonTrappingFloatToInt || Features.BulkMemory ||
         Features.MutableGlobals || Features.ExtendedConst ||

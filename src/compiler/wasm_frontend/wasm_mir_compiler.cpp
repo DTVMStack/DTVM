@@ -1072,7 +1072,7 @@ FunctionMirBuilder::Operand FunctionMirBuilder::handleCall(
     uint32_t FuncIdx, uintptr_t Target, bool IsImport, bool FarCall,
     const ArgumentInfo &ArgInfo, const std::vector<Operand> &Args) {
 #if !defined(ZEN_USE_LLVM_IR) || !defined(ZEN_ENABLE_DUMP_CALL_STACK)
-  if (!IsImport && !IsOSR) {
+  if (!IsImport && !IsOSR && !getWasmMod().hasJITExecutionControls()) {
     Operand InlineResult;
     if (tryInlineCall(FuncIdx, ArgInfo, Args, InlineResult)) {
       return InlineResult;
@@ -1321,7 +1321,12 @@ FunctionMirBuilder::Operand FunctionMirBuilder::handleMemoryGrow(Operand Opnd) {
   return Operand(PrevNumPages, WASMType::I32);
 }
 
-void FunctionMirBuilder::emitBulkMemoryVoidCall(
+void FunctionMirBuilder::handleExecutionControls() {
+  emitRuntimeVoidCall(uint64_t(Instance::checkExecutionControlsOnJIT), {},
+                      true);
+}
+
+void FunctionMirBuilder::emitRuntimeVoidCall(
     uint64_t FuncAddr, std::initializer_list<MInstruction *> ExtraArgs,
     bool CanTrap) {
   CompileVector<MInstruction *> CallArgs(Ctx.MemPool);
@@ -1344,14 +1349,13 @@ void FunctionMirBuilder::handleMemoryInit(uint32_t DataIdx, Operand Dst,
   MInstruction *DstInst = extractOperand(Dst);
   MInstruction *SrcInst = extractOperand(Src);
   MInstruction *LenInst = extractOperand(Len);
-  emitBulkMemoryVoidCall(uint64_t(Instance::memoryInitOnJIT),
-                         {DataIdxInst, DstInst, SrcInst, LenInst}, true);
+  emitRuntimeVoidCall(uint64_t(Instance::memoryInitOnJIT),
+                      {DataIdxInst, DstInst, SrcInst, LenInst}, true);
 }
 
 void FunctionMirBuilder::handleDataDrop(uint32_t DataIdx) {
   MInstruction *DataIdxInst = createIntConstInstruction(&Ctx.I32Type, DataIdx);
-  emitBulkMemoryVoidCall(uint64_t(Instance::dataDropOnJIT), {DataIdxInst},
-                         false);
+  emitRuntimeVoidCall(uint64_t(Instance::dataDropOnJIT), {DataIdxInst}, false);
 }
 
 void FunctionMirBuilder::handleMemoryCopy(Operand Dst, Operand Src,
@@ -1359,8 +1363,8 @@ void FunctionMirBuilder::handleMemoryCopy(Operand Dst, Operand Src,
   MInstruction *DstInst = extractOperand(Dst);
   MInstruction *SrcInst = extractOperand(Src);
   MInstruction *LenInst = extractOperand(Len);
-  emitBulkMemoryVoidCall(uint64_t(Instance::memoryCopyOnJIT),
-                         {DstInst, SrcInst, LenInst}, true);
+  emitRuntimeVoidCall(uint64_t(Instance::memoryCopyOnJIT),
+                      {DstInst, SrcInst, LenInst}, true);
 }
 
 void FunctionMirBuilder::handleMemoryFill(Operand Dst, Operand Val,
@@ -1368,8 +1372,8 @@ void FunctionMirBuilder::handleMemoryFill(Operand Dst, Operand Val,
   MInstruction *DstInst = extractOperand(Dst);
   MInstruction *ValInst = extractOperand(Val);
   MInstruction *LenInst = extractOperand(Len);
-  emitBulkMemoryVoidCall(uint64_t(Instance::memoryFillOnJIT),
-                         {DstInst, ValInst, LenInst}, true);
+  emitRuntimeVoidCall(uint64_t(Instance::memoryFillOnJIT),
+                      {DstInst, ValInst, LenInst}, true);
 }
 
 void FunctionMirBuilder::handleTableInit(uint32_t TableIdx, uint32_t ElemIdx,
@@ -1381,15 +1385,14 @@ void FunctionMirBuilder::handleTableInit(uint32_t TableIdx, uint32_t ElemIdx,
   MInstruction *DstInst = extractOperand(Dst);
   MInstruction *SrcInst = extractOperand(Src);
   MInstruction *LenInst = extractOperand(Len);
-  emitBulkMemoryVoidCall(uint64_t(Instance::tableInitOnJIT),
-                         {TableIdxInst, ElemIdxInst, DstInst, SrcInst, LenInst},
-                         true);
+  emitRuntimeVoidCall(uint64_t(Instance::tableInitOnJIT),
+                      {TableIdxInst, ElemIdxInst, DstInst, SrcInst, LenInst},
+                      true);
 }
 
 void FunctionMirBuilder::handleElemDrop(uint32_t ElemIdx) {
   MInstruction *ElemIdxInst = createIntConstInstruction(&Ctx.I32Type, ElemIdx);
-  emitBulkMemoryVoidCall(uint64_t(Instance::elemDropOnJIT), {ElemIdxInst},
-                         false);
+  emitRuntimeVoidCall(uint64_t(Instance::elemDropOnJIT), {ElemIdxInst}, false);
 }
 
 void FunctionMirBuilder::handleTableCopy(uint32_t DstTableIdx,
@@ -1402,9 +1405,9 @@ void FunctionMirBuilder::handleTableCopy(uint32_t DstTableIdx,
   MInstruction *DstInst = extractOperand(Dst);
   MInstruction *SrcInst = extractOperand(Src);
   MInstruction *LenInst = extractOperand(Len);
-  emitBulkMemoryVoidCall(
-      uint64_t(Instance::tableCopyOnJIT),
-      {DstTableInst, SrcTableInst, DstInst, SrcInst, LenInst}, true);
+  emitRuntimeVoidCall(uint64_t(Instance::tableCopyOnJIT),
+                      {DstTableInst, SrcTableInst, DstInst, SrcInst, LenInst},
+                      true);
 }
 
 std::tuple<MInstruction *, MInstruction *, int32_t>

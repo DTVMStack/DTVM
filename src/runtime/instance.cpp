@@ -444,6 +444,15 @@ void Instance::exit(int32_t ExitCode) {
 
 #ifdef ZEN_ENABLE_JIT
 
+void Instance::checkExecutionControlsOnJIT(Instance *Inst) {
+  auto Err = Inst->checkExecutionControls();
+  if (Err != ErrorCode::NoError) {
+    // Generated code checks the error on return. setExecutionError would
+    // also zero the independent gas balance on fuel exhaustion.
+    Inst->setError(common::getError(Err));
+  }
+}
+
 int32_t Instance::growInstanceMemoryOnJIT(Instance *Inst,
                                           uint32_t GrowPagesDelta) {
   uint32_t PrevNumPages = Inst->getDefaultMemoryInst().CurPages;
