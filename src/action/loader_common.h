@@ -75,7 +75,7 @@ protected:
   // Read uint32_t in form of LEB128
   uint32_t readU32() { return readLEB<uint32_t>(); }
   // Read uint64_t in form of LEB128
-  uint32_t readU64() { return readLEB<uint64_t>(); }
+  uint64_t readU64() { return readLEB<uint64_t>(); }
 
   // Read an plain uint32_t
   uint32_t readPlainU32() {
@@ -104,6 +104,10 @@ protected:
   WASMType readTypeBase(GetWASMTypeFromOpcodeFunc Func) {
     uint8_t TypeOpcode = common::to_underlying(readByte());
     WASMType Type = Func(TypeOpcode);
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (Type == WASMType::V128 && !Mod.getFeatures().SIMD)
+      throw getError(ErrorCode::InvalidType);
+#endif
     if (Type == WASMType::ERROR_TYPE) {
       throw getError(ErrorCode::InvalidType);
     }
@@ -163,6 +167,10 @@ protected:
     }
     uint8_t First = common::to_underlying(*Ptr);
     WASMType Type = common::getWASMBlockTypeFromOpcode(First);
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (Type == WASMType::V128 && !Mod.getFeatures().SIMD)
+      throw getError(ErrorCode::InvalidType);
+#endif
     if (Type != WASMType::ERROR_TYPE) {
       ++Ptr;
       return BlockTypeDesc{Type, nullptr};

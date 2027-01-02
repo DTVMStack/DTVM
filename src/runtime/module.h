@@ -250,13 +250,20 @@ union InitExpr final {
   int32_t I32;
   int64_t I64;
   float F32;
+#ifdef ZEN_ENABLE_WASM_SIMD
+  common::V128 Vec;
+#endif
   double F64;
   struct {
     uint32_t Offset;
     uint32_t Len;
   } Extended;
 };
+#ifdef ZEN_ENABLE_WASM_SIMD
+static_assert(sizeof(InitExpr) == 16);
+#else
 static_assert(sizeof(InitExpr) == 8);
+#endif
 
 struct GlobalEntry final {
   WASMType Type;
@@ -520,6 +527,7 @@ public:
   }
   common::RunMode getControlledMode() const { return ControlledMode; }
 
+  bool isMemory64() const { return Memory64; }
   const common::WasmFeatures &getFeatures() const { return Features; }
 
   // ==================== Validating Methods ====================
@@ -912,6 +920,7 @@ private:
   // ==================== Platform Feature Members ====================
 
   common::RunMode ControlledMode = common::RunMode::UnknownMode;
+  bool Memory64 = false;
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
 
   uint32_t GasFuncIdx = -1u;

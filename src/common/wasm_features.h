@@ -31,6 +31,12 @@ struct WasmFeatures {
   // Multi-value block types and function signatures.
   bool MultiValue = false;
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+  bool SIMD = false;
+
+#endif
+  bool Memory64 = false;
+
   static constexpr WasmFeatures dwasmStrict() {
     return WasmFeatures{true, false, false, false, false, false, false};
   }
@@ -40,7 +46,12 @@ struct WasmFeatures {
   }
 
   static constexpr WasmFeatures communityDefault() {
-    return WasmFeatures{true, true, true, true, true, true, true};
+    WasmFeatures Features{true, true, true, true, true, true, true};
+#ifdef ZEN_ENABLE_WASM_SIMD
+    Features.SIMD = true;
+#endif
+    Features.Memory64 = true;
+    return Features;
   }
 
   static constexpr WasmFeatures defaultForBuild() {
@@ -64,7 +75,11 @@ struct WasmFeatures {
   }
 
   constexpr bool operator==(const WasmFeatures &Other) const {
-    return SignExt == Other.SignExt &&
+#ifdef ZEN_ENABLE_WASM_SIMD
+    if (SIMD != Other.SIMD)
+      return false;
+#endif
+    return Memory64 == Other.Memory64 && SignExt == Other.SignExt &&
            NonTrappingFloatToInt == Other.NonTrappingFloatToInt &&
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&

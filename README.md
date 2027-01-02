@@ -118,6 +118,19 @@ uses local count instead of measured spills and changes only future calls.
 
 ### Other Modes
 
+Experimental Core memory64 is available with `-m interpreter --wasm-profile community`.
+One module-defined memory can use i64 addresses, scalar loads/stores and i64
+`memory.size`/`memory.grow`. The existing allocation limits still apply:
+declarations cannot exceed 65,536 pages and growth to 4 GiB fails. Memory64
+imports, active data segments, bulk memory operations and SIMD instructions
+are not supported. Both JITs, Wasm 1.0 and strict dWasm reject memory64.
+
+Fixed-width Core Wasm SIMD is experimental. Configure with
+`-DZEN_ENABLE_WASM_SIMD=ON -DZEN_ENABLE_SINGLEPASS_JIT=OFF` for the
+community interpreter. Both JITs and dWasm must be off. The Wasm 1.0 and
+dWasm strict profiles reject SIMD even in this build. See the
+[build options](docs/user-guide.md) for embedding requirements.
+
 DTVM also provides a standalone singlepass JIT and an interpreter by default. User can try this simple version via below instructions
 
 ***Singlepass JIT***
@@ -161,7 +174,8 @@ with scalar, string or `list<u8>` signatures via C++ descriptors.
 Flat exports also support [local i32 resources](docs/modules/action/spec.md#local-resources):
 direct creation and drop, and synchronous borrows into the defining instance.
 An opt-in [WASI 0.2.0 subset](docs/modules/action/spec.md#wasi-020-component-imports)
-adds CLI, streams, polling and deterministic DNS, TCP and HTTP fixtures.
+adds CLI, streams, polling, virtual duration timers, opt-in terminal handles
+and deterministic DNS, TCP and HTTP fixtures.
 This does not provide general `wasm32-wasip2` support or change the CLI.
 
 ### Wasm resource limits (C++)

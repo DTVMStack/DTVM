@@ -19,7 +19,11 @@ struct RuntimeConfig {
   // Run time Format
   common::InputFormat Format = common::InputFormat::WASM;
   // Run mode
+#ifdef ZEN_ENABLE_WASM_SIMD
+  common::RunMode Mode = common::RunMode::InterpMode;
+#else
   common::RunMode Mode = common::RunMode::SinglepassMode;
+#endif
   // Centralized WebAssembly feature gating profile (modeled after Wasmtime).
   common::WasmFeatures Features = common::WasmFeatures::defaultForBuild();
   // Disable mmap to allocate wasm memory

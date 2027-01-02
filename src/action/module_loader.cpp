@@ -105,7 +105,32 @@ ModuleLoader::TableType ModuleLoader::readTableType() {
   return {MinTableSize, OptMaxTableSize.value_or(UINT32_MAX)};
 }
 
-ModuleLoader::MemoryType ModuleLoader::readMemoryType() {
+ModuleLoader::MemoryType ModuleLoader::readMemoryType(bool Defined) {
+  if (Defined && Ptr < End && (*Ptr == Byte(4) || *Ptr == Byte(5))) {
+    if (!Mod.getFeatures().Memory64) {
+      throw getError(ErrorCode::InvalidLimitsFlag);
+    }
+    if (Mod.getRuntime()->getConfig().Mode != RunMode::InterpMode) {
+      throw getErrorWithExtraMessage(ErrorCode::InvalidLimitsFlag,
+                                     "memory64 requires interpreter mode");
+    }
+    // The index type is module-wide until memories carry individual types.
+    if (Mod.getNumTotalMemories() != 1) {
+      throw getError(ErrorCode::TooManyMemories);
+    }
+    const bool HasMax = readByte() == Byte(5);
+    const uint64_t Min = readU64();
+    const uint64_t Max = HasMax ? readU64() : PresetMaxMemoryPages;
+    if (Min > PresetMaxMemoryPages || Max > PresetMaxMemoryPages) {
+      throw getError(ErrorCode::MemorySizeTooLarge);
+    }
+    if (Min > Max) {
+      throw getError(ErrorCode::SizeMinimumGreaterThenMaximum);
+    }
+    Mod.Memory64 = true;
+    return {static_cast<uint32_t>(Min), static_cast<uint32_t>(Max)};
+  }
+
   const auto &[MinMemPages, OptMaxMemPages] = readLimits();
   uint32_t MaxMemPages = OptMaxMemPages.value_or(PresetMaxMemoryPages);
   if (MinMemPages > PresetMaxMemoryPages ||
@@ -126,6 +151,10 @@ ModuleLoader::GlobalType ModuleLoader::readGlobalType() {
 
 static uint8_t getConstOpcodeForType(WASMType Type) {
   switch (Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case WASMType::V128:
+    return SIMD_PREFIX;
+#endif
   case WASMType::I32:
     return I32_CONST;
   case WASMType::I64:
@@ -141,11 +170,26 @@ static uint8_t getConstOpcodeForType(WASMType Type) {
 
 std::pair<uint8_t, runtime::InitExpr>
 ModuleLoader::readConstExpr(WASMType Type) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+  auto ReadVector = [&]() {
+    if (!Mod.getFeatures().SIMD || readU32() != 12)
+      throw getError(ErrorCode::ConstExprRequired);
+    InitExpr Value{};
+    std::memcpy(&Value.Vec, readBytes(16).data(), 16);
+    return Value;
+  };
+#endif
   if (!Mod.getFeatures().ExtendedConst) {
     uint8_t Opcode = to_underlying(readByte());
     WASMType ActualType;
     InitExpr ConstExpr{};
     switch (Opcode) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case SIMD_PREFIX:
+      ActualType = WASMType::V128;
+      ConstExpr = ReadVector();
+      break;
+#endif
     case I32_CONST:
       ActualType = WASMType::I32;
       ConstExpr.I32 = readI32();
@@ -238,6 +282,11 @@ ModuleLoader::readConstExpr(WASMType Type) {
 
     InitExpr Val{};
     switch (Opcode) {
+#ifdef ZEN_ENABLE_WASM_SIMD
+    case SIMD_PREFIX:
+      PushItem(WASMType::V128, ReadVector());
+      break;
+#endif
     case I32_CONST:
       Val.I32 = readI32();
       PushItem(WASMType::I32, Val);
@@ -726,6 +775,17 @@ void ModuleLoader::loadImportSection() {
           throw getError(ErrorCode::UnknownTypeIdx);
         }
 
+#ifdef ZEN_ENABLE_WASM_SIMD
+        // Native call stubs do not have a vector calling convention.
+        for (uint32_t J = 0; J < Type->NumParams; ++J) {
+          if (Type->getParamTypes()[J] == WASMType::V128)
+            throw getError(ErrorCode::InvalidType);
+        }
+        for (uint32_t J = 0; J < Type->NumReturns; ++J) {
+          if (Type->getReturnTypes()[J] == WASMType::V128)
+            throw getError(ErrorCode::InvalidType);
+        }
+#endif
         if (Imports) {
           auto *Target = Imports->function(ModuleName, FieldName, *Type);
           ImportFunctionTable.emplace_back(ModuleName, FieldName,
@@ -755,7 +815,7 @@ void ModuleLoader::loadImportSection() {
         break;
       }
       case IMPORT_MEMORY: {
-        const auto [MinMemPages, MaxMemPages] = readMemoryType();
+        const auto [MinMemPages, MaxMemPages] = readMemoryType(false);
         ImportMemoryTable.emplace_back(ModuleName, FieldName, MinMemPages,
                                        MaxMemPages);
         break;
@@ -884,7 +944,7 @@ void ModuleLoader::loadMemorySection() {
 
   MemoryEntry *Entry = Mod.initMemoryTable(NumMemories);
   for (uint32_t I = 0; I < NumMemories; ++I) {
-    const auto [MinMemPages, MaxMemPages] = readMemoryType();
+    const auto [MinMemPages, MaxMemPages] = readMemoryType(true);
 
     Entry->InitSize = MinMemPages;
     Entry->MaxSize = std::min<uint32_t>(MaxMemPages, PresetMaxMemoryPages);
@@ -1260,6 +1320,10 @@ void ModuleLoader::loadDataSection() {
       throw getError(ErrorCode::UnknownMemory);
     }
 
+    if (Mod.isMemory64() && Flag != 1) {
+      throw getErrorWithExtraMessage(ErrorCode::UnsupportedOpcode,
+                                     "memory64 active data segment");
+    }
     uint32_t MemIdx = 0;
     uint8_t ExprKind = 0;
     InitExpr Expr{};

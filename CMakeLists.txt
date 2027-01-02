@@ -66,6 +66,13 @@ option(ZEN_ENABLE_EVM_MEMORY_PLAN_FRAMEWORK
 # Blockchain options
 option(ZEN_ENABLE_CHECKED_ARITHMETIC "Enable checked arithmetic" OFF)
 option(ZEN_ENABLE_DWASM "Enable DWasm spec" OFF)
+option(ZEN_ENABLE_WASM_SIMD "Enable fixed-width Wasm SIMD (interpreter only)" OFF)
+if(ZEN_ENABLE_WASM_SIMD)
+  if(ZEN_ENABLE_DWASM OR ZEN_ENABLE_SINGLEPASS_JIT OR ZEN_ENABLE_MULTIPASS_JIT)
+    message(FATAL_ERROR "Wasm SIMD requires an interpreter build without dWasm or JIT")
+  endif()
+  add_compile_definitions(ZEN_ENABLE_WASM_SIMD)
+endif()
 
 # Library options
 option(ZEN_ENABLE_SGX "Enable SGX" OFF)

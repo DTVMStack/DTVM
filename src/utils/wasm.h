@@ -22,15 +22,10 @@ const uint8_t *readLEBNumber(const uint8_t *Ip, const uint8_t *End, T &Value) {
   constexpr int MaxBytes = (sizeof(T) * 8 + 6) / 7;
   constexpr bool Signed = std::is_signed<T>::value;
 
-  // adjust end
-  if (Ip + MaxBytes + 1 < End) {
-    End = Ip + MaxBytes + 1;
-  }
-
   T Result = 0;
   uint32_t Shift = 0, Count = 0;
   uint8_t Byte = 0;
-  while (Ip < End) {
+  while (Ip < End && Count < MaxBytes) {
     Byte = *Ip++;
     Result |= ((T)(Byte & 0x7f)) << Shift;
     Shift += 7;
@@ -44,8 +39,8 @@ const uint8_t *readLEBNumber(const uint8_t *Ip, const uint8_t *End, T &Value) {
     throw getError(ErrorCode::LEBIntTooLong);
   }
 
-  if (!Signed && sizeof(T) == 4 && Shift >= sizeof(T) * 8) {
-    if (Byte & 0xf0) {
+  if (!Signed && Shift >= sizeof(T) * 8) {
+    if (Byte & (sizeof(T) == 4 ? 0xf0 : 0xfe)) {
       throw getError(ErrorCode::LEBIntTooLarge);
     }
   } else if constexpr (Signed) {

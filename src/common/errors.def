@@ -55,6 +55,9 @@ DEFINE_ERROR(Load,  None,   InvalidStartFuncType,   "invalid start function type
 DEFINE_ERROR(Load,  None,   InvalidGasFuncType,     "invalid gas function type")
 
 // Malformed Error: Code Section
+#ifdef ZEN_ENABLE_WASM_SIMD
+DEFINE_ERROR(Load,  None,   InvalidLane, "invalid lane index")
+#endif
 DEFINE_ERROR(Load,  None,   UnsupportedOpcode,                "unsupported opcode")
 DEFINE_ERROR(Load,  None,   UnsupportedImport,                "unsupported import(table/memory/global)")
 DEFINE_ERROR(Load,  None,   TypeMismatch,                     "type mismatch")

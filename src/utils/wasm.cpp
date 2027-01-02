@@ -139,7 +139,7 @@ const uint8_t *skipCurrentBlock(const uint8_t *Ip, const uint8_t *End) {
     case F32_STORE:
     case F64_STORE:
       Ip = skipLEBNumber<uint32_t>(Ip, End); // align
-      Ip = skipLEBNumber<uint32_t>(Ip, End); // offset
+      Ip = skipLEBNumber<uint64_t>(Ip, End); // offset
       break;
 
     case MEMORY_SIZE:
@@ -385,6 +385,10 @@ const char *getOpcodeString(uint8_t Opcode) {
     return TEXT;
 #include "common/wasm_defs/opcode.def"
 #undef DEFINE_WASM_OPCODE
+#ifdef ZEN_ENABLE_WASM_SIMD
+  case SIMD_PREFIX:
+    return "prefix_fd";
+#endif
   case PREFIX_FC:
     return "prefix_fc";
   default:
