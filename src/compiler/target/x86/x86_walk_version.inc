@@ -948,7 +948,13 @@ struct WalkVersion {
         PriceDepth,
         RetireTrial,
         ProbeAgain,
+        Standard,
         DeepSample,
+        SelectSample,
+        SkipQuery,
+        SkipWord,
+        SkipDone,
+        BeginControl,
         LastGroup,
         LastMiss,
         FinalWord
@@ -1095,9 +1101,13 @@ struct WalkVersion {
         Op(0xef, Upper, Upper);
       if (!Copy(Outer))
         return false;
-      // One bit per control batch. Only the high three bits are live.
-      // The first unassisted search measures ordinary work in strides.
-      // A deep result removes the two extra shallow samples.
+      // One bit per control batch. A full history trial takes at least
+      // a quarter of a small batch. Give shallow rings two more controls
+      // there. Recheck the remaining work at entry and on deep expiry.
+      constexpr unsigned SmallLimit = Plan.Trial * Plan.Capacity - 1;
+      static_assert(SmallLimit <= 127 && Plan.Trial >= 7);
+      constexpr unsigned SmallExtra = 4;
+      constexpr unsigned SmallFloor = 0x80 >> SmallExtra;
       constexpr unsigned ExtraSamples = 2;
       constexpr unsigned ControlFloor = 0x80 >> ExtraSamples;
       constexpr unsigned FeedbackBytes = 64;
@@ -1107,8 +1117,12 @@ struct WalkVersion {
         Code.push_back(char(0x48 | (V >> 3)));
         Code.push_back(char(0xb8 | (V & 7)));
         appendU64LE(Code, reinterpret_cast<uintptr_t>(Hint));
+        // MOVZX has a register destination (REX.R) as well as a base.
+        const bool Read = Opcode == 0xb6;
         if (V >= 8)
-          Code.push_back(0x41);
+          Code.push_back(Read ? 0x45 : 0x41);
+        if (Read)
+          Code.push_back(0x0f);
         Code.push_back(char(Opcode));
         Code.push_back(char(0x40 | (Extension << 3) | (V & 7)));
         if ((V & 7) == 4)
@@ -1117,14 +1131,23 @@ struct WalkVersion {
       };
       if (Feedback) {
         const auto Start = Code.size();
-        HintOp(0x80, 7); // cmp byte [V], ControlFloor
-        Code.push_back(ControlFloor);
-        Code.push_back(0x72); // jb Learn
-        Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
-        emitRR(Code, 0, 0, 0x89, Trips, V, false);
-        emitRR(Code, 0, 0, 0x83, 0, V, false);
-        Code.push_back(Plan.Trial);
-        Save(Origin, V);
+        if (RingGroups) {
+          // Read once. A concurrent zero must not reach BSR after
+          // a nonzero test of a different snapshot.
+          HintOp(0xb6, V & 7); // movzx V, byte [V]
+          emitRR(Code, 0, 0, 0x83, 7, V, false);
+          Code.push_back(SmallFloor);
+          jump(SelectSample, X86::COND_AE);
+        } else {
+          HintOp(0x80, 7); // cmp byte [V], ControlFloor
+          Code.push_back(ControlFloor);
+          Code.push_back(0x72); // jb Learn
+          Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
+          emitRR(Code, 0, 0, 0x89, Trips, V, false);
+          emitRR(Code, 0, 0, 0x83, 0, V, false);
+          Code.push_back(Plan.Trial);
+          Save(Origin, V);
+        }
         Code.push_back(char(0xeb)); // jmp Learn
         Code.push_back(char(FeedbackBytes - (Code.size() + 1 - Start)));
 
@@ -1509,12 +1532,73 @@ struct WalkVersion {
         jump(Renewed);
         if (Feedback) {
           Labels[DeepSample] = Code.size();
-          // Keep one control after a deep ordinary expiry. A deep
-          // control instead restores the full trial on the next call.
+          // A deep expiry leaves at most one active bit at the current
+          // budget. A deep control consumes the remaining window.
+          if (RingGroups) {
+            emitRR(Code, 0, 0, 0x83, 7, Trips, false);
+            Code.push_back(SmallLimit);
+            jump(Standard, X86::COND_A);
+            HintOp(0xc0, 5);
+            Code.push_back(SmallExtra);
+            jump(Expired);
+            Labels[Standard] = Code.size();
+          }
           HintOp(0xc0, 5); // shr byte [V], ExtraSamples
           Code.push_back(ExtraSamples);
           jump(Expired);
           Budget += 24;
+          if (RingGroups) {
+            Labels[SelectSample] = Code.size();
+            emitRR(Code, 0, 0, 0x83, 7, Trips, false);
+            Code.push_back(SmallLimit);
+            jump(BeginControl, X86::COND_BE);
+            emitRR(Code, 0, 0, 0x83, 7, V, false);
+            Code.push_back(ControlFloor);
+            jump(Learn, X86::COND_B);
+            // A trial that uses at most one eighth of the batch can
+            // afford another full retry. Avoid a scalar prefix and
+            // let the existing grouped path sample immediately.
+            emitRR(Code, 0, 0, 0x81, 7, Trips, false);
+            appendU32LE(Code, 2 * (SmallLimit + 1));
+            jump(BeginControl, X86::COND_B);
+            emitRR(Code, 0, 0, 0xc7, 0, V, false);
+            appendU32LE(Code, 0x80);
+            Labels[BeginControl] = Code.size();
+            // For bit b, commit 7-b plain queries in order. Bias the
+            // origin so only the selected search reaches Learn with
+            // age Trial. No prefix result enters the history or Upper.
+            emitRR(Code, 0, 0x0f, 0xbd, V, V, false); // bsr V, V
+            emitRR(Code, 0, 0, 0x01, Trips, V, false);
+            emitRR(Code, 0, 0, 0x83, 0, V, false);
+            Code.push_back(Plan.Trial - 7);
+            Save(Origin, V);
+            Labels[SkipQuery] = Code.size();
+            emitRR(Code, 0, 0, 0x29, Trips, V, false);
+            emitRR(Code, 0, 0, 0x83, 7, V, false);
+            Code.push_back(Plan.Trial);
+            jump(Learn, X86::COND_AE);
+            Labels[SkipWord] = Code.size();
+            if (!Copy(Scan))
+              return false;
+            jump(SkipDone, X86::COND_E);
+            if (!Copy(Next))
+              return false;
+            jump(SkipDone, X86::COND_E);
+            if (!Copy(Step))
+              return false;
+            jump(SkipWord, X86::COND_NE);
+            // A bound exit must commit the last loaded word before
+            // reloading the origin into V.
+            Labels[SkipDone] = Code.size();
+            if (!Copy(Latch))
+              return false;
+            jump(End, X86::COND_E);
+            if (!Copy(Outer))
+              return false;
+            Reload(Origin, V);
+            jump(SkipQuery);
+            Budget += 168;
+          }
         }
         Budget += WalkProofPolicy::ProbeSuffixBytes;
       }
