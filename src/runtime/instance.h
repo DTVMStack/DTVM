@@ -162,6 +162,14 @@ public:
     return Memories[0];
   }
 
+  MemoryInstance &getMemoryInst(uint32_t Idx) {
+    ZEN_ASSERT(Idx < NumTotalMemories);
+    if (Idx < Mod->NumImportMemories) {
+      Idx = Mod->ImportMemoryTable[Idx].StorageIndex;
+    }
+    return Memories[Idx];
+  }
+
   bool growLinearMemory(uint32_t MemIdx, uint32_t GrowPagesDelta);
 
   void *reallocLinearMemory(void *Ptr, uint32_t OldSize, uint32_t NewSize) {
@@ -181,10 +189,12 @@ public:
   // ==================== Bulk Memory / Table Methods ====================
 
   ErrorCode memoryInit(uint32_t DataIdx, uint32_t Dst, uint32_t Src,
-                       uint32_t Len);
+                       uint32_t Len, uint32_t MemIdx = 0);
   void dataDrop(uint32_t DataIdx);
-  ErrorCode memoryCopy(uint32_t Dst, uint32_t Src, uint32_t Len);
-  ErrorCode memoryFill(uint32_t Dst, uint32_t Val, uint32_t Len);
+  ErrorCode memoryCopy(uint32_t Dst, uint32_t Src, uint32_t Len,
+                       uint32_t DstMem = 0, uint32_t SrcMem = 0);
+  ErrorCode memoryFill(uint32_t Dst, uint32_t Val, uint32_t Len,
+                       uint32_t MemIdx = 0);
   ErrorCode tableInit(uint32_t TableIdx, uint32_t ElemIdx, uint32_t Dst,
                       uint32_t Src, uint32_t Len);
   void elemDrop(uint32_t ElemIdx);

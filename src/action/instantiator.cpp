@@ -328,7 +328,7 @@ void Instantiator::initMemoryByDataSegments(Instance &Inst) {
     }
     uint32_t MemIdx = DataSeg.MemIdx;
     // should checked if MemIndex is valid in loader
-    MemoryInstance &MemInst = Inst.Memories[MemIdx];
+    MemoryInstance &MemInst = Inst.getMemoryInst(MemIdx);
 
     const uint32_t Offset = static_cast<uint32_t>(
         evalConstExpr(*Mod, Inst.Globals, Inst.GlobalVarData,
@@ -353,7 +353,7 @@ void Instantiator::initMemoryByDataSegments(Instance &Inst) {
 void Instantiator::instantiateMemories(Instance &Inst) {
   const Module &Mod = *Inst.Mod;
   const uint32_t NumMemories = Mod.getNumTotalMemories();
-  if (NumMemories > 1) {
+  if (NumMemories > Mod.memoryLimit()) {
 #ifdef ZEN_ENABLE_DWASM
     // getError maps TooManyMemories to DWasmModuleElementTooLarge
     // (isDWasm() == true), which trips ZEN_ASSERT(!Err.isDWasm()) in
@@ -365,15 +365,19 @@ void Instantiator::instantiateMemories(Instance &Inst) {
 #endif
   }
 
-  Inst.NumTotalMemories = NumMemories;
+  // Destruction after a failed allocation must only visit initialized slots.
   uint32_t VmMaxMemPages = Inst.getRuntime()->getVmMaxMemoryPages();
 
-  for (uint32_t I = 0; I < Inst.NumTotalMemories; ++I) {
+  for (uint32_t I = 0; I < NumMemories; ++I) {
     MemoryInstance &MemInst = Inst.Memories[I];
     MemInst = {};
+    ++Inst.NumTotalMemories;
 
     if (I < Mod.NumImportMemories) {
       const auto &ImportMem = Mod.ImportMemoryTable[I];
+      if (ImportMem.StorageIndex != I) {
+        continue;
+      }
       uint32_t CurMemPages = ImportMem.InitPages;
       uint32_t MaxMemPages = ImportMem.MaxPages;
       checkAndUpdateMemPages(VmMaxMemPages, CurMemPages, &MaxMemPages);

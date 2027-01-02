@@ -30,6 +30,16 @@ struct WasmFeatures {
   bool TypedSelect = false;
   // Multi-value block types and function signatures.
   bool MultiValue = false;
+  // Opt-in: enabling this changes the validation of MVP reserved bytes.
+  bool MultiMemory = false;
+
+  constexpr bool supportsMultiMemory() const {
+#ifdef ZEN_ENABLE_DWASM
+    return false;
+#else
+    return MultiMemory;
+#endif
+  }
 
 #ifdef ZEN_ENABLE_WASM_SIMD
   bool SIMD = false;
@@ -81,7 +91,8 @@ struct WasmFeatures {
            BulkMemory == Other.BulkMemory &&
            MutableGlobals == Other.MutableGlobals &&
            ExtendedConst == Other.ExtendedConst &&
-           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue;
+           TypedSelect == Other.TypedSelect && MultiValue == Other.MultiValue &&
+           MultiMemory == Other.MultiMemory;
   }
 
   constexpr bool operator!=(const WasmFeatures &Other) const {

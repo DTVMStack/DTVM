@@ -928,6 +928,185 @@ TEST(WasmBoundaryGlobalTests, ImportedMutableGlobalsHostAndCrossFuncParity) {
 }
 #endif
 
+TEST(MultiMemory, StrictProfilesKeepSingleMemory) {
+  Bytes Wasm;
+  appendHeader(Wasm);
+  appendSection(Wasm, kSecMemory, {2, 0, 0, 0, 0});
+  for (auto Features : {WasmFeatures::wasm1_0(), WasmFeatures::dwasmStrict(),
+                        WasmFeatures::defaultForBuild()}) {
+    auto Config = makeConfig(getEngineMatrix().front(), false);
+    Config.Features = Features;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    auto Loaded = RT->loadModule("two", Wasm.data(), Wasm.size());
+    ASSERT_FALSE(bool(Loaded));
+    EXPECT_EQ(Loaded.getError().getCode(),
+              getError(ErrorCode::TooManyMemories).getCode());
+  }
+#ifdef ZEN_ENABLE_DWASM
+  auto Config = makeConfig(getEngineMatrix().front(), false);
+  Config.Features.MultiMemory = true;
+  EXPECT_EQ(Runtime::newRuntime(Config), nullptr);
+#endif
+}
+
+#ifndef ZEN_ENABLE_DWASM
+Bytes indexedModule(const Bytes &Memories, const Bytes &Body,
+                    const Bytes &Imports = {}, const Bytes &Data = {}) {
+  Bytes Wasm;
+  appendHeader(Wasm);
+  appendSection(Wasm, kSecType, {1, 0x60, 0, 1, kI32});
+  if (!Imports.empty()) {
+    appendSection(Wasm, kSecImport, Imports);
+  }
+  appendSection(Wasm, kSecFunction, {1, 0});
+  appendSection(Wasm, kSecMemory, Memories);
+  if (!Data.empty()) {
+    appendSection(Wasm, 12, {Data.front()});
+  }
+  Bytes Code{1};
+  addCodeBody(Code, {}, Body);
+  appendSection(Wasm, kSecCode, Code);
+  if (!Data.empty()) {
+    appendSection(Wasm, 11, Data);
+  }
+  return Wasm;
+}
+
+TEST(MultiMemory, IndexedOperationsAndIndependentGrowth) {
+  // Active data at memory 1, offset 0; a passive byte for memory.init.
+  const Bytes Data{2, 2, 1, kOpI32Const, 0, kOpEnd, 1, 7, 1, 1, 9};
+  // clang-format off
+  const Bytes Body{
+      // A skipped memarg offset must not be mistaken for an end opcode.
+      kOpI32Const, 0, 0x04, kVoid, kOpI32Const, 0, kOpI32Load, 0x42, 1, 11,
+      kOpDrop, kOpEnd,
+      kOpI32Const, 1, kOpMemoryGrow, 1, kOpDrop,
+      kOpI32Const, 0, kOpI32Const, 11, 0x3a, 0x40, 1, 1, // store8
+      kOpI32Const, 2, kOpI32Const, 0, kOpI32Const, 1, 0xfc, 8, 1, 1, // init
+      kOpI32Const, 3, kOpI32Const, 13, kOpI32Const, 1, 0xfc, 11, 1, // fill
+      kOpI32Const, 4, kOpI32Const, 0, kOpI32Const, 4, 0xfc, 10, 0, 1, // copy
+      kOpI32Const, 0, kOpI32Load, 0x42, 0x81, 0, 0,
+      kOpMemorySize, 1, kOpI32Add};
+  // clang-format on
+  const auto Wasm = indexedModule({2, 1, 1, 1, 1, 1, 2}, Body, {}, Data);
+  for (const auto &Spec : getEngineMatrix()) {
+    SCOPED_TRACE(Spec.Label);
+    auto Config = makeConfig(Spec, false);
+    Config.Features.MultiMemory = true;
+    auto RT = Runtime::newRuntime(Config);
+    ASSERT_NE(RT, nullptr);
+    auto Mod = RT->loadModule("indexed", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Mod));
+    auto *Iso = RT->createManagedIsolation();
+    auto Inst = Iso->createInstance(**Mod);
+    ASSERT_TRUE(bool(Inst));
+    std::vector<TypedValue> Res;
+    ASSERT_TRUE(callCleared(*RT, **Inst, 0, {}, Res));
+    EXPECT_EQ(Res[0].Value.I32, 0x0d090b07 + 2);
+    auto &Zero = (*Inst)->getDefaultMemoryInst();
+    EXPECT_EQ(Zero.CurPages, 1u);
+    EXPECT_EQ(Zero.MemBase[0], 0);
+    EXPECT_EQ(std::memcmp(Zero.MemBase + 4, "\x07\x0b\x09\x0d", 4), 0);
+    EXPECT_FALSE((*Inst)->growLinearMemory(1, 1));
+    EXPECT_EQ((*Inst)->memoryCopy(0, 65536, 1, 1, 0),
+              ErrorCode::OutOfBoundsMemory);
+    EXPECT_EQ((*Inst)->memoryCopy(65536, 0, 1, 0, 1),
+              ErrorCode::OutOfBoundsMemory);
+    EXPECT_EQ((*Inst)->getMemoryInst(1).MemBase[0], 7);
+    EXPECT_EQ((*Inst)->memoryCopy(65536, 131072, 0, 0, 1), ErrorCode::NoError);
+  }
+}
+
+#ifdef ZEN_ENABLE_WASM_SIMD
+TEST(MultiMemory, VectorLoadUsesSelectedMemory) {
+  // v128.load from memory 1 followed by i32x4.extract_lane 0.
+  auto Wasm = indexedModule(
+      {2, 0, 0, 0, 1}, {kOpI32Const, 0, 0xfd, 0, 0x44, 1, 0, 0xfd, 0x1b, 0}, {},
+      {1, 2, 1, kOpI32Const, 0, kOpEnd, 1, 42});
+  auto Config = makeConfig(getEngineMatrix().front(), false);
+  Config.Features.MultiMemory = true;
+  auto RT = Runtime::newRuntime(Config);
+  auto Mod = RT->loadModule("vector", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(bool(Mod));
+  auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+  ASSERT_TRUE(bool(Inst));
+  std::vector<TypedValue> Res;
+  ASSERT_TRUE(callCleared(*RT, **Inst, 0, {}, Res));
+  EXPECT_EQ(Res[0].Value.I32, 42);
+}
+#endif
+
+TEST(MultiMemory, ImportAliasesAndDefinedMemory) {
+  Bytes Imports{2};
+  for (int I = 0; I < 2; ++I) {
+    writeStr(Imports, "env");
+    writeStr(Imports, "mem");
+    Imports.insert(Imports.end(), {2, 0, 1});
+  }
+  auto Wasm =
+      indexedModule({1, 0, 1},
+                    {kOpI32Const, 1, kOpMemoryGrow, 1, kOpDrop, kOpI32Const, 0,
+                     kOpI32Load, 0x42, 1, 0, kOpMemorySize, 0, kOpI32Add},
+                    Imports);
+  auto Config = makeConfig(getEngineMatrix().front(), false);
+  Config.Features.MultiMemory = true;
+  auto RT = Runtime::newRuntime(Config);
+  ASSERT_TRUE(RT->registerHostImport("env", "mem", HostMemory{1, 2, {42}}));
+  auto Mod = RT->loadModule("aliases", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(bool(Mod));
+  auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+  ASSERT_TRUE(bool(Inst));
+  std::vector<TypedValue> Res;
+  ASSERT_TRUE(callCleared(*RT, **Inst, 0, {}, Res));
+  EXPECT_EQ(Res[0].Value.I32, 44);
+  EXPECT_EQ((*Inst)->getMemoryInst(2).CurPages, 1u);
+  EXPECT_EQ((*Inst)->getMemoryInst(2).MemBase[0], 0);
+}
+
+TEST(MultiMemory, ExplicitZeroAndPaddedIndex) {
+  auto Wasm = indexedModule({1, 0, 1}, {kOpI32Const, 0, kOpI32Load, 0x42, 0, 0,
+                                        kOpMemorySize, 0x80, 0, kOpI32Add});
+  for (const auto &Spec : getEngineMatrix()) {
+    auto Config = makeConfig(Spec, false);
+    auto Legacy = Runtime::newRuntime(Config);
+    EXPECT_FALSE(bool(Legacy->loadModule("legacy", Wasm.data(), Wasm.size())));
+    Config.Features.MultiMemory = true;
+    auto RT = Runtime::newRuntime(Config);
+    auto Mod = RT->loadModule("zero", Wasm.data(), Wasm.size());
+    ASSERT_TRUE(bool(Mod));
+    auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+    ASSERT_TRUE(bool(Inst));
+    std::vector<TypedValue> Res;
+    ASSERT_TRUE(callCleared(*RT, **Inst, 0, {}, Res));
+    EXPECT_EQ(Res[0].Value.I32, 1);
+  }
+}
+
+TEST(MultiMemory, ValidationAndSelectedBounds) {
+  auto Config = makeConfig(getEngineMatrix().front(), false);
+  Config.Features.MultiMemory = true;
+  auto RT = Runtime::newRuntime(Config);
+  const Bytes Memories{2, 0, 1, 0, 0};
+  for (const auto &Body :
+       {Bytes{kOpMemorySize, 2}, Bytes{kOpI32Const, 0, kOpI32Load, 0x42, 2, 0},
+        Bytes{0xfc, 10, 0, 2}, Bytes{0xfc, 10, 2, 0}}) {
+    auto Wasm = indexedModule(Memories, Body);
+    auto Loaded = RT->loadModule("invalid", Wasm.data(), Wasm.size());
+    ASSERT_FALSE(bool(Loaded));
+    EXPECT_EQ(Loaded.getError().getCode(), ErrorCode::UnknownMemory);
+  }
+  auto Wasm = indexedModule(Memories, {kOpI32Const, 0, kOpI32Load, 0x42, 1, 0});
+  auto Mod = RT->loadModule("trap", Wasm.data(), Wasm.size());
+  ASSERT_TRUE(bool(Mod));
+  auto Inst = RT->createManagedIsolation()->createInstance(**Mod);
+  ASSERT_TRUE(bool(Inst));
+  std::vector<TypedValue> Res;
+  EXPECT_FALSE(callCleared(*RT, **Inst, 0, {}, Res));
+  EXPECT_EQ((*Inst)->getError().getCode(), ErrorCode::OutOfBoundsMemory);
+}
+#endif
+
 TEST(WasmBoundaryGlobalTests, Memory4GiBInstantiationAndAboveLimitRejected) {
   const Bytes Mem65536 = buildMemoryModule(65536, false, 0);
   const Bytes Mem65536Max = buildMemoryModule(65536, true, 65536);

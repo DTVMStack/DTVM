@@ -830,7 +830,7 @@ void ModuleLoader::loadImportSection() {
   if (NumImportTables > PresetMaxNumTables) {
     throw getError(ErrorCode::TooManyTables);
   }
-  if (NumImportMemories > PresetMaxNumMemories) {
+  if (NumImportMemories > Mod.memoryLimit()) {
     throw getError(ErrorCode::TooManyMemories);
   }
   if (NumImportGlobals > PresetMaxNumGlobals) {
@@ -913,7 +913,7 @@ void ModuleLoader::loadMemorySection() {
   uint32_t NumMemories = readU32();
   uint32_t TotalNumMemories;
   if (addOverflow(NumMemories, Mod.NumImportMemories, TotalNumMemories) ||
-      TotalNumMemories > PresetMaxNumMemories) {
+      TotalNumMemories > Mod.memoryLimit()) {
     throw getError(ErrorCode::TooManyMemories);
   }
 
@@ -1291,7 +1291,8 @@ void ModuleLoader::loadDataSection() {
   DataEntry *Entry = Mod.initDataTable(NumDataSegments);
   for (uint32_t I = 0; I < NumDataSegments; ++I) {
     uint32_t Flag = readU32();
-    if (Flag != 0 && !BulkMemory) {
+    if (Flag != 0 && !BulkMemory &&
+        !(Flag == 2 && Mod.getFeatures().supportsMultiMemory())) {
       throw getError(ErrorCode::UnknownMemory);
     }
 
@@ -1485,6 +1486,7 @@ void ModuleLoader::linkHostImports() {
     Entry.MaxSize = Host->Maximum.value_or(PresetMaxTableSize);
   }
 
+  std::unordered_map<const HostMemory *, uint32_t> MemoryIndices;
   for (uint32_t I = 0; I < Mod.NumImportMemories; ++I) {
     auto &Entry = Mod.ImportMemoryTable[I];
     const auto *Host = Imports
@@ -1496,6 +1498,7 @@ void ModuleLoader::linkHostImports() {
       throw getError(ErrorCode::IncompatibleImportType);
     }
     Entry.Host = Host;
+    Entry.StorageIndex = MemoryIndices.emplace(Host, I).first->second;
     Entry.InitPages = Host->Pages;
     Entry.MaxPages = Host->Maximum.value_or(PresetMaxMemoryPages);
   }
