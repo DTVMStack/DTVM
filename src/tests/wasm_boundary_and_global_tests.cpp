@@ -710,7 +710,8 @@ TEST(WasmBoundaryGlobalTests, DeadlineRejectsPrecompiledImages) {
   ASSERT_NE(RT, nullptr);
   Bytes Artifact;
   auto Err = RT->precompileModule("unused.wasm", Artifact);
-  EXPECT_NE(Err.getExtraMessage().find("execution controls"), std::string::npos);
+  EXPECT_NE(Err.getExtraMessage().find("execution controls"),
+            std::string::npos);
   auto Loaded = RT->loadPrecompiledModule("unused.image");
   ASSERT_FALSE(bool(Loaded));
   EXPECT_NE(Loaded.getError().getExtraMessage().find("execution controls"),
